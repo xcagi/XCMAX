@@ -65,6 +65,8 @@ export interface UiChatMessage {
     error?: string
     request?: { role: 'user' | 'ai' | 'task'; content: string; metadata?: string; expected_revision?: number; turn_id?: string }
   }
+  runtimeActivity?: string
+  runtimeFailure?: string
   thinkingSteps?: string
   todoSteps?: string[]
   workflowAction?: string

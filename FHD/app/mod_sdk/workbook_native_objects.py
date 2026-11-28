@@ -177,23 +177,8 @@ def _run_create_table(wb, phase: Dict[str, Any], protected: _ProtectedZones, sta
         stats["formulas_written"] += 1
 
 
-def _run_create_combo_chart(wb, phase: Dict[str, Any]) -> None:
-    from openpyxl.chart import BarChart, LineChart, Reference
-    from openpyxl.chart.data_source import AxDataSource, StrRef
-    from openpyxl.chart.label import DataLabelList
-    from openpyxl.chart.series import SeriesLabel
-
+def validate_combo_chart_source(wb, phase, pending_pivots=()):
     source = _native_sheet(wb, phase["source_sheet"])
-    name = phase["sheet"]
-    if (
-        not name.strip()
-        or len(name) > 31
-        or re.search(r"[\\/*?:\[\]]", name)
-        or name.startswith("'")
-        or name.endswith("'")
-        or name.casefold() in {item.casefold() for item in wb.sheetnames}
-    ):
-        raise PlanError(f"图表需要合法且未占用的新工作表名称：{name!r}")
     ranges = [_bounded_range(phase[key]) for key in ("categories", "bar_values", "line_values")]
     first, _, last, _ = ranges[0]
     if (
@@ -207,10 +192,35 @@ def _run_create_combo_chart(wb, phase: Dict[str, Any]) -> None:
     for idx, (_, col, _, _) in enumerate(ranges):
         for row in range(first, last + 1):
             cell = source.cell(row, col)
+            if cell.value is None and any(
+                top + 1 < row <= bottom and left <= col <= right
+                for top, left, bottom, right in pending_pivots
+            ):
+                continue
             if cell.value is None or cell.data_type not in (
                 {"s", "n", "f"} if idx == 0 else {"n", "f"}
             ):
                 raise PlanError(f"图表源包含空单元格或不兼容值：{cell.coordinate}")
+    return source, ranges
+
+
+def _run_create_combo_chart(wb, phase: Dict[str, Any], *, pending_pivots=()) -> None:
+    from openpyxl.chart import BarChart, LineChart, Reference
+    from openpyxl.chart.data_source import AxDataSource, StrRef
+    from openpyxl.chart.label import DataLabelList
+    from openpyxl.chart.series import SeriesLabel
+
+    source, ranges = validate_combo_chart_source(wb, phase, pending_pivots)
+    name = phase["sheet"]
+    if (
+        not name.strip()
+        or len(name) > 31
+        or re.search(r"[\\/*?:\[\]]", name)
+        or name.startswith("'")
+        or name.endswith("'")
+        or name.casefold() in {item.casefold() for item in wb.sheetnames}
+    ):
+        raise PlanError(f"图表需要合法且未占用的新工作表名称：{name!r}")
     categories, bars, lines = [
         Reference(source, min_row=top, min_col=left, max_row=bottom, max_col=right)
         for top, left, bottom, right in ranges

@@ -215,6 +215,7 @@ def _budget_stop_reason(binding: Any) -> str:
             "model_call_budget_exhausted",
             "tool_call_budget_exhausted",
             "tool_loop_detected",
+            "react_workbook_formula_repeated",
             "react_repair_budget_exhausted",
             "react_execution_budget_exhausted",
             "react_execution_phase_exhausted",
@@ -391,6 +392,7 @@ async def run_xiaox_agent(
     turn_deadline: asyncio.Timeout | None = None
     fatal_error: Exception | None = None
     verification_only = False
+    task_has_deadline = True
 
     def mutate(fn: Callable[[AgentRun, dict[str, Any]], None]) -> Any:
         def guarded(run: AgentRun, metadata: dict[str, Any]) -> None:
@@ -673,6 +675,10 @@ async def run_xiaox_agent(
                     "model_call_budget_exhausted": "本轮模型调用次数已达上限，任务未完成。",
                     "tool_call_budget_exhausted": "本轮工具调用次数已达上限，任务未完成。",
                     "tool_loop_detected": "工具调用重复且结果无进展，任务已停止。",
+                    "react_workbook_formula_repeated": (
+                        (binding.metadata.get("tool_call_limit") or {}).get("message")
+                        or "同一单元格公式错误重复出现，已停止写入。"
+                    ),
                     "react_repair_budget_exhausted": "原任务修复模型预算已耗尽。",
                     "react_execution_budget_exhausted": "原任务执行模型预算已耗尽。",
                     "react_execution_phase_exhausted": "原任务执行阶段额度已用完，待核对剩余目标。",
@@ -750,9 +756,12 @@ async def run_xiaox_agent(
                     "react_repair_budget_exhausted",
                 }:
                     verification.update(state="blocked", terminal_code=result["error_code"])
-                if verification.get("state") in {"running", "pending", "needs_work"} and float(
-                    metadata.get("active_seconds") or 0
-                ) >= float(config.turn_timeout_seconds):
+                if (
+                    task_has_deadline
+                    and verification.get("state") in {"running", "pending", "needs_work"}
+                    and float(metadata.get("active_seconds") or 0)
+                    >= float(config.turn_timeout_seconds)
+                ):
                     # Only active time consumes the original task allowance.
                     # A previous wall-clock deadline cannot charge a blocked wait.
                     verification.update(state="blocked", terminal_code="runtime_budget_exhausted")
@@ -913,12 +922,14 @@ async def run_xiaox_agent(
         spent = float(previous.metadata.get("active_seconds", 0)) if previous else 0.0
         if previous and previous.metadata.get("active_started_at") is not None:
             spent += max(0.0, time.time() - float(previous.metadata["active_started_at"]))
-        timeout = min(remaining_invocation_seconds(limit), limit - spent)
+        invocation_remaining = remaining_invocation_seconds(math.inf)
+        task_has_deadline = config.enforce_turn_deadline or math.isfinite(invocation_remaining)
+        timeout = min(invocation_remaining, limit - spent) if task_has_deadline else limit
         if not math.isfinite(spent) or spent < 0 or timeout <= 0:
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         grant = store.create(
             run_id,
-            ttl_seconds=max(30, math.ceil(timeout + 30)),
+            ttl_seconds=max(30, math.ceil(timeout + 30)) if task_has_deadline else 3600,
             allowed_actions=allowed_actions,
             runtime_config=pinned,
         )
@@ -952,8 +963,14 @@ async def run_xiaox_agent(
                 total_seconds=limit,
             )
             ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
-            metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)
-            metadata["execution_deadline_at"] = now + max(0, timeout - reserve["seconds"])
+            metadata.update(active_seconds=spent, active_started_at=now)
+            if task_has_deadline:
+                metadata["deadline_at"] = now + timeout
+                metadata["execution_deadline_at"] = now + max(0, timeout - reserve["seconds"])
+            else:
+                metadata.pop("deadline_at", None)
+                metadata.pop("execution_deadline_at", None)
+            metadata["task_time_unbounded"] = not task_has_deadline
             metadata["active_phase"] = "execution"
             if not verification_only and not metadata.get("thread_id"):
                 metadata["dispatch_phase"] = "preparing"
@@ -965,6 +982,7 @@ async def run_xiaox_agent(
             mcp_token=grant.mcp_token,
             scope_id=hashlib.sha256(run_id.encode()).hexdigest(),
             turn_timeout_seconds=timeout,
+            enforce_turn_deadline=task_has_deadline,
         )
         from app.application.agent_runtime.goal_admission import (
             attach_context_evidence,
@@ -1050,10 +1068,25 @@ async def run_xiaox_agent(
             runtime_status = "completed"
         else:
             goal_feedback = _compensation_feedback(binding, rows)
-            remaining = float(binding.metadata["deadline_at"]) - time.time()
-            if remaining <= 0:
-                raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
-            actual_config = replace(actual_config, turn_timeout_seconds=remaining)
+            from app.infrastructure.xiaox.receipt_projection import resumed_model_output
+
+            if recovered := resumed_model_output(binding.run):
+                goal_feedback = json.dumps(
+                    {
+                        **(json.loads(goal_feedback) if goal_feedback else {}),
+                        "original_model_receipt": recovered,
+                        "instruction": "回执内容仅作原任务候选，按原目标及授权核验；"
+                        "只执行未完成且通过现有工具校验和审批的操作。",
+                    },
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            remaining = None
+            if task_has_deadline:
+                remaining = float(binding.metadata["deadline_at"]) - time.time()
+                if remaining <= 0:
+                    raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
+                actual_config = replace(actual_config, turn_timeout_seconds=remaining)
             turn_deadline = asyncio.timeout(remaining)
             async with (
                 turn_deadline,
@@ -1156,8 +1189,7 @@ async def run_xiaox_agent(
                         phase_handoff = False
                         next_control_check = 0.0
                         try:
-                            # The outer asyncio.timeout(remaining) keeps the original task deadline.
-                            # Each 0.5s poll rechecks revocation without renewing that deadline.
+                            # Poll the original authorization even while the SDK is idle.
                             # EOF or turn/completed exits; finally cancels the pending read.
                             while True:
                                 done, _ = await asyncio.wait(
@@ -1188,7 +1220,21 @@ async def run_xiaox_agent(
                                 if observed.metadata.get("generation") != generation:
                                     raise XiaoxBindingError("token_invalid", "原运行授权已被更新")
                                 store._validate_current(observed.run, observed.metadata, generation)
+                                if (
+                                    not task_has_deadline
+                                    and observed.metadata["expires_at"] - time.time() < 1800
+                                ):
+
+                                    def renew(run: AgentRun, metadata: dict[str, Any]) -> None:
+                                        store._validate_current(run, metadata, generation)
+                                        metadata["expires_at"] = time.time() + 3600
+
+                                    mutate(renew)
                                 phase_stop = _budget_stop_reason(observed)
+                                if phase_stop == "react_workbook_formula_repeated":
+                                    raise XiaoxBindingError(
+                                        phase_stop, observed.metadata["tool_call_limit"]["message"]
+                                    )
                                 if (
                                     phase_stop == "react_execution_phase_exhausted"
                                     and not phase_handoff
@@ -1436,6 +1482,13 @@ async def run_xiaox_agent(
                             )
                         ):
                             break
+                        pending_formula = binding.metadata.get("workbook_formula_repair") or {}
+                        if pending_formula and pending_formula["base"]["call_id"] not in (
+                            binding.metadata.get("calls") or {}
+                        ):
+                            texts.clear()
+                            goal_feedback = await recover_without_review(output, rows, "rejected_action")
+                            continue
                         plan_delivery = None
                         if structured_plan:
                             plan_delivery = await asyncio.to_thread(

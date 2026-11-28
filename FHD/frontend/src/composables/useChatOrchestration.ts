@@ -394,9 +394,13 @@ export function useChatOrchestration(options: UseChatViewOptions) {
             delete message.waitingHint
           }
           if (projected.type === 'thinking') {
-            const steps = String(message.thinkingSteps || '').split('\n').filter(Boolean)
-            message.thinkingSteps = [...steps.slice(-14), projected.delta].join('\n')
-            message.toolProgressLabel = projected.delta
+            if (['runtime.model.failure', 'runtime.model.failed'].includes(event.event_type)) {
+              message.runtimeFailure = projected.delta
+            } else {
+              const steps = (message.runtimeActivity || '').split('\n').filter(Boolean)
+              if (steps.at(-1) !== projected.delta)
+                message.runtimeActivity = [...steps.slice(-14), projected.delta].join('\n')
+            }
             delete message.waitingHint
           }
         }

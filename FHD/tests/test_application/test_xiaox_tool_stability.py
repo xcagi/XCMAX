@@ -17,11 +17,11 @@ from tests.test_application.test_xiaox_workbook_write import workbook_runtime as
 def test_rejected_mcp_preflights_use_original_sql_budget_and_loop_detector(bridge_setup):
     state = bridge_setup
     for index in range(8):
-        result = state.bridge.reject_invalid_arguments(
+        result = state.bridge.invoke(
             state.grant.mcp_token,
             "execute_action",
             {"call_id": str(index), "params": {}},
-            [{"path": "$.params", "validator": "required", "missing": ["input"]}],
+            lambda _: [{"path": "$.params", "validator": "required", "missing": ["input"]}],
         )
         assert result["status"] == "not_started" and not result["verified"]
     saved = state.store.get(state.run.run_id)
@@ -67,16 +67,33 @@ def test_schema_feedback_includes_all_matching_variant_defects_without_values():
     assert "PRIVATE" not in json.dumps(violations)
 
 
+def test_unknown_workbook_phase_reports_supported_discriminator():
+    from jsonschema import Draft202012Validator
+
+    from app.domain.workbook_write_contract import WORKBOOK_WRITE_INPUT
+    from app.infrastructure.xiaox.tool_schemas import schema_violations
+
+    payload = {
+        "template_path": "owned-upload",
+        "plan": {"plan_version": 1, "phases": [{"phase": "private_unknown_operation"}]},
+    }
+    [problem] = schema_violations(Draft202012Validator(WORKBOOK_WRITE_INPUT).iter_errors(payload))
+    assert problem["path"] == "$.plan.phases[0]"
+    assert problem["discriminator"] == "phase"
+    assert "formula_writes" in problem["expected"]
+    assert "private_unknown_operation" not in str(problem)
+
+
 def test_changing_invalid_plans_is_not_progress_and_rejection_survives_sql_reload(bridge_setup):
     from app.domain.task_lifecycle.react_progress import pending_tool_rejection
 
     state = bridge_setup
     for index in range(8):
-        state.bridge.reject_invalid_arguments(
+        state.bridge.invoke(
             state.grant.mcp_token,
             "execute_action",
             {"call_id": str(index), "params": {"revision": index}},
-            [{"path": f"$.params.field{index}", "validator": "type"}],
+            lambda _, index=index: [{"path": f"$.params.field{index}", "validator": "type"}],
         )
     reopened = XiaoxBindingStore(state.store.repository)
     saved = reopened.get(state.run.run_id)

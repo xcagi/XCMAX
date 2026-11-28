@@ -153,6 +153,18 @@ def input_revision(run: Any) -> str:
 
 def pending_tool_rejection(run: Any, metadata: dict[str, Any], rows: list[dict[str, Any]]) -> dict:
     """A rejected proposal is repair feedback, never a new goal or authorization."""
+    formula = metadata.get("workbook_formula_repair") or {}
+    if (
+        formula.get("goal") == run.metadata.get("runtime_goal_digest")
+        and formula.get("base")
+        and formula["base"]["call_id"] not in (metadata.get("calls") or {})
+    ):
+        return {
+            "goal_digest": formula["goal"],
+            "facts": receipt_facts(rows),
+            "tool": "repair_workbook_formula",
+            "diagnostic": formula["result"],
+        }
     rejection = metadata.get("tool_rejection") or {}
     if (
         not run.metadata.get("runtime_goal_digest")

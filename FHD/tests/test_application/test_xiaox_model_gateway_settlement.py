@@ -1,5 +1,6 @@
 """Xiaox provider retries, deadlines and settlement."""
 
+import asyncio
 import json
 import time
 from contextlib import contextmanager
@@ -257,7 +258,7 @@ def market_gateway(gateway, monkeypatch):
             }
         if b'"stream":true' in request.content:
             headers["content-type"] = "text/event-stream"
-            data = json.dumps({"type": "response.completed", "response": payload})
+            data = json.dumps(control.get("stream_event", {"type": "response.completed", "response": payload}))
             return httpx.Response(200, headers=headers, content=f"data: {data}\n\n")
         return httpx.Response(200, headers=headers, json=payload)
 
@@ -369,14 +370,37 @@ def test_market_429_cause_is_visible_without_releasing_or_replaying_original(mar
     assert len(calls) == 1
 
 
-def test_market_schema_rejection_is_terminal_and_closes_the_model_event(market_gateway):
-    client, store, _, _, _, control = market_gateway
-    control.update(status=422, body={"detail": {"code": "CODEX_RESPONSE_SCHEMA_REJECTED"}})
+def test_market_stream_unresolved_preserves_original_without_identity_misdiagnosis(market_gateway):
+    client, store, calls, _, _, control = market_gateway
+    control["stream_event"] = {"type": "error", "code": "CODEX_REQUEST_UNRESOLVED"}
+
+    response = post(client, model="enterprise/local-agent", stream=True)
+
+    assert "model_upstream_terminal_unavailable" in response.text
+    [call] = store.binding.metadata["model_requests"].values()
+    assert call["state"] == "unknown"
+    assert call["diagnostic"]["failure_kind"] == "model_upstream_terminal_unavailable"
+    assert not call["diagnostic"]["retryable"]
+    assert post(client, model="enterprise/local-agent", stream=True).status_code == 409
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "kind"),
+    [
+        (422, "CODEX_RESPONSE_SCHEMA_REJECTED", "model_schema_rejected"),
+        (429, "CODEX_UPSTREAM_QUOTA_EXHAUSTED", "model_quota_exhausted"),
+    ],
+)
+def test_market_rejection_is_terminal_and_closes_the_model_event(market_gateway, status, code, kind):
+    client, store, calls, _, _, control = market_gateway
+    control.update(status=status, body={"detail": {"code": code}})
     response = post(client, model="enterprise/local-agent")
-    assert response.status_code == 422
-    assert response.json()["error"]["code"] == "CODEX_RESPONSE_SCHEMA_REJECTED"
+    assert response.status_code == status and len(calls) == 1
+    assert response.json()["error"]["code"] == code
     request_id, call = next(iter(store.binding.metadata["model_requests"].items()))
     assert call["state"] == "failed" and call["diagnostic"]["outcome"] == "not_started"
+    assert call["diagnostic"]["failure_kind"] == kind and not call["diagnostic"]["retryable"]
     assert not store.binding.metadata["model_reconciliation_required"]
     events = [
         (event.event_type, event.data.get("model_request_id"))
@@ -406,6 +430,18 @@ def test_model_request_deadline_is_one_clock_for_headers_retries_and_reads(monke
         request_remaining(deadline)
 
 
+def test_each_model_request_gets_its_own_budget_without_task_deadline(monkeypatch):
+    monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "180")
+    now = [1_000.0]
+    monkeypatch.setattr("app.infrastructure.xiaox.model_gateway.time.monotonic", lambda: now[0])
+    binding = SimpleNamespace(
+        run=SimpleNamespace(metadata={}), metadata={"task_time_unbounded": True}
+    )
+    assert model_request_deadline(binding) == 1_180.0
+    now[0] += 600
+    assert model_request_deadline(binding) == 1_780.0
+
+
 def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "180")
     binding = SimpleNamespace(
@@ -414,6 +450,48 @@ def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
     with pytest.raises(HTTPException) as caught:
         model_request_deadline(binding)
     assert caught.value.status_code == 408
+
+
+@pytest.mark.parametrize("flow", ["completed", "idle", "round_deadline"])
+def test_stream_output_renews_only_the_idle_deadline(gateway, monkeypatch, flow):
+    from app.infrastructure.xiaox import model_gateway
+
+    client, store, calls, final, app = gateway
+    monkeypatch.setenv("XCAGI_MODEL_STREAM_IDLE_TIMEOUT_SEC", "0.20")
+    monkeypatch.setattr(
+        model_gateway, "model_request_deadline", lambda *_: time.monotonic() + 0.65
+    )
+
+    class Upstream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            def frame(**payload):
+                return f"data: {json.dumps(payload)}\n\n".encode()
+
+            yield frame(type="response.created", response={**final, "status": "in_progress"})
+            for _ in range(6 if flow != "round_deadline" else 30):
+                await asyncio.sleep(0.06)
+                yield frame(type="response.output_text.delta", delta="片段")
+                if flow == "idle":
+                    await asyncio.sleep(0.45)
+            yield frame(type="response.completed", response=final)
+
+    def stream(request):
+        calls.append(request)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Upstream())
+
+    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(stream), **kwargs
+    )
+    response = post(client, stream=True)
+    [call] = store.binding.metadata["model_requests"].values()
+    if flow == "completed":
+        assert call["state"] == "completed" and "response.completed" in response.text
+    else:
+        assert call["state"] == "unknown"
+        assert call["diagnostic"]["failure_kind"] == f"model_{'stream_idle' if flow == 'idle' else flow}"
+        assert (call["diagnostic"]["stream_frame"] > 2) == (flow == "round_deadline")
+        assert "response.completed" not in response.text
+    assert len(calls) == 1
 
 
 def test_model_request_timeout_defaults_above_legacy_60s(monkeypatch):

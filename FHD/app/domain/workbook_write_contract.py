@@ -12,6 +12,7 @@ WORKBOOK_READER = "excel-full-read-employee"
 WORKBOOK_WRITER = "excel-template-write-employee"
 WORKBOOK_QC = "excel-qc-employee"
 WORKBOOK_WRITE_REVIEW = "_workbook_write_review"
+WORKBOOK_PLAN_VERSION = 1
 WORKBOOK_BANDED_TABLE_STYLE = "TableStyleMedium2"
 _TEXT = {"type": "string", "minLength": 1}
 _ROW = {"type": "integer", "minimum": 1, "maximum": 1048576}
@@ -98,6 +99,31 @@ _COMBO_CHART = _flat_phase(
     title=_TEXT,
     bar_title=_TEXT,
     line_title=_TEXT,
+)
+_PIVOT = _flat_phase(
+    "create_pivot_table",
+    sheet=_TEXT,
+    range={**_RANGE, "description": "输出区域首行预留，第二行为表头，之后为分组数据和总计"},
+    name={**_TEXT, "maxLength": 255},
+    source_sheet=_TEXT,
+    source_range={**_RANGE, "description": "源范围包含唯一的列标题，不包含表格汇总行"},
+    row_field=_TEXT,
+    sort_by={**_TEXT, "description": "按指定的汇总列标题降序"},
+    values={
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 20,
+        "items": {
+            "type": "object",
+            "required": ["field", "name", "display"],
+            "additionalProperties": False,
+            "properties": {
+                "field": _TEXT,
+                "name": _TEXT,
+                "display": {"enum": ["sum", "percent_of_total"]},
+            },
+        },
+    },
 )
 _CREATE_SHEET = _flat_phase(
     "create_sheet",
@@ -194,7 +220,9 @@ _PRINT_LAYOUT = _flat_phase(
     footer={**_TEXT, "description": "居中页脚，&P 表示当前页，&N 表示总页数"},
 )
 WORKBOOK_CONTROL_PHASES = frozenset({"conditional_format", "data_validation", "print_layout"})
-WORKBOOK_NATIVE_PHASES = WORKBOOK_CONTROL_PHASES | {"create_table", "create_combo_chart"}
+WORKBOOK_NATIVE_PHASES = WORKBOOK_CONTROL_PHASES | {
+    "create_table", "create_combo_chart", "create_pivot_table",
+}
 WORKBOOK_STRUCTURAL_PHASES = frozenset(
     {
         "create_sheet",
@@ -215,7 +243,7 @@ WORKBOOK_WRITE_INPUT = {
     "properties": {
         "template_path": {
             **_TEXT,
-            "description": "当前账号的上传 ID/文件名，或同原任务已核验的工作簿产物 URI",
+            "description": "当前账号的上传 ID/文件名，或同原任务已核验的工作簿产物 URI。仅有一份本轮工作簿时，Xiaox 可绑定该附件。",
         },
         "output_name": {
             "type": "string",
@@ -229,7 +257,7 @@ WORKBOOK_WRITE_INPUT = {
             "additionalProperties": False,
             "required": ["plan_version", "phases"],
             "properties": {
-                "plan_version": {"const": 1},
+                "plan_version": {"const": WORKBOOK_PLAN_VERSION},
                 "template": {
                     "type": "object",
                     "additionalProperties": False,
@@ -249,6 +277,7 @@ WORKBOOK_WRITE_INPUT = {
                             _flat_phase("remove_sheets", names=_NAMES),
                             _TABLE,
                             _COMBO_CHART,
+                            _PIVOT,
                             _CELL_STYLES,
                             _CREATE_SHEET,
                             _INSERT_ROWS,

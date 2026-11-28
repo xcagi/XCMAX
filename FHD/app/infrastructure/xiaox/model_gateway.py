@@ -59,7 +59,7 @@ def model_request_timeout_seconds(route: ModelRoute | None = None) -> float:
 
 def model_phase_timeout_seconds(phase: str, budget: float | None = None) -> float:
     """Separate transport/header/inference guards under the same request clock."""
-    default = {"connect": 15.0, "pool": 15.0, "write": 15.0, "cleanup": 2.0}.get(
+    default = {"connect": 15.0, "pool": 15.0, "write": 15.0, "cleanup": 2.0, "stream_idle": 60.0}.get(
         phase, budget if budget is not None else model_request_timeout_seconds()
     )
     raw = os.environ.get(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", str(default))
@@ -370,6 +370,8 @@ class _ModelCallLimitReached(Exception):
 
 def _remaining(binding: Any) -> float:
     value = phase_deadline(binding.run, binding.metadata)
+    if value == math.inf:
+        return value
     if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise HTTPException(409, "Task model deadline is missing")
     remaining = float(value) - time.time()
@@ -617,11 +619,20 @@ def _finish(
                     {"model_request_id": request_id},
                 )
         if reconciled_rejection is not None:
+            from app.infrastructure.llm.retry_policy import MODEL_QUOTA_EXHAUSTED
+
+            quota_exhausted = reconciled_rejection["code"] == MODEL_QUOTA_EXHAUSTED
             call.setdefault("reconciled_rejection", reconciled_rejection)
             call["diagnostic"] = {
                 **(call.get("diagnostic") or {}),
-                "failure_kind": "model_schema_rejected",
-                "failure_reason": "所选模型拒绝了结构化输出格式。",
+                "failure_kind": (
+                    "model_quota_exhausted" if quota_exhausted else "model_schema_rejected"
+                ),
+                "failure_reason": (
+                    "所选模型供应商额度已用尽。"
+                    if quota_exhausted
+                    else "所选模型拒绝了结构化输出格式。"
+                ),
                 "outcome": "not_started",
                 "retryable": False,
             }
@@ -1022,6 +1033,7 @@ async def forward_responses(request: Request):
         # its observation, without admitting a model call or resetting budget.
         inference_deadline = deadline = model_request_deadline(binding, route)
         from app.infrastructure.llm.retry_policy import (
+            MODEL_QUOTA_EXHAUSTED,
             MODEL_SCHEMA_REJECTED,
             MODEL_UPSTREAM_RATE_LIMITED,
             is_safe_transport_retry,
@@ -1035,10 +1047,12 @@ async def forward_responses(request: Request):
             output_started: bool = False,
             upstream_error: str = "",
             schema_rejected: bool = False,
+            quota_exhausted: bool = False,
             upstream_rate_limited: bool = False,
             settled: bool = False,
             stream_phase: str | None = None,
             stream_frame: int | None = None,
+            stream_timeout: str | None = None,
         ) -> None:
             details = model_failure_details(
                 error,
@@ -1063,6 +1077,15 @@ async def forward_responses(request: Request):
                 request_phase,
             )
             details["request_phase"] = timeout_phase
+            if stream_timeout is not None:
+                details.update(
+                    failure_kind=stream_timeout,
+                    failure_reason=(
+                        "Model stream produced no recent output"
+                        if stream_timeout == "model_stream_idle"
+                        else "The model round reached its deadline before the terminal receipt"
+                    ),
+                )
             # 保留截断后的上游原因，供只读核对；响应体不是权限依据。
             if upstream_error:
                 details["upstream_error"] = upstream_error[:500]
@@ -1073,6 +1096,12 @@ async def forward_responses(request: Request):
                     failure_kind="model_schema_rejected",
                     failure_reason="所选模型拒绝了结构化输出格式。",
                     outcome="not_started",
+                )
+            if quota_exhausted:
+                details.update(
+                    failure_kind="model_quota_exhausted",
+                    failure_reason="所选模型供应商额度已用尽。",
+                    retryable=False,
                 )
             if upstream_rate_limited:
                 details.update(
@@ -1257,7 +1286,10 @@ async def forward_responses(request: Request):
             headers = {"Accept": "text/event-stream" if body.get("stream") else "application/json"}
             headers.update(route.headers(request_id))
             if route.gateway_kind == "market":
-                headers["X-XCMax-Request-Deadline-Ms"] = str(
+                deadline_header = (
+                    "X-XCMax-Consumer-Deadline-Ms" if body.get("stream") else "X-XCMax-Request-Deadline-Ms"
+                )
+                headers[deadline_header] = str(
                     int((time.time() + request_remaining(deadline)) * 1000)
                 )
             headers.update(observe("headers") or {})
@@ -1365,16 +1397,16 @@ async def forward_responses(request: Request):
                 raise
             except (httpx.HTTPError, UnicodeDecodeError, OSError):
                 upstream_error = ""
-            schema_rejected = False
-            if route.gateway_kind == "market" and upstream.status_code == 422:
+            rejection = None
+            if route.gateway_kind == "market" and upstream.status_code in {422, 429}:
                 try:
                     envelope = upstream.json()
                     detail = envelope.get("detail") if isinstance(envelope, dict) else None
-                    schema_rejected = (
-                        isinstance(detail, dict) and detail.get("code") == MODEL_SCHEMA_REJECTED
-                    )
+                    rejection = detail.get("code") if isinstance(detail, dict) else None
                 except (ValueError, UnicodeDecodeError):
                     pass
+            schema_rejected = upstream.status_code == 422 and rejection == MODEL_SCHEMA_REJECTED
+            quota_exhausted = upstream.status_code == 429 and rejection == MODEL_QUOTA_EXHAUSTED
             upstream_rate_limited = (
                 route.gateway_kind == "market" and market_rate_limited_unsettled(upstream)
             )
@@ -1382,6 +1414,7 @@ async def forward_responses(request: Request):
                 slot_failure,
                 upstream_error=upstream_error,
                 schema_rejected=schema_rejected,
+                quota_exhausted=quota_exhausted,
                 upstream_rate_limited=upstream_rate_limited,
             )
             # Explicit rejection has no generated completion. A 5xx/408 can
@@ -1405,7 +1438,12 @@ async def forward_responses(request: Request):
             retry_after = (
                 _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
             )
-            if upstream.status_code == 429 and attempt < 3:
+            can_change_route = route_index + 1 < len(routes) and _portable_fallback_body(requested_body)
+            if (
+                upstream.status_code == 429
+                and attempt < 3
+                and (not quota_exhausted or can_change_route)
+            ):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
@@ -1423,11 +1461,14 @@ async def forward_responses(request: Request):
                     "error": {
                         "message": "所选模型拒绝了结构化输出格式。"
                         if schema_rejected
+                        else "所选模型供应商额度已用尽。"
+                        if quota_exhausted
                         else "上游模型限流，原请求计量待核对。"
                         if upstream_rate_limited
                         else "Qualified model gateway request failed",
                         "type": "upstream_error",
                         **({"code": MODEL_SCHEMA_REJECTED} if schema_rejected else {}),
+                        **({"code": MODEL_QUOTA_EXHAUSTED} if quota_exhausted else {}),
                         **({"code": MODEL_UPSTREAM_RATE_LIMITED} if upstream_rate_limited else {}),
                     }
                 },
@@ -1487,11 +1528,13 @@ async def forward_responses(request: Request):
             hold_tools = False
             stream_phase = "event_shape"
             stream_frame = 0
+            idle_seconds = model_phase_timeout_seconds("stream_idle")
+            last_activity = time.monotonic()
+            stream_timeout = None
             try:
-                # The stream closes on the same absolute clock that bounded
-                # the header wait; downstream slowness cannot extend it, and
-                # a reconnect never re-issues this request.
-                with anyio.fail_after(request_remaining(inference_deadline)):
+                # Only validated output renews the idle clock. The original
+                # round deadline still bounds every read and settlement.
+                with anyio.fail_after(min(idle_seconds, request_remaining(inference_deadline))) as stream_clock:
                     async for event in EventSource(upstream).aiter_sse():
                         if event.data == "[DONE]":
                             continue
@@ -1502,6 +1545,15 @@ async def forward_responses(request: Request):
                             raise ValueError("Invalid model event")
                         stream_phase = "event_identity"
                         kind = payload.get("type", event.event)
+                        if kind == "error" and route.gateway_kind == "market" and (
+                            payload.get("code") == "CODEX_REQUEST_UNRESOLVED"
+                            or (isinstance(payload.get("error"), dict)
+                                and payload["error"].get("code") == "CODEX_REQUEST_UNRESOLVED")
+                        ):
+                            raise ModelGatewayContractError(
+                                "model_upstream_terminal_unavailable",
+                                "上游模型流未留下可核验的结果和计量回执，保留原请求待核对",
+                            )
                         if "response" in payload:
                             await observe_identity(payload["response"])
                             identity_verified = True
@@ -1509,6 +1561,18 @@ async def forward_responses(request: Request):
                             raise ModelGatewayContractError(
                                 "model_identity_missing",
                                 "Gateway streamed output before its model identity",
+                            )
+                        if (
+                            isinstance(kind, str) and kind.startswith("response.")
+                            and kind.endswith(".delta") and isinstance(payload.get("delta"), str)
+                            and payload["delta"]
+                        ) or kind in {
+                            "response.output_item.added", "response.output_item.done",
+                            "response.completed", "response.incomplete", "response.failed",
+                        }:
+                            last_activity = time.monotonic()
+                            stream_clock.deadline = anyio.current_time() + min(
+                                idle_seconds, request_remaining(inference_deadline)
                             )
                         if kind in {"response.output_item.added", "response.output_item.done"}:
                             stream_phase = "delta_item"
@@ -1593,14 +1657,21 @@ async def forward_responses(request: Request):
                         raise ModelReservationError("Gateway stream ended without completion")
             except BOUNDARY_ERRORS as exc:
                 failure = exc
+                if isinstance(exc, TimeoutError):
+                    stream_timeout = (
+                        "model_stream_idle"
+                        if not terminal and last_activity + idle_seconds < inference_deadline
+                        else "model_round_deadline"
+                    )
                 await record_failure(
                     exc,
                     output_started=output_visible,
                     stream_phase=stream_phase,
                     stream_frame=stream_frame,
+                    stream_timeout=stream_timeout,
                 )
                 error_payload = {
-                    "code": getattr(exc, "code", "model_stream_error"),
+                    "code": stream_timeout or getattr(exc, "code", "model_stream_error"),
                     "message": (
                         "Model stream output was rejected"
                         if terminal

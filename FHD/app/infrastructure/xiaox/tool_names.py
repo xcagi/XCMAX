@@ -5,6 +5,7 @@ XIAOX_TOOL_NAMES = (
     "capability_describe",
     "execute_action",
     "execute_employee",
+    "repair_workbook_formula",
     "execute_excel_read",
     "execute_excel_structure",
     "task_evidence",

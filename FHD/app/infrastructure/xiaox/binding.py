@@ -30,6 +30,7 @@ _TOOL_LOOP_MAX_PERIOD = 4
 _TOOL_STOP_MESSAGES = {
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
+    "react_workbook_formula_repeated": "同一单元格公式错误重复出现，已停止写入",
 }
 _IDENTITY_FIELDS = (
     "user_id",
@@ -386,9 +387,10 @@ class XiaoxBindingStore:
         binding = self.check_current(run_id, generation=binding.metadata.get("generation"))
         if audience == "mcp" and binding.metadata.get("active_phase") == "verification":
             raise XiaoxBindingError("verification_only", "独立核验阶段不能调用业务执行通道")
-        reason = (binding.metadata.get("tool_call_limit") or {}).get("reason")
+        stop = binding.metadata.get("tool_call_limit") or {}
+        reason = stop.get("reason")
         if audience == "model" and reason in _TOOL_STOP_MESSAGES:
-            raise XiaoxBindingError(reason, _TOOL_STOP_MESSAGES[reason])
+            raise XiaoxBindingError(reason, stop.get("message") or _TOOL_STOP_MESSAGES[reason])
         return binding
 
     def admit_tool_invocation(
@@ -423,7 +425,8 @@ class XiaoxBindingStore:
 
         binding = self.update(run_id, admit, generation=generation)
         if denied:
-            raise XiaoxBindingError(denied, _TOOL_STOP_MESSAGES[denied])
+            stop = binding.metadata.get("tool_call_limit") or {}
+            raise XiaoxBindingError(denied, stop.get("message") or _TOOL_STOP_MESSAGES[denied])
         return binding
 
     def observe_tool_result(
@@ -592,6 +595,7 @@ class XiaoxBindingStore:
         generation: int,
         cost_units: int = 0,
         isolated_artifact: bool = False,
+        formula_repair_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         from app.application.agent_orchestrator.budget import budget_exceeded_payload
 
@@ -620,6 +624,17 @@ class XiaoxBindingStore:
             if not read_only and run.metadata.get("runtime_completion_mode") == "reply":
                 raise XiaoxBindingError("goal_mismatch", "回复任务不能申请业务写入")
             calls = metadata.setdefault("calls", {})
+            if pending := metadata.get("workbook_formula_repair"):
+                from app.application.agent_orchestrator.verification_workbook import (
+                    is_workbook_write,
+                )
+
+                if (tool_id, action) == ("employee", "execute") and is_workbook_write(params):
+                    original_id = pending["base"]["call_id"]
+                    if (formula_repair_id is not None or original_id not in calls) and (
+                        formula_repair_id != pending["id"] or call_id != original_id
+                    ):
+                        raise XiaoxBindingError("formula_repair_required", "必须先完成原单格修复")
             existing = calls.get(call_id)
             if existing is not None and existing["fingerprint"] != fingerprint:
                 raise XiaoxBindingError("call_conflict", "同一调用标识不能改变操作内容")

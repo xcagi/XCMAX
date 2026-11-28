@@ -128,6 +128,8 @@ def active_verification_job_id(run: Any, metadata: dict[str, Any]) -> str:
 
 def phase_deadline(run: Any, metadata: dict[str, Any]) -> float:
     """The execution phase must leave the reserved review time unused."""
+    if metadata.get("task_time_unbounded") is True:
+        return math.inf
     deadline = metadata.get("deadline_at")
     if not active_verification_job_id(run, metadata):
         deadline = metadata.get("execution_deadline_at", deadline)

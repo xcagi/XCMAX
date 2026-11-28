@@ -787,6 +787,7 @@ async def run_runtime_task_async(
                 auto_compact_token_limit=route.input_token_budget,
                 codex_bin=settings.codex_bin,
                 turn_timeout_seconds=settings.turn_timeout_seconds,
+                enforce_turn_deadline=False,
             )
             result = await run_xiaox_agent(
                 run_id=resolved_id,

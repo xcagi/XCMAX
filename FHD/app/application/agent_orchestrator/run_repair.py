@@ -274,17 +274,32 @@ class RunRepair:
         context = runtime_context if isinstance(runtime_context, dict) else {}
         if str(context.get("chat_approval_mode") or "").strip() != "auto":
             return None
-        from app.domain.autonomy.autonomy_guard import evaluate_risk
+        from app.application.agent_orchestrator.verification_workbook import is_workbook_write
+        from app.domain.autonomy.autonomy_guard import get_autonomy_guard
         from app.domain.autonomy.risk_types import (
             ProhibitedActionError,
             RiskLevel,
             parse_risk_level,
         )
+        from app.domain.workbook_write_contract import WORKBOOK_WRITE_REVIEW
 
+        action = f"{step.tool_id}.{step.action}" if step.tool_id else step.action
+        guard = get_autonomy_guard()
+        if (
+            action == "employee.execute"
+            and context.get("source") == "xiaox_runtime"
+            and is_workbook_write(step.params)
+            and isinstance(context.get(WORKBOOK_WRITE_REVIEW), dict)
+            and action not in guard.boundaries_snapshot()
+            and action not in guard.veto_boundaries_snapshot()
+        ):
+            # The reviewed writer can only create a private copy; apply the
+            # employee runtime's registered policy to that same operation.
+            action = "employee_execute"
         try:
-            decision = evaluate_risk(
+            decision = guard.evaluate(
                 {
-                    "action": f"{step.tool_id}.{step.action}" if step.tool_id else step.action,
+                    "action": action,
                     "tool_id": step.tool_id,
                     "operation": step.action,
                 },

@@ -143,9 +143,16 @@ def trusted_workbook_reader(params: dict) -> bool:
 
 
 class WorkbookFormulaSyntaxError(ValueError):
-    def __init__(self, field_path: str) -> None:
-        super().__init__("工作簿公式语法无效")
-        self.field_path = field_path
+    def __init__(self, phase: int, index: int, write: dict, reason: str) -> None:
+        from openpyxl.utils import get_column_letter
+
+        self.phase, self.index = phase, index
+        self.field_path = f"input.plan.phases[{phase}].writes[{index}].formula"
+        self.sheet = write["sheet"]
+        self.cell = write.get("ref") or f"{get_column_letter(int(write['col']))}{int(write['row'])}"
+        self.formula = write["formula"]
+        self.reason = reason
+        super().__init__(f"{self.sheet}!{self.cell} 的公式无效：{reason}")
 
 
 class WorkbookPlanError(ValueError):
@@ -168,19 +175,26 @@ def _validate_formula_tokens(plan: dict) -> None:
             formula = write.get("formula") if isinstance(write, dict) else None
             if not isinstance(formula, str) or not formula.startswith("="):
                 continue  # The pinned writer owns the remaining plan-schema checks.
-            field_path = f"input.plan.phases[{phase_index}].writes[{write_index}].formula"
             try:
-                tokens = Tokenizer(formula).items
+                parsed = Tokenizer(formula)
             except TokenizerError as exc:
-                raise WorkbookFormulaSyntaxError(field_path) from exc
+                # Keep the parser's location/reason but omit its copy of the formula.
+                reason = str(exc).split(" in ", 1)[0]
+                raise WorkbookFormulaSyntaxError(phase_index, write_index, write, reason) from exc
+            except IndexError as exc:
+                raise WorkbookFormulaSyntaxError(phase_index, write_index, write, "多余的右括号") from exc
+            if parsed.token_stack or not parsed.items:
+                raise WorkbookFormulaSyntaxError(phase_index, write_index, write, "括号未闭合或公式为空")
             array_depth = 0
-            for token in tokens:
+            for token in parsed.items:
                 if token.type == "ARRAY":
                     array_depth += 1 if token.subtype == "OPEN" else -1
                 elif token.type == "SEP" and token.subtype == "ROW" and array_depth == 0:
                     # OOXML uses semicolons for array rows only; outside an
                     # array they cannot separate function arguments.
-                    raise WorkbookFormulaSyntaxError(field_path)
+                    raise WorkbookFormulaSyntaxError(
+                        phase_index, write_index, write, "函数参数使用了分号，OOXML 要求使用逗号"
+                    )
 
 
 @contextmanager

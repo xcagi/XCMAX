@@ -400,12 +400,7 @@ def verify_runtime_goal(
     # Let it return that outcome within the original task deadline.
     seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time())
     capacity = int(config.context_window) - int(config.auto_compact_token_limit or 0)
-    if (
-        not math.isfinite(persisted_deadline)
-        or not math.isfinite(seconds)
-        or seconds <= 0
-        or capacity <= 0
-    ):
+    if not math.isfinite(seconds) or seconds <= 0 or capacity <= 0:
         report.update(
             error_code="goal_verification_budget_exhausted",
             feedback="目标核验预算不足，原任务未确认完成。",
@@ -594,6 +589,7 @@ def verify_runtime_goal(
                     raw = response.model_dump()
             except APIError as exc:
                 from app.infrastructure.llm.retry_policy import (
+                    MODEL_QUOTA_EXHAUSTED,
                     MODEL_SCHEMA_REJECTED,
                     MODEL_UPSTREAM_RATE_LIMITED,
                 )
@@ -605,11 +601,16 @@ def verify_runtime_goal(
                         feedback="所选模型拒绝了附件核验格式，原操作回执已保留。",
                     )
                     return _finish_report(report)
-                if getattr(exc, "code", None) == MODEL_UPSTREAM_RATE_LIMITED:
+                if getattr(exc, "code", None) in (MODEL_UPSTREAM_RATE_LIMITED, MODEL_QUOTA_EXHAUSTED):
+                    quota_exhausted = exc.code == MODEL_QUOTA_EXHAUSTED
                     diagnostic["state"] = "upstream_rate_limited"
                     report.update(
                         error_code="goal_verification_transport_error",
-                        feedback="独立核验遭到上游模型限流（HTTP 429），原请求计量待核对。",
+                        feedback=(
+                            "核验模型的供应商额度已用尽，本次核验未扣费。"
+                            if quota_exhausted
+                            else "独立核验遭到上游模型限流（HTTP 429），原请求计量待核对。"
+                        ),
                     )
                     return _finish_report(report)
                 # The gateway owns unknown billing/transport outcomes. Never

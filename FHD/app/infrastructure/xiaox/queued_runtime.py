@@ -255,8 +255,10 @@ def recover_abandoned_goal_verification(
         interrupted_verification(run, current, cancelled=False)
         checkpoint["next_attempt_at"] = 0
         limit = float((current.get("runtime_config") or {}).get("max_active_seconds") or 0)
-        if checkpoint["state"] != "verified" and (
-            not math.isfinite(limit) or limit <= 0 or current["active_seconds"] >= limit
+        if (
+            checkpoint["state"] != "verified"
+            and not current.get("task_time_unbounded")
+            and (not math.isfinite(limit) or limit <= 0 or current["active_seconds"] >= limit)
         ):
             checkpoint.update(state="blocked", terminal_code="runtime_budget_exhausted")
         compensating = checkpoint.get("state") == "needs_work"
@@ -437,32 +439,44 @@ def enqueue_resume(
     store: XiaoxBindingStore,
     parent: AgentRun,
     mutation: Callable[[AgentRun, dict[str, Any]], None],
+    *,
+    model_receipt: tuple[str, str] | None = None,
 ) -> AgentRun:
     """Publish a continuation and its queue row in the same host transaction."""
     from app.db.models.agent import AgentTaskExecutionRecord
     from app.domain.task_lifecycle.adapters import execution_requeue_allowed
-    from app.domain.task_lifecycle.control import SessionBook
+    from app.domain.task_lifecycle.control import SessionBook, remember
+    from app.infrastructure.xiaox.receipt_projection import model_receipt_recovery
 
     store._reject_legacy_binding(parent)
     repository = store.repository
     queue = durable_queue(repository)
     current = copy.deepcopy(parent)
     metadata = current.metadata.setdefault("xiaox_runtime", {})
+    if model_receipt is not None and model_receipt_recovery(parent) != model_receipt:
+        raise XiaoxBindingError("evidence_mismatch", "原模型回执不满足续跑条件")
     # Conversation authorization can take a write lock in the same SQLite
     # database. Check it before the queue CAS and again in the claimed worker.
     store._validate_authority(current, metadata)
     with repository.transaction() as db:
         execution = db.get(AgentTaskExecutionRecord, parent.run_id)
+        if model_receipt and (
+            execution is None or execution.state != "unknown"
+            or execution.last_error_code != "needs_verification"
+        ):
+            raise XiaoxBindingError("binding_conflict", "原队列不存在待核对的模型请求")
         if execution is not None:
-            control = SessionBook(db).get("agent", str(execution.tenant_id or ""), parent.run_id)
+            book = SessionBook(db)
+            tenant = str(execution.tenant_id or "")
+            control = book.get("agent", tenant, parent.run_id)
             if (
                 execution.lease_owner
                 or execution.lease_expires_at
-                or execution.last_error_code == "needs_verification"
+                or (execution.last_error_code == "needs_verification" and not model_receipt)
                 or control.get("effects")
             ):
                 raise XiaoxBindingError("reconciliation_required", "原执行权或业务效果尚未核对")
-            if not execution_requeue_allowed(str(execution.state), retryable=True):
+            if not model_receipt and not execution_requeue_allowed(str(execution.state), retryable=True):
                 raise XiaoxBindingError("binding_conflict", "原任务仍有执行权或已经结束")
             matched = (
                 db.query(AgentTaskExecutionRecord)
@@ -470,6 +484,8 @@ def enqueue_resume(
                     AgentTaskExecutionRecord.run_id == parent.run_id,
                     AgentTaskExecutionRecord.state == execution.state,
                     AgentTaskExecutionRecord.execution_count == execution.execution_count,
+                    AgentTaskExecutionRecord.lease_owner.is_(None),
+                    AgentTaskExecutionRecord.lease_expires_at.is_(None),
                 )
                 .update(
                     {AgentTaskExecutionRecord.updated_at: execution.updated_at},
@@ -478,7 +494,19 @@ def enqueue_resume(
             )
             if matched != 1:
                 raise XiaoxBindingError("binding_conflict", "任务执行权已变化")
-        if current.status == "blocked":
+        if model_receipt:
+            current.status = "running"
+            current.metadata.pop("non_retryable", None)
+            current.metadata.pop("recovery", None)
+            current.add_event(
+                "runtime.model.resume_queued", "原模型回执已核对，继续原任务",
+                {"model_request_id": model_receipt[1], "request_key": model_receipt[0]},
+            )
+            remember(control, at=utc_now_iso(), source="unknown", target="blocked",
+                     code="xiaox_model_receipt_recovered", actor="")
+            book.put("agent", tenant, current.run_id, control)
+            execution.state = "blocked"
+        elif current.status == "blocked":
             if (current.final_output.get("xiaox_result") or {}).get("retryable") is not True:
                 raise XiaoxBindingError("run_inactive", "原任务尚不满足安全续跑条件")
             # Explicit new request admission and the durable queue claim share
@@ -520,7 +548,9 @@ def enqueue_resume(
         ):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚未确定，不能重放")
         mutation(current, metadata)
-        if not repository.save_if_unchanged_in_session(db, current, parent):
+        if not repository.save_if_unchanged_in_session(
+            db, current, parent, allow_verified_xiaox_recovery=bool(model_receipt)
+        ):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
         queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)
     return current
@@ -590,7 +620,7 @@ def _recover_before_first_dispatch(
             or started <= 0
             or not math.isfinite(spent)
             or not math.isfinite(limit)
-            or spent >= limit
+            or (not binding.get("task_time_unbounded") and spent >= limit)
         ):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时限已耗尽")
         binding.update(

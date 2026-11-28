@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import posixpath
 from xml.etree.ElementTree import Element
 from zipfile import ZipFile
 
@@ -61,6 +62,27 @@ def _evaluation_input(
     patches, substitutions = {}, {}
     parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
     with ZipFile(io.BytesIO(content)) as archive:
+        # Calc refreshes native pivots on open and can rewrite their output.
+        # Evaluate formulas against the frozen displayed cells instead.
+        workbook_path = "xl/workbook.xml"
+        workbook = etree.fromstring(archive.read(workbook_path), parser)
+        if (pivot_caches := workbook.find(f"{_NS}pivotCaches")) is not None:
+            workbook.remove(pivot_caches)
+            patches[workbook_path] = etree.tostring(workbook, encoding="utf-8", xml_declaration=True)
+            for path in [workbook_path, *(path for _, path in sheets)]:
+                folder, name = posixpath.split(path)
+                rel_path = posixpath.join(folder, "_rels", f"{name}.rels")
+                if rel_path not in archive.namelist():
+                    continue
+                rels = etree.fromstring(archive.read(rel_path), parser)
+                removed = [
+                    rel for rel in rels if (rel.get("Type") or "").rsplit("/", 1)[-1]
+                    in {"pivotCacheDefinition", "pivotTable"}
+                ]
+                for rel in removed:
+                    rels.remove(rel)
+                if removed:
+                    patches[rel_path] = etree.tostring(rels, encoding="utf-8", xml_declaration=True)
         for sheet, path in sheets:
             root = etree.fromstring(archive.read(path), parser)
             changed = False

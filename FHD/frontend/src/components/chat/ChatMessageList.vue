@@ -45,7 +45,7 @@
             <ChatTypingIndicator v-if="isMessageStreaming(msg)" :label="activeStageLabel(msg)" :started-at="msg.streamStartedAt" />
             <ChatTurnTrace v-if="msg.trace?.length" :items="msg.trace" />
             <TraceCollapsible
-              v-if="msg.thinkingSteps && !stepChainFor(msg).length && !(hasOrchestrationTrace(msg) && orchestrationTraceFor(msg).phases.length)"
+              v-if="msg.runtimeActivity || (msg.thinkingSteps && !stepChainFor(msg).length && !(hasOrchestrationTrace(msg) && orchestrationTraceFor(msg).phases.length))"
               class="message-task-trace__activity"
               :default-open="isMessageStreaming(msg)"
             >
@@ -55,8 +55,12 @@
                   <TraceTitle>过程记录</TraceTitle>
                 </TraceLine>
               </TraceCollapsibleTrigger>
-              <TraceCollapsibleContent><pre>{{ msg.thinkingSteps }}</pre></TraceCollapsibleContent>
+              <TraceCollapsibleContent><pre>{{ msg.runtimeActivity || msg.thinkingSteps }}</pre></TraceCollapsibleContent>
             </TraceCollapsible>
+            <TraceLine v-if="msg.runtimeFailure" role="status">
+              <TraceIcon><i class="fa fa-exclamation-circle"></i></TraceIcon>
+              <TraceTitle>{{ msg.runtimeFailure }}</TraceTitle>
+            </TraceLine>
             <AgentRunTrace
               v-if="hasOrchestrationTrace(msg) && !prefersToolSteps(msg)"
               :trace="orchestrationTraceFor(msg)"
@@ -380,6 +384,7 @@ function businessResultText(message: ChatMessage): string {
 
 function hasTaskTrace(message: ChatMessage): boolean {
   return Boolean(isMessageStreaming(message) || message.trace?.length || message.thinkingSteps
+    || message.runtimeActivity || message.runtimeFailure
     || hasOrchestrationTrace(message) || stepChainFor(message).length
     || hasReceiptDetails(message) || receiptSummary(message))
 }

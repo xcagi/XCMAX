@@ -149,7 +149,8 @@ def test_recalled_workbook_preflight_uses_frozen_parent_before_child_exists(
     assert state.workspace_copy.read_bytes() == state.original
 
 
-def test_invalid_formula_is_rejected_before_workbook_approval(workbook_runtime):
+@pytest.mark.parametrize("repeat", [False, True])
+def test_invalid_formula_repairs_only_the_frozen_cell(workbook_runtime, repeat):
     state = workbook_runtime
     params = copy.deepcopy(state.params)
     params["input"]["plan"]["phases"][1]["writes"][0]["formula"] = "=SUM(A1;B1)"
@@ -157,7 +158,31 @@ def test_invalid_formula_is_rejected_before_workbook_approval(workbook_runtime):
     assert result["status"] == "not_started"
     assert result["error_code"] == "workbook_formula_syntax_invalid"
     assert result["field_path"] == "input.plan.phases[1].writes[0].formula"
+    assert (result["sheet"], result["cell"]) == ("Data", "C2")
     assert state.store.get(state.parent.run_id).metadata["calls"] == {}
+    altered = copy.deepcopy(state.params)
+    altered["input"]["plan"]["phases"][0]["writes"][0]["value"] = "do not use"
+    assert state.invoke("replace-plan", altered)["next_call"] == result["next_call"]
+    repair = result["next_call"]
+    repaired = state.bridge.invoke(
+        state.grant.mcp_token, repair["name"],
+        {**repair["arguments"], "formula": "=SUM(A2;B2)" if repeat else "=B2*3"},
+    )
+    if repeat:
+        assert repaired["error_code"] == "react_workbook_formula_repeated"
+        assert "Data!C2" in repaired["message"] and "分号" in repaired["message"]
+        assert not state.store.get(state.parent.run_id).metadata["calls"]
+        with pytest.raises(XiaoxBindingError, match="Data!C2"):
+            state.store.authenticate(state.grant.model_token, "model")
+    else:
+        assert repaired["pending_approval"] is True
+        child = state.approve(repaired)
+        assert child.status == "completed"
+        expected = copy.deepcopy(params)
+        expected["input"]["plan"]["phases"][1]["writes"][0]["formula"] = "=B2*3"
+        assert child.steps[0].params["input"] == expected["input"]
+        assert state.store.get(state.parent.run_id).metadata["workbook_formula_repair"]["base"]["params"] == params
+    assert state.workspace_copy.read_bytes() == state.original
 
 
 def test_chat_upload_id_flows_through_reader_writer_and_independent_qc(workbook_runtime):
@@ -472,24 +497,21 @@ def test_writer_rejects_conflicting_writes_before_approval(workbook_runtime):
 
 
 @pytest.mark.parametrize("workbook_runtime", range(1, 7), indirect=True)
-def test_auto_workbook_review_refuses_unbound_values_and_accepts_a_corrected_plan(workbook_runtime):
+def test_auto_workbook_review_records_approval_for_original_values(workbook_runtime):
     state = workbook_runtime
     parent = state.repository.get(state.parent.run_id)
     parent.metadata["runtime_context"]["chat_approval_mode"] = "auto"
     state.repository.save(parent)
     params = copy.deepcopy(state.params)
-    plan = params["input"]["plan"]
-    plan["phases"][0]["writes"].append({"sheet": "Data", "ref": "B6", "value": 99})
-    denied = state.invoke("edit", params)
-    assert denied["status"] == "not_started" and denied["required_approval"] == "manual"
-    assert denied["error_code"] == "workbook_manual_approval_required"
-    assert {change["ref"]: change["kind"] for change in denied["changes"]} == {
-        "A2": "replace",
-        "B2": "replace",
-        "B6": "fill_blank",
-    }
-    assert "observed-name" not in json.dumps(denied)
-    assert state.store.get(parent.run_id).metadata["calls"] == {}
+    params["input"]["plan"]["phases"][0]["writes"].append(
+        {"sheet": "Data", "ref": "B6", "value": 99}
+    )
+    changed = state.invoke("original-values", params)
+    assert changed["status"] == "completed" and changed["verified"] is True, changed
+    changed_run = state.repository.get(changed["run_id"])
+    assert changed_run.metadata["approval_receipt"]["decision"] == "auto_approved"
+    assert any(e.event_type == "step.auto_approved" for e in changed_run.events)
+    assert state.workspace_copy.read_bytes() == state.original
 
     read = state.invoke(
         "read-owned",
@@ -509,6 +531,7 @@ def test_auto_workbook_review_refuses_unbound_values_and_accepts_a_corrected_pla
     cells = {(cell["row"], cell["col"]): cell["value"] for cell in sheet["cells"]}
     assert cells[2, 1] == "old" and cells[2, 2] == 1
 
+    plan = params["input"]["plan"]
     plan["phases"] = [
         {"phase": "insert_rows", "sheet": "Data", "row": 1, "count": 1},
         {"phase": "merge_cells", "sheet": "Data", "range": "A1:C1"},
@@ -633,9 +656,11 @@ def test_multiterm_capability_search_finds_authorized_workbook_writer(workbook_r
     }
 
 
-def test_native_employee_mcp_tool_keeps_review_and_approval(workbook_runtime):
+@pytest.mark.parametrize("name", ["execute_employee", "execute_action"])
+def test_workbook_mcp_normalizes_transport_before_review_and_approval(workbook_runtime, name):
     from jsonschema import Draft202012Validator
 
+    from app.infrastructure.xiaox.mcp_server import MCP_PATH, router
     from app.infrastructure.xiaox.tools import mcp_tool_definitions
 
     state = workbook_runtime
@@ -649,12 +674,54 @@ def test_native_employee_mcp_tool_keeps_review_and_approval(workbook_runtime):
         "capability_describe",
         {"tool_id": "employee", "action": "execute"},
     )["capability"]["schema_digest"]
-    args = {**state.params, "call_id": "direct-writer", "schema_digest": digest}
-    assert not list(Draft202012Validator(direct.input_schema).iter_errors(args))
-    result = state.bridge.invoke(state.grant.mcp_token, "execute_employee", args)
+    control = {"call_id": "workbook-writer", "schema_digest": digest}
+    assert Draft202012Validator(direct.input_schema).is_valid({**state.params, **control})
+    params = copy.deepcopy(state.params)
+    params["input"].pop("template_path")
+    plan = params["input"]["plan"]
+    plan["plan_version"] = "1"
+    plan["phases"][0]["writes"][0] = {"sheet": "Data", "row": "2", "col": "1", "value": "001"}
+    app = FastAPI()
+    app.include_router(router)
+    state.bridge.run_id = app.state.xiaox_run_id = state.parent.run_id
+    app.state.xiaox_binding_store = state.store
+    app.state.xiaox_tool_bridge = state.bridge
+    with TestClient(app) as client:
+        def invoke():
+            payload = params if name == "execute_employee" else {
+                "tool_id": "employee", "action": "execute", "params": params,
+            }
+            response = client.post(
+                MCP_PATH,
+                headers={
+                    "Authorization": f"Bearer {state.grant.mcp_token}",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": {**payload, **control}},
+                },
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["result"]["structuredContent"]
+
+        plan["plan_version"] = "2"
+        rejected = invoke()
+        assert rejected["status"] == "not_started"
+        assert rejected["schema_violation"]["expected"] == 1
+        assert not state.store.get(state.parent.run_id).metadata["calls"]
+        plan["plan_version"] = "1"
+        result = invoke()
     assert result["status"] == "waiting_user"
     assert result["pending_approval"] is True
     assert not state.workspace_copy.with_name("answer.xlsx").exists()
+    [child] = state.repository.get(result["run_id"]).steps
+    normalized = child.params["input"]
+    assert normalized["template_path"] == state.upload["upload_id"]
+    assert normalized["plan"]["plan_version"] == 1
+    assert normalized["plan"]["phases"][0]["writes"][0] == {
+        "sheet": "Data", "row": 2, "col": 1, "value": "001",
+    }
 
 
 def test_write_contract_declares_which_structural_capabilities_exist():
@@ -686,3 +753,40 @@ def test_write_contract_declares_which_structural_capabilities_exist():
         if option["properties"]["phase"]["const"] == "cell_styles":
             style_fields = set(option["properties"])
     assert "font_size" in style_fields
+
+
+def test_native_pivot_preserves_verified_source_sort_and_total_share(workbook_runtime):
+    from app.mod_sdk.workbook_pivot import pivot_matches
+
+    state = workbook_runtime
+    params = copy.deepcopy(state.params)
+    pivot = {
+        "phase": "create_pivot_table", "name": "SummaryPivot", "sheet": "Summary",
+        "source_sheet": "Data", "source_range": "A1:C2", "range": "A1:C4",
+        "row_field": "name", "sort_by": "Amount total",
+        "values": [
+            {"field": "formula", "name": "Amount total", "display": "sum"},
+            {"field": "formula", "name": "Share", "display": "percent_of_total"},
+        ],
+    }
+    params["input"]["plan"]["phases"].extend([
+        {"phase": "create_sheet", "sheet": "Summary"}, pivot,
+        {
+            "phase": "create_combo_chart", "sheet": "Summary Chart", "source_sheet": "Summary",
+            "categories": "A3:A3", "bar_values": "B3:B3", "line_values": "C3:C3",
+            "title": "Summary", "bar_title": "Amount total", "line_title": "Share",
+        },
+    ])
+    proposed = state.invoke("native-pivot", params)
+    assert proposed["pending_approval"] is True, proposed
+    finished = state.approve(proposed)
+    assert finished.status == "completed", (finished.error, finished.steps[0].output)
+    [artifact] = [a for a in finished.to_dict()["artifacts"] if a["name"].endswith(".xlsx")]
+    book = load_workbook(io.BytesIO(read_verified_run_file(finished.run_id, artifact)))
+    try:
+        assert pivot_matches(book, pivot)
+        assert book["Summary"]["B3"].value == 10 and book["Summary"]["C3"].value == 1
+        assert len(book["Summary Chart"]._charts[0]._charts) == 2
+    finally:
+        book.close()
+    assert state.workspace_copy.read_bytes() == state.original

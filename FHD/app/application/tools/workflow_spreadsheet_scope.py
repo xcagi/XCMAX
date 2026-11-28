@@ -356,7 +356,7 @@ def workbook_writer_input(payload: dict[str, Any], context: dict[str, Any]) -> I
                 approval.get("tool_id"),
                 approval.get("action"),
             ) != ("employee", "execute"):
-                raise PermissionError("原始数据改动缺少当前操作的人工审批")
+                raise PermissionError("原始数据改动缺少当前操作的审批回执")
         suffix = template.suffix.lower()
         if suffix not in {".xlsx", ".xlsm"}:
             raise PermissionError("模板必须是当前账号的 xlsx/xlsm 工作簿")

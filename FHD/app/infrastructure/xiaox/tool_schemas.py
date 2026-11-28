@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import copy
+import json
+import re
 from collections.abc import Iterable, Iterator
+from decimal import Decimal
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
+from app.domain.workbook_write_contract import WORKBOOK_PLAN_VERSION, WORKBOOK_WRITE_INPUT
 from app.infrastructure.xiaox.tool_names import DIRECT_ACTION_TOOLS, XIAOX_TOOL_NAMES
 
 if TYPE_CHECKING:
@@ -26,9 +30,8 @@ def _matching_errors(error: ValidationError) -> Iterator[ValidationError]:
                 for name, field in (branch.get("properties") or {}).items()
                 if isinstance(field, dict) and "const" in field
             }
-            if checks and all(
-                name in error.instance and error.instance[name] == value
-                for name, value in checks.items()
+            if checks and any(error.instance.get(name) == value for name, value in checks.items()) and all(
+                name not in error.instance or error.instance[name] == value for name, value in checks.items()
             ):
                 matching.append(index)
         if len(matching) == 1:
@@ -78,6 +81,25 @@ def schema_violation(error: ValidationError) -> dict[str, str | int | float | li
             ),
             "unknown",
         )
+    if error.validator == "const" and (
+        type(error.validator_value) in (int, float)
+        or isinstance(error.validator_value, str) and error.validator_value.isidentifier()
+    ):
+        violation["expected"] = error.validator_value
+    if error.validator == "oneOf" and isinstance(error.instance, dict):
+        variants = [
+            {name: field["const"] for name, field in branch.get("properties", {}).items()
+             if isinstance(field, dict) and isinstance(field.get("const"), str)
+             and field["const"].isidentifier()}
+            for branch in error.validator_value if isinstance(branch, dict)
+        ]
+        # Show contract discriminants, never copy rejected caller values to diagnostics.
+        for field in ("phase", "rule"):
+            choices = sorted({row[field] for row in variants if field in row})
+            if choices and error.instance.get(field) not in choices:
+                violation.update(discriminator=field, expected=choices)
+                break
+            variants = [row for row in variants if row.get(field) == error.instance.get(field)]
     if (error.validator == "pattern" and len(error.validator_value) <= 256) or error.validator in {
         "maximum",
         "minimum",
@@ -109,6 +131,42 @@ def schema_violations(
         schema_violation(error)
         for error in islice((child for error in errors for child in _matching_errors(error)), 16)
     ]
+
+
+def normalize_workbook_input(value: dict[str, Any]) -> dict[str, Any]:
+    """Translate unambiguous transport encodings using the published writer schema."""
+    from jsonschema import Draft202012Validator
+
+    plan = value.get("plan")
+    if not isinstance(plan, dict):
+        return value
+    result = {**value, "plan": dict(plan)}
+    version = plan.get("plan_version", WORKBOOK_PLAN_VERSION)
+    if version == str(WORKBOOK_PLAN_VERSION) or "plan_version" not in plan:
+        result["plan"]["plan_version"] = WORKBOOK_PLAN_VERSION
+    for error in Draft202012Validator(WORKBOOK_WRITE_INPUT).iter_errors(result):
+        for issue in _matching_errors(error):
+            raw = issue.instance
+            if (
+                issue.validator != "type"
+                or issue.validator_value not in ("integer", "number")
+                or not isinstance(raw, str)
+                or len(raw) > 32
+                or not re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", raw)
+            ):
+                continue
+            number = json.loads(raw)
+            if (issue.validator_value == "integer" and type(number) is not int) or (
+                Decimal(str(number)) != Decimal(raw)
+            ):
+                continue
+            *parents, field = issue.absolute_path
+            target = result
+            for part in parents:
+                target[part] = copy.copy(target[part])
+                target = target[part]
+            target[field] = number
+    return result
 
 
 def action_schema_violation(
@@ -181,6 +239,15 @@ def mcp_tool_definitions(
             ["tool_id", "action", "call_id", "schema_digest", "params"],
         ),
         (
+            "repair_workbook_formula",
+            "按工作簿预检返回的 repair_id 修正单个单元格公式。服务端保留原计划并重新校验，校验通过才进入原审批和写入。",
+            {
+                "repair_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "formula": {"type": "string", "pattern": "^=", "minLength": 2, "maxLength": 8192},
+            },
+            ["repair_id", "formula"],
+        ),
+        (
             "task_evidence",
             "读取本次运行已提交动作的真实任务状态和证据。",
             {"call_id": {"type": "string"}},
@@ -211,6 +278,7 @@ def mcp_tool_definitions(
         )
         for name in XIAOX_TOOL_NAMES
         if name not in {"execute_employee", *DIRECT_ACTION_TOOLS}
+        if name != "repair_workbook_formula" or visible is None or ("employee", "execute") in visible
         if dynamic_discovery
         or visible != []
         or name not in {"capability_describe", "execute_action"}

@@ -88,6 +88,24 @@ describe('buildAgentRunTraceFromEvents', () => {
   })
 
   it.each([
+    ['usage_unsettled', 'unknown', '上游返回原请求结算待核对，正在查询原回执。'],
+    ['model_quota_exhausted', 'not_started', '供应商在生成前拒绝请求，本次未扣费。'],
+    ['model_stream_idle', 'unknown', '模型流长时间没有新输出，正在核对原请求回执。'],
+    ['model_round_deadline', 'unknown', '本轮模型等待已到时限，正在核对原请求终态。'],
+  ])('shows the original model failure for %s', (failure_kind, outcome, subtitle) => {
+    const identity = { model_request_id: 'model-A' }
+    const events = [
+      ev('runtime.model.started', { data: identity }),
+      ev('runtime.model.failure', { data: {
+        ...identity, outcome, failure_kind, elapsed_ms: 826.6,
+      } }),
+    ]
+    expect(buildAgentRunTraceFromEvents(events, 'run_test').phases[0]).toMatchObject({ subtitle })
+    events.push(ev('runtime.model.completed', { data: { ...identity, outcome, failure_kind } }))
+    expect(buildAgentRunTraceFromEvents(events, 'run_test').phases[0]).toMatchObject({ status: 'success', subtitle: '' })
+  })
+
+  it.each([
     ['failed', 'failed'], ['completed', 'success'], ['interrupted', 'cancelled'],
     ['cancelled', 'cancelled'], [undefined, 'waiting'], ['', 'waiting'], ['future_status', 'waiting'],
   ])('matches overlapping SDK turns and projects reported status %s as %s', (status, expected) => {

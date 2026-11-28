@@ -33,6 +33,123 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
+@pytest.mark.parametrize("scenario", ["ready", "no_terminal", "cancelled", "claimed_write", "no_budget"])
+def test_late_model_receipt_recovers_only_the_original_unleased_task(runtime_entry, scenario, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    from app.domain.task_lifecycle.react_progress import ensure_control
+    from app.infrastructure.xiaox.receipt_projection import (
+        model_receipt_recovery,
+        resume_ready_xiaox_runs,
+        resumed_model_output,
+    )
+
+    state = runtime_entry
+    run = AgentRun(user_id=str(state.actor.user_id), message="完成原表格", status="running",
+                   intent="xiaox.runtime")
+    context = {**state.actor.context, "task_id": run.run_id, "source": "xiaox_runtime"}
+    route = state.settings.route
+    run.metadata.update(
+        runtime_type="xiaox",
+        runtime_context=context,
+        runtime_route_identity=route.identity,
+        runtime_instruction_digest=canonical_digest("original instructions"),
+        runtime_completion_mode="reply",
+        runtime_requests={},
+        _xiaox_system_prompt="original instructions",
+    )
+    contract = build_goal_contract(run)
+    run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    apply_task_context(run, context)
+    state.repository.save(run)
+    state.queue.enqueue(run)
+    claim = state.queue.claim("first-worker", run_id=run.run_id, lease_seconds=120)
+    assert claim is not None
+    store = XiaoxBindingStore(state.repository)
+    grant = store.create(
+        run.run_id,
+        runtime_config={
+            **route.runtime_identity(),
+            "gate_required": False,
+            "authorized_model_routes": [route.identity],
+        },
+    )
+    store.record_thread(run.run_id, "original-thread", generation=grant.binding.metadata["generation"])
+    request_id = "original-model-request"
+    proposal = {"type": "function_call", "name": "mcp__xcmax__execute_action", "arguments": "{}"}
+
+    def record(parent, metadata):
+        control = ensure_control(metadata, 24)
+        if scenario == "no_budget":
+            control["execution_turns"] = control["limits"]["execution"]
+        metadata["model_requests"] = {
+            request_id: {
+                "purpose": "execution", "gateway_kind": "market", "state": "completed",
+                "started_at": 1.0,
+                "model_identity_verified": True, "gateway_attempts_verified": True,
+                "diagnostic": {"outcome": "unknown"},
+                **({"reconciled_response": {
+                    "status": "completed", "xcagi": {"client_request_id": request_id},
+                    "output": [{"type": "reasoning"}, proposal],
+                }} if scenario != "no_terminal" else {}),
+            },
+        }
+        if scenario == "claimed_write":
+            metadata["calls"]["old-write"] = {
+                "state": "claimed", "read_only": False, "child_task_id": "pending-child",
+                "child_run_id": "",
+            }
+        parent.status = "blocked"
+        parent.metadata.update(non_retryable=True, recovery={"state": "manual_reconciliation_required"})
+        parent.final_output["xiaox_result"] = {
+            **base_runtime_result(run.run_id), "exit_status": "unknown",
+            "execution_state": "unknown", "reconciliation_required": True,
+        }
+
+    store.update(run.run_id, record)
+    store.close(run.run_id, "cancelled" if scenario == "cancelled" else "reconciliation_required")
+    state.queue.finish(run.run_id, "first-worker", "unknown",
+                       execution_count=claim.execution_count, error_code="needs_verification")
+    reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
+
+    if scenario != "ready":
+        assert resume_ready_xiaox_runs(repository=reopened) == 0
+        assert state.queue.get(run.run_id).state == "unknown"
+        return
+
+    assert model_receipt_recovery(reopened.get(run.run_id))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        scans = [
+            workers.submit(copy_context().run, resume_ready_xiaox_runs, repository=reopened)
+            for _ in range(2)
+        ]
+        assert sum(scan.result(timeout=10) for scan in scans) == 1
+    assert resume_ready_xiaox_runs(repository=reopened) == 0
+    saved = reopened.get(run.run_id)
+    assert saved.status == state.queue.get(run.run_id).state == "queued"
+    assert not saved.metadata.get("recovery") and not saved.metadata.get("non_retryable")
+    assert resumed_model_output(saved) == {"model_request_id": request_id, "output": [proposal]}
+    assert saved.metadata["xiaox_runtime"]["thread_id"] == "original-thread"
+    assert saved.metadata["xiaox_runtime"]["react_progress"]["execution_turns"] == 0
+    assert not saved.tool_calls
+    original_runtime = gateway.run_xiaox_agent
+    receipts = []
+
+    async def inspect_resume(**kwargs):
+        current = kwargs["binding_store"].get(run.run_id)
+        receipts.append(resumed_model_output(current.run))
+        assert current.thread_id == "original-thread"
+        return await original_runtime(**kwargs)
+
+    monkeypatch.setattr(gateway, "run_xiaox_agent", inspect_resume)
+    completed = state.drain(run.run_id)
+    assert completed.status == "completed", completed.final_output
+    assert receipts == [{"model_request_id": request_id, "output": [proposal]}]
+    assert state.queue.get(run.run_id).execution_count == 2
+    assert not completed.tool_calls
+
+
 @pytest.fixture
 def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     from app.application.agent_orchestrator.approval_consumption_repository import (

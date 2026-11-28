@@ -404,6 +404,11 @@ def _check_conformance(
                         f.fail("工作表控制规则与计划不符", phase=kind, sheet=ws.title)
                 elif kind == "create_table":
                     _check_native_table(ws, phase, f, cells, formats)
+                elif kind == "create_pivot_table":
+                    from app.mod_sdk.workbook_pivot import pivot_matches
+
+                    if not pivot_matches(wb, phase):
+                        f.fail("原生透视表的来源、汇总或排序与计划不符", sheet=ws.title)
                 elif template_wb is not None and ws.title.casefold() in {
                     name.casefold() for name in template_wb.sheetnames
                 }:

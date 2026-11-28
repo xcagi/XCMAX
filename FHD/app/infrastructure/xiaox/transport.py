@@ -79,6 +79,7 @@ class XiaoxTransportConfig:
     codex_bin: str | None = None
     timeout_seconds: float = 60.0
     turn_timeout_seconds: float = 180.0
+    enforce_turn_deadline: bool = True
 
     def __post_init__(self) -> None:
         if not Path(self.runtime_root).is_absolute():
@@ -508,7 +509,9 @@ class XiaoxTransport:
         completed = False
         client = self._client
         try:
-            async with asyncio.timeout(self.config.turn_timeout_seconds):
+            async with asyncio.timeout(
+                self.config.turn_timeout_seconds if self.config.enforce_turn_deadline else None
+            ):
                 if goal_feedback is None:
                     from openai_codex.generated.v2_all import TurnStartParams
 

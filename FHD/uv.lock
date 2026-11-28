@@ -1700,6 +1700,14 @@ wheels = [
 ]
 
 [[package]]
+name = "excelize"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f6/d4/43db26728fdc1b45a278f3f442c75a4664215133890f38bce16cab77c086/excelize-0.1.0-py3-none-any.whl", hash = "sha256:3aa2d1950ab095c5bbf5002d7f64069daecb8350ca696baa9bbdf9e7c191fc50", size = 30670278, upload-time = "2026-07-12T02:58:33.745Z" },
+]
+
+[[package]]
 name = "faker"
 version = "40.54.0"
 source = { registry = "https://pypi.org/simple" }
@@ -9013,6 +9021,7 @@ server-api = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "openai" },
+    { name = "excelize" },
     { name = "openpyxl" },
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp" },
@@ -9102,6 +9111,7 @@ requires-dist = [
     { name = "openai", marker = "extra == 'server-api'", specifier = ">=1.40.0" },
     { name = "openai-codex", specifier = "==0.171.0" },
     { name = "openai-codex-cli-bin", specifier = "==0.171.0" },
+    { name = "excelize", marker = "extra == 'server-api'", specifier = "==0.1.0" },
     { name = "openpyxl", marker = "extra == 'server-api'", specifier = "==3.1.5" },
     { name = "opentelemetry-api", marker = "extra == 'server-api'", specifier = ">=1.45.2" },
     { name = "opentelemetry-exporter-otlp", marker = "extra == 'server-api'", specifier = ">=1.45.1" },

@@ -250,7 +250,8 @@ describe('ChatMessageList', () => {
   it('keeps attachments and planning in one execution chain without a synthetic tool step', async () => {
     const wrapper = mount(ChatMessageList, { props: { ...defaultProps, messages: [{
       role: 'ai', content: '', time: '12:00', streamStatus: 'streaming',
-      toolProgressLabel: '正在处理任务…', thinkingSteps: '生成计划…',
+      toolProgressLabel: '正在处理任务…', thinkingSteps: '生成计划…', runtimeActivity: '已整理出需要核对的资料。',
+      runtimeFailure: '模型流接收超时，最终回执待核对。',
       trace: [{ tool: 'list_attachments', ok: true, ms: 0 }],
       agentRunTrace: {
         run_id: 'run-plan', intent: '', status: 'running', terminal: false,
@@ -262,7 +263,8 @@ describe('ChatMessageList', () => {
     expect(chain.find('[data-testid="chat-turn-trace"]').exists()).toBe(true)
     expect(chain.find('[data-testid="agent-run-trace"]').exists()).toBe(true)
     expect(chain.find('[data-testid="agent-step-chain"]').exists()).toBe(false)
-    expect(chain.find('.message-task-trace__activity').exists()).toBe(false)
+    expect(chain.get('.message-task-trace__activity').text()).toContain('已整理出需要核对的资料。')
+    expect(chain.text()).toContain('模型流接收超时，最终回执待核对。')
     expect(chain.text()).not.toContain('1 步')
   })
 

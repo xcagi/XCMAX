@@ -1399,7 +1399,30 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 stopped_for_interaction = True
                 return {"success": True, "requires_approval": True, "step_id": step.step_id}
-            if auto_decision is not None and not self._can_auto_execute(step):
+            from app.domain.workbook_write_contract import WORKBOOK_WRITE_REVIEW
+
+            review = (runtime_context or {}).get(WORKBOOK_WRITE_REVIEW) or {}
+            workbook_auto_approval = (
+                (tool_id, action) == ("employee", "execute")
+                and (runtime_context or {}).get("source") == "xiaox_runtime"
+                and (runtime_context or {}).get("chat_approval_mode") == "auto"
+                and review.get("requires_manual_approval") is True
+            )
+            if auto_decision is not None and workbook_auto_approval:
+                from app.application.agent_orchestrator.approval_grant import (
+                    approval_receipt_claims,
+                )
+
+                run.metadata["approval_receipt"] = {
+                    **approval_receipt_claims(run, step),
+                    "step_id": step.step_id,
+                    "tool_id": tool_id,
+                    "action": action,
+                    "decision": "auto_approved",
+                }
+            if auto_decision is not None and (
+                workbook_auto_approval or not self._can_auto_execute(step)
+            ):
                 # 自动审批模式下由共享自治策略授权，仍写事件供事后核对。
                 run.add_event(
                     "step.auto_approved",
@@ -1431,10 +1454,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 )
                 return denial
             while True:
-                if approved in {
-                    step.step_id,
-                    step.node_id,
-                } and not approval_scope_matches(run, step):
+                if (
+                    (workbook_auto_approval and auto_decision is not None)
+                    or approved in {step.step_id, step.node_id}
+                ) and not approval_scope_matches(run, step):
                     step.status = run.status = "waiting_user"
                     run.error = step.error = "审批后的身份范围、参数或工具契约已变化，请重新审批"
                     if not any(

@@ -196,7 +196,7 @@ def test_official_sdk_mcp_endpoint_rejects_wrong_audience_and_lists_tools(bridge
         assert response.status_code == 200, response.text
         assert {tool["name"] for tool in response.json()["result"]["tools"]} == (
             set(XIAOX_TOOL_NAMES)
-            - {"execute_employee", "execute_excel_read", "execute_excel_structure"}
+            - {"execute_employee", "repair_workbook_formula", "execute_excel_read", "execute_excel_structure"}
         )
         # MCP SDK v2 removed automatic lowlevel tool-schema validation.
         # Extra model-supplied authority fields must fail before the business bridge.

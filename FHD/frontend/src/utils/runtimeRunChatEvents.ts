@@ -3,6 +3,13 @@ import type { PlannerSseEvent } from '@/utils/chatSseStream'
 import { asRecord, asString } from '@/utils/typeGuards'
 import { runtimeToolResultStatus, toolActivityLabel } from '@/utils/toolLabels'
 
+export function modelStreamTimeoutText(kind: unknown): string {
+  if (kind === 'model_stream_idle') return '模型流长时间没有新输出，正在核对原请求回执。'
+  if (kind === 'model_round_deadline') return '本轮模型等待已到时限，正在核对原请求终态。'
+  if (kind === 'model_upstream_terminal_unavailable') return '上游模型流未留下完整回执，正在核对原请求。'
+  return ''
+}
+
 /** Project durable SDK observations into the existing chat event vocabulary. */
 export function runtimeRunChatEvents(event: AgentRunEvent): PlannerSseEvent[] {
   const data = asRecord(event.data)
@@ -14,13 +21,17 @@ export function runtimeRunChatEvents(event: AgentRunEvent): PlannerSseEvent[] {
   if (type === 'runtime.model.completed')
     return [{ type: 'thinking', delta: '模型响应已完成，正在核对执行结果…' }]
   if (type === 'runtime.model.failure' || type === 'runtime.model.failed')
-    return [{ type: 'thinking', delta: data.failure_kind === 'model_schema_rejected'
+    return [{ type: 'thinking', delta: modelStreamTimeoutText(data.failure_kind) || (data.failure_kind === 'model_schema_rejected'
       ? '所选模型拒绝了核验格式，核验已停止。'
       : data.failure_kind === 'upstream_rate_limited'
         ? '上游模型限流（HTTP 429），原请求计量待核对。'
       : data.failure_kind === 'model_response_incomplete' && data.purpose === 'verification'
         ? '核验输出未完整结束，原回执已保留。'
-        : data.outcome === 'unknown' ? '模型请求回执待核对。' : '模型请求未完成。' }]
+        : data.error_type === 'TimeoutError'
+          ? data.output_started === true
+            ? '模型流接收超时，已收到部分输出，最终回执待核对。'
+            : '等待模型响应超时，最终回执待核对。'
+          : data.outcome === 'unknown' ? '模型请求回执待核对。' : '模型请求未完成。') }]
   if (type === 'runtime.progress.stalled')
     return [{ type: 'thinking', delta: '尚无新的业务执行证据，正在调整执行策略…' }]
   if (type === 'runtime.output.quarantined')

@@ -261,7 +261,25 @@ def preserve_run_evidence(
             return
     old = previous.metadata
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    settled_xiaox = bool(
+    settled_model_only = False
+    if allow_verified_xiaox_recovery and run.status == "queued":
+        from app.infrastructure.xiaox.receipt_projection import (
+            MODEL_RECEIPT_SOURCE,
+            model_receipt_recovery,
+        )
+
+        pending = run.metadata.get("_xiaox_queued_request") or {}
+        key = pending.get("request_key")
+        request = (run.metadata.get("runtime_requests") or {}).get(key) or {}
+        settled_model_only = (
+            request.get("source") == MODEL_RECEIPT_SOURCE
+            and model_receipt_recovery(previous) == (key, request.get("model_request_id"))
+            and run.metadata.get("xiaox_runtime") == old.get("xiaox_runtime")
+            and run.metadata.get("runtime_goal_digest") == old.get("runtime_goal_digest")
+            and not run.metadata.get("recovery")
+            and not run.metadata.get("non_retryable")
+        )
+    settled_xiaox = settled_model_only or bool(
         allow_verified_xiaox_recovery
         and previous.metadata.get("runtime_type") == "xiaox"
         and previous.status in {"running", "waiting_user", "unknown", "blocked"}
@@ -282,7 +300,7 @@ def preserve_run_evidence(
         and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
     )
     if allow_verified_xiaox_recovery and not settled_xiaox:
-        raise ValueError("Xiaox recovery requires the verified original child transition")
+        raise ValueError("Xiaox recovery requires a verified original model or child receipt")
     if old.get("non_retryable") and not (settled_pending or settled_xiaox):
         run.metadata["non_retryable"] = True
     recovery = {

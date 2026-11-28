@@ -47,6 +47,7 @@ from app.mod_sdk.workbook_native_objects import (
 from app.mod_sdk.workbook_native_objects import (
     _run_create_table as _run_create_table,
 )
+from app.mod_sdk.workbook_native_objects import validate_combo_chart_source
 from app.mod_sdk.workbook_reference_relocation import (
     DefinedNameError,
     ReferenceOverflowError,
@@ -77,6 +78,7 @@ KNOWN_PHASES = (
         "remove_sheets",
         "create_table",
         "create_combo_chart",
+        "create_pivot_table",
         "cell_styles",
     }
     | WORKBOOK_CONTROL_PHASES
@@ -762,6 +764,7 @@ def _apply_plan(wb, plan: dict, warnings: list[str], *, strict_protected: bool) 
         "violations": [],
     }
     written: Dict[Tuple[str, int, int], Tuple[str, Any]] = {}
+    pivot_outputs: dict[str, list[tuple[int, int, int, int]]] = {}
     for ph in _normalize_phases(plan):
         kind = str(ph.get("phase"))
         if kind == "insert_rows":
@@ -793,7 +796,19 @@ def _apply_plan(wb, plan: dict, warnings: list[str], *, strict_protected: bool) 
         elif kind == "create_table":
             _run_create_table(wb, ph, protected, stats)
         elif kind == "create_combo_chart":
-            _run_create_combo_chart(wb, ph)
+            _run_create_combo_chart(wb, ph, pending_pivots=pivot_outputs.get(ph["source_sheet"], ()))
+        elif kind == "create_pivot_table":
+            from app.mod_sdk.workbook_pivot import validate_pivot
+
+            try:
+                validate_pivot(wb, ph)
+                bounds = _bounded_range(ph["range"])
+                planned = pivot_outputs.setdefault(ph["sheet"], [])
+                if any(_overlaps(bounds, prior) for prior in (*planned, *protected.zones.get(ph["sheet"], ()))):
+                    raise PlanError("透视表输出范围与已有透视表或保护范围重叠")
+                planned.append(bounds)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise PlanError(f"透视表预检失败：{exc}") from exc
         elif kind == "create_sheet":
             _run_create_sheet(wb, ph, stats)
         elif kind == "insert_rows":
@@ -994,6 +1009,22 @@ def convert_file(
         output_sheet_names = list(wb.sheetnames)
     finally:
         wb.close()
+
+    pivots = [phase for phase in phases if phase["phase"] == "create_pivot_table"]
+    if pivots:
+        from app.mod_sdk.workbook_pivot import add_native_pivots
+
+        try:
+            add_native_pivots(xlsx_path, pivots)
+            final_book = load_workbook(xlsx_path)
+            try:
+                for phase in phases:
+                    if phase["phase"] == "create_combo_chart":
+                        validate_combo_chart_source(final_book, phase)
+            finally:
+                final_book.close()
+        except (ImportError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+            raise PlanError(f"透视表或关联图表生成失败：{exc}") from exc
 
     report = {
         "plan_version": PLAN_VERSION,

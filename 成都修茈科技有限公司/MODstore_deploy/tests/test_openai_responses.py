@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import time
 from dataclasses import replace
 from decimal import Decimal
 from types import SimpleNamespace
@@ -576,6 +577,32 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
     assert ledger.lookup(db, 7, KEY, 90) == "settling"
 
 
+@pytest.mark.parametrize(
+    ("vendor", "message"),
+    [
+        ("moonshot", "RateLimitError: OpenAIException - You've reached your 5-hour usage limit. "
+         "Your quota will reset when the current 5-hour window ends."),
+        ("xiaomi_mimo", "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted"),
+    ],
+)
+async def test_quota_rejection_releases_once_and_replays_without_inference(billed, db, vendor, message):
+    capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
+    billed["contract"] = {
+        "runtime": codex_route_contract("litellm", "account-model", capabilities),
+        "model_capabilities": capabilities,
+    }
+    billed["status"] = 429
+    billed["error_body"] = {"error": {"message": message}}
+    for _ in range(2):
+        reply = await billed["call"]()
+        assert reply.status_code == 429
+        assert json.loads(reply.body)["detail"]["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+    assert recovery.response_receipt(db, 7, KEY)["rejection"]["billing_status"] == "released"
+    assert len(billed["requests"]) == 1 and db.query(LlmCallLog).count() == 0
+    billed["wallet"].release.assert_awaited_once()
+    billed["wallet"].settle.assert_not_awaited()
+
+
 async def test_byok_throttle_cannot_block_the_platform_route(billed, db, monkeypatch):
     monkeypatch.setattr(responses, "_CONCURRENCY_WAIT_S", 0.0)
     concurrency.seed(db, CONCURRENCY_KEY, 4)
@@ -723,12 +750,50 @@ async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispa
     assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
 
 
-@pytest.mark.parametrize("deadline", ["0", "-1", "nan", "9" * 100])
-async def test_expired_or_invalid_deadline_never_reserves_or_dispatches(billed, db, deadline):
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+async def test_asgi_disconnect_settles_after_consumer_deadline(billed, db, disconnect_at):
+    from starlette.requests import ClientDisconnect
+
+    billed["pause"] = asyncio.Event()
+    body = _payload(stream=True)
     request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
-    request.scope["headers"].append((b"x-xcmax-request-deadline-ms", deadline.encode()))
+    # Let the consumer's wait expire while the original server request drains.
+    consumer_deadline = time.time() + 0.2
+    request.scope["headers"].append(
+        (b"x-xcmax-consumer-deadline-ms", str(int(consumer_deadline * 1000)).encode())
+    )
+    response = await responses.run_billed_responses(request, db, SimpleNamespace(id=7), body)
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            raise BrokenPipeError
+
+    async def receive():
+        pytest.fail("ASGI 2.4 uses send failures to report disconnection")
+
+    running = asyncio.create_task(
+        response({**request.scope, "asgi": {"spec_version": "2.4"}}, receive, send)
+    )
+    await asyncio.wait_for(billed["read_blocked"].wait(), timeout=5)
+    await asyncio.sleep(max(0, consumer_deadline - time.time()) + 0.01)
+    billed["pause"].set()
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(running, timeout=5)
+    saved = recovery.response_receipt(db, 7, KEY)
+    assert saved["response"]["status"] == "completed"
+    assert len(billed["requests"]) == db.query(LlmCallLog).count() == 1
+    billed["wallet"].settle.assert_awaited_once()
+    assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
+
+
+@pytest.mark.parametrize("deadline", ["0", "-1", "nan", "9" * 100])
+@pytest.mark.parametrize("consumer", [False, True])
+async def test_expired_or_invalid_deadline_never_reserves_or_dispatches(billed, db, deadline, consumer):
+    request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
+    header = b"x-xcmax-consumer-deadline-ms" if consumer else b"x-xcmax-request-deadline-ms"
+    request.scope["headers"].append((header, deadline.encode()))
     with pytest.raises(HTTPException) as error:
-        await responses.run_billed_responses(request, db, SimpleNamespace(id=7), _payload())
+        await responses.run_billed_responses(request, db, SimpleNamespace(id=7), _payload(stream=consumer))
     assert error.value.status_code in {400, 408}
     assert db.query(LlmClientRequest).count() == 0 and not billed["requests"]
     billed["wallet"].preauthorize.assert_not_awaited()

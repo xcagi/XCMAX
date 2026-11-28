@@ -43,6 +43,7 @@ from app.infrastructure.xiaox.tool_schemas import (
 )
 from app.infrastructure.xiaox.tool_schemas import (
     action_schema_violations,
+    normalize_workbook_input,
 )
 from app.infrastructure.xiaox.tool_schemas import (
     mcp_tool_definitions as mcp_tool_definitions,
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from mcp.types import Tool
 
 _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
+ArgumentViolations = list[dict[str, str | int | float | list[str]]]
 logger = logging.getLogger(__name__)
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
@@ -267,15 +269,23 @@ class XiaoxToolBridge:
         if size > 256_000:
             raise XiaoxBindingError("invalid_arguments", "业务参数过大，请使用已归档文件引用")
 
-    def invoke(self, token: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def invoke(
+        self,
+        token: str,
+        name: str,
+        arguments: dict[str, Any],
+        validate_arguments: Callable[[dict[str, Any]], ArgumentViolations] | None = None,
+    ) -> dict[str, Any]:
         self._check_arguments(arguments)
         with self._scope(token) as binding:
             if name not in XIAOX_TOOL_NAMES:
                 raise XiaoxBindingError("unknown_tool", "工具不属于当前运行接口")
+            arguments = self._normalize_workbook_arguments(binding, name, arguments)
+            violations = validate_arguments(arguments)[:16] if validate_arguments else []
             binding = self.store.admit_tool_invocation(
                 binding.run_id, name, arguments, generation=binding.metadata["generation"]
             )
-            if name == "execute_employee" or name in DIRECT_ACTION_TOOLS:
+            if not violations and (name == "execute_employee" or name in DIRECT_ACTION_TOOLS):
                 tool_id, action = (
                     ("employee", "execute")
                     if name == "execute_employee"
@@ -295,7 +305,19 @@ class XiaoxToolBridge:
                 name = "execute_action"
             # Execute and observe the same canonical action. Switching between
             # native and generic envelopes cannot disguise unchanged business results.
-            result = self._invoke_bound(binding, name, arguments)
+            result = (
+                {
+                    "success": False,
+                    "verified": False,
+                    "status": "not_started",
+                    "error_code": "invalid_arguments",
+                    "message": "工具参数不满足已发布的能力契约",
+                    "schema_violation": violations[0],
+                    "schema_violations": violations,
+                }
+                if violations
+                else self._invoke_bound(binding, name, arguments)
+            )
             self.store.observe_tool_result(
                 binding.run_id,
                 name,
@@ -305,35 +327,37 @@ class XiaoxToolBridge:
             )
             return result
 
-    def reject_invalid_arguments(
-        self,
-        token: str,
-        name: str,
-        arguments: dict[str, Any],
-        violations: list[dict[str, str | int | float | list[str]]],
+    @staticmethod
+    def _normalize_workbook_arguments(
+        binding: XiaoxBinding, name: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
-        """A preflight rejection still belongs to the original attempt/loop ledger."""
-        self._check_arguments(arguments)
-        if not violations:
-            raise XiaoxBindingError("invalid_arguments", "参数拒绝必须包含已验证的契约错误")
-        violations = violations[:16]
-        result = {
-            "success": False,
-            "verified": False,
-            "status": "not_started",
-            "error_code": "invalid_arguments",
-            "message": "工具参数不满足已发布的能力契约",
-            "schema_violation": violations[0],
-            "schema_violations": violations,
-        }
-        with self._scope(token) as binding:
-            binding = self.store.admit_tool_invocation(
-                binding.run_id, name, arguments, generation=binding.metadata["generation"]
-            )
-            self.store.observe_tool_result(
-                binding.run_id, name, arguments, result, generation=binding.metadata["generation"]
-            )
-        return result
+        direct = name == "execute_employee"
+        if not direct and (
+            name != "execute_action"
+            or (arguments.get("tool_id"), arguments.get("action")) != ("employee", "execute")
+        ):
+            return arguments
+        params = arguments if direct else arguments.get("params")
+        from app.application.agent_orchestrator.verification_workbook import is_workbook_write
+        from app.application.agent_runtime.conversation_attachments import (
+            original_conversation_uploads,
+        )
+
+        if not isinstance(params, dict) or not is_workbook_write(params):
+            return arguments
+        workbook_input = params.get("input")
+        if not isinstance(workbook_input, dict):
+            return arguments
+        if "template_path" not in workbook_input:
+            sources = {
+                item.upload_id
+                for item in original_conversation_uploads(binding.run)
+                if item.name.lower().endswith((".xlsx", ".xlsm"))
+            }
+            if len(sources) == 1:
+                workbook_input = {**workbook_input, "template_path": next(iter(sources))}
+        normalized = {**params, "input": normalize_workbook_input(workbook_input)}
+        return normalized if direct else {**arguments, "params": normalized}
 
     def _invoke_bound(
         self, binding: XiaoxBinding, name: str, arguments: dict[str, Any]
@@ -426,13 +450,16 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
-        if name == "execute_action":
+        if name in {"execute_action", "repair_workbook_formula"}:
             from app.application.tool_execution_deadline import invocation_deadline
 
             # The MCP server thread predates begin_active. Restore its
             # current SQL budget instead of inheriting stale thread state
             # or accepting a model-supplied deadline field.
-            active = binding.metadata.get("active_started_at") is not None
+            active = (
+                binding.metadata.get("active_started_at") is not None
+                and "deadline_at" in binding.metadata
+            )
             budget = (
                 invocation_deadline(
                     time.monotonic()
@@ -442,6 +469,8 @@ class XiaoxToolBridge:
                 else nullcontext()
             )
             with budget:
+                if name == "repair_workbook_formula":
+                    return self._repair_workbook_formula(binding, arguments)
                 return self._execute(binding, arguments)
         raise XiaoxBindingError("unknown_tool", "工具不属于当前运行接口")
 
@@ -493,7 +522,73 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("identity_override", "模型不得提交身份、授权或执行控制字段")
         return params
 
-    def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
+    def _repair_workbook_formula(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
+        repair_id, formula = args.get("repair_id"), args.get("formula")
+        if set(args) != {"repair_id", "formula"} or not (
+            isinstance(repair_id, str) and isinstance(formula, str)
+            and 2 <= len(formula) <= 8192 and formula.startswith("=")
+        ):
+            raise XiaoxBindingError("invalid_arguments", "单格修复只接受 repair_id 和公式文本")
+
+        def select(run, metadata):
+            pending = metadata.get("workbook_formula_repair") or {}
+            if pending.get("id") != repair_id or pending.get("goal") != run.metadata.get("runtime_goal_digest"):
+                raise XiaoxBindingError("formula_repair_stale", "公式修复目标已变化，请核对当前单元格")
+            if pending.setdefault("candidate", formula) != formula:
+                raise XiaoxBindingError("formula_repair_conflict", "该修正正在核验，请保留原修正")
+
+        binding = self.store.update(
+            binding.run_id, select, generation=binding.metadata["generation"]
+        )
+        pending = binding.metadata["workbook_formula_repair"]
+        frozen = copy.deepcopy(pending["base"])
+        plan = frozen["params"]["input"]["plan"]
+        for phase, index, value in [*pending["edits"], [*pending["cell_index"], formula]]:
+            plan["phases"][phase]["writes"][index]["formula"] = value
+        self._check_arguments(frozen)
+        return self._execute(binding, frozen, formula_repair_id=repair_id)
+
+    def _freeze_formula_repair(self, binding, args, exc, formula_repair_id):
+        def freeze(run, metadata):
+            pending = metadata.get("workbook_formula_repair")
+            if pending and pending["base"]["call_id"] not in metadata.get("calls", {}):
+                if pending["id"] != formula_repair_id:
+                    return
+                pending["edits"].append([*pending["cell_index"], pending.pop("candidate")])
+            else:
+                pending = {"base": copy.deepcopy(args), "edits": [], "errors": []}
+                metadata["workbook_formula_repair"] = pending
+            key = [exc.phase, exc.index, exc.reason]
+            repair_id = canonical_digest([run.run_id, args["call_id"], key, len(pending["errors"])])
+            pending.update(
+                id=repair_id, goal=run.metadata.get("runtime_goal_digest"),
+                cell_index=[exc.phase, exc.index],
+                result={
+                    "success": False, "verified": False, "status": "not_started",
+                    "error_code": "workbook_formula_syntax_invalid", "message": str(exc),
+                    "field_path": exc.field_path, "sheet": exc.sheet, "cell": exc.cell,
+                    "next_call": {
+                        "name": "repair_workbook_formula", "arguments": {"repair_id": repair_id},
+                        "invalid_formula": exc.formula,
+                    },
+                },
+            )
+            if key in pending["errors"]:
+                message = f"{exc}。重复同一错误，已停止写入。"
+                stop = "react_workbook_formula_repeated"
+                metadata["tool_call_limit"] = {"reason": stop, "message": message}
+                pending["result"].pop("next_call")
+                pending["result"].update(error_code=stop, message=message)
+                run.add_event("runtime.tool.stopped", message, {"reason": stop, "cell": exc.cell})
+            else:
+                pending["errors"].append(key)
+
+        saved = self.store.update(binding.run_id, freeze, generation=binding.metadata["generation"])
+        return saved.metadata["workbook_formula_repair"]["result"]
+
+    def _execute(
+        self, binding: XiaoxBinding, args: dict[str, Any], *, formula_repair_id: str | None = None
+    ) -> dict[str, Any]:
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -566,6 +661,13 @@ class XiaoxToolBridge:
             )
 
             workbook_employee = scoped_workbook_employee(params)
+            pending = binding.metadata.get("workbook_formula_repair")
+            if (
+                workbook_employee == WORKBOOK_WRITER and pending
+                and pending["base"]["call_id"] not in binding.metadata.get("calls", {})
+                and pending["id"] != formula_repair_id
+            ):
+                return pending["result"]
             if workbook_employee == WORKBOOK_READER:
                 isolated_artifact = trusted_workbook_reader(params)
                 # The signed reader only inspects the caller-owned upload; it
@@ -594,14 +696,7 @@ class XiaoxToolBridge:
                         review_params["input"]["template_path"] = upload.upload_id
                     reviewed, changes = review_workbook_write(review_params, context)
                 except WorkbookFormulaSyntaxError as exc:
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": "workbook_formula_syntax_invalid",
-                        "field_path": exc.field_path,
-                        "message": "工作簿公式未通过语法校验；请修正指定写入项后重试。",
-                    }
+                    return self._freeze_formula_repair(binding, args, exc, formula_repair_id)
                 except WorkbookPlanError as exc:
                     return {
                         "success": False,
@@ -620,20 +715,6 @@ class XiaoxToolBridge:
                     }
                 review[WORKBOOK_WRITE_REVIEW] = reviewed
                 isolated_artifact = True
-                if changes and str(context.get("chat_approval_mode") or "").strip() == "auto":
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": "workbook_manual_approval_required",
-                        "message": "计划会修改原始数据。请保留这些原值，或由用户切换到手动审批后核对变更。",
-                        "required_approval": "manual",
-                        "change_count": len(changes),
-                        "changes": [
-                            {key: change[key] for key in ("sheet", "ref", "source_ref", "kind")}
-                            for change in changes[:20]
-                        ],
-                    }
                 if changes:
                     approval_preview = "确认工作簿数据修改\n" + "\n".join(
                         f"{change['sheet']} · {change['ref']}  "
@@ -651,6 +732,7 @@ class XiaoxToolBridge:
             generation=binding.metadata["generation"],
             cost_units=spec.cost_units,
             isolated_artifact=isolated_artifact,
+            formula_repair_id=formula_repair_id,
         )
         if not created:
             return self._evidence(self.store.get(binding.run_id), call_id)

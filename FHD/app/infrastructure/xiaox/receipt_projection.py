@@ -1,4 +1,4 @@
-"""Reconcile a stopped runtime parent from existing business receipts only."""
+"""Reconcile a stopped runtime parent from original model and business receipts."""
 
 from __future__ import annotations
 
@@ -46,6 +46,88 @@ from app.infrastructure.xiaox.receipts import project_child_calls, resume_error
 
 logger = logging.getLogger(__name__)
 
+MODEL_RECEIPT_SOURCE = "verified_model_receipt"
+
+
+def model_receipt_recovery(run: AgentRun) -> tuple[str, str] | None:
+    """Authorize only the model-only uncertainty on a stopped original turn."""
+    from app.application.agent_runtime.verification_budget import JOB_KEY
+    from app.domain.task_lifecycle.react_progress import CONTROL_KEY, admit_turn
+
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    result = run.final_output.get("xiaox_result") or {}
+    if (
+        run.status != "blocked"
+        or run.metadata.get("runtime_type") != "xiaox"
+        or not run.metadata.get("runtime_goal_digest")
+        or result.get("exit_status") != "unknown"
+        or result.get("reconciliation_required") is not True
+        or run.metadata.get("recovery") != {"state": "manual_reconciliation_required"}
+        or run.metadata.get("stream_interruption")
+        or (run.metadata.get(JOB_KEY) or {}).get("state") in {"pending", "running", "blocked"}
+        or metadata.get("coordinator_active")
+        or metadata.get("revoked") is not True
+        or metadata.get("close_reason") != "reconciliation_required"
+        or metadata.get("waiting_input")
+        or not metadata.get("thread_id")
+        or model_unsettled(metadata)
+        or (run.metadata.get("_xiaox_queued_request") or {}).get("state") == "queued"
+        or any(
+            call.get("read_only") is not True or call.get("state") != "completed"
+            for call in (metadata.get("calls") or {}).values()
+        )
+    ):
+        return None
+    latest = list((metadata.get("model_requests") or {}).items())
+    if not latest or not metadata.get(CONTROL_KEY):
+        return None
+    request_id, call = max(latest, key=lambda item: item[1].get("started_at") or 0)
+    terminal = call.get("reconciled_response") or {}
+    if (
+        call.get("purpose") != "execution"
+        or call.get("gateway_kind") != "market"
+        or call.get("state") != "completed"
+        or call.get("model_identity_verified") is not True
+        or call.get("gateway_attempts_verified") is not True
+        or (call.get("diagnostic") or {}).get("outcome") != "unknown"
+        or terminal.get("status") != "completed"
+        or (terminal.get("xcagi") or {}).get("client_request_id") != request_id
+    ):
+        return None
+    try:
+        admit_turn({CONTROL_KEY: dict(metadata[CONTROL_KEY])})
+    except ValueError:
+        return None
+    digest = canonical_digest(terminal)
+    key = "model_receipt_" + canonical_digest([run.run_id, request_id, digest])
+    return (key, request_id) if key not in (run.metadata.get("runtime_requests") or {}) else None
+
+
+def resumed_model_output(run: AgentRun) -> dict[str, Any] | None:
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    key = pending.get("request_key")
+    request = (run.metadata.get("runtime_requests") or {}).get(key) or {}
+    if pending.get("state") != "queued" or request.get("source") != MODEL_RECEIPT_SOURCE:
+        return None
+    model_id = request.get("model_request_id")
+    metadata = run.metadata["xiaox_runtime"]
+    call = (metadata.get("model_requests") or {}).get(model_id) or {}
+    terminal = call.get("reconciled_response")
+    if (
+        call.get("state") != "completed"
+        or model_unsettled(metadata)
+        or not isinstance(terminal, dict)
+        or key != "model_receipt_" + canonical_digest([run.run_id, model_id, canonical_digest(terminal)])
+    ):
+        raise XiaoxBindingError("evidence_mismatch", "原模型恢复回执与队列不一致")
+    return {
+        "model_request_id": model_id,
+        "output": [
+            item for item in terminal.get("output", [])
+            if item.get("type") in {"message", "function_call"}
+        ],
+    }
+
 
 def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRun:
     """Recover accounting only; a late tool proposal never executes from this read."""
@@ -56,7 +138,7 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
         ModelReservationError,
         PlatformModelReceiptScope,
     )
-    from app.infrastructure.llm.retry_policy import MODEL_SCHEMA_REJECTED
+    from app.infrastructure.llm.retry_policy import MODEL_QUOTA_EXHAUSTED, MODEL_SCHEMA_REJECTED
     from app.infrastructure.xiaox.model_gateway import (
         _ZERO_USAGE,
         _finish,
@@ -129,8 +211,9 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                 continue
             rejection = payload.get("rejection")
             if isinstance(rejection, dict):
-                if rejection == {
-                    "code": MODEL_SCHEMA_REJECTED,
+                code = rejection.get("code")
+                if code in (MODEL_SCHEMA_REJECTED, MODEL_QUOTA_EXHAUSTED) and rejection == {
+                    "code": code,
                     "provider": expected.provider_id,
                     "model": expected.model.removeprefix(expected.provider_id + "/"),
                     "response_model": expected.response_model,
@@ -426,19 +509,22 @@ def resume_ready_xiaox_runs(
             continue
         if model_unsettled(candidate.metadata.get("xiaox_runtime") or {}):
             candidate = refresh_xiaox_receipts(candidate, repository=repository)
-        if not projection_allowed(candidate):
+        model_receipt = model_receipt_recovery(candidate)
+        if not model_receipt and not projection_allowed(candidate):
             continue
         try:
             current = refresh_xiaox_receipts(candidate, repository=repository)
             binding = store.get(current.run_id)
             metadata = binding.metadata
-            if not projection_allowed(current) or metadata.get("waiting_input"):
+            if (not model_receipt and not projection_allowed(current)) or metadata.get("waiting_input"):
                 continue
             rows = store.receipt_snapshot(current.run_id)
             binding = store.get(current.run_id)
-            if not _continuation_ready(binding.run, rows) or resume_error(store, binding, rows):
+            if resume_error(store, binding, rows) or (
+                not model_receipt and not _continuation_ready(binding.run, rows)
+            ) or (model_receipt and any(not receipt_verified(row) for row in rows)):
                 continue
-            key = "receipt_" + canonical_digest(
+            key = model_receipt[0] if model_receipt else "receipt_" + canonical_digest(
                 {"goal": binding.run.metadata.get("runtime_goal_digest"), "receipts": rows}
             )
             if key in (binding.run.metadata.get("runtime_requests") or {}):
@@ -453,7 +539,8 @@ def resume_ready_xiaox_runs(
                     "digest": canonical_digest(rows),
                     "state": "admitted",
                     "created_at": utc_now_iso(),
-                    "source": "verified_child_receipts",
+                    "source": MODEL_RECEIPT_SOURCE if model_receipt else "verified_child_receipts",
+                    **({"model_request_id": model_receipt[1]} if model_receipt else {}),
                 }
                 stage_queued_request(
                     parent,
@@ -466,7 +553,10 @@ def resume_ready_xiaox_runs(
                     },
                 )
 
-            enqueue_resume(store, binding.run, enqueue)
+            if model_receipt:
+                enqueue_resume(store, binding.run, enqueue, model_receipt=model_receipt)
+            else:
+                enqueue_resume(store, binding.run, enqueue)
             count += 1
         except XiaoxBindingError:
             continue  # A concurrent control, changed owner or unknown effect wins.

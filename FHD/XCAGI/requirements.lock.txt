@@ -148,6 +148,8 @@ email-validator==2.3.0
     # via -r ../requirements.txt
 et-xmlfile==2.0.0
     # via openpyxl
+excelize==0.1.0
+    # via -r ../requirements.txt
 fastapi==0.141.1
     # via -r ../requirements.txt
 faster-whisper==1.2.1

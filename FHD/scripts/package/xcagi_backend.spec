@@ -391,7 +391,10 @@ desktop_excludes = [
 if BUNDLE_COMPUTER_USE:
     desktop_excludes.remove("playwright")
 
-hiddenimports.append("app.mod_sdk.workbook_controls")
+import excelize
+
+hiddenimports.extend(("app.mod_sdk.workbook_controls", "app.mod_sdk.workbook_pivot", "excelize"))
+binaries.append((str(Path(excelize.lib._name).resolve(strict=True)), "."))
 
 a = Analysis(
     [str(ROOT / "XCAGI" / "run_fastapi.py")],

@@ -53,21 +53,15 @@ class _McpResponse(Response):
             try:
                 arguments = params.arguments or {}
                 validator = input_validators.get(params.name)
-                violations = (
-                    schema_violations(validator.iter_errors(arguments)) if validator else []
+                result = await anyio.to_thread.run_sync(
+                    self.bridge.invoke,
+                    self.token,
+                    params.name,
+                    arguments,
+                    (lambda value: schema_violations(validator.iter_errors(value)))
+                    if validator is not None
+                    else None,
                 )
-                if violations:
-                    result = await anyio.to_thread.run_sync(
-                        self.bridge.reject_invalid_arguments,
-                        self.token,
-                        params.name,
-                        arguments,
-                        violations,
-                    )
-                else:
-                    result = await anyio.to_thread.run_sync(
-                        self.bridge.invoke, self.token, params.name, arguments
-                    )
             except XiaoxBindingError as exc:
                 result = {
                     "success": False,
