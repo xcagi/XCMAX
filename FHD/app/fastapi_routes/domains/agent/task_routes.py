@@ -623,7 +623,7 @@ def get_agent_task(
         if task is None or not task_scope_matches(orchestrator, task, principal):
             return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
         active = orchestrator.get_run(str(task.active_run_id or ""))
-        if _matches_current_task_run(task, active, principal):
+        if active is not None and _matches_current_task_run(task, active, principal):
             from app.application.agent_orchestrator.cross_module_chain import (
                 project_rejected_approval,
             )
