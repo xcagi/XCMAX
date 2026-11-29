@@ -71,9 +71,7 @@ _SCHEMA_REJECTED = "CODEX_RESPONSE_SCHEMA_REJECTED"
 _SCHEMA_REJECTED_MESSAGE = "所选模型拒绝了结构化输出格式，请检查核验配置。"
 
 
-def _error(
-    code: str, message: str, *, status: int = 409, **detail: Any
-) -> HTTPException:
+def _error(code: str, message: str, *, status: int = 409, **detail: Any) -> HTTPException:
     return HTTPException(status, {"code": code, "message": message, **detail})
 
 
@@ -109,9 +107,7 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
             status=400,
         )
     if not isinstance(payload.get("model"), str) or "/" not in payload["model"]:
-        raise _error(
-            "CODEX_REQUEST_INVALID", "model 必须与选定的供应商/模型一致。", status=400
-        )
+        raise _error("CODEX_REQUEST_INVALID", "model 必须与选定的供应商/模型一致。", status=400)
     if type(payload.get("stream", False)) is not bool or not payload.get("input"):
         raise _error(
             "CODEX_REQUEST_INVALID",
@@ -119,17 +115,14 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
             status=400,
         )
     if any(
-        payload.get(key)
-        for key in ("background", "conversation", "previous_response_id", "prompt")
+        payload.get(key) for key in ("background", "conversation", "previous_response_id", "prompt")
     ) or payload.get("store") not in (None, False):
         raise _error(
             "CODEX_REQUEST_INVALID",
             "当前运行时只支持显式上下文，不支持远端保存或后台执行。",
             status=400,
         )
-    if payload.get("service_tier") not in (None, "default") or payload.get(
-        "truncation"
-    ) not in (
+    if payload.get("service_tier") not in (None, "default") or payload.get("truncation") not in (
         None,
         "disabled",
     ):
@@ -145,22 +138,15 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
             status=400,
         )
     text_format = payload.get("text")
-    response_format = (
-        text_format.get("format") if isinstance(text_format, dict) else None
-    )
-    if (
-        isinstance(response_format, dict)
-        and response_format.get("type") == "json_schema"
-    ):
+    response_format = text_format.get("format") if isinstance(text_format, dict) else None
+    if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
         schema = response_format.get("schema")
         try:
             if not isinstance(schema, dict):
                 raise SchemaError("Expected an object schema")
             Draft202012Validator.check_schema(schema)
         except (SchemaError, RecursionError):
-            raise _error(
-                _SCHEMA_REJECTED, _SCHEMA_REJECTED_MESSAGE, status=422
-            ) from None
+            raise _error(_SCHEMA_REJECTED, _SCHEMA_REJECTED_MESSAGE, status=422) from None
     source = payload["input"]
     if not isinstance(source, (str, list)) or (
         isinstance(source, list)
@@ -229,9 +215,7 @@ def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
     return JSONResponse(wire["response"], headers=headers)
 
 
-def _rejection_response(
-    code: str, headers: dict[str, str] | None = None
-) -> JSONResponse:
+def _rejection_response(code: str, headers: dict[str, str] | None = None) -> JSONResponse:
     if code == _SCHEMA_REJECTED:
         return JSONResponse(
             {"detail": {"code": code, "message": _SCHEMA_REJECTED_MESSAGE}},
@@ -332,18 +316,16 @@ async def run_billed_responses(
             raise _error("CODEX_REQUEST_INVALID", "模型请求截止时间无效。", status=400)
         remaining = int(values[0]) / 1000 - time.time()
         if remaining <= 0:
-            raise _error(
-                "CODEX_REQUEST_EXPIRED", "模型请求截止时间已过期，未执行。", status=408
-            )
+            raise _error("CODEX_REQUEST_EXPIRED", "模型请求截止时间已过期，未执行。", status=408)
         # Desktop wait expiry gates admission, while the server owns the already
         # admitted stream and settlement under its existing absolute budget.
         if requested:
             timeout = min(timeout, remaining)
             deadline = asyncio.get_running_loop().time() + timeout
     key = request.headers.get("idempotency-key", "")
-    if len(
-        request.headers.getlist("idempotency-key")
-    ) != 1 or not ledger.KEY_PATTERN.fullmatch(key):
+    if len(request.headers.getlist("idempotency-key")) != 1 or not ledger.KEY_PATTERN.fullmatch(
+        key
+    ):
         raise _error(
             "CODEX_REQUEST_KEY_REQUIRED",
             "每次原始模型请求需要独立且稳定的 Idempotency-Key。",
@@ -419,9 +401,7 @@ async def run_billed_responses(
         )
     maximum = body.get("max_output_tokens", capabilities["max_output_tokens"])
     if type(maximum) is not int or not 0 < maximum <= capabilities["max_output_tokens"]:
-        raise _error(
-            "CODEX_REQUEST_INVALID", "输出上限超过已确认的模型容量。", status=400
-        )
+        raise _error("CODEX_REQUEST_INVALID", "输出上限超过已确认的模型容量。", status=400)
     await assert_llm_chat_allowed(
         db, uid, provider, model, is_byok=route.key_source == "user_override"
     )
@@ -443,9 +423,7 @@ async def run_billed_responses(
         user_id=uid,
         config_revision=route.config_revision,
     )
-    lease = await concurrency.acquire(
-        db, model_key, wait_s=_CONCURRENCY_WAIT_S, timeout_s=timeout
-    )
+    lease = await concurrency.acquire(db, model_key, wait_s=_CONCURRENCY_WAIT_S, timeout_s=timeout)
     if lease is None:
         # Saturated admission is a local decision: no journal row, no hold, no dispatch.
         raise HTTPException(
@@ -467,9 +445,7 @@ async def run_billed_responses(
     dispatch = False
     try:
         if consumer and int(consumer[0]) / 1000 <= time.time():
-            raise _error(
-                "CODEX_REQUEST_EXPIRED", "模型请求截止时间已过期，未执行。", status=408
-            )
+            raise _error("CODEX_REQUEST_EXPIRED", "模型请求截止时间已过期，未执行。", status=408)
         outcome, row = ledger.begin(db, uid, key, digest, timeout)
         if outcome == "replay":
             return _replay(row)
@@ -519,9 +495,7 @@ async def run_billed_responses(
             or result["usage"].get("estimated")
         ):
             raise ValueError("response has no exact terminal usage")
-        charge, pricing = (
-            (Decimal("0"), None) if byok else rate_usage(db, provider, model, usage)
-        )
+        charge, pricing = (Decimal("0"), None) if byok else rate_usage(db, provider, model, usage)
         xcagi = {
             "schema": "xcmax.responses-billing.v1",
             **route.public_metadata(),
@@ -656,9 +630,7 @@ async def run_billed_responses(
                 stream_budget = StreamReceiptBudget()
                 try:
                     while True:
-                        remaining = (
-                            inference_deadline - asyncio.get_running_loop().time()
-                        )
+                        remaining = inference_deadline - asyncio.get_running_loop().time()
                         if remaining <= 0:
                             raise TimeoutError("Responses deadline expired")
                         try:
@@ -672,48 +644,38 @@ async def run_billed_responses(
                             transport.project(value),
                             route.api_key,
                         )
-                        size += len(
-                            json.dumps(data, ensure_ascii=False).encode("utf-8")
-                        )
+                        size += len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
                         if (
                             size > _MAX_RECEIPT_BYTES
                             or terminal is not None
                             or data.get("type") == "error"
                         ):
-                            raise ValueError(
-                                "Responses stream has no unique complete receipt"
-                            )
+                            raise ValueError("Responses stream has no unique complete receipt")
                         result = data.get("response")
                         if isinstance(result, dict):
-                            response_id = _identity(
-                                result, runtime["response_model"], response_id
-                            )
+                            response_id = _identity(result, runtime["response_model"], response_id)
                         if response_id is None:
                             raise ValueError(
                                 "Responses stream must establish its model identity first"
                             )
                         events.append(data)
                         if data.get("type") in _TERMINALS:
-                            if not isinstance(result, dict) or data[
-                                "type"
-                            ] != "response." + str(result.get("status")):
+                            if not isinstance(result, dict) or data["type"] != "response." + str(
+                                result.get("status")
+                            ):
                                 raise ValueError("invalid Responses terminal")
                             terminal = data
                         else:
                             yield _sse(data)
                     if terminal is None:
-                        raise ValueError(
-                            "Responses stream ended without terminal usage"
-                        )
+                        raise ValueError("Responses stream ended without terminal usage")
                     await settle(terminal["response"], headers, events)
                     await close()
                     yield _sse(terminal)
                 except _ERRORS as exc:
                     db.rollback()
                     if is_throttled(exc):
-                        concurrency.report_throttled(
-                            db, model_key, retry_after_seconds(exc)
-                        )
+                        concurrency.report_throttled(db, model_key, retry_after_seconds(exc))
                     yield _sse(
                         {
                             "type": "error",
@@ -769,17 +731,12 @@ async def run_billed_responses(
                                     pass
 
             handed_off = True
-            return DurableResponsesStream(
-                events, media_type="text/event-stream", headers=headers
-            )
+            return DurableResponsesStream(events, media_type="text/event-stream", headers=headers)
         result = redact_key(
             transport.project(source.model_dump(mode="json", exclude_unset=True)),
             route.api_key,
         )
-        if (
-            len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
-            > _MAX_RECEIPT_BYTES
-        ):
+        if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > _MAX_RECEIPT_BYTES:
             raise ValueError("Responses result exceeds the receipt limit")
         with anyio.CancelScope(shield=True):
             settled = await settle(result, headers)
@@ -794,8 +751,7 @@ async def run_billed_responses(
         if is_throttled(exc):
             concurrency.report_throttled(db, model_key, retry_after_seconds(exc))
         raise unresolved(
-            upstream_rate_limited=isinstance(exc, APIStatusError)
-            and exc.status_code == 429
+            upstream_rate_limited=isinstance(exc, APIStatusError) and exc.status_code == 429
         ) from None
     finally:
         if not handed_off:
