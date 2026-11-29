@@ -14,6 +14,7 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_runtime import gateway
 from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
+from app.db.models.agent import AgentRunRecord
 from app.db.models.purchase_unit import PurchaseUnit
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
@@ -28,9 +29,61 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     classify_runtime_result,
 )
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
+from app.infrastructure.xiaox.receipt_projection import (
+    refresh_xiaox_receipts,
+    resume_ready_xiaox_runs,
+)
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
+
+
+def _read_parent(state, run_id=None):
+    response = state.client.get(f"/api/agent/runs/{run_id or state.parent_id}")
+    assert response.status_code == 200, response.text
+    return state.repository.get(state.parent_id)
+
+
+def _assert_execution_counts(state, resumes=0):
+    assert state.effect_count() == 1
+    assert state.resume_count == resumes
+
+
+def _queue_original_parent(repository):
+    assert resume_ready_xiaox_runs(repository=repository) == 1
+    assert resume_ready_xiaox_runs(repository=repository) == 0
+
+
+def _defer_child_readback(state, monkeypatch):
+    from app.application.agent_orchestrator import verification_readback
+
+    readback = verification_readback.verify_independent_result
+    source_available = False
+
+    def delayed_readback(**kwargs):
+        if not source_available:
+            return {"status": "inconclusive", "code": "source_pending", "checks": []}
+        return readback(**kwargs)
+
+    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
+
+    def verify_child():
+        nonlocal source_available
+        source_available = True
+        response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
+        assert response.status_code == 200, response.text
+        assert response.json()["verification"]["accepted"] is True
+        return state.drain(state.child_id)
+
+    return verify_child
+
+
+def _drain_verified_parent(state):
+    parent = state.drain(state.parent_id)
+    assert parent.status == "completed", parent.to_dict()
+    assert parent.final_output["xiaox_result"]["business_completed"] is True
+    assert state.queue.get(parent.run_id).state == "succeeded"
+    return parent
 
 
 @pytest.fixture
@@ -326,9 +379,7 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
     assert state.effect_count() == 1
     assert state.repository.get(state.parent_id).status != "completed"
     target = state.child_id if read_child else state.parent_id
-    response = state.client.get(f"/api/agent/runs/{target}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state, target)
     assert parent.status == "running", json.dumps(
         {
             "error": parent.error,
@@ -339,27 +390,21 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
     )
     assert state.resume_count == 0  # GET only projects receipts.
     assert not parent.final_output["xiaox_result"]["business_completed"]
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
-
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    parent = state.drain(state.parent_id)
+    _queue_original_parent(state.repository)
+    parent = _drain_verified_parent(state)
     assert state.resume_count == 1, parent.final_output.get("xiaox_result")
-    assert parent.status == "completed", parent.to_dict()
     result = parent.final_output["xiaox_result"]
-    assert result["business_completed"] and result["verified_operations"]
+    assert result["verified_operations"]
     assert not parent.metadata["xiaox_runtime"].get("goal_format_retry_used")
     assert result["goal_coverage"]["completed"] is True
     assert "等待" not in result["output"]
     assert len(parent.tool_calls) == 1
-    assert state.queue.get(parent.run_id).state == "succeeded"
     task = state.repository.get_task(
         user_id=parent.user_id, tenant_id=str(state.actor.tenant_id), task_id=parent.run_id
     )
     assert task.status == "completed"
     before = parent.to_dict()
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    assert state.repository.get(state.parent_id).to_dict() == before
+    assert _read_parent(state).to_dict() == before
     assert state.effect_count() == 1
 
 
@@ -367,47 +412,26 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
 def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent(
     receipt_task, monkeypatch, acknowledged_success
 ):
-    from app.application.agent_orchestrator import verification_readback
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
-
     state = receipt_task
     state.outcome, state.acknowledged_success = "pending", acknowledged_success
-    readback = verification_readback.verify_independent_result
-    source_available = False
-
-    def delayed_readback(**kwargs):
-        if not source_available:
-            return {"status": "inconclusive", "code": "source_pending", "checks": []}
-        return readback(**kwargs)
-
-    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
+    verify_child = _defer_child_readback(state, monkeypatch)
     state.complete_child()
     child = state.repository.get(state.child_id)
     assert child.status == "blocked" and child.metadata["recovery"]["state"] == "result_pending"
     original = copy.deepcopy(child.tool_calls[0].output)
     assert original["execution_state"] == "pending" and state.effect_count() == 1
-    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state)
     assert parent.status == "running", parent.final_output
     assert parent.final_output["xiaox_result"]["business_completed"] is False
     assert not parent.final_output["xiaox_result"].get("reconciliation_required")
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    source_available = True
-    response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
-    child = state.drain(state.child_id)
+    child = verify_child()
     assert child.status == "completed", child.to_dict()
     assert child.tool_calls[0].output == original and len(child.tool_calls) == 1
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    assert resume_ready_xiaox_runs(repository=state.repository) == 1
-    assert resume_ready_xiaox_runs(repository=state.repository) == 0
-    parent = state.drain(state.parent_id)
-    assert parent.status == "completed", parent.final_output
-    assert parent.final_output["xiaox_result"]["business_completed"] is True
-    assert state.resume_count == 1 and state.effect_count() == 1
-    assert state.queue.get(parent.run_id).state == "succeeded"
+    _read_parent(state)
+    _queue_original_parent(state.repository)
+    _drain_verified_parent(state)
+    _assert_execution_counts(state, resumes=1)
 
 
 @pytest.mark.parametrize(
@@ -428,7 +452,6 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
     receipt_task, monkeypatch, revised_reply
 ):
     from app.application.agent_runtime import goal_verifier
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
     state = receipt_task
     state.complete_child()
@@ -499,7 +522,8 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
         == ("original-thread", runtime["generation"], index, "completed")
         for index, turn in enumerate(turns.values(), 1)
     )
-    assert state.resume_count == 1 and state.effect_count() == len(parent.tool_calls) == 1
+    _assert_execution_counts(state, resumes=1)
+    assert len(parent.tool_calls) == 1
     if revised_reply:
         assert parent.status == "completed" and before["ok"] is True, before
         assert before["rounds"] == 2 and before["failure_kind"] == ""
@@ -524,26 +548,23 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
         ["needs_work", "verified"] if revised_reply else ["needs_work"]
     )
     assert review_events[0].data["report_digest"] == rejected["report_digest"]
-    detail = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert detail.status_code == 200
-    public = json.dumps(detail.json(), ensure_ascii=False)
-    assert "条件待核对" not in public
-    if revised_reply:
-        assert json.dumps(original_answer, ensure_ascii=False) not in public
-    else:
-        assert original_answer not in public
-    assert '"goal_response"' not in public
-    events = state.client.get(f"/api/agent/runs/{state.parent_id}/events")
-    assert events.status_code == 200
-    replay = json.dumps(events.json(), ensure_ascii=False)
-    assert "runtime.goal.verified" in replay
-    assert "条件待核对" not in replay
-    if revised_reply:
-        assert json.dumps(original_answer, ensure_ascii=False) not in replay
-    else:
-        assert original_answer not in replay
+    for suffix in ("", "/events"):
+        response = state.client.get(f"/api/agent/runs/{state.parent_id}{suffix}")
+        assert response.status_code == 200
+        public = json.dumps(response.json(), ensure_ascii=False)
+        assert "条件待核对" not in public
+        if revised_reply:
+            assert json.dumps(original_answer, ensure_ascii=False) not in public
+        else:
+            assert original_answer not in public
+        if suffix:
+            assert "runtime.goal.verified" in public
+        else:
+            assert '"goal_response"' not in public
     refreshed = state.repository.get(state.parent_id)
     assert refreshed.status == parent.status
+    for key in ("runtime_goal_verification", "runtime_goal_verification_task"):
+        assert refreshed.metadata[key] == parent.metadata[key]
     for field in (
         "failure_stage",
         "failure_kind",
@@ -567,7 +588,7 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
         )
         assert result["ok"] is False and result["error_code"] == "run_inactive", result
         assert state.repository.get(state.parent_id).to_dict() == refreshed.to_dict()
-    assert state.resume_count == 1 and state.effect_count() == 1
+    _assert_execution_counts(state, resumes=1)
 
 
 def test_repository_rejection_keeps_candidate_out_of_durable_public_result(receipt_task):
@@ -631,8 +652,7 @@ def test_unfinished_owner_or_model_cannot_be_closed_by_read(receipt_task, pendin
 
         state.store.update(state.parent_id, block)
     before = state.repository.get(state.parent_id).to_dict()
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    after = state.repository.get(state.parent_id).to_dict()
+    after = _read_parent(state).to_dict()
     if pending in {"open_effect", "queue_unknown"}:
         # The existing receipt cache may touch its timestamp; no state, result,
         # event or queue promotion is allowed while the parent effect is unsettled.
@@ -648,9 +668,7 @@ def test_child_failure_and_unknown_are_never_promoted(receipt_task, outcome):
     state = receipt_task
     state.outcome = outcome
     state.complete_child()
-    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state)
     assert parent.status == "blocked", parent.to_dict()
     assert parent.final_output["xiaox_result"]["business_completed"] is False
     # A failed tool without an original no-effect receipt is uncertain even
@@ -674,8 +692,6 @@ def test_foreign_http_owner_cannot_trigger_reconciliation(receipt_task, trusted_
 
 
 def test_foreign_child_receipt_cannot_complete_the_parent(receipt_task):
-    from app.db.models.agent import AgentRunRecord
-
     state = receipt_task
     state.complete_child()
     with state.actor.factory.begin() as db:
@@ -683,8 +699,7 @@ def test_foreign_child_receipt_cannot_complete_the_parent(receipt_task):
         payload = json.loads(record.payload_json)
         payload["user_id"] = "other-owner"
         record.user_id, record.payload_json = "other-owner", json.dumps(payload)
-    assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
-    assert state.repository.get(state.parent_id).status != "completed"
+    assert _read_parent(state).status != "completed"
     assert state.queue.get(state.parent_id).state == "waiting_approval"
 
 
@@ -710,9 +725,6 @@ def test_queue_reconciliation_cannot_shrink_goal_or_bypass_active_lease(receipt_
 
 
 def test_waiting_input_rows_do_not_starve_later_approval_continuations(receipt_task):
-    from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
-
     state = receipt_task
     state.complete_child()
     older = AgentRun(
@@ -735,20 +747,10 @@ def test_waiting_input_rows_do_not_starve_later_approval_continuations(receipt_t
 
 
 def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt_task, monkeypatch):
-    from app.application.agent_orchestrator import verification_readback
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
     state = receipt_task
-    readback = verification_readback.verify_independent_result
-    source_available = False
-
-    def delayed_readback(**kwargs):
-        if not source_available:
-            return {"status": "inconclusive", "code": "source_pending", "checks": []}
-        return readback(**kwargs)
-
-    monkeypatch.setattr(verification_readback, "verify_independent_result", delayed_readback)
+    verify_child = _defer_child_readback(state, monkeypatch)
     state.complete_child()
     binding = state.store.get(state.parent_id)
     call = binding.metadata["calls"]["only-write"]
@@ -757,11 +759,7 @@ def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt
     older = read_call_receipt(state.store, binding, call)
     assert older["status"] == "unknown" and older["child_updated_at"]
     assert state.effect_count() == 1
-    source_available = True
-    response = state.client.post(f"/api/agent/runs/{state.child_id}/verify")
-    assert response.status_code == 200, response.text
-    assert response.json()["verification"]["accepted"] is True
-    state.drain(state.child_id)
+    verify_child()
     current = state.store.receipt_snapshot(state.parent_id)[0]["receipt"]
     assert current["status"] == "completed" and current["verified"] is True
     assert older["child_updated_at"] < current["child_updated_at"]
@@ -780,11 +778,6 @@ def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt
 
 @pytest.mark.parametrize("reason", ["cancelled", "paused"])
 def test_durable_revocation_survives_a_missing_final_state_write(receipt_task, reason):
-    from app.infrastructure.xiaox.receipt_projection import (
-        refresh_xiaox_receipts,
-        resume_ready_xiaox_runs,
-    )
-
     state = receipt_task
     # Runtime cleanup revokes first and releases ownership even if the final run
     # write fails. The older waiting status is not authority to undo that stop.
@@ -798,15 +791,13 @@ def test_durable_revocation_survives_a_missing_final_state_write(receipt_task, r
         refresh_xiaox_receipts(stopped, repository=state.repository).to_dict() == stopped.to_dict()
     )
     assert state.queue.get(state.parent_id).state == "waiting_approval"
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 def test_failed_wakeup_transaction_recovers_after_reopen_without_losing_child(
     receipt_task, monkeypatch
 ):
     from sqlalchemy.exc import OperationalError
-
-    from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
     state = receipt_task
     state.complete_child()
@@ -824,24 +815,21 @@ def test_failed_wakeup_transaction_recovers_after_reopen_without_losing_child(
     assert state.queue.get(state.parent_id).state == "waiting_approval"
     monkeypatch.setattr(state.queue, "enqueue_in_session", enqueue)
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
-    assert resume_ready_xiaox_runs(repository=reopened) == 1
-    assert resume_ready_xiaox_runs(repository=reopened) == 0
+    _queue_original_parent(reopened)
     resumed = reopened.get(state.parent_id)
     assert len(resumed.metadata["runtime_requests"]) == 1
     assert (
         resumed.metadata["xiaox_runtime"]["calls"]["only-write"]["child_run_id"] == state.child_id
     )
     assert state.queue.get(state.parent_id).state == "queued"
-    assert state.resume_count == 0 and state.effect_count() == 1
+    _assert_execution_counts(state)
 
 
 @pytest.mark.parametrize("action", ["resume", "retry"])
 def test_explicit_control_requeues_yielded_parent_once_after_verified_child(receipt_task, action):
     state = receipt_task
     state.complete_child()
-    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
-    assert response.status_code == 200, response.text
-    parent = state.repository.get(state.parent_id)
+    parent = _read_parent(state)
     execution = state.queue.get(state.parent_id)
     rows = state.store.receipt_snapshot(state.parent_id)
     assert parent.status == "running"
@@ -849,7 +837,7 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert execution.state == "waiting_approval"
     assert not execution.lease_owner and not execution.lease_expires_at
     assert not parent.metadata["xiaox_runtime"]["coordinator_active"]
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
     previous_events = {event.event_id for event in parent.events}
 
     def transitions(run):
@@ -875,7 +863,7 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert queued.metadata["runtime_goal_digest"] == parent.metadata["runtime_goal_digest"]
     assert queued.metadata["xiaox_runtime"]["calls"] == parent.metadata["xiaox_runtime"]["calls"]
     assert state.store.receipt_snapshot(state.parent_id) == rows
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
     duplicate = state.client.post(url, json=body)
     if action == "resume":
@@ -894,12 +882,9 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert unchanged.metadata["runtime_requests"] == queued.metadata["runtime_requests"]
     assert unchanged.metadata["_xiaox_queued_request"] == queued.metadata["_xiaox_queued_request"]
     assert transitions(unchanged) == transitions(queued)
-    assert state.effect_count() == 1 and state.resume_count == 0
+    _assert_execution_counts(state)
 
-    completed = state.drain(state.parent_id)
-    assert completed.status == "completed", completed.final_output
-    assert completed.final_output["xiaox_result"]["business_completed"] is True
-    assert state.queue.get(state.parent_id).state == "succeeded"
+    completed = _drain_verified_parent(state)
     assert state.queue.get(state.parent_id).execution_count == execution.execution_count + 1
     assert completed.metadata["xiaox_runtime"]["thread_id"] == "original-thread"
     assert state.store.receipt_snapshot(state.parent_id) == rows
@@ -909,4 +894,4 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
         ("queued", "running"),
         ("running", "completed"),
     ]
-    assert state.effect_count() == state.resume_count == 1
+    _assert_execution_counts(state, resumes=1)

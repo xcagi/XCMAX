@@ -25,6 +25,12 @@ from app.application.agent_orchestrator.cross_module_chain import (
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.application.agent_orchestrator.run_state_dimensions import (
+    STATE_DIMENSION_FIELDS,
+    run_requires_input,
+    run_state_dimensions,
+)
+from app.application.agent_orchestrator.task_context import task_context_of
 from app.application.agent_orchestrator.task_dispatcher import get_agent_task_dispatcher
 from app.application.agent_orchestrator.task_execution_models import TaskExecutionRepository
 from app.application.agent_orchestrator.task_execution_repository import (
@@ -52,6 +58,7 @@ from app.fastapi_routes.domains.agent.route_support import (
     internal_error_response,
     project_execution_failure,
     public_run_dict,
+    run_owned_by,
     run_response,
     scoped_tasks,
     success,
@@ -169,6 +176,47 @@ def _backfill_task_records(repository: AgentRunRepository, principal: AgentPrinc
         pass
 
 
+def _matches_current_task_run(task: Any, run: Any, viewer: AgentPrincipal | None) -> bool:
+    if run is None:
+        return False
+    context = task_context_of(run)
+    try:
+        attempt = max(1, int(context.get("attempt") or 1))
+    except (TypeError, ValueError):
+        return False
+    return (
+        run.run_id,
+        run.user_id,
+        tenant_id_of_run(run),
+        str(context.get("task_id") or run.run_id),
+        attempt,
+    ) == (task.active_run_id, task.user_id, task.tenant_id, task.task_id, task.attempt) and (
+        viewer is None or run_owned_by(run, viewer)
+    )
+
+
+def _project_legacy_task_dimensions(
+    task: Any, read_run: Callable[[str], Any], viewer: AgentPrincipal | None
+) -> Any:
+    snapshot = task.metadata.get("state_dimensions")
+    if isinstance(snapshot, dict) and all(
+        isinstance(snapshot.get(key), str) and snapshot[key] for key in STATE_DIMENSION_FIELDS
+    ):
+        return task
+    # Old rows remain unchanged in storage. Only their exact current run can
+    # supply phase facts; historical attention is never approval evidence.
+    run = read_run(task.active_run_id) if task.active_run_id else None
+    matched = _matches_current_task_run(task, run, viewer)
+    return replace(
+        task,
+        metadata={
+            **task.metadata,
+            "state_dimensions": run_state_dimensions(run) if matched else {},
+            "input_required": run_requires_input(run) if matched else False,
+        },
+    )
+
+
 def _task_envelope(
     orchestrator: AgentOrchestrator,
     task: Any,
@@ -185,16 +233,12 @@ def _task_envelope(
             if tenant_id_of_run(run) == task.tenant_id
         ]
         active = next((run for run in runs if run.run_id == task.active_run_id), None)
-        active = active or (runs[-1] if runs else None)
     else:
         active = orchestrator.get_run(task.active_run_id) if task.active_run_id else None
-        if (
-            active is None
-            or active.user_id != task.user_id
-            or tenant_id_of_run(active) != task.tenant_id
-        ):
-            active = None
         runs = []
+    if not _matches_current_task_run(task, active, viewer):
+        active = None
+    task = _project_legacy_task_dimensions(task, lambda _: active, viewer)
     if executions is None:
         executions = (execution_repository or get_task_execution_repository()).list_for_run_ids(
             [run.run_id for run in runs] or ([active.run_id] if active is not None else [])
@@ -260,7 +304,15 @@ def _read_task_envelope(
         )
 
 
-def _task_stream_envelope(task: Any, executions: dict[str, Any]) -> dict[str, Any]:
+def _task_stream_envelope(
+    task: Any,
+    executions: dict[str, Any],
+    *,
+    read_run: Callable[[str], Any] | None = None,
+    viewer: AgentPrincipal | None = None,
+) -> dict[str, Any]:
+    if read_run is not None:
+        task = _project_legacy_task_dimensions(task, read_run, viewer)
     execution = executions.get(str(task.active_run_id or ""))
     payload = project_execution_failure(task, execution).to_dict()
     payload.update(
@@ -509,14 +561,20 @@ async def stream_agent_tasks(
         with task_state_snapshot(
             repository, get_task_execution_repository(), expected_storage=storage
         ) as (runs, queue):
+            orchestrator = AgentOrchestrator(repository=runs)
             tasks = scoped_tasks(
-                AgentOrchestrator(repository=runs),
+                orchestrator,
                 principal=principal,
                 limit=200,
                 include_archived=False,
             )
             executions = _execution_map(tasks, queue=queue)
-            snapshot = [_task_stream_envelope(task, executions) for task in tasks]
+            snapshot = [
+                _task_stream_envelope(
+                    task, executions, read_run=orchestrator.get_run, viewer=principal
+                )
+                for task in tasks
+            ]
             return json.dumps(json_safe(snapshot), ensure_ascii=False, sort_keys=True)
 
     def cached_snapshot() -> str:
@@ -565,7 +623,7 @@ def get_agent_task(
         if task is None or not task_scope_matches(orchestrator, task, principal):
             return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
         active = orchestrator.get_run(str(task.active_run_id or ""))
-        if active is not None:
+        if _matches_current_task_run(task, active, principal):
             from app.application.agent_orchestrator.cross_module_chain import (
                 project_rejected_approval,
             )

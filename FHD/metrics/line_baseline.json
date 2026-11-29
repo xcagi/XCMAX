@@ -1,5 +1,5 @@
 {
-  "lines": 2856877,
+  "lines": 2857093,
   "updated": "2026-11-30",
-  "note": "相对 main 6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc，维护行数2845560→2856877，净增11317：产品及评测胶水 +2843、测试 +7090、文档 +124、CI/配置/治理 +1260。保留已发布74ab1eee全部并行收敛及主线#3814原父任务恢复，修复相同回执重复CAS、终态投影、手机同毫秒排序、原生fixture身份和既有范围覆盖缺口；没有减少覆盖母集或降低门槛。用户已授权001的56项实施；10项精确源码增长仅登记待评审，不代表人工架构批准。最终head CI、主序列、真实模型和四端生产验收另核。"
+  "note": "PR #3809 authorized runtime convergence; preserve published b97d33ee and main #3814 at 6c3ab149. Main 2845560 -> candidate 2857093 (+11533 maintained lines): tests/eval +7268, CI +816, runtime/clients +2881, docs/config +568. This final increment adds read-only legacy task approval projection and 13 identity/no-write regressions, while deduplicating the original 26 receipt tests (-15 lines; -2208 bytes), keeping G11=186 and all original gates. The five retired duplicate modules stay removed. Ten exact-blob source growth requests remain subject to human architecture review; implementation authorization is not approval."
 }
