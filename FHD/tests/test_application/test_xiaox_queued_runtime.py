@@ -340,6 +340,40 @@ def test_pause_before_worker_admission_can_resume_without_discarding_the_parent(
     assert len(state.calls) == 1 and len(state.repository.list_recent()) == 1
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_resume_queries_the_original_pending_model_receipt(runtime_entry, monkeypatch, published):
+    state = runtime_entry
+    run_id = create(state)
+    assert state.client.post(f"/api/agent/runs/{run_id}/pause").status_code == 200
+    store = XiaoxBindingStore(state.repository)
+    request_id = "model_original"
+    store.update(
+        run_id,
+        lambda run, metadata: metadata.update(model_requests={request_id: {"state": "reserved"}}),
+    )
+    queries = []
+
+    def reconcile(store, run):
+        queries.append(run.run_id)
+        return store.update(
+            run.run_id,
+            lambda parent, metadata: metadata["model_requests"][request_id].update(
+                {"state": "completed"} if published else {"gateway_receipt_state": "settling"}
+            ),
+        ).run
+
+    monkeypatch.setattr(
+        "app.infrastructure.xiaox.receipt_projection.reconcile_model_receipts", reconcile
+    )
+    response = state.client.post(f"/api/agent/runs/{run_id}/resume")
+    assert response.status_code == (202 if published else 409), response.text
+    assert queries and set(queries) == {run_id}
+    assert state.calls == state.servers == []
+    if not published:
+        assert "仍在结算" in response.json()["message"]
+        assert state.repository.get(run_id).status == "paused"
+
+
 def test_expired_claim_cannot_admit_a_turn_and_fresh_claim_recovers_generation_zero(runtime_entry):
     state = runtime_entry
     run_id = create(state)

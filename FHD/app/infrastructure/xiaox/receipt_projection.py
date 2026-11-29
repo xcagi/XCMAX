@@ -205,9 +205,25 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                         if len(raw) > 16_777_216:
                             raise ValueError("Original model receipt exceeds its byte limit")
             payload = json.loads(raw)
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or payload.get("client_request_id") != key:
                 continue
-            if payload.get("state") != "completed" or payload.get("client_request_id") != key:
+            gateway_state = payload.get("state")
+            if gateway_state != "completed":
+                if gateway_state in ("processing", "settling", "failed", "not_found"):
+                    def record_pending(parent: AgentRun, current: dict[str, Any]) -> None:
+                        pending = (current.get("model_requests") or {}).get(key) or {}
+                        if (
+                            pending.get("state") in {"reserved", "unknown"}
+                            and pending.get("gateway_receipt_state") != gateway_state
+                        ):
+                            pending["gateway_receipt_state"] = gateway_state
+                            parent.add_event(
+                                "runtime.model.receipt_pending",
+                                "原模型请求尚未取得可核验终态",
+                                {"model_request_id": key, "gateway_state": gateway_state},
+                            )
+
+                    store.update(run.run_id, record_pending)
                 continue
             rejection = payload.get("rejection")
             if isinstance(rejection, dict):

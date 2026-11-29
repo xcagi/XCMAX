@@ -1017,7 +1017,7 @@ def test_market_deadline_uses_signed_budget_and_propagates_parent_ceiling(
 
 
 @pytest.mark.parametrize(
-    "defect", [None, "foreign_request", "changed_config", "missing_usage", "unverified_attempts"]
+    "defect", [None, "settling", "foreign_request", "changed_config", "missing_usage", "unverified_attempts"]
 )
 def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
     market_gateway, monkeypatch, defect
@@ -1066,6 +1066,8 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
         reads.append(request)
         assert request.method == "GET" and request.url.path.endswith("/" + key)
         assert request.headers["authorization"] == "Bearer original-account-session"
+        if defect == "settling":
+            return httpx.Response(200, json={"state": "settling", "client_request_id": key})
         return httpx.Response(
             200,
             json={
@@ -1094,6 +1096,8 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
         )
         assert not store.run.llm_calls
         assert "verification_response" not in original
+        if defect == "settling":
+            assert original["gateway_receipt_state"] == "settling"
     else:
         assert original["state"] == "completed"
         assert not store.binding.metadata["model_reconciliation_required"]

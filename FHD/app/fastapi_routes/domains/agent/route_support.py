@@ -473,6 +473,8 @@ def control_xiaox_run(
 ) -> JSONResponse:
     """Called only after the normal route's authenticated ownership check."""
     from app.application.agent_runtime.gateway import run_runtime_task
+    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
+    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
 
     store = XiaoxBindingStore(orchestrator._repo)
     data = body or {}
@@ -502,14 +504,28 @@ def control_xiaox_run(
         store._validate_authority(run, binding.metadata)
         if run.status in {"completed", "cancelled", "rejected"}:
             raise XiaoxBindingError("run_inactive", "终态任务不能恢复；重新执行业务请提交新任务")
-        if (
-            requires_retry_reconciliation(run)
-            or binding.metadata.get("model_reconciliation_required")
-            or any(
-                call.get("state") in {"reserved", "unknown"}
-                for call in (binding.metadata.get("model_requests") or {}).values()
-            )
+        if run.status == "paused" and action == "resume" and model_unsettled(binding.metadata):
+            original_generation = binding.metadata.get("generation")
+            reconcile_model_receipts(store, binding.run)
+            binding = store.get(run.run_id)
+            run = binding.run
+            if run.status != "paused" or binding.metadata.get("generation") != original_generation:
+                raise XiaoxBindingError("binding_conflict", "对账期间原任务状态已变化")
+            store._validate_authority(run, binding.metadata)
+        if model_unsettled(binding.metadata) and any(
+            call.get("state") in {"reserved", "unknown"}
+            and call.get("gateway_receipt_state") == "settling"
+            for call in (binding.metadata.get("model_requests") or {}).values()
         ):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error_code": "reconciliation_required",
+                    "message": "模型网关仍在结算原请求，尚未返回终态回执。原任务已保留。",
+                },
+                status_code=409,
+            )
+        if requires_retry_reconciliation(run) or model_unsettled(binding.metadata):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚需核对，不能续跑")
         rows = store.receipt_snapshot(run.run_id)
         if any(row.get("state") in {"unknown", "claimed"} for row in rows):
