@@ -118,6 +118,31 @@ def test_reply_is_completed_without_claiming_business_success(setup_runtime):
     assert store.run.metadata["xiaox_runtime"]["coordinator_active"] is False
 
 
+@pytest.mark.parametrize("effect", ["text", "read", "write", "unconfirmed_read"])
+def test_chat_only_skips_review_for_text_and_confirmed_reads(setup_runtime, effect):
+    invoke, _ = setup_runtime
+    rows = (
+        []
+        if effect == "text"
+        else [{**receipt(verified=effect != "unconfirmed_read"), "read_only": effect != "write"}]
+    )
+    store = Store(rows=rows)
+    store.run.metadata["runtime_direct_chat_delivery"] = True
+    store.review_kind = "write" if effect == "write" else "read"
+    result = asyncio.run(
+        invoke(store, Transport(store, completed("原答复")), completion_mode="auto")
+    )
+
+    if effect in {"text", "read"}:
+        assert result["exit_status"] == "reply_completed"
+        assert result["output"] == "原答复"
+        assert result["business_completed"] is False
+        assert "runtime_goal_verification_task" not in store.run.metadata
+    else:
+        assert "runtime_goal_verification_task" in store.run.metadata
+        assert result["exit_status"] != "reply_completed"
+
+
 def test_reply_delivers_final_answer_without_commentary(setup_runtime):
     invoke, _ = setup_runtime
     store = Store()

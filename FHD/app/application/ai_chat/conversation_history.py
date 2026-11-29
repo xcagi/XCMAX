@@ -196,7 +196,11 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
     """Project scoped inputs, completed replies and stopped-turn files into the history response."""
     from app.application.agent_orchestrator.run_models import RunContextScope
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
-    from app.application.agent_runtime.chat import runtime_chat_files, runtime_chat_payload
+    from app.application.agent_runtime.chat import (
+        _INSTRUCTIONS,
+        runtime_chat_files,
+        runtime_chat_payload,
+    )
     from app.application.agent_runtime.chat_file_sources import released_chat_file_sources
     from app.application.agent_runtime.conversation_attachments import original_conversation_uploads
     from app.application.agent_runtime.gateway import public_runtime_result
@@ -302,6 +306,16 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             and result.get("run_id") == run_id
         ):
             final = (run.final_output.get("xiaox_result") or {}) if run.status == "blocked" else {}
+            pending = run.metadata.get("_xiaox_queued_request") or {}
+            direct_reply = (
+                run.metadata.get("runtime_completion_mode") == "auto"
+                and run.metadata.get("runtime_instruction_digest")
+                == canonical_digest(_INSTRUCTIONS)
+                and (run.metadata.get("runtime_context") or {}).get("turn_id") == turn_id
+                and pending.get("task") == run.message
+                and pending.get("input_data") == run.metadata.get("_xiaox_input_data")
+                and pending.get("answer_to_waiting_input") is False
+            )
             if (
                 run.status == "blocked"
                 and summary.get("status") in {"blocked", "unknown"}
@@ -310,7 +324,7 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
                 and result.get("exit_status")
                 in {"goal_verification_invalid_gap", "goal_verification_required"}
                 and row.get("content") == result.get("output")
-                and (run.metadata.get("_xiaox_queued_request") or {}).get("request_key") == key
+                and (pending.get("request_key") == key or direct_reply)
                 and all(
                     result.get(field) == final.get(field)
                     for field in ("run_id", "execution_state", "exit_status", "output")
@@ -332,9 +346,17 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
                         conversation_id=scope.session_id,
                     )
                     if payload.get("verification_pending") is True:
+                        if direct_reply:
+                            # Repaint the original reply without changing the stored verdict.
+                            ui = dict(ui, workflowAction="reply_completed")
+                            ui.pop("execution", None)
+                            ui.pop("runtimeContinuation", None)
+                            row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
                         row["content"] = _SECRET_TEXT.sub(
                             lambda match: f"{match.group(1) or match.group(3)}[已隐藏]",
-                            payload["response"],
+                            public_runtime_result(reply["text"])
+                            if direct_reply
+                            else payload["response"],
                         )
                 continue
             if run.status != "completed" or summary.get("status") != "completed":

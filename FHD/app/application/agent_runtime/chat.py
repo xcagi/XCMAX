@@ -347,6 +347,7 @@ def _run_runtime_chat(
             or None,
             run_id=run_id or None,
             completion_mode="auto",
+            _direct_chat_delivery=True,
             on_event=stream_runtime_event,
             # Chat turn admission supplies a new stable turn_id for a genuine user answer.
             answer_to_waiting_input=bool(run_id),

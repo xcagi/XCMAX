@@ -32,6 +32,7 @@ def test_new_chat_uses_fixed_executor_and_host_goal_admission(entry):
     assert invoke({"session_id": "original"})["runtime"] == "xiaox"
     execute.assert_called_once()
     assert execute.call_args.kwargs["completion_mode"] == "auto"
+    assert execute.call_args.kwargs["_direct_chat_delivery"] is True
     assert "admit_goal" not in execute.call_args.kwargs
     assert "settings" not in execute.call_args.kwargs
 

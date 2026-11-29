@@ -391,6 +391,7 @@ async def run_runtime_task_async(
     start_queued: bool = False,
     _repository: SQLAlchemyAgentRunRepository | None = None,
     _task_id: str | None = None,
+    _direct_chat_delivery: bool = False,
     _prepare_queued_resume: Callable[[AgentRun, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Create or explicitly resume a durable host-owned runtime parent."""
@@ -655,6 +656,7 @@ async def run_runtime_task_async(
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
                 runtime_completion_mode=completion_mode,
+                runtime_direct_chat_delivery=_direct_chat_delivery,
                 **(
                     {"runtime_requested_deliverable": "action_plan", "plan_delivery_version": 1}
                     if mode == "plan" and requests_plan_document(task)

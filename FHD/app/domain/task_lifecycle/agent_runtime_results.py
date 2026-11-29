@@ -466,7 +466,14 @@ def classify_runtime_result(
             output="部分业务写入已确认，后续操作未完成；请核对原任务回执，勿重复提交。",
         )
         return "blocked"
-    mode = str(coverage["mode"])
+    direct_chat_delivery = (
+        completion_mode == "auto"
+        and runtime_status == "completed"
+        and metadata.get("direct_chat_delivery") is True
+        and bool(reviewed_output.strip())
+        and all(row.get("read_only") is True and receipt_verified(row) for row in rows)
+    )
+    mode = "reply" if direct_chat_delivery else str(coverage["mode"])
     if runtime_status != "completed" and (
         not coverage["completed"] or mode == "reply" or runtime_status in {"cancelled", "paused"}
     ):
@@ -479,7 +486,7 @@ def classify_runtime_result(
             output="本轮运行尚未完成，未确认任务完成。",
         )
         return "failed"
-    if not coverage["completed"]:
+    if not (coverage["completed"] or direct_chat_delivery):
         if candidate := pending_verification_reply(reviewed_output, rows, metadata, report):
             result["pending_verification_reply"] = candidate
         feedback = str(report.get("feedback") or "原始目标仍需逐项核对。")
