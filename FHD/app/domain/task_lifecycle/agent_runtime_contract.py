@@ -434,6 +434,118 @@ def _file_source(data: dict[str, Any], *, origin: str) -> dict[str, Any] | None:
     return None
 
 
+def _verified_worksheet_sources(
+    uploads: dict[str, tuple[str, str]], verified: dict[str, dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Prove worksheet coverage from the original unfiltered, owned read pages."""
+    sheets: dict[tuple[str, str, int, int, tuple[str, ...]], list[tuple[int, str, list]]] = {}
+    for identity, row in verified.items():
+        if (row.get("tool_id"), row.get("action"), row.get("read_only")) != (
+            "excel_analysis",
+            "read",
+            True,
+        ):
+            continue
+        params = row.get("params") or {}
+        upload = params.get("file_path")
+        if (
+            not isinstance(upload, str)
+            or upload not in uploads
+            or set(params)
+            - {
+                "file_path",
+                "sheet_name",
+                "header_row",
+                "offset",
+                "max_rows",
+                "view",
+                "source_sha256",
+            }
+            or params.get("view") not in (None, "table")
+        ):
+            continue
+        calls = row["receipt"].get("tool_calls") or []
+        if len(calls) != 1 or not isinstance(calls[0], dict):
+            continue
+        value = calls[0].get("output") or {}
+        if not isinstance(value, dict):
+            continue
+        sheet, header, count, offset, size = (
+            value.get(k)
+            for k in ("sheet_name", "header_row", "row_count", "offset", "returned_rows")
+        )
+        records, columns = value.get("records"), value.get("columns")
+        if (
+            value.get("action") != "read"
+            or value.get("success") is not True
+            or value.get("source_sha256") != uploads[upload][1]
+            or not isinstance(sheet, str)
+            or not sheet
+            or params.get("sheet_name") != sheet
+            or not all(type(n) is int for n in (header, count, offset, size))
+            or header < 0
+            or offset < 0
+            or size < 1
+            or offset + size > count
+            or offset != params.get("offset", 0)
+            or not isinstance(columns, list)
+            or not columns
+            or not all(isinstance(column, str) for column in columns)
+            or not isinstance(records, list)
+            or len(records) != size
+            or not all(isinstance(record, dict) and list(record) == columns for record in records)
+            or value.get("has_more") is not (offset + size < count)
+            or value.get("truncated") is not (offset + size < count)
+            or value.get("next_offset") != (offset + size if offset + size < count else None)
+            or value.get("source_rows")
+            != {
+                "row_ranges": [[header + offset + 1, header + offset + size]],
+                "row_ranges_truncated": False,
+                "source_row_count": size,
+            }
+        ):
+            continue
+        sheets.setdefault((upload, sheet, header, count, tuple(columns)), []).append(
+            (offset, identity, records)
+        )
+    sources = {}
+    for (upload, sheet, header, count, _columns), pages in sheets.items():
+        seen = {}
+        receipts = []
+        conflict = False
+        for offset, identity, records in sorted(pages, key=lambda item: (item[0], item[1])):
+            for index, record in enumerate(records, offset):
+                digest = canonical_digest(record)
+                if seen.setdefault(index, digest) != digest:
+                    conflict = True
+            receipts.append(
+                {
+                    "evidence_id": identity,
+                    "first_row": header + offset + 1,
+                    "last_row": header + offset + len(records),
+                }
+            )
+        if conflict or len(seen) != count:
+            continue
+        name, sha = uploads[upload]
+        identity = "worksheet:" + canonical_digest([upload, sheet, header, count, receipts])
+        sources[identity] = {
+            "name": name,
+            "sha256": sha,
+            "origin": "verified_worksheet_readback",
+            "text": f"{name} · {sheet} · 第 {header + 1}–{header + count} 行（{count} 行）",
+            "coverage": {
+                "truncated": False,
+                "scope": "worksheet",
+                "worksheet": sheet,
+                "first_row": header + 1,
+                "last_row": header + count,
+                "receipts": receipts,
+            },
+        }
+    return sources
+
+
 def runtime_file_evidence(
     contract: dict[str, Any],
     snapshot: dict[str, Any],
@@ -442,6 +554,7 @@ def runtime_file_evidence(
     request = contract["request"]
     sources: dict[str, dict[str, Any]] = {}
     upload_ids: set[str] = set()
+    workbook_uploads: dict[str, tuple[str, str]] = {}
     for item in request.get("attachments") or []:
         if item.get("source") != "owned_elt_upload":
             continue
@@ -449,6 +562,9 @@ def runtime_file_evidence(
         upload_id = metadata.get("upload_id")
         if isinstance(upload_id, str) and upload_id:
             upload_ids.add(upload_id)
+            name, sha = item.get("name"), metadata.get("sha256")
+            if isinstance(name, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+                workbook_uploads[upload_id] = (name, sha)
             if source := _file_source(
                 {**preview, "name": item.get("name"), "sha256": metadata.get("sha256")},
                 origin="original_request.attachments",
@@ -537,7 +653,7 @@ def runtime_file_evidence(
             continue
         if source := _file_source(data, origin="evidence"):
             sources[identity] = source
-    return sources
+    return {**sources, **_verified_worksheet_sources(workbook_uploads, verified)}
 
 
 _FUTURE_SCOPE_RE = re.compile(

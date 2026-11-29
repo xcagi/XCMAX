@@ -43,6 +43,70 @@ from app.infrastructure.xiaox.binding import XiaoxBinding
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
+@pytest.mark.parametrize("defect", [None, "missing_page", "different_sha", "conflicting_overlap"])
+def test_verified_worksheet_coverage_requires_complete_consistent_owned_pages(defect):
+    from app.domain.task_lifecycle.agent_runtime_contract import _verified_worksheet_sources
+
+    def page(offset, amounts):
+        end = offset + len(amounts)
+        return {
+            "tool_id": "excel_analysis",
+            "action": "read",
+            "read_only": True,
+            "params": {"file_path": "upload", "sheet_name": "Data", "offset": offset},
+            "receipt": {
+                "tool_calls": [
+                    {
+                        "output": {
+                            "action": "read",
+                            "success": True,
+                            "sheet_name": "Data",
+                            "source_sha256": "a" * 64,
+                            "header_row": 1,
+                            "row_count": 3,
+                            "offset": offset,
+                            "returned_rows": len(amounts),
+                            "has_more": end < 3,
+                            "truncated": end < 3,
+                            "next_offset": end if end < 3 else None,
+                            "columns": ["amount"],
+                            "records": [{"amount": amount} for amount in amounts],
+                            "source_rows": {
+                                "row_ranges": [[offset + 2, end + 1]],
+                                "row_ranges_truncated": False,
+                                "source_row_count": len(amounts),
+                            },
+                        }
+                    }
+                ]
+            },
+        }
+
+    rows = {"page-a": page(0, [10, 20]), "page-b": page(2, [30])}
+    if defect == "missing_page":
+        del rows["page-b"]
+    elif defect == "different_sha":
+        rows["page-b"]["receipt"]["tool_calls"][0]["output"]["source_sha256"] = "b" * 64
+    elif defect == "conflicting_overlap":
+        rows["overlap"] = page(1, [99])
+    sources = _verified_worksheet_sources({"upload": ("table.xlsx", "a" * 64)}, rows)
+    if defect:
+        assert not sources
+    else:
+        [source] = sources.values()
+        assert source["coverage"] == {
+            "truncated": False,
+            "scope": "worksheet",
+            "worksheet": "Data",
+            "first_row": 2,
+            "last_row": 4,
+            "receipts": [
+                {"evidence_id": "page-a", "first_row": 2, "last_row": 3},
+                {"evidence_id": "page-b", "first_row": 4, "last_row": 4},
+            ],
+        }
+
+
 @pytest.fixture
 def selection(trusted_actor, tmp_path, monkeypatch):
     actor = trusted_actor()

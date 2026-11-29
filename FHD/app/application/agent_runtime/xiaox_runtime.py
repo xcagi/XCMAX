@@ -887,7 +887,9 @@ async def run_xiaox_agent(
                 raise XiaoxBindingError("binding_conflict", "该任务已有活动的 Xiaox 执行者")
             rows = store.receipt_snapshot(run_id)
             if settled_review_only:
-                from app.application.agent_runtime.goal_verification_task import can_replay_review_locally
+                from app.application.agent_runtime.goal_verification_task import (
+                    can_replay_review_locally,
+                )
 
                 if not can_replay_review_locally(previous.run, rows):
                     raise XiaoxBindingError("goal_verification_changed", "原核验回执或证据已变化")
@@ -1203,6 +1205,7 @@ async def run_xiaox_agent(
                             ) from exc
                         texts.clear()
                         result.pop("goal_response", None)
+                        final_answer_seen = False
                         runtime_status = "running"
                         if goal_feedback is not None:
                             stream = active.stream_turn(
@@ -1329,6 +1332,14 @@ async def run_xiaox_agent(
                                 turn_id = turn_id or event_turn
                                 method, payload = event.get("method"), event.get("payload") or {}
                                 item = payload.get("item") or {}
+                                item_type = item.get("type")
+                                if method == "item/started" and item_type in {
+                                    "mcpToolCall",
+                                    "dynamicToolCall",
+                                    "commandExecution",
+                                }:
+                                    texts.clear()
+                                    final_answer_seen = False
                                 if method == "turn/started":
                                     result.update(turn_id=turn_id, rounds=attempt + 1)
                                 if (
@@ -1336,10 +1347,15 @@ async def run_xiaox_agent(
                                     and item.get("type") == "agentMessage"
                                 ):
                                     key = str(item.get("id") or event.get("item_id") or "message")
-                                    if item.get("phase") == "commentary":
+                                    phase = item.get("phase")
+                                    if phase == "commentary":
                                         texts.pop(key, None)
-                                    else:
+                                    elif phase == "final_answer" or not final_answer_seen:
+                                        # Legacy providers omit phases on both progress and
+                                        # answer items. Keep only the last completed answer.
+                                        texts.clear()
                                         texts[key] = str(item.get("text") or "")
+                                        final_answer_seen = phase == "final_answer"
                                 if method in {
                                     "turn/started",
                                     "turn/completed",
