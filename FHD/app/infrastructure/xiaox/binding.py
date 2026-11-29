@@ -21,12 +21,16 @@ from typing import Any
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
+from app.infrastructure.xiaox.stuck_detection import ToolStuckDetector, events_from_history
 
 _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
 _MAX_TOOL_INVOCATIONS = 1024
-_TOOL_LOOP_REPETITIONS = 8
-_TOOL_LOOP_MAX_PERIOD = 4
+# 10 条观测 = 20 个事件，与上游 StuckDetector 的扫描窗口一致。
+_TOOL_OBSERVATION_WINDOW = 10
+# 参数在变、结果却没有新业务事实时，连续这么多次即判定原地打转。
+_TOOL_NO_PROGRESS_REPETITIONS = 6
+_TOOL_OBSERVATION_SEEN = 64
 _TOOL_STOP_MESSAGES = {
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
@@ -93,6 +97,25 @@ def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
             for row in result.get("tool_calls") or []
         ],
     }
+
+
+def _record_loop_stop(
+    run: AgentRun, metadata: dict[str, Any], history: list[dict[str, Any]], extra: dict[str, Any]
+) -> None:
+    """Persist the readable stop reason once; later observations keep the first one."""
+    if metadata.get("tool_call_limit"):
+        return
+    metadata["tool_call_limit"] = {
+        "reason": "tool_loop_detected",
+        "used_tool_calls": metadata.get("tool_invocation_count", 0),
+        "observations": len(history),
+        **extra,
+    }
+    run.add_event(
+        "runtime.tool.stopped",
+        _TOOL_STOP_MESSAGES["tool_loop_detected"],
+        {"reason": "tool_loop_detected", **extra},
+    )
 
 
 def _identity(run: AgentRun) -> str:
@@ -448,21 +471,36 @@ class XiaoxBindingStore:
             or result.get("needs_user_input")
             or result.get("status") in {"claimed", "running", "waiting_user", "waiting_approval"}
         )
-        signature = canonical_digest(
-            [
-                name,
-                {k: v for k, v in arguments.items() if k != "call_id"},
-                _tool_observation(name, result),
-            ]
+        observation = _tool_observation(name, result)
+        error = (
+            str(result.get("error_code") or result.get("error") or result.get("status") or "")
+            if result.get("success") is False
+            or str(result.get("status") or "") in {"failed", "error"}
+            else ""
         )
+        # 结果侧指纹不看参数：换了查询词但拿到的业务事实完全一样，仍无进展。
+        outcome = canonical_digest([name, observation])
+        record = {
+            "action": {
+                "tool": name,
+                "arguments": {k: v for k, v in arguments.items() if k != "call_id"},
+                "call_id": str(arguments.get("call_id") or ""),
+                "group": str(result.get("request_group") or arguments.get("call_id") or ""),
+            },
+            "observation": observation,
+            "error": error,
+        }
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
             from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
             answers = canonical_digest(goal_answers(run))
             history = list(metadata.get("tool_observation_history") or [])
+            stalled = int(metadata.get("tool_observation_stalled") or 0)
             if metadata.get("tool_observation_answers", answers) != answers:
                 history = []
+                metadata["tool_observation_seen"] = []
+                stalled = 0
             if polling:
                 # New asynchronous work or a changed original receipt is progress;
                 # repeated polling of the same receipt neither clears nor grows a loop.
@@ -473,29 +511,33 @@ class XiaoxBindingStore:
                 if key and observations.get(key) != receipt_digest:
                     observations[key] = receipt_digest
                     history = []
-                metadata.update(tool_observation_history=history, tool_observation_answers=answers)
+                    metadata["tool_observation_seen"] = []
+                    stalled = 0
+                metadata.update(
+                    tool_observation_history=history,
+                    tool_observation_answers=answers,
+                    tool_observation_stalled=stalled,
+                )
                 return
-            history = (history + [signature])[-(_TOOL_LOOP_MAX_PERIOD * _TOOL_LOOP_REPETITIONS) :]
-            metadata.update(tool_observation_history=history, tool_observation_answers=answers)
-            for period in range(1, _TOOL_LOOP_MAX_PERIOD + 1):
-                size = period * _TOOL_LOOP_REPETITIONS
-                if (
-                    len(history) >= size
-                    and history[-size:] == history[-period:] * _TOOL_LOOP_REPETITIONS
-                ):
-                    if not metadata.get("tool_call_limit"):
-                        metadata["tool_call_limit"] = {
-                            "reason": "tool_loop_detected",
-                            "period": period,
-                            "repetitions": _TOOL_LOOP_REPETITIONS,
-                            "used_tool_calls": metadata.get("tool_invocation_count", 0),
-                        }
-                        run.add_event(
-                            "runtime.tool.stopped",
-                            _TOOL_STOP_MESSAGES["tool_loop_detected"],
-                            {"reason": "tool_loop_detected", "period": period},
-                        )
-                    break
+            history = (history + [record])[-_TOOL_OBSERVATION_WINDOW:]
+            pattern = ToolStuckDetector(events_from_history(history)).detect()
+            if pattern:
+                _record_loop_stop(run, metadata, history, {"signal": pattern})
+                return
+            seen = list(metadata.get("tool_observation_seen") or [])
+            stalled = stalled + 1 if outcome in seen else 0
+            if outcome not in seen:
+                seen.append(outcome)
+            metadata.update(
+                tool_observation_history=history,
+                tool_observation_answers=answers,
+                tool_observation_seen=seen[-_TOOL_OBSERVATION_SEEN:],
+                tool_observation_stalled=stalled,
+            )
+            # 上游只比较调用是否完全相同；参数在变、业务事实却没变的空转没有成熟
+            # 实现可复用，因此由宿主以“结果指纹不再出现新值”补充判定。
+            if stalled >= _TOOL_NO_PROGRESS_REPETITIONS:
+                _record_loop_stop(run, metadata, history, {"signal": "no_progress"})
 
         self.update(run_id, observe, generation=generation)
 
