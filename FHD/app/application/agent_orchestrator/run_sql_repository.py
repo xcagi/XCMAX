@@ -263,8 +263,12 @@ def preserve_run_evidence(
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
     settled_model_only = False
     if allow_verified_xiaox_recovery and run.status == "queued":
+        from app.application.agent_runtime.goal_verification_task import settled_context_review
+        from app.application.agent_runtime.verification_budget import JOB_KEY
         from app.infrastructure.xiaox.receipt_projection import (
             MODEL_RECEIPT_SOURCE,
+            evidence_analysis_setup_failed,
+            interrupted_pause_split,
             model_receipt_recovery,
         )
 
@@ -272,8 +276,20 @@ def preserve_run_evidence(
         key = pending.get("request_key")
         request = (run.metadata.get("runtime_requests") or {}).get(key) or {}
         settled_model_only = (
-            request.get("source") == MODEL_RECEIPT_SOURCE
-            and model_receipt_recovery(previous) == (key, request.get("model_request_id"))
+            (
+                evidence_analysis_setup_failed(previous)
+                or interrupted_pause_split(previous)
+                or (
+                    request.get("source") == MODEL_RECEIPT_SOURCE
+                    and model_receipt_recovery(previous) == (key, request.get("model_request_id"))
+                )
+                or (
+                    request.get("source") == "independent_goal_verification"
+                    and settled_context_review(previous)
+                    == (key, request.get("verification_rejection_id"))
+                    and run.metadata.get(JOB_KEY) == old.get(JOB_KEY)
+                )
+            )
             and run.metadata.get("xiaox_runtime") == old.get("xiaox_runtime")
             and run.metadata.get("runtime_goal_digest") == old.get("runtime_goal_digest")
             and not run.metadata.get("recovery")

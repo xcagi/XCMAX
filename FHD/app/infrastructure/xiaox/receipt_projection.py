@@ -49,6 +49,91 @@ logger = logging.getLogger(__name__)
 MODEL_RECEIPT_SOURCE = "verified_model_receipt"
 
 
+def missing_model_read_evidence(run: AgentRun) -> tuple[str, dict[str, str]] | None:
+    """Freeze only verified Excel read receipts when the original model result cannot be recovered."""
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    if (
+        run.status != "paused"
+        or metadata.get("coordinator_active")
+        or metadata.get("revoked") is not True
+        or metadata.get("waiting_input")
+        or metadata.get("receipt_only_analysis")
+    ):
+        return None
+    unsettled = [
+        (key, call) for key, call in (metadata.get("model_requests") or {}).items()
+        if call.get("state") in {"reserved", "unknown"}
+    ]
+    if len(unsettled) != 1:
+        return None
+    key, call = unsettled[0]
+    if (
+        call.get("gateway_kind") != "market"
+        or call.get("purpose") != "execution"
+        or call.get("gateway_receipt_state") != "receipt_missing"
+    ):
+        return None
+    reads = {}
+    scopes = set()
+    for call_id, row in (metadata.get("calls") or {}).items():
+        params = row.get("params") or {}
+        if row.get("read_only") is not True or row.get("tool_id") != "excel_analysis":
+            return None
+        scope = (params.get("file_path"), params.get("sheet_name"))
+        if not all(isinstance(part, str) and part for part in scope):
+            return None
+        scopes.add(scope)
+        if row.get("action") == "read" and receipt_verified(row):
+            reads[call_id] = canonical_digest(row["receipt"])
+        elif row.get("action") not in {"query", "aggregate", "statistics"} or not receipt_settled_failure(row):
+            return None
+    return (key, reads) if reads and len(scopes) == 1 else None
+
+
+def frozen_analysis_receipts(metadata: dict[str, Any]) -> dict[str, Any]:
+    selected = metadata["receipt_only_analysis"]["reads"]
+    calls = metadata.get("calls") or {}
+    result = {}
+    for key, digest in selected.items():
+        row = calls.get(key) or {}
+        if not receipt_verified(row) or canonical_digest(row["receipt"]) != digest:
+            raise XiaoxBindingError("evidence_mismatch", "原读取回执已变化，不能继续分析")
+        result[key] = {"params": row["params"], "receipt": row["receipt"]}
+    return result
+
+
+def evidence_analysis_setup_failed(run: AgentRun) -> bool:
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    return (
+        run.status == "failed"
+        and run.metadata.get("runtime_failure_kind") == "xiaox_resume_required"
+        and not requires_retry_reconciliation(run)
+        and bool(metadata.get("receipt_only_analysis"))
+        and metadata.get("revoked") is True
+        and metadata.get("dispatch_phase") == "preparing"
+        and not metadata.get("thread_id")
+        and not model_unsettled(metadata)
+    )
+
+
+def interrupted_pause_split(run: AgentRun) -> bool:
+    """Recognize the old resume half-write that startup marked as interrupted."""
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    return (
+        run.status == "failed"
+        and not requires_retry_reconciliation(run)
+        and any(event.event_type == "run.interrupted" for event in run.events)
+        and (run.metadata.get("control") or {}).get("state") == "running"
+        and pending.get("state") == "queued"
+        and metadata.get("close_reason") == "paused"
+        and metadata.get("revoked") is True
+        and not metadata.get("coordinator_active")
+        and not model_unsettled(metadata)
+        and all(receipt_state(row) != "unknown" for row in (metadata.get("calls") or {}).values())
+    )
+
+
 def model_receipt_recovery(run: AgentRun) -> tuple[str, str] | None:
     """Authorize only the model-only uncertainty on a stopped original turn."""
     from app.application.agent_runtime.verification_budget import JOB_KEY
@@ -138,7 +223,11 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
         ModelReservationError,
         PlatformModelReceiptScope,
     )
-    from app.infrastructure.llm.retry_policy import MODEL_QUOTA_EXHAUSTED, MODEL_SCHEMA_REJECTED
+    from app.infrastructure.llm.retry_policy import (
+        MODEL_CONTEXT_LIMIT,
+        MODEL_QUOTA_EXHAUSTED,
+        MODEL_SCHEMA_REJECTED,
+    )
     from app.infrastructure.xiaox.model_gateway import (
         _ZERO_USAGE,
         _finish,
@@ -205,14 +294,36 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                         if len(raw) > 16_777_216:
                             raise ValueError("Original model receipt exceeds its byte limit")
             payload = json.loads(raw)
-            if not isinstance(payload, dict):
+            if not isinstance(payload, dict) or payload.get("client_request_id") != key:
                 continue
-            if payload.get("state") != "completed" or payload.get("client_request_id") != key:
+            gateway_state = payload.get("state")
+            if gateway_state != "completed":
+                if gateway_state in ("processing", "settling", "failed", "not_found", "receipt_missing"):
+                    def record_pending(parent: AgentRun, current: dict[str, Any]) -> None:
+                        pending = (current.get("model_requests") or {}).get(key) or {}
+                        if (
+                            pending.get("state") in {"reserved", "unknown"}
+                            and pending.get("gateway_receipt_state") != gateway_state
+                        ):
+                            pending["gateway_receipt_state"] = gateway_state
+                            parent.add_event(
+                                "runtime.model.receipt_pending",
+                                "原模型请求的终态回执已确认缺失"
+                                if gateway_state == "receipt_missing"
+                                else "原模型请求尚未取得可核验终态",
+                                {"model_request_id": key, "gateway_state": gateway_state},
+                            )
+
+                    store.update(run.run_id, record_pending)
                 continue
             rejection = payload.get("rejection")
             if isinstance(rejection, dict):
                 code = rejection.get("code")
-                if code in (MODEL_SCHEMA_REJECTED, MODEL_QUOTA_EXHAUSTED) and rejection == {
+                if code in (
+                    MODEL_SCHEMA_REJECTED,
+                    MODEL_QUOTA_EXHAUSTED,
+                    MODEL_CONTEXT_LIMIT,
+                ) and rejection == {
                     "code": code,
                     "provider": expected.provider_id,
                     "model": expected.model.removeprefix(expected.provider_id + "/"),

@@ -8,6 +8,7 @@ is a disposable probe, with no production capability dispatcher attached.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import secrets
@@ -472,13 +473,40 @@ async def _completed_turn(runtime: XiaoxTransport, text: str) -> None:
 
 async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) -> None:
     from app.application.agent_orchestrator.run_models import AgentRun
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, review_schema
+    from app.domain.task_lifecycle import goal_review_models as protocol
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        build_goal_contract,
+        goal_evidence_snapshot,
+        review_schema,
+        validate_goal_review,
+    )
 
     task = "Report the worksheet name in the fixture."
+    answer = "The worksheet is Inventory."
     contract = build_goal_contract(AgentRun(user_id="qualification", message=task))
+    files = {"fixture": {"text": answer}}
+    documents, sources = protocol.file_citation_catalogue(files)
+    responses = {"r1": answer}
     schema = review_schema(
-        contract, file_evidence={}, source_block_ids=("s1",), response_block_ids=("r1",)
+        contract,
+        file_evidence=files,
+        verified_receipt_ids=(),
+        source_block_ids=tuple(sources),
+        response_block_ids=tuple(responses),
     )
+    # A single grounded reply has no conditional branches. Publish that shape
+    # explicitly for gateways that compile array properties from the wire schema.
+    # The host still validates the response against the full runtime contract below.
+    wire_schema = copy.deepcopy(schema)
+    assessment = wire_schema["$defs"]["GoalAssessment"]
+    assessment.pop("allOf")
+    assessment["required"].extend(("file_basis", "file_citations"))
+    assessment["properties"]["kind"]["enum"] = ["reply"]
+    assessment["properties"]["status"]["enum"] = ["satisfied"]
+    assessment["properties"]["file_basis"]["enum"] = ["passages"]
+    for key in ("evidence_ids", "file_citations"):
+        assessment["properties"][key].update(minItems=1, maxItems=1)
+    wire_schema["properties"]["goals"]["maxItems"] = 1
     probe.phase = "attachment_review"
     async with httpx.AsyncClient(trust_env=False, timeout=65.0) as client:
         reply = await client.post(
@@ -486,15 +514,27 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
             headers={"Authorization": "Bearer " + config.provider_token},
             json={
                 "model": config.model,
-                "input": f"Assess this reply using the attachment evidence. Request: {task} "
-                "s1: the worksheet is Inventory. r1: the worksheet is Inventory. "
-                "Return one satisfied reply goal from request with file_basis=passages, "
-                "evidence_ids=[response], and a citation from s1 to r1. Use feedback_disposition=none.",
+                "instructions": (
+                    "Independently verify the reply against the fixture. Return only JSON "
+                    "matching output_schema. Quote original_request verbatim as the goal source "
+                    "and cite the supplied source and response block IDs. For the grounded reply, "
+                    "set file_basis to passages, evidence_ids to the array [\"response\"], and "
+                    "file_citations to an array of citation objects, never null or a single object."
+                ),
+                "input": json.dumps(
+                    {
+                        "original_request": contract["request"],
+                        "source_catalogue": protocol.goal_source_catalogue(contract),
+                        "file_evidence": documents,
+                        "response_blocks": responses,
+                        "output_schema": wire_schema,
+                    }
+                ),
                 "text": {
                     "format": {
                         "type": "json_schema",
                         "name": "runtime_goal_review",
-                        "schema": schema,
+                        "schema": wire_schema,
                         "strict": False,
                     }
                 },
@@ -508,12 +548,42 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
         for part in item.get("content", [])
         if part.get("type") == "output_text"
     )
-    result = json.loads(text)
-    if not Draft202012Validator(schema).is_valid(result) or not any(
-        goal.get("file_basis") == "passages" and goal.get("file_citations")
-        for goal in result["goals"]
-    ):
-        raise _QualificationError("runtime_attachment_review_schema_failed")
+    try:
+        result = json.loads(
+            protocol.review_json_text(text),
+            object_pairs_hook=protocol.unique_json_object,
+        )
+        result = protocol.normalize_review_provenance(result, contract)
+        defects = protocol.review_schema_defects(
+            Draft202012Validator(wire_schema).iter_errors(result)
+        ) or protocol.review_schema_defects(
+            Draft202012Validator(schema).iter_errors(result)
+        )
+        if defects:
+            probe.recovery["attachment_review_defects"] = defects
+            raise ValueError("Invalid review schema")
+        protocol.resolve_file_citations(result, sources, responses)
+        review, errors = validate_goal_review(
+            result,
+            contract,
+            goal_evidence_snapshot(contract, [], answer),
+            answer,
+            file_evidence=files,
+        )
+        if errors or not any(
+            goal["kind"] == "reply"
+            and goal["status"] == "satisfied"
+            and goal["file_basis"] == "passages"
+            and goal["file_citations"]
+            for goal in review["goals"]
+        ):
+            probe.recovery["attachment_review_defects"] = [{"rule": "grounded_reply"}]
+            raise ValueError("Missing grounded reply")
+    except (TypeError, ValueError) as exc:
+        probe.recovery.setdefault(
+            "attachment_review_defects", [{"rule": "invalid_json"}]
+        )
+        raise _QualificationError("runtime_attachment_review_schema_failed") from exc
     probe.recovery["attachment_review_schema"] = True
 
 

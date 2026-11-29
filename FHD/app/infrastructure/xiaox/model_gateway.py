@@ -623,20 +623,26 @@ def _finish(
                     {"model_request_id": request_id},
                 )
         if reconciled_rejection is not None:
-            from app.infrastructure.llm.retry_policy import MODEL_QUOTA_EXHAUSTED
+            from app.infrastructure.llm.retry_policy import (
+                MODEL_CONTEXT_LIMIT,
+                MODEL_QUOTA_EXHAUSTED,
+            )
 
-            quota_exhausted = reconciled_rejection["code"] == MODEL_QUOTA_EXHAUSTED
+            failure_kind, reason = {
+                MODEL_CONTEXT_LIMIT: (
+                    "model_input_over_budget",
+                    "模型拒绝了超出上下文上限的输入。",
+                ),
+                MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
+            }.get(
+                reconciled_rejection["code"],
+                ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
+            )
             call.setdefault("reconciled_rejection", reconciled_rejection)
             call["diagnostic"] = {
                 **(call.get("diagnostic") or {}),
-                "failure_kind": (
-                    "model_quota_exhausted" if quota_exhausted else "model_schema_rejected"
-                ),
-                "failure_reason": (
-                    "所选模型供应商额度已用尽。"
-                    if quota_exhausted
-                    else "所选模型拒绝了结构化输出格式。"
-                ),
+                "failure_kind": failure_kind,
+                "failure_reason": reason,
                 "outcome": "not_started",
                 "retryable": False,
             }

@@ -476,19 +476,55 @@ class XiaoxBindingStore:
             if rejected:
                 # No dispatched effect exists. Changing an invalid plan is not
                 # evidence of progress, and must not send a completed read to QC.
-                metadata["tool_rejection"] = {
+                previous_rejection = metadata.get("tool_rejection")
+                rejection = {
                     "goal_digest": run.metadata.get("runtime_goal_digest"),
                     "answers_digest": answers,
                     "facts": receipt_facts(list((metadata.get("calls") or {}).values())),
                     "tool": name,
                     "action": {k: arguments[k] for k in ("tool_id", "action") if k in arguments},
-                    "arguments_digest": canonical_digest(arguments),
+                    "arguments_digest": canonical_digest(
+                        {k: v for k, v in arguments.items() if k != "call_id"}
+                    ),
                     "diagnostic": {
                         key: result[key]
                         for key in ("error_code", "message", "field_path", "schema_violations")
                         if key in result
                     },
                 }
+                metadata["tool_rejection"] = rejection
+                defects = rejection["diagnostic"].get("schema_violations") or []
+                if defects:
+                    run.add_event(
+                        "runtime.tool.rejected",
+                        "工具参数校验失败",
+                        {**rejection["action"], "reason": rejection["diagnostic"]["message"],
+                         "schema_violations": defects},
+                    )
+                if (
+                    defects
+                    and rejection["diagnostic"]["error_code"] == "schema_validation_failed"
+                    and previous_rejection == rejection
+                    and not metadata.get("tool_call_limit")
+                ):
+                    metadata["tool_call_limit"] = {
+                        "reason": "tool_loop_detected", "period": 1, "repetitions": 2,
+                        "repeat_schema_rejection": True,
+                        "used_tool_calls": metadata.get("tool_invocation_count", 0),
+                    }
+            elif name == "execute_action" and result.get("success") is False:
+                for row in result.get("tool_calls") or []:
+                    output = row.get("output") or {}
+                    if not isinstance(output, dict) or output.get("error_code") not in {
+                        "excel_layout_required", "excel_query_plan_required"
+                    }:
+                        continue
+                    run.add_event(
+                        "runtime.tool.rejected",
+                        "Excel 计算条件不足",
+                        {"tool_id": row.get("tool_id"), "action": row.get("action"),
+                         "reason": output.get("message", "")[:300]},
+                    )
             history = list(metadata.get("tool_observation_history") or [])
             if metadata.get("tool_observation_answers", answers) != answers:
                 history = []
@@ -615,6 +651,8 @@ class XiaoxBindingStore:
         def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal created
             created = False
+            if metadata.get("receipt_only_analysis"):
+                raise XiaoxBindingError("evidence_only", "本轮只允许查看原已核验回执")
             if metadata.get("active_phase") == "verification":
                 raise XiaoxBindingError("verification_only", "独立核验阶段不能派发业务工具")
             if metadata.get("waiting_input"):

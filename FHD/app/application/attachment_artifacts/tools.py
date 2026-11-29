@@ -37,7 +37,9 @@ def list_attachments(store: ArtifactStore) -> dict[str, Any]:
     }
 
 
-def describe_attachment(store: ArtifactStore, artifact_id: str) -> dict[str, Any]:
+def describe_attachment(
+    store: ArtifactStore, artifact_id: str, *, physical_rows: bool = False
+) -> dict[str, Any]:
     """查看附件的每个 sheet 名称、列名与行数。"""
     record = store.get(artifact_id)
     if record is None:
@@ -47,7 +49,15 @@ def describe_attachment(store: ArtifactStore, artifact_id: str) -> dict[str, Any
         "id": record.id,
         "name": record.name,
         "sheets": [
-            {"name": sheet.name, "columns": sheet.columns, "row_count": sheet.row_count}
+            {
+                "name": sheet.name,
+                **(
+                    {"first_row": sheet.columns, "header_confirmed": False}
+                    if physical_rows
+                    else {"columns": sheet.columns}
+                ),
+                "row_count": sheet.row_count + bool(physical_rows and sheet.columns),
+            }
             for sheet in record.sheets
         ],
     }
@@ -59,6 +69,8 @@ def read_slice(
     sheet: str,
     start: int = 0,
     limit: int = 50,
+    *,
+    physical_rows: bool = False,
 ) -> dict[str, Any]:
     """按行窗口读取某个 sheet，limit 上限 200。"""
     record = store.get(artifact_id)
@@ -71,6 +83,8 @@ def read_slice(
             "error": "sheet_not_found",
             "sheets": [item.name for item in record.sheets],
         }
+    if physical_rows and (info := _find_sheet(record.sheets, sheet)) and info.columns:
+        rows = [info.columns, *rows]
     start = max(int(start), 0)
     limit = max(1, min(int(limit), MAX_SLICE_ROWS))
     window = rows[start : start + limit]
@@ -89,6 +103,8 @@ def search_rows(
     artifact_id: str,
     query: str,
     limit: int = 20,
+    *,
+    physical_rows: bool = False,
 ) -> dict[str, Any]:
     """在单元格文本中做不区分大小写的包含匹配，limit 上限 50。"""
     record = store.get(artifact_id)
@@ -100,7 +116,10 @@ def search_rows(
     limit = max(1, min(int(limit), MAX_SEARCH_ROWS))
     matches: list[dict[str, Any]] = []
     for sheet, rows in store.load_rows(artifact_id).items():
-        for row_number, row in enumerate(rows, start=2):  # 表头占第 1 行
+        info = _find_sheet(record.sheets, sheet)
+        if physical_rows and info and info.columns:
+            rows = [info.columns, *rows]
+        for row_number, row in enumerate(rows, start=1 if physical_rows else 2):
             if any(needle in cell.lower() for cell in row):
                 matches.append({"sheet": sheet, "row": row_number, "values": row})
                 if len(matches) >= limit:

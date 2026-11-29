@@ -340,6 +340,87 @@ def test_pause_before_worker_admission_can_resume_without_discarding_the_parent(
     assert len(state.calls) == 1 and len(state.repository.list_recent()) == 1
 
 
+@pytest.mark.parametrize("legacy_split", [False, True])
+@pytest.mark.parametrize("queue_failure", [False, True])
+def test_resume_revoked_worker_updates_parent_and_queue_together(
+    runtime_entry, monkeypatch, queue_failure, legacy_split
+):
+    state = runtime_entry
+    run_id = create(state)
+    assert state.client.post(f"/api/agent/runs/{run_id}/pause").status_code == 200
+    store = XiaoxBindingStore(state.repository)
+    old_worker = ""
+
+    def stopped_worker(run, metadata):
+        nonlocal old_worker
+        pending = run.metadata["_xiaox_queued_request"]
+        old_worker = canonical_digest({"turn_id": pending["worker_turn_id"], "owner": run.user_id})
+        metadata["generation"] = pending["generation"] + 1
+        run.metadata["runtime_requests"][old_worker] = {"state": "admitted"}
+        metadata["model_requests"] = {"model-original": {"state": "completed"}}
+        if legacy_split:
+            run.status = "failed"
+            run.metadata["control"] = {"state": "running"}
+            run.add_event("run.interrupted", "startup settled the old partial write")
+
+    store.update(run_id, stopped_worker)
+    if queue_failure:
+        def reject_enqueue(*_args, **_kwargs):
+            raise ValueError("test queue failure")
+
+        monkeypatch.setattr(type(state.queue), "enqueue_in_session", reject_enqueue)
+
+    response = state.client.post(
+        f"/api/agent/runs/{run_id}/retry" if legacy_split else f"/api/agent/runs/{run_id}/resume",
+        json={"request_id": "resume-revoked-worker"},
+    )
+    assert response.status_code == (409 if queue_failure else 202), response.text
+    parent = state.repository.get(run_id)
+    expected = "paused" if queue_failure else "queued"
+    assert state.queue.get(run_id).state == expected
+    assert parent.status == ("failed" if legacy_split and queue_failure else expected)
+    assert parent.metadata["runtime_requests"][old_worker]["state"] == (
+        "admitted" if queue_failure else "returned"
+    )
+    assert parent.metadata["xiaox_runtime"]["model_requests"]["model-original"] == {
+        "state": "completed"
+    }
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_resume_queries_the_original_pending_model_receipt(runtime_entry, monkeypatch, published):
+    state = runtime_entry
+    run_id = create(state)
+    assert state.client.post(f"/api/agent/runs/{run_id}/pause").status_code == 200
+    store = XiaoxBindingStore(state.repository)
+    request_id = "model_original"
+    store.update(
+        run_id,
+        lambda run, metadata: metadata.update(model_requests={request_id: {"state": "reserved"}}),
+    )
+    queries = []
+
+    def reconcile(store, run):
+        queries.append(run.run_id)
+        return store.update(
+            run.run_id,
+            lambda parent, metadata: metadata["model_requests"][request_id].update(
+                {"state": "completed"} if published else {"gateway_receipt_state": "settling"}
+            ),
+        ).run
+
+    monkeypatch.setattr(
+        "app.infrastructure.xiaox.receipt_projection.reconcile_model_receipts", reconcile
+    )
+    response = state.client.post(f"/api/agent/runs/{run_id}/resume")
+    assert response.status_code == (202 if published else 409), response.text
+    assert queries and set(queries) == {run_id}
+    assert state.calls == state.servers == []
+    if not published:
+        assert "仍在结算" in response.json()["message"]
+        assert state.repository.get(run_id).status == "paused"
+
+
 def test_expired_claim_cannot_admit_a_turn_and_fresh_claim_recovers_generation_zero(runtime_entry):
     state = runtime_entry
     run_id = create(state)
@@ -634,3 +715,53 @@ def test_legacy_source_cannot_skip_parent_receipt_validation():
 
     with pytest.raises(PermissionError, match="来源校验"):
         action_parent({"source": "codex_runtime", "parent_run_id": "old"})
+
+
+def test_missing_model_terminal_freezes_only_verified_read_receipts():
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.infrastructure.xiaox.receipt_projection import (
+        frozen_analysis_receipts,
+        missing_model_read_evidence,
+    )
+
+    parent = AgentRun(user_id="2", message="read and analyze", status="paused")
+    call = {
+        "tool_id": "excel_analysis",
+        "action": "read",
+        "params": {"file_path": "original-upload", "sheet_name": "sheet"},
+    }
+    call.update(
+        state="completed",
+        read_only=True,
+        fingerprint=canonical_digest(call),
+        child_run_id="child",
+        child_task_id="task",
+        receipt={
+            "success": True, "verified": True, "status": "completed",
+            "run_id": "child", "task_id": "task",
+        },
+    )
+    metadata = {
+        "revoked": True,
+        "calls": {"read": call},
+        "model_requests": {
+            "model-original": {
+                "state": "reserved", "gateway_kind": "market", "purpose": "execution",
+                "gateway_receipt_state": "receipt_missing",
+            },
+        },
+    }
+    parent.metadata["xiaox_runtime"] = metadata
+    assert missing_model_read_evidence(parent) == (
+        "model-original", {"read": canonical_digest(call["receipt"])}
+    )
+    call["read_only"] = False
+    assert missing_model_read_evidence(parent) is None
+    call["read_only"] = True
+    _, reads = missing_model_read_evidence(parent)
+    metadata["receipt_only_analysis"] = {"reads": reads}
+    assert frozen_analysis_receipts(metadata)["read"]["receipt"] == call["receipt"]
+    call["receipt"]["status"] = "unknown"
+    with pytest.raises(XiaoxBindingError, match="原读取回执已变化"):
+        frozen_analysis_receipts(metadata)

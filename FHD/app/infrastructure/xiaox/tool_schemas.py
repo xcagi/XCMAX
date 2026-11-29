@@ -144,7 +144,13 @@ def normalize_workbook_input(value: dict[str, Any]) -> dict[str, Any]:
     version = plan.get("plan_version", WORKBOOK_PLAN_VERSION)
     if version == str(WORKBOOK_PLAN_VERSION) or "plan_version" not in plan:
         result["plan"]["plan_version"] = WORKBOOK_PLAN_VERSION
-    for error in Draft202012Validator(WORKBOOK_WRITE_INPUT).iter_errors(result):
+    return normalize_schema_numbers(result, Draft202012Validator(WORKBOOK_WRITE_INPUT))
+
+
+def normalize_schema_numbers(value: dict[str, Any], validator: Any) -> dict[str, Any]:
+    """Accept lossless JSON numeric encodings without inventing arguments."""
+    result = dict(value)
+    for error in validator.iter_errors(value):
         for issue in _matching_errors(error):
             raw = issue.instance
             if (

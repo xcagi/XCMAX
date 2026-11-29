@@ -27,7 +27,9 @@ from app.application.agent_runtime.configuration import (
     RuntimeSetupError,
     get_account_runtime_settings,
 )
+from app.application.agent_runtime.goal_verification_task import can_replay_review_locally
 from app.application.agent_runtime.instructions import goal_instructions as _goal_instructions
+from app.application.agent_runtime.verification_budget import JOB_KEY
 from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -389,6 +391,7 @@ async def run_runtime_task_async(
     start_queued: bool = False,
     _repository: SQLAlchemyAgentRunRepository | None = None,
     _task_id: str | None = None,
+    _prepare_queued_resume: Callable[[AgentRun, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Create or explicitly resume a durable host-owned runtime parent."""
     resolved_id = str(run_id or "")
@@ -564,13 +567,30 @@ async def run_runtime_task_async(
                 return _duplicate_result(parent, request, repository)
             if not is_resume:
                 raise XiaoxBindingError("request_conflict", "原运行任务缺少已绑定的请求标识")
-            if parent.status != "blocked":
+            from app.infrastructure.xiaox.receipt_projection import evidence_analysis_setup_failed
+
+            if parent.status != "blocked" and not (
+                start_queued
+                and (_prepare_queued_resume is not None or evidence_analysis_setup_failed(parent))
+            ):
                 store._validate_control(parent)
         elif ancestor is not None:
             store._validate_control(ancestor)
-        # Read-only replay and deferred execution never start paid qualification.
+        local_review = bool(
+            is_resume
+            and parent is not None
+            and (parent.metadata.get(JOB_KEY) or {}).get("replay_contract_review") is True
+        )
+        if local_review and not can_replay_review_locally(
+            parent, store.receipt_snapshot(resolved_id)
+        ):
+            raise XiaoxBindingError("goal_verification_changed", "原核验回执或证据已变化")
+        # Local replay needs the original route authorization, not a fresh model probe.
         deferred = (
-            start_paused or start_queued or (parent is not None and parent.status == "blocked")
+            local_review
+            or start_paused
+            or start_queued
+            or (parent is not None and parent.status == "blocked")
         )
         explicit_settings = settings is not None
         settings = settings or runtime_settings()
@@ -758,7 +778,7 @@ async def run_runtime_task_async(
                 )
                 from app.infrastructure.xiaox.queued_runtime import enqueue_resume
 
-                queued = enqueue_resume(store, parent, claim)
+                queued = enqueue_resume(store, parent, claim, prepare=_prepare_queued_resume)
                 admitted = True
                 notify_agent_task_dispatcher()
                 return dict(public_runtime_result(queued.final_output["xiaox_result"]))
@@ -797,6 +817,9 @@ async def run_runtime_task_async(
                 mcp_token="placeholder-runtime-grant",  # replaced before transport starts
                 context_window=route.effective_context_window,
                 auto_compact_token_limit=route.input_token_budget,
+                verification_input_ceiling=min(
+                    route.max_input_tokens or route.context_window, route.effective_context_window
+                ),
                 codex_bin=settings.codex_bin,
                 turn_timeout_seconds=settings.turn_timeout_seconds,
                 enforce_turn_deadline=False,
@@ -817,6 +840,7 @@ async def run_runtime_task_async(
                     "authorized_model_routes": authorized_routes,
                 },
                 answer_to_waiting_input=answer_to_waiting_input,
+                **({"settled_review_only": True} if local_review else {}),
                 tool_bridge=bridge,
                 on_event=(lambda event: on_event(public_runtime_result(event)))
                 if on_event

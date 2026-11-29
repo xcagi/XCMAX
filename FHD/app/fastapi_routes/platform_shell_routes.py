@@ -412,6 +412,7 @@ async def platform_shell_chat_office_file_upload(
     request: Request,
     file: UploadFile = File(...),
     attachment_only: bool = False,
+    chat_session_id: str = "",
 ):
     """对话「解析办公文件」：保存到 workspace/uploads/chat，返回相对 workspace_root 的路径。"""
     from app.infrastructure.auth.dependencies import resolve_session_user
@@ -428,13 +429,21 @@ async def platform_shell_chat_office_file_upload(
         from app.application.elt.service_uploads import register_chat_upload
 
         name = (file.filename or "").strip()
-        if Path(name).suffix.lower() != ".docx":
-            raise HTTPException(status_code=400, detail="此入口仅接收 .docx 对话附件")
+        suffix = Path(name).suffix.lower()
+        if suffix not in {".docx", ".txt"}:
+            raise HTTPException(status_code=400, detail="此入口仅接收 DOCX 或 TXT 对话附件")
+        if suffix == ".txt" and (
+            not chat_session_id or len(chat_session_id) > 128 or chat_session_id.strip() != chat_session_id
+        ):
+            raise HTTPException(status_code=400, detail="TXT 附件需要当前会话")
         raw = await file.read(MAX_ATTACHMENT_BYTES + 1)
         if len(raw) > MAX_ATTACHMENT_BYTES:
-            raise HTTPException(status_code=413, detail="附件过大，请上传较小的 Word 文件")
+            raise HTTPException(status_code=413, detail="附件过大，请上传较小的文件")
         try:
-            receipt = register_chat_upload(user, name, file.content_type, BytesIO(raw))
+            receipt = register_chat_upload(
+                user, name, file.content_type, BytesIO(raw),
+                **({"chat_session_id": chat_session_id} if suffix == ".txt" else {}),
+            )
         except EltError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         return {

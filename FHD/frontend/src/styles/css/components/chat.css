@@ -73,6 +73,46 @@
   margin-top: 8px;
 }
 
+.agent-artifact-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.agent-artifact-downloads [role="alert"] {
+  flex-basis: 100%;
+}
+
+.xc-trace .message-inline-action,
+.message-inline-action,
+.message-html .md-code__copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-text-muted, #64748b);
+  font: inherit;
+  font-size: var(--app-font-size-caption, 12px);
+  cursor: pointer;
+}
+
+.message-inline-action > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-inline-action:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
 .message-copy-btn,
 .message-recall-btn,
 .message-tts-btn {
@@ -120,7 +160,10 @@
 
 .message-copy-btn:hover,
 .message-recall-btn:hover,
-.message-tts-btn:hover {
+.message-tts-btn:hover,
+.xc-trace .message-inline-action:is(:hover, :focus-visible),
+.message-inline-action:enabled:is(:hover, :focus-visible),
+.message-html .md-code__copy:is(:hover, :focus-visible) {
   background: #eef2f7;
   color: #2d7bd6;
 }
@@ -204,7 +247,8 @@
   font-size: 0.92em;
 }
 
-.message-html pre {
+.message-html pre,
+.message-html .md-code {
   margin: 0.65em 0;
   padding: 10px 12px;
   background: rgba(248, 250, 252, 0.95);
@@ -213,6 +257,34 @@
   overflow-x: auto;
   font-size: 13px;
   line-height: 1.5;
+}
+
+.message-html .md-code {
+  padding: 0;
+  overflow: hidden;
+}
+
+.message-html .md-code__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--app-border-color, #e2e8f0);
+  color: var(--app-text-muted, #64748b);
+  font-size: var(--app-font-size-caption, 12px);
+}
+
+.message-html .md-code pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.message-html .md-code__body {
+  padding: 0;
+  background: transparent;
 }
 
 /* AI 气泡内 Markdown 表格（lightMarkdown → md-table） */

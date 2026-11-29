@@ -67,6 +67,27 @@ def test_schema_feedback_includes_all_matching_variant_defects_without_values():
     assert "PRIVATE" not in json.dumps(violations)
 
 
+def test_identical_schema_rejection_ignores_call_ids_and_preserves_repair_budget(bridge_setup):
+    state = bridge_setup
+    generation = state.grant.binding.metadata["generation"]
+    result = {
+        "success": False, "verified": False, "status": "not_started",
+        "error_code": "schema_validation_failed", "message": "参数未通过校验",
+        "schema_violations": [{"path": "$.header_row", "expected": "integer", "received": "object"}],
+    }
+    for call_id in ("first", "second"):
+        state.store.observe_tool_result(
+            state.run.run_id, "execute_action",
+            {"call_id": call_id, "tool_id": "excel_analysis", "action": "aggregate",
+             "params": {"header_row": {}}},
+            result, generation=generation,
+        )
+    saved = state.store.get(state.run.run_id)
+    assert saved.metadata["tool_call_limit"]["repeat_schema_rejection"] is True
+    assert not saved.metadata["calls"]
+    assert any(event.event_type == "runtime.tool.rejected" for event in saved.run.events)
+
+
 def test_unknown_workbook_phase_reports_supported_discriminator():
     from jsonschema import Draft202012Validator
 

@@ -35,7 +35,16 @@ def discard_stored_upload(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
-def register_chat_upload(user, filename: str, content_type: str | None, stream: BinaryIO):
+def chat_text_batch_id(session_id: str) -> str:
+    """Stable ELT upload group for text originals belonging to one chat."""
+    from uuid import NAMESPACE_URL, uuid5
+
+    return str(uuid5(NAMESPACE_URL, "xcagi:chat-text:" + session_id))
+
+
+def register_chat_upload(
+    user, filename: str, content_type: str | None, stream: BinaryIO, *, chat_session_id: str = ""
+):
     """Create an owned immutable copy from an authenticated upload, never a client path."""
     from app.application.elt import get_elt_service
     from app.db.session import get_db
@@ -51,6 +60,8 @@ def register_chat_upload(user, filename: str, content_type: str | None, stream: 
             file_name=filename,
             content_type=content_type,
             stream=stream,
+            batch_id=chat_text_batch_id(chat_session_id) if chat_session_id else None,
+            chat_text=bool(chat_session_id),
         )
 
 
@@ -65,6 +76,7 @@ class UploadServiceMixin:
         stream: BinaryIO,
         batch_id: str | None = None,
         relative_path: str | None = None,
+        chat_text: bool = False,
     ) -> dict[str, Any]:
         tenant_id = tenant_id_for_write()
         safe_name = clean_filename(file_name)
@@ -73,7 +85,8 @@ class UploadServiceMixin:
         requested_suffix = Path(safe_name).suffix.lower()
         # Physical paths use a server-owned suffix constant, never part of the supplied name.
         suffix = next(
-            (allowed for allowed in SUPPORTED_SUFFIXES if allowed == requested_suffix), None
+            (allowed for allowed in SUPPORTED_SUFFIXES if allowed == requested_suffix),
+            ".txt" if chat_text and requested_suffix == ".txt" else None,
         )
         if suffix is None:
             raise EltError("ELT_FILE_TYPE_UNSUPPORTED", f"不支持的文件类型: {requested_suffix}")

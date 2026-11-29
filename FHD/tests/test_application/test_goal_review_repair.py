@@ -28,6 +28,69 @@ def _complete_review():
     return review(goal(), goal("再查询second", goal_id="second"))
 
 
+def test_large_duplicate_readbacks_fold_without_changing_source_ids(verifier):
+    shared = [
+        {"sheet": "2026年出货", "address": f"L{index}", "value": index} for index in range(800)
+    ]
+    for row in verifier.rows:
+        row["receipt"]["tool_calls"] = [{"tool_id": "query", "output": {"records": shared}}]
+    verifier.config.verification_input_ceiling = 24000
+    verifier.replies = [response(_complete_review())]
+
+    report = verifier.verify()
+
+    assert report["accepted"]
+    assert report["attempts"][0]["evidence_folded"] is True
+    wire = _payload(verifier.requests[0])
+    expected = {row["child_run_id"] for row in verifier.rows}
+    assert {row["evidence_id"] for row in wire["evidence"]} == expected
+    receipts = [row["receipt"] for row in wire["evidence"]]
+    assert receipts[0] == receipts[1]
+
+    def resolve(value):
+        return (
+            wire["receipt_values"][value["receipt_value_ref"]]
+            if (isinstance(value, dict) and "receipt_value_ref" in value)
+            else value
+        )
+
+    call = resolve(resolve(resolve(receipts[0])["tool_calls"])[0])
+    batch = resolve(resolve(call["output"])["records"])
+    assert batch["constants"] == {"sheet": "2026年出货"}
+    assert batch["fields"] == ["address", "value"]
+    assert batch["receipt_rows"][-1] == ["L799", 799]
+
+
+def test_input_over_budget_stops_before_model_or_retry_reservation(verifier):
+    verifier.config.verification_input_ceiling = 512
+
+    report = verifier.verify()
+
+    assert report["error_code"] == "goal_verification_input_over_budget"
+    assert verifier.requests == []
+    assert not verifier.run.metadata["xiaox_runtime"].get("goal_format_retry_used")
+
+
+@pytest.mark.parametrize(("amount", "valid"), [("￥30,000.00", True), ("￥30,000.0", False)])
+def test_reply_amount_format_uses_rendered_amount_and_preserves_fact_citation(amount, valid):
+    from app.domain.task_lifecycle.goal_review_models import (
+        normalize_review_provenance,
+        reply_has_two_decimal_amounts,
+    )
+
+    citation = {"source_block_id": "s1", "response_block_id": "r1"}
+    format_goal = goal("金额保留两位小数", kind="constraint", evidence_ids=["response"])
+    fact_goal = goal("列出收款金额", kind="reply", evidence_ids=["response"])
+    format_goal.update(file_basis=None, file_citations=[citation.copy()])
+    fact_goal.update(file_basis="passages", file_citations=[citation.copy()])
+    contract = {"request": {"text": "列出收款金额，金额保留两位小数"}}
+    normalized = normalize_review_provenance(review(format_goal, fact_goal), contract)
+
+    assert not normalized["goals"][0].get("file_citations")
+    assert normalized["goals"][1]["file_citations"] == [citation]
+    assert reply_has_two_decimal_amounts(f"本期收款 {amount}。") is valid
+
+
 def test_shape_and_source_defects_are_reported_in_the_same_original_repair(verifier):
     verifier.run.message = "读取附件并概述"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(

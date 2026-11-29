@@ -267,7 +267,7 @@ export function useChatSessionHistory(deps: UseChatSessionHistoryDeps) {
 
   async function clearHistorySessions() {
     if (historyLoading.value || historySessions.value.some(row => deps.isSessionBusy?.(row.session_id))) return
-    const confirmed = window.confirm('确认清空所有历史对话吗？此操作不可撤销。')
+    const confirmed = window.confirm('确认清空所有历史对话吗？此操作不可撤销。这些会话中未完成的任务和核验将无法继续。')
     if (!confirmed) return
     const request = captureRequest()
     selectionEpoch += 1

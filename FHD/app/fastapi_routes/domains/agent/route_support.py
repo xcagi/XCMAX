@@ -54,6 +54,7 @@ PUBLIC_AGENT_SERVICE_ERROR = "Agent 服务暂时不可用，请稍后重试"
 PUBLIC_APPROVAL_ERROR = "approval_grant 无效、过期或与当前步骤不匹配"
 _XIAOX_CONTROL_MESSAGES = {
     "reconciliation_required": "原任务执行结果尚需核对，暂不能恢复或重试",
+    "conversation_changed": "原会话已清空、删除或授权已变更，无法恢复；已保存的任务回执仍可核对。",
     "owner_changed": "任务身份或授权已变化，请确认当前账号与原任务的业务范围",
     "identity_override": "续跑不能修改原任务的运行范围，请从原任务继续操作",
     "run_inactive": "终态任务不能恢复；重新执行业务请提交新任务",
@@ -473,6 +474,16 @@ def control_xiaox_run(
 ) -> JSONResponse:
     """Called only after the normal route's authenticated ownership check."""
     from app.application.agent_runtime.gateway import run_runtime_task
+    from app.application.agent_runtime.goal_verification_task import (
+        can_replay_amount_format_review,
+        settled_output_limit,
+    )
+    from app.application.agent_runtime.verification_budget import JOB_KEY
+    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
+    from app.infrastructure.xiaox.receipt_projection import (
+        missing_model_read_evidence,
+        reconcile_model_receipts,
+    )
 
     store = XiaoxBindingStore(orchestrator._repo)
     data = body or {}
@@ -502,18 +513,79 @@ def control_xiaox_run(
         store._validate_authority(run, binding.metadata)
         if run.status in {"completed", "cancelled", "rejected"}:
             raise XiaoxBindingError("run_inactive", "终态任务不能恢复；重新执行业务请提交新任务")
-        if (
-            requires_retry_reconciliation(run)
-            or binding.metadata.get("model_reconciliation_required")
-            or any(
-                call.get("state") in {"reserved", "unknown"}
-                for call in (binding.metadata.get("model_requests") or {}).values()
+        if run.status == "paused" and action == "resume" and model_unsettled(binding.metadata):
+            original_generation = binding.metadata.get("generation")
+            reconcile_model_receipts(store, binding.run)
+            binding = store.get(run.run_id)
+            run = binding.run
+            if run.status != "paused" or binding.metadata.get("generation") != original_generation:
+                raise XiaoxBindingError("binding_conflict", "对账期间原任务状态已变化")
+            store._validate_authority(run, binding.metadata)
+        missing = next(
+            (
+                key
+                for key, call in (binding.metadata.get("model_requests") or {}).items()
+                if call.get("state") in {"reserved", "unknown"}
+                and call.get("gateway_receipt_state") == "receipt_missing"
+            ),
+            None,
+        )
+        analysis = (
+            missing_model_read_evidence(run)
+            if missing and action == "resume" and not ({"message", "attachment_upload_ids"} & data.keys())
+            else None
+        )
+        if missing and analysis is None:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error_code": "model_receipt_missing",
+                    "message": f"原模型请求 {missing} 的终态回执缺失，原任务及工具回执已保留。",
+                },
+                status_code=409,
             )
+        if model_unsettled(binding.metadata) and any(
+            call.get("state") in {"reserved", "unknown"}
+            and call.get("gateway_receipt_state") == "settling"
+            for call in (binding.metadata.get("model_requests") or {}).values()
         ):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error_code": "reconciliation_required",
+                    "message": "模型网关仍在结算原请求，尚未返回终态回执。原任务已保留。",
+                },
+                status_code=409,
+            )
+        if requires_retry_reconciliation(run) or (model_unsettled(binding.metadata) and analysis is None):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚需核对，不能续跑")
         rows = store.receipt_snapshot(run.run_id)
         if any(row.get("state") in {"unknown", "claimed"} for row in rows):
             raise XiaoxBindingError("reconciliation_required", "原调用结果尚未确定，不能重放")
+        review_limit = (
+            settled_output_limit(run, rows)
+            if action == "retry" and not ({"message", "attachment_upload_ids"} & data.keys())
+            else 0
+        )
+        replay_review = (
+            action == "retry"
+            and not ({"message", "attachment_upload_ids"} & data.keys())
+            and can_replay_amount_format_review(run, rows)
+        )
+        review_job = run.metadata.get(JOB_KEY) or {}
+        if action == "retry" and review_job.get("state") == "blocked" and (
+            review_job.get("error_code") == "goal_verification_output_incomplete"
+            or review_job.get("output_limit_retry")
+            or review_job.get("replay_contract_review")
+        ) and not (review_limit or replay_review):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error_code": "goal_verification_not_resumable",
+                    "message": "原核验未满足只续跑核验的条件，原任务与回执已保留。",
+                },
+                status_code=409,
+            )
         prompt = run.metadata.get("_xiaox_system_prompt")
         if not isinstance(prompt, str):
             raise XiaoxBindingError(
@@ -565,6 +637,8 @@ def control_xiaox_run(
             turn_input = {**(original_input or {}), "attachment_upload_ids": upload_ids}
         request_key = canonical_digest({"turn_id": request_id, "owner": run.user_id})
         duplicate = request_key in (run.metadata.get("runtime_requests") or {})
+        prepare = None
+        command = None
         if not duplicate:
             if (
                 binding.metadata.get("coordinator_active")
@@ -586,6 +660,39 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
+                if replay_review:
+                    if not can_replay_amount_format_review(parent, rows):
+                        raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
+                    parent.metadata[JOB_KEY].update(
+                        state="pending", next_attempt_at=0, replay_contract_review=True
+                    )
+                    parent.add_event("runtime.goal.verification.requeued", "仅重新校验已保存的核验响应")
+                if review_limit:
+                    if settled_output_limit(parent, rows) != review_limit:
+                        raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
+                    job = parent.metadata[JOB_KEY]
+                    job["output_limit_retry"] = {
+                        "previous_limit": review_limit,
+                        "original_progress": job.pop("progress"),
+                    }
+                    job.update(state="pending", next_attempt_at=0)
+                    parent.add_event("runtime.goal.verification.requeued", "仅续跑原候选答案的独立核验")
+                if analysis:
+                    if missing_model_read_evidence(parent) != analysis:
+                        raise XiaoxBindingError("evidence_mismatch", "原回执已变化，不能恢复")
+                    model_key, reads = analysis
+                    # Keep the original request, its budget reservation and attempt number.
+                    # Only the already-audited missing terminal releases the execution gate.
+                    metadata["model_requests"][model_key]["state"] = "receipt_missing"
+                    metadata["model_reconciliation_required"] = False
+                    metadata["receipt_only_analysis"] = {
+                        "reads": reads, "previous_thread_id": metadata.pop("thread_id", None),
+                    }
+                    parent.add_event(
+                        "runtime.model.receipt_only_resume",
+                        "仅沿用已核验的读取回执恢复分析",
+                        {"model_request_id": model_key, "read_call_ids": list(reads)},
+                    )
                 parent.status = "running"
                 parent.error = ""
                 parent.metadata["control"] = {
@@ -597,13 +704,15 @@ def control_xiaox_run(
                     "run.resumed", "原 Xiaox 任务恢复", {"command_id": command.command_id}
                 )
 
-            store.update(run.run_id, resume)
-            # The parent command is the authority to resume its still-reserved
-            # paused child through the original frozen-plan transaction.
-            from app.fastapi_routes.domains.agent.agent_routes import _control_agent_run
+            children = [child for child in _children(store, run) if child.status == "paused"]
+            if not children:
+                prepare = resume
+            else:
+                # Paused children use the original frozen-plan control path.
+                from app.fastapi_routes.domains.agent.agent_routes import _control_agent_run
 
-            for child in _children(store, run):
-                if child.status == "paused":
+                store.update(run.run_id, resume)
+                for child in children:
                     response = _control_agent_run(
                         child.run_id,
                         action="resume",
@@ -618,9 +727,6 @@ def control_xiaox_run(
                             run.run_id, lambda parent, metadata: setattr(parent, "status", "paused")
                         )
                         return response
-            store.repository.mark_task_control(
-                command.command_id, "applied", applied_at=utc_now_iso()
-            )
         result = run_runtime_task(
             run_id=run.run_id,
             task=message or run.message,
@@ -632,7 +738,15 @@ def control_xiaox_run(
             completion_mode=run.metadata.get("runtime_completion_mode", "business"),
             start_queued=True,
             answer_to_waiting_input=bool(message and binding.metadata.get("waiting_input")),
+            _prepare_queued_resume=prepare,
         )
+        if command is not None:
+            store.repository.mark_task_control(
+                command.command_id,
+                "applied" if result.get("execution_state") in {"queued", "running", "waiting_user"}
+                else "rejected",
+                applied_at=utc_now_iso(),
+            )
         response = run_response(store.repository.get(run.run_id), principal=principal)
         response["runtime_result"] = result
         code = (

@@ -169,6 +169,32 @@ def test_reply_delivers_final_answer_without_commentary(setup_runtime):
     assert result["session_messages"][-1]["content"] == result["output"]
 
 
+@pytest.mark.parametrize("final_phase", [None, "final_answer"])
+def test_unphased_progress_does_not_join_the_final_answer(setup_runtime, final_phase):
+    invoke, _ = setup_runtime
+    store = Store()
+    events = completed("已核对最后的结论。")
+    events[1]["payload"]["item"]["phase"] = final_phase
+    events[1:1] = [
+        event(
+            "item/completed",
+            {"item": {"id": "old-progress", "type": "agentMessage", "text": "正在调用工具。"}},
+        ),
+        event("item/started", {"item": {"id": "read", "type": "mcpToolCall"}}),
+        event(
+            "item/completed",
+            {"item": {"id": "retry-progress", "type": "agentMessage", "text": "正在核对回执。"}},
+        ),
+    ]
+    if final_phase:
+        events.insert(
+            -1,
+            event("item/completed", {"item": {"id": "late", "type": "agentMessage", "text": "进度"}}),
+        )
+    result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
+    assert result["output"] == "已核对最后的结论。"
+
+
 def test_sdk_delta_burst_drains_to_terminal_without_publishing_private_reasoning(setup_runtime):
     invoke, _ = setup_runtime
     store = Store()

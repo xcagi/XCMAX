@@ -25,9 +25,9 @@ MAX_TEXT = 24_000
 _CONTEXT_FILE_BYTES = 256 * 1024
 _CONTEXT_PACKAGE_BYTES = 2 * 1024 * 1024
 _CONTEXT_TEXT_BYTES = 16 * 1024
-_CONTEXT_SUFFIXES = frozenset({".csv", ".docx"})
+_CONTEXT_SUFFIXES = frozenset({".csv", ".docx", ".txt"})
 _SPREADSHEET_SUFFIXES = frozenset({".xlsx", ".xlsm", ".csv"})
-_DOCUMENT_SUFFIXES = frozenset({".docx", ".pdf", ".png", ".jpg", ".jpeg"})
+_DOCUMENT_SUFFIXES = frozenset({".docx", ".pdf", ".png", ".jpg", ".jpeg", ".txt"})
 
 
 class AttachmentInputError(ValueError):
@@ -234,7 +234,7 @@ def _decode(
         return finish(
             "\n".join(str(block.get("text") or "") for block in blocks if isinstance(block, dict))
         )
-    if suffix == ".csv":
+    if suffix in {".csv", ".txt"}:
         return finish(raw.decode("utf-8-sig"))
     if suffix == ".docx":
         return finish(
@@ -284,6 +284,17 @@ def resolve_attachment_inputs(
             )
             if row is None:
                 raise AttachmentInputError("附件不属于当前账户，请重新上传")
+            if row.suffix == ".txt":
+                from app.application.elt.service_uploads import chat_text_batch_id
+
+                session = context.get("session_id") or context.get("conversation_id")
+                if (
+                    not isinstance(session, str)
+                    or not session
+                    or context.get("conversation_id") not in (None, "", session)
+                    or row.batch_id != chat_text_batch_id(session)
+                ):
+                    raise AttachmentInputError("TXT 附件不属于当前会话，请重新上传")
             expiry = row.expires_at
             if expiry is None or expiry.replace(tzinfo=UTC) <= datetime.now(UTC):
                 raise AttachmentInputError("附件已过期，请重新上传")

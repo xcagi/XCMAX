@@ -35,6 +35,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.goal_review_models import GoalReview
 from app.domain.task_lifecycle.react_progress import invalid_review_recoverable
+from app.infrastructure.llm.retry_policy import MODEL_CONTEXT_LIMIT
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 
 _RECOVERABLE = frozenset(
@@ -223,6 +224,88 @@ def verify_artifact_bytes(rows: list[dict[str, Any]]) -> None:
                 ) from exc
 
 
+def settled_output_limit(run: Any, rows: list[dict]) -> int:
+    """Allow one verification-only continuation of an exact, settled token-limit result."""
+    job = run.metadata.get(JOB_KEY) or {}
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    report = run.metadata.get("runtime_goal_verification") or {}
+    progress = job.get("progress") or {}
+    response = progress.get("response") or {}
+    attempts = report.get("attempts") or []
+    if (
+        run.status != "blocked"
+        or job.get("state") != "blocked"
+        or job.get("error_code") != "goal_verification_output_incomplete"
+        or job.get("output_limit_retry")
+        or (job.get("attempts") or 0) >= 3
+        or metadata.get("coordinator_active")
+        or metadata.get("revoked") is not True
+        or model_unsettled(metadata)
+        or verification_reserve(metadata)[0] < 1
+        or progress.get("state") != "response_received"
+        or progress.get("response_digest") != canonical_digest(response)
+        or not _settled_response_available(job, metadata)
+        or response.get("status") != "incomplete"
+        or (response.get("incomplete_details") or {}).get("reason") != "max_output_tokens"
+        or job.get("report_digest") != report.get("report_digest")
+        or report.get("report_digest")
+        != canonical_digest({k: v for k, v in report.items() if k != "report_digest"})
+        or job.get("job_id") != _identity(run, rows, job.get("output", ""))["job_id"]
+        or not attempts
+        or any(receipt_state(row) not in {"completed", "failed"} for row in rows)
+    ):
+        return 0
+    requests = (metadata.get("model_requests") or {}).values()
+    if not any(
+        call.get("verification_job_id") == job["job_id"]
+        and call.get("verification_input_digest") == job["input_digest"]
+        and call.get("state") == "failed"
+        and (call.get("diagnostic") or {}).get("outcome") == "settled"
+        for call in requests
+    ):
+        return 0
+    limit = attempts[-1].get("max_output_tokens")
+    return limit if type(limit) is int and limit >= 512 else 0
+
+
+def can_replay_amount_format_review(run: Any, rows: list[dict]) -> bool:
+    """Revalidate settled reply-only format citations without another model or file read."""
+    from app.domain.task_lifecycle.goal_review_models import is_reply_amount_format
+
+    job = run.metadata.get(JOB_KEY) or {}
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    report = run.metadata.get("runtime_goal_verification") or {}
+    progress = job.get("progress") or {}
+    response = progress.get("response") or {}
+    if (
+        run.status != "blocked"
+        or job.get("state") != "blocked"
+        or job.get("error_code") != "goal_verification_invalid_gap"
+        or job.get("replay_contract_review")
+        or (job.get("attempts") or 0) >= 3
+        or metadata.get("coordinator_active")
+        or metadata.get("revoked") is not True
+        or model_unsettled(metadata)
+        or progress.get("state") != "response_received"
+        or progress.get("response_digest") != canonical_digest(response)
+        or response.get("status") != "completed"
+        or not _settled_response_available(job, metadata)
+        or job.get("report_digest") != report.get("report_digest")
+        or report.get("report_digest")
+        != canonical_digest({k: v for k, v in report.items() if k != "report_digest"})
+        or job.get("job_id") != _identity(run, rows, job.get("output", ""))["job_id"]
+        or any(receipt_state(row) not in {"completed", "failed"} for row in rows)
+    ):
+        return False
+    goals = (report.get("review") or {}).get("goals") or []
+    return any(
+        is_reply_amount_format(goal)
+        and goal.get("file_citations")
+        and goal.get("file_basis") in (None, "independent")
+        for goal in goals
+    )
+
+
 def resumable_verification(
     run: Any,
     rows: list[dict],
@@ -255,6 +338,68 @@ def resumable_verification(
         return isinstance(job_id, str) and job_id == _identity(run, rows, job["output"])["job_id"]
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def can_replay_review_locally(run: Any, rows: list[dict]) -> bool:
+    job = run.metadata.get(JOB_KEY) or {}
+    return (
+        job.get("replay_contract_review") is True
+        and resumable_verification(run, rows, respect_backoff=False)
+        and _settled_response_available(job, run.metadata.get("xiaox_runtime") or {})
+    )
+
+
+def settled_context_review(run: Any, rows: list[dict] | None = None) -> tuple[str, str] | None:
+    """A released verifier refusal can reopen only its frozen review checkpoint."""
+    meta = run.metadata
+    runtime = meta.get("xiaox_runtime") or {}
+    job = meta.get(JOB_KEY) or {}
+    rows = _current_rows(runtime) if rows is None else rows
+    if (
+        run.status != "blocked"
+        or meta.get("runtime_type") != "xiaox"
+        or meta.get("recovery") != {"state": "manual_reconciliation_required"}
+        or meta.get("runtime_failure_kind") != "model_usage_unknown"
+        or meta.get("stream_interruption")
+        or runtime.get("revoked") is not True
+        or runtime.get("close_reason") != "reconciliation_required"
+        or runtime.get("coordinator_active")
+        or runtime.get("waiting_input")
+        or (meta.get("_xiaox_queued_request") or {}).get("state") == "queued"
+        or job.get("state") != "pending"
+        or job.get("error_code") != "goal_verification_transport_error"
+        or not rows
+        or any(
+            row.get("read_only") is not True
+            or not (receipt_verified(row) or receipt_settled_failure(row))
+            for row in rows
+        )
+    ):
+        return None
+    calls = runtime.get("model_requests") or {}
+    if not calls:
+        return None
+    key, call = max(calls.items(), key=lambda item: item[1].get("started_at") or 0)
+    rejection = call.get("reconciled_rejection") or {}
+    if (
+        call.get("state") != "failed"
+        or call.get("gateway_kind") != "market"
+        or call.get("purpose") != "verification"
+        or call.get("verification_job_id") != job.get("job_id")
+        or call.get("verification_input_digest") != job.get("input_digest")
+        or rejection.get("code") != MODEL_CONTEXT_LIMIT
+        or rejection.get("billing_status") not in {"released", "byok"}
+    ):
+        return None
+    candidate = copy.copy(run)
+    candidate.metadata = {**meta, "non_retryable": False}
+    request_key = f"verify_receipt_{canonical_digest([job.get('job_id'), key])}"
+    return (
+        (request_key, key)
+        if resumable_verification(candidate, rows)
+        and request_key not in (meta.get("runtime_requests") or {})
+        else None
+    )
 
 
 def compensable_verification(run: Any, rows: list[dict]) -> bool:
@@ -370,6 +515,9 @@ def begin_verification(
         }
         if same and previous.get("progress", {}).get("state") == "response_received":
             job["progress"] = copy.deepcopy(previous["progress"])
+        for key in ("output_limit_retry", "replay_contract_review"):
+            if same and key in previous:
+                job[key] = copy.deepcopy(previous[key])
         if same and "review_repair" in previous:
             job["review_repair"] = copy.deepcopy(previous["review_repair"])
         run.metadata[JOB_KEY] = job
@@ -477,7 +625,17 @@ def finish_verification(
         code = review.get("error_code") or ""
         state = str(review.get("status") or "unavailable")
         retry = {"state": state, "terminal_code": ""}
-        if state not in {"verified", "needs_work"}:
+        input_limit_recovery = any(
+            call.get("purpose") == "verification"
+            and call.get("verification_job_id") == job["job_id"]
+            and (call.get("reconciled_rejection") or {}).get("code") == MODEL_CONTEXT_LIMIT
+            for call in (metadata.get("model_requests") or {}).values()
+        )
+        if state != "verified" and (
+            job.get("output_limit_retry") or job.get("replay_contract_review") or input_limit_recovery
+        ):
+            retry = {"state": "blocked", "terminal_code": code}
+        elif state not in {"verified", "needs_work"}:
             retry = _retry_state(job, metadata, recoverable=code in _RECOVERABLE)
         elif (
             state == "needs_work"
@@ -629,17 +787,22 @@ def enqueue_pending_goal_verifications(
         try:
             rows = store.receipt_snapshot(candidate.run_id)
             binding = store.get(candidate.run_id)
+            refusal = settled_context_review(binding.run, rows)
             compensating = (binding.run.metadata.get(JOB_KEY) or {}).get("state") == "needs_work"
             eligible = compensable_verification if compensating else resumable_verification
             if (
                 binding.metadata.get("coordinator_active")
-                or not eligible(binding.run, rows)
+                or not (refusal or eligible(binding.run, rows))
                 or resume_error(store, binding, rows)
             ):
                 continue
             verify_artifact_bytes(rows)
             job = binding.run.metadata[JOB_KEY]
-            key = f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            key = (
+                refusal[0]
+                if refusal
+                else f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            )
             if key in (binding.run.metadata.get("runtime_requests") or {}):
                 continue
 
@@ -653,6 +816,7 @@ def enqueue_pending_goal_verifications(
                     "source": "independent_goal_compensation"
                     if compensating
                     else "independent_goal_verification",
+                    **({"verification_rejection_id": refusal[1]} if refusal else {}),
                 }
                 stage_queued_request(
                     parent,
@@ -665,7 +829,7 @@ def enqueue_pending_goal_verifications(
                     },
                 )
 
-            enqueue_resume(store, binding.run, enqueue)
+            enqueue_resume(store, binding.run, enqueue, verification_rejection=refusal)
             queued += 1
         except XiaoxBindingError:
             continue  # Cancellation, ownership, metering and the original lease win.

@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { isChatWordAttachment, isTemporaryDocument } from '@/utils/documentIntake'
+import { isChatTextAttachment, isChatWordAttachment, isTemporaryDocument } from '@/utils/documentIntake'
 import type { useChatExcelContext } from './useChatExcelContext'
 
 type AttachmentContext = Pick<ReturnType<typeof useChatExcelContext>,
@@ -17,7 +17,7 @@ export function useChatAttachmentPicker(
     input.value = ''
     if (!files.length || attachmentUploading.value) return
     const isCurrent = captureIsCurrent()
-    const usesReceipt = (file: File) => /\.(xlsx|xlsm)$/i.test(file.name) || isChatWordAttachment(file.name)
+    const usesReceipt = (file: File) => /\.(xlsx|xlsm)$/i.test(file.name) || isChatWordAttachment(file.name) || isChatTextAttachment(file.name)
     const receipted = files.filter(usesReceipt)
     const legacy = files.filter((file) => /\.xls$/i.test(file.name))
     const other = files.filter((file) => !usesReceipt(file) && !/\.xls$/i.test(file.name))

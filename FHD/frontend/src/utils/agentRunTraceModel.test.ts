@@ -71,6 +71,16 @@ describe('buildAgentRunTraceFromEvents', () => {
     expect(trace.phases.map(phase => phase.status)).toEqual(['success', 'waiting'])
   })
 
+  it('shows the rejected parameter and its types from the host validation event', () => {
+    const trace = buildAgentRunTraceFromEvents([ev('runtime.tool.rejected', { data: {
+      tool_id: 'excel_analysis', action: 'aggregate',
+      schema_violations: [{ path: '$.metrics', expected: 'array', received: 'object' }],
+    } })], 'run_test')
+    expect(trace.phases[0]).toMatchObject({
+      status: 'failed', title: 'excel_analysis.aggregate', error: '$.metrics 应为 array，实际为 object',
+    })
+  })
+
   it('shows the timed-out layer and clears it after the original model receipt returns', () => {
     const identity = { model_request_id: 'review-A', purpose: 'verification' }
     const events = [

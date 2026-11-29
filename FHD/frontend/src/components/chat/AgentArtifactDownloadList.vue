@@ -4,10 +4,14 @@
       v-for="file in files"
       :key="file.uri"
       type="button"
-      class="btn btn-primary btn-sm"
+      class="message-inline-action"
+      :title="file.name"
       :disabled="Boolean(downloadingId)"
       @click.stop="download(file)"
-    >{{ downloadingId === file.uri ? '正在下载…' : `下载 ${file.name}` }}</button>
+    >
+      <i class="fa" :class="downloadingId === file.uri ? 'fa-spinner fa-spin' : 'fa-download'" aria-hidden="true"></i>
+      <span>{{ downloadingId === file.uri ? '正在下载…' : `下载 ${file.name}` }}</span>
+    </button>
     <p v-if="downloadError" role="alert">{{ downloadError }}</p>
   </div>
 </template>

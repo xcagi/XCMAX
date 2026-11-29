@@ -33,8 +33,8 @@ describe('lightMarkdown', () => {
       'before', '```text', 'first <code>', '```',
       '```js', 'second()', '```', 'after **bold**',
     ].join('\n')), 'text/html').body
-    expect([...body.children].map(node => node.tagName)).toEqual(['P', 'PRE', 'PRE', 'P'])
-    expect([...body.querySelectorAll('.md-code__body')].map(node => node.textContent))
+    expect([...body.children].map(node => node.tagName)).toEqual(['P', 'DIV', 'DIV', 'P'])
+    expect([...body.querySelectorAll('.md-code > pre > .md-code__body')].map(node => node.textContent))
       .toEqual(['first <code>', 'second()'])
     expect(body.lastElementChild?.textContent).toBe('after bold')
     expect(body.querySelectorAll('.md-code__copy')).toHaveLength(2)

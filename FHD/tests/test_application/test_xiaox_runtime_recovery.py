@@ -18,6 +18,98 @@ from tests.test_application.test_xiaox_runtime import Store, Transport, complete
 from tests.test_application.test_xiaox_runtime import setup_runtime as setup_runtime
 
 
+@pytest.mark.parametrize("citation", ["s1", "unknown", "scalar"])
+def test_attachment_qualification_reuses_live_review_contract(
+    tmp_path, monkeypatch, citation
+):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from app.infrastructure.xiaox import qualification
+
+    async def receive(request):
+        payload = json.loads(request.content)
+        evidence = json.loads(payload["input"])
+        source = evidence["source_catalogue"]["request"]["text"]
+        report = {
+            "goals": [
+                {
+                    "goal_id": "reply",
+                    "source_id": "original_request",
+                    "source": source,
+                    "kind": "reply",
+                    "status": "satisfied",
+                    "evidence_ids": ["response"],
+                    "reason": "The reply matches the worksheet name.",
+                    "file_basis": "passages",
+                    "file_citations": [
+                        {"source_block_id": citation, "response_block_id": "r1"}
+                    ],
+                }
+            ],
+            "violations": [],
+            "uncovered_sources": [],
+            "feedback": "",
+            "feedback_disposition": "none",
+        }
+        assert evidence["file_evidence"]["fixture"]["blocks"] == {
+            "s1": evidence["response_blocks"]["r1"]
+        }
+        assert evidence["output_schema"] == payload["text"]["format"]["schema"]
+        assessment = evidence["output_schema"]["$defs"]["GoalAssessment"]
+        assert "allOf" not in assessment
+        for field in ("evidence_ids", "file_citations"):
+            assert assessment["properties"][field]["type"] == "array"
+        if citation == "scalar":
+            report["goals"][0].update(evidence_ids="response", file_citations={})
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "```json\n" + json.dumps(report) + "\n```",
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        qualification.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(receive), **kwargs),
+    )
+    config = SimpleNamespace(
+        provider_url="http://127.0.0.1/v1", provider_token="fixture", model="fixture"
+    )
+    probe = qualification._Probe(tmp_path)
+    if citation == "s1":
+        asyncio.run(qualification._probe_attachment_review(config, probe))
+        assert probe.recovery["attachment_review_schema"] is True
+    else:
+        with pytest.raises(
+            qualification._QualificationError,
+            match="runtime_attachment_review_schema_failed",
+        ):
+            asyncio.run(qualification._probe_attachment_review(config, probe))
+        assert probe.recovery["attachment_review_defects"] == ([
+            {"path": ["goals", 0, field], "rule": "type"}
+            for field in ("evidence_ids", "file_citations")
+        ] if citation == "scalar" else [
+            {
+                "path": ["goals", 0, "file_citations", 0, "source_block_id"],
+                "rule": "enum",
+            }
+        ])
+
+
 class ShutdownTransport(Transport):
     async def interrupt(self):
         # A storage outage can prevent durable revocation. Process shutdown must

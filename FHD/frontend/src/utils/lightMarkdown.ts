@@ -173,9 +173,9 @@ export function renderMarkdown(src: string): string {
     }
     const codeHtml = escapeHtml(code)
     const html =
-      `<pre class="md-code"><div class="md-code__head"><span class="md-code__lang">${langSafe || 'text'}</span>` +
+      `<div class="md-code"><div class="md-code__head"><span class="md-code__lang">${langSafe || 'text'}</span>` +
       `<button type="button" class="md-code__copy" data-copy="1" aria-label="复制代码">复制</button></div>` +
-      `<code class="md-code__body" data-lang="${langSafe}">${codeHtml}</code></pre>`
+      `<pre><code class="md-code__body" data-lang="${langSafe}">${codeHtml}</code></pre></div>`
     return `${lead}${ph.push(html)}`
   })
 

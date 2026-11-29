@@ -10,8 +10,8 @@ import {
 import { filesToMultimodalRows, type MultimodalAttachmentRow } from '@/utils/multimodalAttachments'
 import { createChatArtifactContext, uploadChatArtifactsDetailed } from '@/utils/chatArtifactContext'
 import { resolveChatIdentity } from '@/utils/chatStorageKeys'
-import { isChatWordAttachment } from '@/utils/documentIntake'
-import { uploadChatWordAttachment } from '@/utils/officeEmployeeReadApi'
+import { isChatTextAttachment, isChatWordAttachment } from '@/utils/documentIntake'
+import { uploadChatDocumentAttachment } from '@/utils/officeEmployeeReadApi'
 
 export interface UseChatExcelContextDeps {
   sessionId: Ref<string>
@@ -141,7 +141,8 @@ export function useChatExcelContext(deps: UseChatExcelContextDeps) {
     const slots = Math.max(0, 50 - artifactStaging.value.length)
     const selected = list.slice(0, slots)
     noteUnsupportedFiles(list.slice(slots).map((file) => file.name))
-    const workbooks = selected.filter(file => !isChatWordAttachment(file.name))
+    const usesDirectUpload = (file: File) => isChatWordAttachment(file.name) || isChatTextAttachment(file.name)
+    const workbooks = selected.filter(file => !usesDirectUpload(file))
     const uploaded = await uploadChatArtifactsDetailed(workbooks, isCurrent, artifacts.addChatArtifacts, true)
     if (!isCurrent()) return 0
     const remaining = [...uploaded]
@@ -153,10 +154,12 @@ export function useChatExcelContext(deps: UseChatExcelContextDeps) {
     })
     noteUnsupportedFiles(skipped.map((file) => file.name))
     const chips = uploaded.map(row => ({ filename: row.name, artifact_id: row.id }))
-    for (const file of selected.filter(file => isChatWordAttachment(file.name))) {
+    for (const file of selected.filter(usesDirectUpload)) {
       if (!isCurrent()) return 0
       try {
-        const receipt = await uploadChatWordAttachment(file)
+        const receipt = isChatTextAttachment(file.name)
+          ? await uploadChatDocumentAttachment(file, sessionId.value)
+          : await uploadChatDocumentAttachment(file)
         if (!isCurrent()) return 0
         artifacts.addChatArtifacts([receipt])
         chips.push({ filename: receipt.name, artifact_id: receipt.uploadId })

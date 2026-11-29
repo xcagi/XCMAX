@@ -377,6 +377,25 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
       }
       continue
     }
+    if (type === 'runtime.tool.rejected') {
+      const defects = Array.isArray(data.schema_violations) ? data.schema_violations.map((value) => {
+        const field = asRecord(value)
+        const path = asString(field.path)
+        const expected = asString(field.expected)
+        const received = asString(field.received)
+        return expected && received ? `${path} 应为 ${expected}，实际为 ${received}`
+          : Array.isArray(field.missing) ? `${path} 缺少 ${field.missing.join('、')}`
+          : `${path}（${asString(field.validator)}）`
+      }).join('；') : ''
+      const toolId = asString(data.tool_id)
+      const action = asString(data.action)
+      phases.push({ ...observation, kind: 'tool', status: 'failed',
+        node_id: asString(ev.event_id), tool_id: toolId, action,
+        title: [toolId, action].filter(Boolean).join('.') || '工具参数校验',
+        error: defects || asString(data.reason) || toolFailureReason(data, ev.message),
+        observations: [], waiting_approval: false, retries: 0, repair_history: [] })
+      continue
+    }
     if (type === 'runtime.xiaox.item.started' || type === 'runtime.xiaox.item.completed') {
       if (type.endsWith('.completed') && data.item_type === 'reasoning') {
         const turn = runtimePlanners.get(`runtime.xiaox.turn.started:${asString(data.turn_id)}`)

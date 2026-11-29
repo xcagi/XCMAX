@@ -103,6 +103,8 @@ export function fileExtension(name: string): string {
   return index >= 0 ? name.slice(index).toLowerCase() : ''
 }
 
+export const isChatTextAttachment = (name: string): boolean => fileExtension(name) === '.txt'
+
 export const isChatWordAttachment = (name: string): boolean =>
   fileExtension(name) === CHAT_WORD_ATTACHMENT_SUFFIX
 

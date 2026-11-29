@@ -363,6 +363,7 @@ async def run_xiaox_agent(
     allowed_actions: list[str] | None = None,
     answer_to_waiting_input: bool = False,
     tool_bridge: Any | None = None,
+    settled_review_only: bool = False,
 ) -> dict[str, Any]:
     """Run one authenticated turn; no action is executed outside the MCP bridge."""
     from app.infrastructure.xiaox import CODEX_RUNTIME_VERSION, CODEX_SDK_VERSION, XiaoxTransport
@@ -885,6 +886,13 @@ async def run_xiaox_agent(
             ):
                 raise XiaoxBindingError("binding_conflict", "该任务已有活动的 Xiaox 执行者")
             rows = store.receipt_snapshot(run_id)
+            if settled_review_only:
+                from app.application.agent_runtime.goal_verification_task import (
+                    can_replay_review_locally,
+                )
+
+                if not can_replay_review_locally(previous.run, rows):
+                    raise XiaoxBindingError("goal_verification_changed", "原核验回执或证据已变化")
             verification_only = resumable_verification(previous.run, rows, respect_backoff=False)
             if error := _resume_error(store, previous, rows):
                 raise XiaoxBindingError("reconciliation_required", error)
@@ -976,11 +984,16 @@ async def run_xiaox_agent(
                 metadata["dispatch_phase"] = "preparing"
 
         mutate(begin_active)
+        evidence_analysis = grant.binding.metadata.get("receipt_only_analysis")
+        scope = (
+            f'{run_id}:receipt-only:{evidence_analysis["previous_thread_id"]}'
+            if evidence_analysis else run_id
+        )
         actual_config = replace(
             config,
             provider_token=grant.model_token,
             mcp_token=grant.mcp_token,
-            scope_id=hashlib.sha256(run_id.encode()).hexdigest(),
+            scope_id=hashlib.sha256(scope.encode()).hexdigest(),
             turn_timeout_seconds=timeout,
             enforce_turn_deadline=task_has_deadline,
         )
@@ -1068,7 +1081,12 @@ async def run_xiaox_agent(
             runtime_status = "completed"
         else:
             goal_feedback = _compensation_feedback(binding, rows)
-            from app.infrastructure.xiaox.receipt_projection import resumed_model_output
+            from app.infrastructure.xiaox.receipt_projection import (
+                frozen_analysis_receipts,
+                resumed_model_output,
+            )
+
+            receipt_only = bool(binding.metadata.get("receipt_only_analysis"))
 
             if recovered := resumed_model_output(binding.run):
                 goal_feedback = json.dumps(
@@ -1106,7 +1124,9 @@ async def run_xiaox_agent(
                                 "binding_conflict", "恢复返回了不同的 Xiaox 会话"
                             )
                     else:
-                        conversation, quoted_history = _split_conversation_history(binding)
+                        conversation, quoted_history = (
+                            ([], []) if receipt_only else _split_conversation_history(binding)
+                        )
                         thread_id = await active.start_thread(
                             developer_instructions=developer_instructions,
                             **({"history": conversation} if conversation else {}),
@@ -1135,16 +1155,28 @@ async def run_xiaox_agent(
                     )
                     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
-                    text = _input_text(
-                        task,
-                        quoted_history,
-                        input_data,
-                        goal=binding.run.metadata.get("runtime_goal_contract"),
-                        answers=goal_answers(binding.run),
-                        recalled_attachment=await asyncio.to_thread(
-                            recalled_attachment_view, binding.run, binding.context
-                        ),
-                    )
+                    if receipt_only:
+                        text = json.dumps(
+                            {
+                                "instruction": "仅用以下已核验的原读取回执补齐分析并交付原目标。"
+                                "不得打开附件、重读工具或补造数据。预览行与原始读取冲突时，以原始读取为准。",
+                                "original_request": binding.run.metadata["runtime_goal_contract"]["request"]["text"],
+                                "verified_reads": frozen_analysis_receipts(binding.metadata),
+                            },
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        )
+                    else:
+                        text = _input_text(
+                            task,
+                            quoted_history,
+                            input_data,
+                            goal=binding.run.metadata.get("runtime_goal_contract"),
+                            answers=goal_answers(binding.run),
+                            recalled_attachment=await asyncio.to_thread(
+                                recalled_attachment_view, binding.run, binding.context
+                            ),
+                        )
                     result["session_messages"] = [{"role": "user", "content": task}]
                     action_schema = None
                     structured_plan = (
@@ -1173,6 +1205,7 @@ async def run_xiaox_agent(
                             ) from exc
                         texts.clear()
                         result.pop("goal_response", None)
+                        final_answer_seen = False
                         runtime_status = "running"
                         if goal_feedback is not None:
                             stream = active.stream_turn(
@@ -1250,7 +1283,13 @@ async def run_xiaox_agent(
                                 if repeated and not stalled_turn:
                                     live_rows = store.receipt_snapshot(run_id)
                                     if (
-                                        loop_stop.get("repetitions") != 8
+                                        (
+                                            loop_stop.get("repetitions") != 8
+                                            and not (
+                                                loop_stop.get("repetitions") == 2
+                                                and loop_stop.get("repeat_schema_rejection") is True
+                                            )
+                                        )
                                         or loop_stop.get("period") not in {1, 2, 3, 4}
                                         or observed.metadata.get("waiting_input")
                                         or any(
@@ -1293,6 +1332,14 @@ async def run_xiaox_agent(
                                 turn_id = turn_id or event_turn
                                 method, payload = event.get("method"), event.get("payload") or {}
                                 item = payload.get("item") or {}
+                                item_type = item.get("type")
+                                if method == "item/started" and item_type in {
+                                    "mcpToolCall",
+                                    "dynamicToolCall",
+                                    "commandExecution",
+                                }:
+                                    texts.clear()
+                                    final_answer_seen = False
                                 if method == "turn/started":
                                     result.update(turn_id=turn_id, rounds=attempt + 1)
                                 if (
@@ -1300,10 +1347,15 @@ async def run_xiaox_agent(
                                     and item.get("type") == "agentMessage"
                                 ):
                                     key = str(item.get("id") or event.get("item_id") or "message")
-                                    if item.get("phase") == "commentary":
+                                    phase = item.get("phase")
+                                    if phase == "commentary":
                                         texts.pop(key, None)
-                                    else:
+                                    elif phase == "final_answer" or not final_answer_seen:
+                                        # Legacy providers omit phases on both progress and
+                                        # answer items. Keep only the last completed answer.
+                                        texts.clear()
                                         texts[key] = str(item.get("text") or "")
+                                        final_answer_seen = phase == "final_answer"
                                 if method in {
                                     "turn/started",
                                     "turn/completed",

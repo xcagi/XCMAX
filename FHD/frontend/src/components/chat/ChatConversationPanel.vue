@@ -173,7 +173,7 @@ function submitRename() {
 }
 
 function confirmDelete(session: HistorySessionItem) {
-  const ok = window.confirm(`确认删除会话「${session.title || '新会话'}」吗？此操作不可撤销。`)
+  const ok = window.confirm(`确认删除会话「${session.title || '新会话'}」吗？此操作不可撤销。该会话中未完成的任务和核验将无法继续。`)
   if (ok) emit('delete', session.session_id)
 }
 </script>

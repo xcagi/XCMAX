@@ -219,17 +219,103 @@ def _forbid_execution(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("defect", [None, "unreleased", "changed_input", "write_receipt", "open_effect"])
+def test_settled_context_rejection_requeues_only_original_review(review_task, monkeypatch, defect):
+    import json
+
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.control import SessionBook
+    from app.infrastructure.xiaox import queued_runtime
+
+    state = review_task
+    parent = state.repository.get(state.run_id)
+    parent.status = "blocked"
+    parent.metadata.update(
+        non_retryable=True,
+        recovery={"state": "manual_reconciliation_required"},
+        runtime_failure_kind="model_usage_unknown",
+    )
+    meta = parent.metadata["xiaox_runtime"]
+    spec = {"tool_id": "excel_analysis", "action": "read", "params": {"sheet_name": "Sheet1"}}
+    meta.update(
+        revoked=True,
+        coordinator_active=False,
+        close_reason="reconciliation_required",
+        calls={
+            "read": {
+                **spec, "fingerprint": canonical_digest(spec), "state": "completed",
+                "read_only": defect != "write_receipt", "child_run_id": "child", "child_task_id": "task",
+                "receipt": {"run_id": "child", "task_id": "task", "status": "completed",
+                            "success": True, "verified": True},
+            }
+        },
+    )
+    rows = checkpoint._current_rows(meta)
+    job = parent.metadata[JOB_KEY]
+    job.update(checkpoint._identity(parent, rows, job["output"]))
+    job.update(state="pending", attempts=1, next_attempt_at=0, error_code="goal_verification_transport_error")
+    meta["model_requests"] = {
+        "original-refusal": {
+            "state": "failed", "gateway_kind": "market", "purpose": "verification",
+            "verification_job_id": job["job_id"],
+            "verification_input_digest": "wrong" if defect == "changed_input" else job["input_digest"],
+            "reconciled_rejection": {
+                "code": checkpoint.MODEL_CONTEXT_LIMIT,
+                "billing_status": "held" if defect == "unreleased" else "released",
+            },
+        }
+    }
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=state.actor.factory)
+    queue.enqueue(parent)
+    with state.actor.factory.begin() as db:
+        record = db.get(AgentRunRecord, parent.run_id)
+        record.status = parent.status
+        record.payload_json = json.dumps(parent.to_dict())
+        row = db.get(AgentTaskExecutionRecord, parent.run_id)
+        row.state, row.last_error_code = "unknown", "needs_verification"
+        if defect == "open_effect":
+            book = SessionBook(db)
+            body = book.get("agent", row.tenant_id, parent.run_id)
+            body["effects"] = ["original-open-effect"]
+            book.put("agent", row.tenant_id, parent.run_id, body)
+    monkeypatch.setattr(queued_runtime, "durable_queue", lambda _: queue)
+    monkeypatch.setattr(XiaoxBindingStore, "receipt_snapshot", lambda *_: copy.deepcopy(rows))
+    _forbid_execution(monkeypatch)
+    assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == (defect is None)
+    saved = state.repository.get(parent.run_id)
+    assert saved.metadata[JOB_KEY] == job
+    assert saved.metadata["xiaox_runtime"] == meta
+    assert queue.get(parent.run_id).state == ("unknown" if defect else "queued")
+    if defect is None:
+        key = saved.metadata["_xiaox_queued_request"]["request_key"]
+        assert saved.metadata["runtime_requests"][key]["source"] == "independent_goal_verification"
+        assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == 0
+    else:
+        assert saved.metadata["non_retryable"] is True
+
+
 @pytest.mark.parametrize(
     "pending_business_review", ["settled_timeout", "queued_timeout"], indirect=True
 )
+@pytest.mark.parametrize("offline", [False, True])
 def test_settled_timeout_recovers_only_verification_and_original_business_receipt(
     pending_business_review,
     monkeypatch,
+    offline,
 ):
     state = pending_business_review
     _forbid_execution(monkeypatch)
     _make_due(state)
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
+    if offline:
+        XiaoxBindingStore(reopened).update(
+            state.parent_id,
+            lambda run, _metadata: run.metadata[JOB_KEY].update(replay_contract_review=True),
+        )
+        state.settings.qualification_file.unlink()
     assert checkpoint.enqueue_pending_goal_verifications(repository=reopened) == 1
     saved = state.drain(state.parent_id)
     result = saved.final_output["xiaox_result"]
