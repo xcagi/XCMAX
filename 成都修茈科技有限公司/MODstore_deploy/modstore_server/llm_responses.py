@@ -510,8 +510,8 @@ async def run_billed_responses(
         with anyio.CancelScope(shield=True):
             async with asyncio.timeout(max(0.0, deadline - asyncio.get_running_loop().time())):
                 await close()
-                receipt = await settle(result, headers)
-        return JSONResponse(receipt["wire"]["response"], headers=headers)
+                settled = await settle(result, headers)
+        return JSONResponse(settled["wire"]["response"], headers=headers)
     except HTTPException:
         if row.state == "failed":
             raise
