@@ -59,9 +59,13 @@ def model_request_timeout_seconds(route: ModelRoute | None = None) -> float:
 
 def model_phase_timeout_seconds(phase: str, budget: float | None = None) -> float:
     """Separate transport/header/inference guards under the same request clock."""
-    default = {"connect": 15.0, "pool": 15.0, "write": 15.0, "cleanup": 2.0, "stream_idle": 60.0}.get(
-        phase, budget if budget is not None else model_request_timeout_seconds()
-    )
+    default = {
+        "connect": 15.0,
+        "pool": 15.0,
+        "write": 15.0,
+        "cleanup": 2.0,
+        "stream_idle": 60.0,
+    }.get(phase, budget if budget is not None else model_request_timeout_seconds())
     raw = os.environ.get(f"XCAGI_MODEL_{phase.upper()}_TIMEOUT_SEC", str(default))
     try:
         value = float(raw)
@@ -1287,7 +1291,9 @@ async def forward_responses(request: Request):
             headers.update(route.headers(request_id))
             if route.gateway_kind == "market":
                 deadline_header = (
-                    "X-XCMax-Consumer-Deadline-Ms" if body.get("stream") else "X-XCMax-Request-Deadline-Ms"
+                    "X-XCMax-Consumer-Deadline-Ms"
+                    if body.get("stream")
+                    else "X-XCMax-Request-Deadline-Ms"
                 )
                 headers[deadline_header] = str(
                     int((time.time() + request_remaining(deadline)) * 1000)
@@ -1438,10 +1444,15 @@ async def forward_responses(request: Request):
             retry_after = (
                 _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
             )
-            can_change_route = route_index + 1 < len(routes) and _portable_fallback_body(requested_body)
+            can_change_route = (
+                route_index + 1 < len(routes)
+                and _portable_fallback_body(requested_body)
+                and (route.gateway_kind != "market" or quota_exhausted)
+            )
             if (
                 upstream.status_code == 429
                 and attempt < 3
+                and (route.gateway_kind != "market" or can_change_route)
                 and (not quota_exhausted or can_change_route)
             ):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
@@ -1534,7 +1545,9 @@ async def forward_responses(request: Request):
             try:
                 # Only validated output renews the idle clock. The original
                 # round deadline still bounds every read and settlement.
-                with anyio.fail_after(min(idle_seconds, request_remaining(inference_deadline))) as stream_clock:
+                with anyio.fail_after(
+                    min(idle_seconds, request_remaining(inference_deadline))
+                ) as stream_clock:
                     async for event in EventSource(upstream).aiter_sse():
                         if event.data == "[DONE]":
                             continue
@@ -1545,10 +1558,16 @@ async def forward_responses(request: Request):
                             raise ValueError("Invalid model event")
                         stream_phase = "event_identity"
                         kind = payload.get("type", event.event)
-                        if kind == "error" and route.gateway_kind == "market" and (
-                            payload.get("code") == "CODEX_REQUEST_UNRESOLVED"
-                            or (isinstance(payload.get("error"), dict)
-                                and payload["error"].get("code") == "CODEX_REQUEST_UNRESOLVED")
+                        if (
+                            kind == "error"
+                            and route.gateway_kind == "market"
+                            and (
+                                payload.get("code") == "CODEX_REQUEST_UNRESOLVED"
+                                or (
+                                    isinstance(payload.get("error"), dict)
+                                    and payload["error"].get("code") == "CODEX_REQUEST_UNRESOLVED"
+                                )
+                            )
                         ):
                             raise ModelGatewayContractError(
                                 "model_upstream_terminal_unavailable",
@@ -1563,12 +1582,17 @@ async def forward_responses(request: Request):
                                 "Gateway streamed output before its model identity",
                             )
                         if (
-                            isinstance(kind, str) and kind.startswith("response.")
-                            and kind.endswith(".delta") and isinstance(payload.get("delta"), str)
+                            isinstance(kind, str)
+                            and kind.startswith("response.")
+                            and kind.endswith(".delta")
+                            and isinstance(payload.get("delta"), str)
                             and payload["delta"]
                         ) or kind in {
-                            "response.output_item.added", "response.output_item.done",
-                            "response.completed", "response.incomplete", "response.failed",
+                            "response.output_item.added",
+                            "response.output_item.done",
+                            "response.completed",
+                            "response.incomplete",
+                            "response.failed",
                         }:
                             last_activity = time.monotonic()
                             stream_clock.deadline = anyio.current_time() + min(

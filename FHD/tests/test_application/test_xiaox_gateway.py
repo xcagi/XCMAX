@@ -254,7 +254,7 @@ def test_account_configuration_is_resolved_only_after_trusted_identity(setup_gat
     assert denied["ok"] is False
     configure.assert_not_called()
     result = asyncio.run(state.invoke(settings=None))
-    configure.assert_called_once_with(str(state.actor.user_id), previous=None)
+    configure.assert_called_once_with(str(state.actor.user_id), previous=None, task_routing=True)
     parent = state.repository.get(result["run_id"])
     assert parent.metadata["runtime_route"] == state.settings.route.runtime_identity()
 
@@ -285,7 +285,9 @@ def test_account_resume_refreshes_only_the_original_public_route(setup_gateway, 
     )
     assert resumed["run_id"] == original["run_id"]
     configure.assert_called_once_with(
-        str(state.actor.user_id), previous=state.settings.route.runtime_identity()
+        str(state.actor.user_id),
+        previous=state.settings.route.runtime_identity(),
+        task_routing=True,
     )
 
 
@@ -400,7 +402,9 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
     monkeypatch.setattr(gateway, "get_account_runtime_settings", configure)
     staged = asyncio.run(state.invoke(settings=None, start_paused=True))
     assert staged["execution_state"] == "paused"
-    configure.assert_called_once_with(str(state.actor.user_id), previous=None, qualify=False)
+    configure.assert_called_once_with(
+        str(state.actor.user_id), previous=None, task_routing=True, qualify=False
+    )
     parent = state.repository.get(staged["run_id"])
     original = state.settings.route.runtime_identity()
     assert parent.metadata["runtime_route"] == original
@@ -415,7 +419,7 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
             runtime_context={**state.context, "turn_id": "start-paused-task"},
         )
     )
-    configure.assert_called_with(str(state.actor.user_id), previous=original)
+    configure.assert_called_with(str(state.actor.user_id), previous=original, task_routing=True)
     assert resumed["error_code"] == "runtime_policy_blocked"
     assert resumed["run_id"] == parent.run_id
     assert state.calls == state.servers == []  # Missing qualification still blocks execution.
@@ -427,7 +431,7 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
             runtime_context={**state.context, "turn_id": "start-after-qualified"},
         )
     )
-    configure.assert_called_with(str(state.actor.user_id), previous=original)
+    configure.assert_called_with(str(state.actor.user_id), previous=original, task_routing=True)
     assert started["run_id"] == parent.run_id and len(state.calls) == 1
     assert state.calls[0]["runtime_config"]["route_identity"] == original["route_identity"]
 

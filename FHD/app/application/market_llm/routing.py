@@ -119,7 +119,7 @@ def follow_platform_default(connection: Connection, client_factory: SyncClientFa
 @dataclass(frozen=True)
 class FailoverDiscovery:
     connection: Connection
-    read_catalog: Callable[[], Payload | None]
+    read_catalog: Callable[[], Payload | None] | None
     client: SyncClientFactory
     resolved_default: Payload | None = None
 
@@ -149,7 +149,9 @@ class FailoverDiscovery:
             primary_provider=primary_provider,
             primary_model=primary_model,
             status_payload=self._fetch("/api/llm/status"),
-            catalog_payload=self.read_catalog(),
+            catalog_payload=self.read_catalog()
+            if self.read_catalog
+            else self._fetch("/api/llm/catalog"),
             resolved_default=self.resolved_default or self._fetch("/api/llm/resolve-chat-default"),
             max_attempts=chat_failover_max_attempts(),
         )

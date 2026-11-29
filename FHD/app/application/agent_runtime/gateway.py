@@ -589,7 +589,7 @@ async def run_runtime_task_async(
                 )
             options = {"qualify": False} if deferred else {}
             settings = await asyncio.to_thread(
-                get_account_runtime_settings, owner, previous=previous, **options
+                get_account_runtime_settings, owner, previous=previous, task_routing=True, **options
             )
         surface = "employee" if context.get("employee_id") else "chat"
         if surface not in settings.surfaces:
@@ -619,7 +619,19 @@ async def run_runtime_task_async(
                 runtime_context=context,
                 runtime_route_identity=route.identity,
                 runtime_authorized_model_routes=authorized_routes,
-                runtime_route=route.runtime_identity(),
+                runtime_route={
+                    **route.runtime_identity(),
+                    **(
+                        {
+                            "fallback_routes": [
+                                item.route.runtime_identity()
+                                for item in settings.authorized_fallbacks
+                            ]
+                        }
+                        if settings.authorized_fallbacks
+                        else {}
+                    ),
+                },
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
                 runtime_completion_mode=completion_mode,

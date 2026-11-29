@@ -258,7 +258,9 @@ def market_gateway(gateway, monkeypatch):
             }
         if b'"stream":true' in request.content:
             headers["content-type"] = "text/event-stream"
-            data = json.dumps(control.get("stream_event", {"type": "response.completed", "response": payload}))
+            data = json.dumps(
+                control.get("stream_event", {"type": "response.completed", "response": payload})
+            )
             return httpx.Response(200, headers=headers, content=f"data: {data}\n\n")
         return httpx.Response(200, headers=headers, json=payload)
 
@@ -346,6 +348,72 @@ def test_market_409_records_bounded_upstream_error_for_reconciliation(market_gat
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("status, status_code, attempts", [(429, 200, 2), (409, 502, 1)])
+def test_account_backup_uses_own_signed_route_only_after_definite_rejection(
+    market_gateway, monkeypatch, status, status_code, attempts
+):
+    from app.infrastructure.xiaox import model_gateway
+
+    client, store, calls, response, app, _ = market_gateway
+    primary = app.state.xiaox_model_route
+    backup = replace(
+        primary,
+        model="enterprise/backup-agent",
+        response_model="backup-agent",
+        route_token="backup-token",
+    )
+    app.state.xiaox_model_routes = (primary, backup)
+    store.binding.metadata["runtime_config"]["authorized_model_routes"] = [
+        primary.identity,
+        backup.identity,
+    ]
+
+    async def no_wait(*_args):
+        return True
+
+    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
+
+    def handler(request):
+        calls.append(request)
+        request_id = request.headers["idempotency-key"]
+        if len(calls) == 1:
+            assert request.headers["x-xcmax-route-token"] == "snapshot-secret"
+            return httpx.Response(status, json={"detail": {"code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED"}})
+        assert request.headers["x-xcmax-route-token"] == "backup-token"
+        return httpx.Response(
+            200,
+            headers={"x-xcmax-upstream-attempts": "1", "x-xcmax-upstream-fallbacks": "0"},
+            json={
+                **response,
+                "model": "backup-agent",
+                "xcagi": {
+                    "schema": "xcmax.responses-billing.v1",
+                    "provider": "enterprise",
+                    "model": "backup-agent",
+                    "key_source": "platform",
+                    "config_revision": "rev-1",
+                    "client_request_id": request_id,
+                    "request_id": "platform-" + request_id,
+                    "hold_no": "hold-" + request_id,
+                    "billed": True,
+                    "charge_amount": "0.02",
+                    "billing_status": "settled",
+                    "usage": response["usage"],
+                },
+            },
+        )
+
+    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), **kwargs
+    )
+    assert post(client, model=primary.model).status_code == status_code
+    assert len(calls) == attempts
+    assert len({call.headers["idempotency-key"] for call in calls}) == attempts
+    assert store.run.metadata["runtime_effective_model_route"] == (
+        backup.identity if status == 429 else primary.identity
+    )
+
+
 def test_market_429_cause_is_visible_without_releasing_or_replaying_original(market_gateway):
     client, store, calls, _, _, control = market_gateway
     control.update(
@@ -392,7 +460,9 @@ def test_market_stream_unresolved_preserves_original_without_identity_misdiagnos
         (429, "CODEX_UPSTREAM_QUOTA_EXHAUSTED", "model_quota_exhausted"),
     ],
 )
-def test_market_rejection_is_terminal_and_closes_the_model_event(market_gateway, status, code, kind):
+def test_market_rejection_is_terminal_and_closes_the_model_event(
+    market_gateway, status, code, kind
+):
     client, store, calls, _, _, control = market_gateway
     control.update(status=status, body={"detail": {"code": code}})
     response = post(client, model="enterprise/local-agent")
@@ -458,9 +528,7 @@ def test_stream_output_renews_only_the_idle_deadline(gateway, monkeypatch, flow)
 
     client, store, calls, final, app = gateway
     monkeypatch.setenv("XCAGI_MODEL_STREAM_IDLE_TIMEOUT_SEC", "0.20")
-    monkeypatch.setattr(
-        model_gateway, "model_request_deadline", lambda *_: time.monotonic() + 0.65
-    )
+    monkeypatch.setattr(model_gateway, "model_request_deadline", lambda *_: time.monotonic() + 0.65)
 
     class Upstream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -488,7 +556,10 @@ def test_stream_output_renews_only_the_idle_deadline(gateway, monkeypatch, flow)
         assert call["state"] == "completed" and "response.completed" in response.text
     else:
         assert call["state"] == "unknown"
-        assert call["diagnostic"]["failure_kind"] == f"model_{'stream_idle' if flow == 'idle' else flow}"
+        assert (
+            call["diagnostic"]["failure_kind"]
+            == f"model_{'stream_idle' if flow == 'idle' else flow}"
+        )
         assert (call["diagnostic"]["stream_frame"] > 2) == (flow == "round_deadline")
         assert "response.completed" not in response.text
     assert len(calls) == 1

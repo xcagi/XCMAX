@@ -800,3 +800,68 @@ def test_unselected_legacy_alias_symlink_blocks_account_setup(account, tmp_path)
     assert exc.value.code == "runtime_storage_invalid"
     assert account.attempts == []
     assert not list(target.iterdir())
+
+
+def test_task_routing_binds_qualified_alternates_only_and_resumes_same_order(account, monkeypatch):
+    routes = [
+        ("litellm", "team-model"),
+        ("litellm", "qualified-alternate"),
+        ("litellm", "unqualified"),
+    ]
+    discovery = Mock(return_value=routes)
+    monkeypatch.setattr(configuration.FailoverDiscovery, "candidates", discovery)
+    monkeypatch.setattr(
+        configuration,
+        "enterprise_model_for_actor",
+        lambda _owner: ("litellm", "qualified-alternate", "platform"),
+    )
+    alternate = configuration.get_account_runtime_settings("41")
+    monkeypatch.setattr(configuration, "enterprise_model_for_actor", lambda _owner: None)
+    primary = configuration.get_account_runtime_settings("41")
+    staged = configuration.get_account_runtime_settings("41", qualify=False, task_routing=True)
+    assert staged.route.identity == primary.route.identity
+    assert staged.authorized_route_identities() == [
+        primary.route.identity,
+        alternate.route.identity,
+    ]
+    assert len(account.attempts) == 2
+    previous = {
+        **staged.route.runtime_identity(),
+        "fallback_routes": [alternate.route.runtime_identity()],
+    }
+    discovery.reset_mock(side_effect=True)
+    discovery.side_effect = AssertionError("continuation must not discover replacement models")
+    resumed = configuration.get_account_runtime_settings("41", previous=previous, task_routing=True)
+    assert [
+        route.identity for route in resumed.qualified_routes()
+    ] == staged.authorized_route_identities()
+
+
+def test_new_task_selects_qualified_route_after_default_qualification_conflict(
+    account, monkeypatch
+):
+    monkeypatch.setattr(
+        configuration.FailoverDiscovery,
+        "candidates",
+        lambda *_: [("litellm", "team-model"), ("litellm", "qualified-alternate")],
+    )
+    monkeypatch.setattr(
+        configuration,
+        "enterprise_model_for_actor",
+        lambda _owner: ("litellm", "qualified-alternate", "platform"),
+    )
+    alternate = configuration.get_account_runtime_settings("41")
+    monkeypatch.setattr(configuration, "enterprise_model_for_actor", lambda _owner: None)
+    account.succeeds = False
+    account.error_code = "runtime_model_request_conflict"
+    with pytest.raises(configuration.RuntimeSetupError, match="409"):
+        configuration.get_account_runtime_settings("41")
+    primary = configuration.get_account_runtime_settings("41", qualify=False)
+    plan = configuration.get_account_runtime_settings("41", qualify=False, task_routing=True)
+    assert plan.route.identity == alternate.route.identity
+    assert len(account.attempts) == 2
+    with pytest.raises(configuration.RuntimeSetupError, match="409"):
+        configuration.get_account_runtime_settings(
+            "41", previous=primary.route.runtime_identity(), task_routing=True
+        )
+    assert len(account.attempts) == 2

@@ -23,7 +23,7 @@ from app.application.agent_runtime.runtime_error_surface import (
 )
 from app.application.market_llm.authentication import validate_demo_destination
 from app.application.market_llm.protocols import Connection, PreparedChatRoute
-from app.application.market_llm.routing import resolve_account_route
+from app.application.market_llm.routing import FailoverDiscovery, resolve_account_route
 from app.application.tenant_workspace_prefs import enterprise_model_for_actor
 from app.infrastructure.modstore_transport import MarketModelError, httpx_sync_client
 from app.infrastructure.xiaox.policy import (
@@ -448,13 +448,16 @@ def _turn_timeout_seconds() -> int:
 
 
 def _account_runtime_inputs(
-    owner: str, previous: dict[str, Any] | None = None
+    owner: str,
+    previous: dict[str, Any] | None = None,
+    *,
+    selected_candidate: tuple[str, str] | None = None,
 ) -> tuple[RuntimeSettings, str, PreparedChatRoute]:
     """Resolve the authoritative account route without writing local state."""
     connection = _account_connection(owner)
     validate_demo_destination(connection)
-    preference = None if previous else enterprise_model_for_actor(owner)
-    selected = None
+    preference = None if previous or selected_candidate else enterprise_model_for_actor(owner)
+    selected = selected_candidate
     if previous:
         provider, model = previous.get("provider_id"), previous.get("model")
         if (
@@ -518,15 +521,109 @@ def _account_runtime_inputs(
     return settings, scope, prepared
 
 
+def _account_task_routes(
+    owner: str,
+    settings: RuntimeSettings,
+    prepared: PreparedChatRoute,
+    previous: dict[str, Any] | None,
+) -> RuntimeSettings:
+    """Freeze exact same-account candidates before business execution."""
+    route = settings.route
+    assert route is not None and settings.qualification_file is not None
+    if route.key_source != "platform":
+        return settings
+    fallbacks = []
+    if previous is not None:
+        frozen = previous.get("fallback_routes", [])
+        if (
+            not isinstance(frozen, list)
+            or len(frozen) > 2
+            or any(not isinstance(item, dict) for item in frozen)
+        ):
+            raise RuntimeSetupError("runtime_changed", "原任务备用路由记录无效。")
+        for identity in frozen:
+            candidate, _, _ = _account_runtime_inputs(owner, identity)
+            candidate.require_qualified()
+            fallbacks.append(candidate)
+        return replace(settings, authorized_fallbacks=tuple(fallbacks))
+
+    discovery = FailoverDiscovery(
+        prepared.connection,
+        None,
+        httpx_sync_client,
+        {"provider": prepared.route[0], "model": prepared.route[1]},
+    )
+    for candidate_choice in discovery.candidates(*prepared.route):
+        if candidate_choice == prepared.route:
+            continue
+        try:
+            candidate, _, _ = _account_runtime_inputs(owner, selected_candidate=candidate_choice)
+            candidate.require_qualified()
+            replace(settings, authorized_fallbacks=(*fallbacks, candidate))
+        except (RuntimeSetupError, RuntimePolicyError):
+            continue
+        fallbacks.append(candidate)
+        if len(fallbacks) == 2:
+            break
+    if fallbacks:
+        attempt = _read_setup_attempt(
+            settings.qualification_file.with_name("setup-attempt.json"), settings.qualification_file
+        )
+        if (
+            attempt.get("state") == "failed"
+            and attempt.get("route_identity") == route.identity
+            and attempt.get("host_identity") == qualification_host_identity()
+            and attempt.get("error_code")
+            in {
+                "runtime_model_request_conflict",
+                "runtime_model_rate_limited",
+                "runtime_model_gateway_unavailable",
+            }
+        ):
+            try:
+                settings.require_qualified()
+            except RuntimePolicyError:
+                # Only a new, not-yet-bound business task can choose a new primary.
+                # The failed qualification and its billing evidence stay on the original route.
+                selected, *remaining = fallbacks
+                compatible = []
+                for candidate in remaining:
+                    try:
+                        replace(selected, authorized_fallbacks=(*compatible, candidate))
+                    except RuntimePolicyError:
+                        continue
+                    compatible.append(candidate)
+                return replace(selected, authorized_fallbacks=tuple(compatible))
+    return replace(settings, authorized_fallbacks=tuple(fallbacks))
+
+
 def get_account_runtime_settings(
     owner: str,
     *,
     previous: dict[str, Any] | None = None,
     retry: bool = False,
     qualify: bool = True,
+    task_routing: bool = False,
 ) -> RuntimeSettings:
     """Called only after the gateway verifies the actor and any existing task owner."""
     settings, scope, prepared = _account_runtime_inputs(owner, previous)
+    if task_routing:
+        selected = _account_task_routes(owner, settings, prepared, previous)
+        if selected.route != settings.route:
+            assert selected.route is not None
+            selected_route = selected.route
+            choice = (
+                selected_route.provider_id,
+                selected_route.model.removeprefix(selected_route.provider_id + "/"),
+            )
+            prepared = _prepared_route(prepared.connection, choice)
+            refreshed = _model_route(prepared)
+            if refreshed.identity != selected_route.identity:
+                raise RuntimeSetupError(
+                    "runtime_changed", "备用模型签名已变化，请重新读取模型设置。"
+                )
+            selected = replace(selected, route=refreshed)
+        settings = selected
     root, destination, route = settings.runtime_root, settings.qualification_file, settings.route
     assert root is not None and destination is not None and route is not None
     _private_directory(root.parent)

@@ -348,8 +348,15 @@ class RuntimeSettings:
                 or candidate.codex_bin != self.codex_bin
             ):
                 raise RuntimePolicyError("Fallback routes must share one runtime without nesting")
-            if "market" in (self.route.gateway_kind, candidate.route.gateway_kind):
-                raise RuntimePolicyError("Account routes do not yet authorize model fallback")
+            if "market" in (self.route.gateway_kind, candidate.route.gateway_kind) and not (
+                self.route.gateway_kind == candidate.route.gateway_kind == "market"
+                and self.route.key_source == candidate.route.key_source == "platform"
+                and self.route.base_url == candidate.route.base_url
+                and self.route.credential == candidate.route.credential
+            ):
+                raise RuntimePolicyError(
+                    "Account fallback requires one authorized platform account"
+                )
             if candidate.route.identity in identities:
                 raise RuntimePolicyError("Authorized fallback routes must be distinct")
             identities.add(candidate.route.identity)
