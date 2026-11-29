@@ -54,6 +54,7 @@ PUBLIC_AGENT_SERVICE_ERROR = "Agent 服务暂时不可用，请稍后重试"
 PUBLIC_APPROVAL_ERROR = "approval_grant 无效、过期或与当前步骤不匹配"
 _XIAOX_CONTROL_MESSAGES = {
     "reconciliation_required": "原任务执行结果尚需核对，暂不能恢复或重试",
+    "conversation_changed": "原会话已清空、删除或授权已变更，无法恢复；已保存的任务回执仍可核对。",
     "owner_changed": "任务身份或授权已变化，请确认当前账号与原任务的业务范围",
     "identity_override": "续跑不能修改原任务的运行范围，请从原任务继续操作",
     "run_inactive": "终态任务不能恢复；重新执行业务请提交新任务",
