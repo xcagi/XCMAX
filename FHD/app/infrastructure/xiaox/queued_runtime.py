@@ -10,14 +10,13 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
-    RunStatus,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -467,11 +466,14 @@ def enqueue_resume(
     from app.application.agent_orchestrator.task_models import task_from_run
     from app.db.models.agent import AgentTaskExecutionRecord
     from app.domain.task_lifecycle.adapters import (
-        canonical_execution_state,
         canonicalize,
         execution_requeue_allowed,
     )
     from app.domain.task_lifecycle.control import SessionBook
+    from app.infrastructure.xiaox.receipt_projection import (
+        stage_continuation_checkpoint,
+        validate_synchronous_continuation_receipts,
+    )
 
     store._reject_legacy_binding(parent)
     repository = store.repository
@@ -558,32 +560,22 @@ def enqueue_resume(
             for call in metadata.get("calls", {}).values()
         ):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚未确定，不能重放")
-        expected = parent
+        expected, first_admission = parent, False
         if canonicalize("agent", parent.status) == "running":
-            parked = canonical_execution_state(str(execution.state)) if execution else ""
-            if execution is None or parked not in {
-                "waiting_approval",
-                "waiting_input",
-                "waiting_auth",
-                "blocked",
-            }:
-                raise XiaoxBindingError("binding_conflict", "原任务缺少已让出执行权的队列回执")
-            # The worker already yielded this exact queue row. Persist that
-            # existing fact before requeueing; both checkpoints roll back if
-            # publishing the continuation or queue fails below.
-            current.status = cast(RunStatus, parked)
-            current.add_event(
-                "runtime.queue_wait_observed",
-                "已核对原后台队列的等待状态",
-                {"queue_state": parked, "execution_count": execution.execution_count},
-            )
+            first_admission = stage_continuation_checkpoint(db, queue, current, execution)
             if not repository.save_if_unchanged_in_session(db, current, parent):
                 raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
             expected = copy.deepcopy(current)
+            # Commands share this run fence. Recheck after acquiring it, while
+            # the original parent still supplies its resumable control state.
+            store._validate_control(parent)
+            if first_admission:
+                validate_synchronous_continuation_receipts(db, parent)
         mutation(current, metadata)
         if not repository.save_if_unchanged_in_session(db, current, expected):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
-        queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)
+        if not first_admission:
+            queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)
     return current
 
 
