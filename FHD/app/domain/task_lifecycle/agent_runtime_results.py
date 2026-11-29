@@ -63,6 +63,39 @@ def withhold_runtime_output(result: dict[str, Any], *, status: str, error: str) 
     )
 
 
+def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
+    """Describe the current failure; recovered attempts remain in their own ledger."""
+    stage = kind = reason = ""
+    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
+        report = run.metadata.get("runtime_goal_verification") or {}
+        stage = "goal_verification"
+        kind = str(
+            result["exit_status"]
+            if result["exit_status"] == "goal_verification_invalid_gap"
+            else report.get("error_code") or "goal_verification_required"
+        )
+        reason = str(report.get("feedback") or result.get("error") or "")
+    elif result.get("execution_state") == "unknown":
+        model_unknown = model_unsettled(run.metadata.get("xiaox_runtime") or {})
+        stage = "model" if model_unknown else "business"
+        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
+        reason = str(result.get("error") or "")
+    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
+        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
+        kind = str(
+            run.metadata.get("runtime_failure_kind")
+            or result.get("error_code")
+            or result.get("exit_status")
+            or "runtime_failed"
+        )
+        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+        if kind == "model_call_budget_exhausted":
+            stage = "model"
+        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
+            stage = "planning"
+    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
+
+
 def receipt_state(row: dict[str, Any]) -> str:
     """Require the durable child state and its latest receipt to agree.
 

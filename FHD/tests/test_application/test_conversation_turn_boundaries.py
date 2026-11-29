@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -212,12 +213,13 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
     context = body.context
     turn = context["turn_id"]
     owner = str(runtime.actor.user_id)
+    request_key = canonical_digest({"turn_id": turn, "owner": owner})
     run = AgentRun(user_id=owner, message=body.message, run_id="queued-run")
     receipt = {"state": "queued", "turn_id": turn}
     run.metadata.update(
         runtime_context=context,
         runtime_type="xiaox",
-        runtime_requests={canonical_digest({"turn_id": turn, "owner": owner}): receipt},
+        runtime_requests={request_key: receipt},
     )
     run.final_output["xiaox_result"] = {"ok": True, "output": "其他轮次的结果"}
     repository = runtime.compiled.repository
@@ -240,8 +242,14 @@ def test_queued_turn_preserves_one_durable_assistant_id(runtime, monkeypatch, se
     if settled_by != "ack":
         evidence = _prepare_history(store, context, "boundary-session", runtime.actor.user_id)
         assert evidence["_chat_history_ids"] == ack["message_ids"][:1]
-        receipt.update(finished)
-        repository.save(run)
+        previous = repository.get(run.run_id)
+        run = copy.deepcopy(previous)
+        run.metadata["runtime_requests"][request_key].update(finished)
+        assert repository.save_if_unchanged(run, previous)
+        assert repository.get(run.run_id).metadata["runtime_requests"][request_key] == {
+            "turn_id": turn,
+            **finished,
+        }
     if settled_by == "withdrawn":
         assert (
             store.delete_messages_from(
@@ -303,20 +311,29 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
         {"run_id": run.run_id, "execution_state": "queued", "output": "已排队"}
     )
     ack = persist_chat_turn(owner, body.message, context, queued)
-    original.update(
-        state="returned",
-        result={
-            "run_id": run.run_id,
-            "execution_state": "blocked",
-            "ok": False,
-            "reconciliation_required": True,
-            "output": "需核对",
-        },
-    )
+    previous = repository.get(run.run_id)
+    run = copy.deepcopy(previous)
+    blocked_result = {
+        "run_id": run.run_id,
+        "execution_state": "blocked",
+        "ok": False,
+        "reconciliation_required": True,
+        "output": "需核对",
+    }
+    run.metadata["runtime_requests"][original_key].update(state="returned", result=blocked_result)
     run.status = "blocked"
-    repository.save(run)
+    assert repository.save_if_unchanged(run, previous)
+    persisted = repository.get(run.run_id)
+    assert persisted.status == "blocked"
+    assert persisted.metadata["runtime_requests"][original_key] == {
+        "state": "returned",
+        "turn_id": turn,
+        "result": blocked_result,
+    }
     assert reconcile_queued_chat_reply(context, turn, run.run_id)
 
+    previous = repository.get(run.run_id)
+    run = copy.deepcopy(previous)
     latest = {
         "run_id": run.run_id,
         "execution_state": "completed",
@@ -337,7 +354,15 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
     }
     run.final_output["xiaox_result"] = latest
     run.status = "completed"
-    repository.save(run)
+    assert repository.save_if_unchanged(run, previous)
+    persisted = repository.get(run.run_id)
+    assert persisted.status == "completed"
+    assert persisted.metadata["runtime_requests"][retry_key] == {
+        "state": "returned",
+        "turn_id": "retry-turn",
+        "result": latest,
+    }
+    assert persisted.final_output["xiaox_result"] == latest
     with tenant_scope(runtime.actor.tenant_id):
         history = store.get_history(
             session_id="boundary-session", user_id=runtime.actor.user_id, turn_id=turn

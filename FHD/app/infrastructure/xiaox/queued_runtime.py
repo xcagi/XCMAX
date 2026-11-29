@@ -36,6 +36,27 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def admit_runtime_request(run: AgentRun, key: str, digest: str, turn_id: str) -> None:
+    """Bind a newly admitted request and its outer chat identity in the owning CAS."""
+    requests = run.metadata.setdefault("runtime_requests", {})
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    outer_key = pending.get("request_key")
+    worker = bool(
+        isinstance(outer_key, str)
+        and turn_id == pending.get("worker_turn_id")
+        and turn_id == "queue_" + canonical_digest([run.run_id, outer_key])
+        and pending.get("state") == "queued"
+        and (requests.get(outer_key) or {}).get("state") == "queued"
+    )
+    requests[key] = {
+        "digest": digest,
+        "state": "admitted",
+        "turn_id": turn_id,
+        "created_at": utc_now_iso(),
+    }
+    run.metadata["runtime_current_request_key"] = outer_key if worker else key
+
+
 def durable_queue(repository: SQLAlchemyAgentRunRepository) -> SQLAlchemyTaskExecutionRepository:
     queue = get_task_execution_repository()
     if not isinstance(queue, SQLAlchemyTaskExecutionRepository):
@@ -59,6 +80,7 @@ def stage_queued_request(
     }
     run.status = "queued"
     run.error = ""
+    run.metadata["runtime_current_request_key"] = request_key
     run.metadata["_xiaox_queued_request"] = {
         **copy.deepcopy(payload),
         "request_key": request_key,

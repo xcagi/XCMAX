@@ -9,7 +9,7 @@ and a publishable result is not a delivery acknowledgement.
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 from app.domain.task_lifecycle.results import (
@@ -21,6 +21,9 @@ from app.domain.task_lifecycle.results import (
     execution_result_states,
 )
 
+if TYPE_CHECKING:
+    from app.application.agent_orchestrator.run_models import AgentRun
+
 _APPROVAL = {"waiting_approval", "awaiting_approval", "pending_approval"}
 _WAITING = _APPROVAL | {"waiting_user", "waiting_input", "waiting_auth"}
 _ACTIVE = {"running", "processing", "accepted", "submitted", "retrying", "pending"}
@@ -28,6 +31,125 @@ _ACTIVE = {"running", "processing", "accepted", "submitted", "retrying", "pendin
 
 def _mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _run_evidence_snapshot(run: AgentRun) -> dict:
+    """Specialized CAS validates source facts, excluding their derived views."""
+    snapshot = copy.deepcopy(run.to_dict())
+    for key in STATE_DIMENSION_FIELDS:
+        snapshot.pop(key)
+    return snapshot
+
+
+def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
+    """The CAS seam may add an observation marker, never rewrite execution facts."""
+    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
+    if previous.status not in {
+        "queued",
+        "planning",
+        "running",
+        "retrying",
+        "blocked",
+        "cancelled",
+        "paused",
+    }:
+        return False
+    if previous.status == "blocked" and not previous.metadata.get("stream_interruption"):
+        return False
+    if run.status not in {"running", "blocked", "cancelled", "paused"}:
+        return False
+    state = run.metadata.get("stream_interruption")
+    if not isinstance(state, dict) or state.get("replay_allowed") is not False:
+        return False
+    if (
+        state.get("business_outcome") != "unknown"
+        or run.final_output.get("stream_interruption") != state
+    ):
+        return False
+    if run.status in {"cancelled", "paused"} and (
+        (previous.metadata.get("control") or {}).get("state") != run.status
+        or previous.status != run.status
+    ):
+        return False
+    if run.status not in {"cancelled", "paused"} and (run.status == "running") != bool(
+        state.get("worker_pending")
+    ):
+        return False
+    recovery = previous.metadata.get("recovery")
+    recovery = recovery if isinstance(recovery, dict) else {}
+    if run.metadata.get("non_retryable") is not True or run.metadata.get("recovery") != {
+        **recovery,
+        "state": "manual_reconciliation_required",
+        "stream_interruption": state,
+    }:
+        return False
+    for snapshot in (before, after):
+        snapshot["metadata"] = {
+            key: value
+            for key, value in snapshot["metadata"].items()
+            if key not in {"non_retryable", "recovery"}
+        }
+    for key in ("metadata", "final_output"):
+        before[key] = {k: v for k, v in before[key].items() if k != "stream_interruption"}
+        after[key] = {k: v for k, v in after[key].items() if k != "stream_interruption"}
+    events = after.pop("events")
+    prior_events = before.pop("events")
+    if len(events) != len(prior_events) + 1 or events[:-1] != prior_events:
+        return False
+    if events[-1].get("event_type") != "run.observation_interrupted":
+        return False
+    for key in ("status", "updated_at"):
+        before.pop(key)
+        after.pop(key)
+    return before == after
+
+
+def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
+    """Accept precisely the lifecycle's pause/cancel delta, including its replay gate."""
+    from app.application.agent_orchestrator.run_lifecycle import RunLifecycleMixin
+
+    control = run.metadata.get("control") or {}
+    if run.status not in {"paused", "cancelled"} or control.get("state") != run.status:
+        return False
+    expected = copy.deepcopy(previous)
+    RunLifecycleMixin._mark_controlled(
+        expected,
+        "pause" if run.status == "paused" else "cancel",
+        requested_by=control.get("requested_by", ""),
+        command_id=control.get("command_id", ""),
+    )
+    if run.status == "paused":
+        expected.metadata["control"]["resume_status"] = (
+            "waiting_user" if previous.status == "waiting_user" else "running"
+        )
+    before, after = _run_evidence_snapshot(expected), _run_evidence_snapshot(run)
+    events = after.pop("events")
+    before.pop("events")
+    original = [event.to_dict() for event in previous.events]
+    if events[: len(original)] != original or any(
+        event.get("event_type") not in {"run.paused", "run.cancelled"}
+        for event in events[len(original) :]
+    ):
+        return False
+    before.pop("updated_at")
+    after.pop("updated_at")
+    return before == after
+
+
+def valid_stream_tool_audit_update(run: AgentRun, previous: AgentRun) -> bool:
+    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
+    old = before["metadata"].pop("stream_tool_audit", [])
+    new = after["metadata"].pop("stream_tool_audit", [])
+    if len(new) != len(old) + 1 or new[:-1] != old:
+        return False
+    events, prior_events = after.pop("events"), before.pop("events")
+    if len(events) != len(prior_events) + 1 or events[:-1] != prior_events:
+        return False
+    if events[-1].get("event_type") != "tool.receipt_observed":
+        return False
+    before.pop("updated_at")
+    after.pop("updated_at")
+    return before == after
 
 
 def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
@@ -40,12 +162,15 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         for key in (
             "xiaox_runtime",
             "runtime_requests",
+            "runtime_current_request_key",
             "runtime_goal_verification_task",
             "runtime_goal_verification",
             "delivery_receipts",
         ):
             if key in previous.metadata:
                 run.metadata[key] = copy.deepcopy(previous.metadata[key])
+            elif key == "runtime_current_request_key":
+                run.metadata.pop(key, None)
         if "xiaox_result" in previous.final_output:
             run.final_output["xiaox_result"] = copy.deepcopy(previous.final_output["xiaox_result"])
     for key in ("approval_receipt", "approval_decision", "approval_timeout"):

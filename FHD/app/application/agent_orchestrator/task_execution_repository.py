@@ -17,6 +17,10 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
+from app.application.agent_orchestrator.task_approval_expiry import (
+    _approval_timeout_run,
+    _same_execution_run,
+)
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
@@ -26,8 +30,6 @@ from app.application.agent_orchestrator.task_execution_models import (
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
-    _approval_timeout_run,
-    _same_execution_run,
 )
 from app.domain.task_lifecycle.adapters import APPROVAL_STATES, LEASED_STATES
 

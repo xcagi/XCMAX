@@ -77,10 +77,12 @@ describe('authoritative employee task projection', () => {
     const uncertain = {
       ...task,
       status: 'completed',
+      approval_status: 'pending',
       active_run: { run_id: 'r', user_id: 'u', message: '', status: 'completed', final_output: { reconciliation_required: true } },
     }
     expect(employeeTaskSnapshot({ ...input, tasks: [uncertain] })).toMatchObject({
       status: 'unknown',
+      stage: '执行结果待核对',
       officeState: 'error',
       visuallyBusy: false,
     })
@@ -105,6 +107,13 @@ describe('authoritative employee task projection', () => {
     expect(employeeIdOfTask(shared)).toBe('second')
     expect(employeeTaskSnapshot({ ...input, empId: 'first', tasks: [shared] }).officeState).toBe('done')
     expect(employeeTaskSnapshot({ ...input, empId: 'second', tasks: [shared] }).officeState).toBe('working')
+    const awaitingApproval = { ...shared, status: 'waiting_user', approval_status: 'pending' }
+    expect(employeeTaskSnapshot({ ...input, empId: 'first', tasks: [awaitingApproval] })).toMatchObject({
+      status: 'completed', stage: '已完成', officeState: 'done',
+    })
+    expect(employeeTaskSnapshot({ ...input, empId: 'second', tasks: [awaitingApproval] })).toMatchObject({
+      status: 'waiting_user', stage: '等待审批', officeState: 'waiting',
+    })
     shared.metadata.employee_assignments[0].status = 'running'
     expect(employeeIdOfTask(shared)).toBe('')
     expect(tasksForEmployee([shared], 'first')).toHaveLength(1)

@@ -285,6 +285,12 @@ describe('useWorkflowEmployeeDesks shared task projection', () => {
     expect(first.captured.isBusy(first.captured.desks.value[0])).toBe(true)
     taskCenter.tasks = [{ ...running, status: 'waiting_user' }]
     expect(first.captured.desks.value[0].snapshot?.officeState).toBe('waiting')
+    expect(second.captured.statusLine(second.captured.desks.value[0])).toBe('等待处理')
+    taskCenter.tasks = [{
+      ...running, status: 'waiting_user', approval_status: 'pending', approval_required: true,
+      capabilities: { approve: true, pause: true, cancel: true, resume: false, retry: false, evidence: true },
+    }]
+    expect(first.captured.desks.value[0].snapshot?.officeState).toBe('waiting')
     expect(second.captured.statusLine(second.captured.desks.value[0])).toBe('等待审批')
     taskCenter.stale = true
     expect(first.captured.isBusy(first.captured.desks.value[0])).toBe(false)
