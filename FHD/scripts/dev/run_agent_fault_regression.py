@@ -1,6 +1,7 @@
 """Run WG10's existing fault paths; require original live-model receipts for acceptance.
 
 --faults-only is the credential-free PR lane. It never declares WG10 accepted.
+--contracts-only runs the cross-module boundary matrix without native network tools.
 The default also verifies the existing protected-main 13x3 holdout artifacts;
 it does not create credentials, qualify a route or substitute a model response.
 """
@@ -62,6 +63,48 @@ CASES = {
         APP + "test_chat_stream_run_interruption.py",
     ),
 }
+# Production producer/consumer paths; external model/provider responses remain fixtures.
+CONTRACT_CASES = {
+    "C01": (
+        APP + "test_cross_module_execution_contracts.py",
+        APP
+        + "test_approval_transaction.py::test_process_death_preserves_atomic_approval_and_pollable_dispatch",
+        APP
+        + "test_approval_session_renewal.py::test_enqueue_failure_rolls_back_session_and_allows_retry",
+    ),
+    "C02": (
+        APP + "test_cross_module_recovery_faults.py",
+        APP + "test_cross_module_import_transactions.py",
+        APP
+        + "test_cross_module_execution_transactions.py::test_stale_cross_module_claim_cannot_reach_business_writes",
+        APP
+        + "test_customer_uncertain_entrypoint_receipts.py::test_committed_customer_uncertainty_survives_real_entrypoint",
+        APP
+        + "test_native_task_recovery_receipts.py::test_retry_queue_failure_rolls_back_receipt_and_terminal_transition",
+        APP
+        + "test_native_task_recovery_receipts.py::test_original_write_receipt_settles_open_effect_before_another_worker_takes_lease",
+    ),
+    "C03": (
+        APP
+        + "test_goal_verification_task.py::test_late_review_cannot_override_original_control_or_authority",
+        APP
+        + "test_goal_verification_task.py::test_receipt_committed_between_snapshot_and_cas_invalidates_old_verdict",
+        APP
+        + "test_goal_verification_task.py::test_expired_worker_lease_cannot_publish_a_late_semantic_verdict",
+        APP
+        + "test_goal_verification_recovery.py::test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_alone",
+        APP
+        + "test_goal_verification_recovery.py::test_process_loss_does_not_clear_an_unknown_model_charge_or_start_a_new_review",
+        APP
+        + "test_verification_recovery.py::test_queue_changed_during_crash_reverification_fails_same_transaction_cas",
+        APP
+        + "test_xiaox_workbook_receipt_recovery.py::test_reverify_original_child_releases_scoped_file_without_dispatch",
+        APP
+        + "test_xiaox_chat_delivery.py::test_dispatcher_recovers_chat_delivery_after_restart_without_reexecuting",
+        APP
+        + "test_xiaox_chat_delivery.py::test_delivery_cannot_publish_snapshot_cancelled_after_scan",
+    ),
+}
 _DESELECTED = 0
 
 
@@ -82,8 +125,10 @@ def pytest_collection_finish(session):
         )
 
 
-def selectors() -> list[str]:
-    selected = {selector for group in CASES.values() for selector in group}
+def selectors(matrix: dict | None = None) -> list[str]:
+    selected = {
+        selector for group in (CASES if matrix is None else matrix).values() for selector in group
+    }
     return sorted(s for s in selected if "::" not in s or s.split("::")[0] not in selected)
 
 
@@ -94,7 +139,7 @@ def _matches(case, selector: str) -> bool:
     return actual == prefix or actual.startswith(prefix + ".")
 
 
-def summarize_faults(path: Path, collection: Path) -> dict:
+def summarize_faults(path: Path, collection: Path, matrix: dict | None = None) -> dict:
     """Reject omissions, skips, xfails and failures using native pytest JUnit."""
     cases = list(ElementTree.parse(path).getroot().iter("testcase"))
     collected = json.loads(collection.read_text())
@@ -116,7 +161,7 @@ def summarize_faults(path: Path, collection: Path) -> dict:
     ):
         raise ValueError("fault matrix was deselected, duplicated or not completely executed")
     groups = {}
-    for key, expected in CASES.items():
+    for key, expected in (CASES if matrix is None else matrix).items():
         selected = [case for case in cases if any(_matches(case, item) for item in expected)]
         missing = [item for item in expected if not any(_matches(case, item) for case in cases)]
         failed = sum(
@@ -186,24 +231,36 @@ def run_pytest(command: list[str], environment: dict[str, str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--faults-only", action="store_true", help="PR evidence only; J10 remains BLOCKED"
+    )
+    mode.add_argument(
+        "--contracts-only", action="store_true", help="Cross-module PR subset; WG10 stays BLOCKED"
     )
     parser.add_argument("--output", type=Path, default=ROOT / "test_reports/agent_fault_regression")
     parser.add_argument("--model-reports", type=Path, default=ROOT / "test_reports")
     args = parser.parse_args(argv)
     from scripts.dev.benchmark_evidence import evidence_identity, trial_artifact
 
+    matrix = CONTRACT_CASES if args.contracts_only else {**CASES, **CONTRACT_CASES}
+    execution_mode = "cross_module_contract" if args.contracts_only else "fault_injection"
     args.output.mkdir(parents=True, exist_ok=True)
     junit = args.output.resolve() / "faults-junit.xml"
     collection = args.output.resolve() / "faults-collected.json"
     report_path = args.output.resolve() / "wg10.json"
     for path in (junit, collection, report_path):
         path.unlink(missing_ok=True)
-    identity = evidence_identity(Path(__file__), execution_mode="fault_injection")
+    identity = evidence_identity(Path(__file__), execution_mode=execution_mode)
     versions = {
         name: importlib.metadata.version(name)
-        for name in ("pytest", "hypothesis", "sqlalchemy", "httpx", "langgraph")
+        for name in (
+            "pytest",
+            "sqlalchemy",
+            "httpx",
+            "langgraph",
+            *(() if args.contracts_only else ("hypothesis",)),
+        )
     }
     # Resolve vendored packages from this checkout, even with editable installs
     # pointing to another worktree. Pytest owns the isolated DB/tool fixtures.
@@ -214,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     environment = {
         **os.environ,
-        "REQUIRE_RESILIENCE_TOOLS": "1",
+        "REQUIRE_RESILIENCE_TOOLS": "0" if args.contracts_only else "1",
         "XCAGI_SKIP_INTENT_LLM": "1",
         "PYTEST_ADDOPTS": "",
         "XCAGI_FAULT_COLLECTION_PATH": str(collection),
@@ -231,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             "addopts=-p no:xdist --import-mode=importlib",
             "-o",
             "xfail_strict=true",
-            *selectors(),
+            *selectors(matrix),
             "-q",
             "--no-cov",
             "--tb=short",
@@ -240,49 +297,66 @@ def main(argv: list[str] | None = None) -> int:
         environment,
     )
     try:
-        groups = summarize_faults(junit, collection)
+        groups = summarize_faults(junit, collection, matrix)
     except (OSError, ValueError, KeyError, TypeError, ElementTree.ParseError) as error:
-        groups = {key: {"status": "BLOCKED", "reason": str(error)} for key in CASES}
-    after = evidence_identity(Path(__file__), execution_mode="fault_injection")
+        groups = {key: {"status": "BLOCKED", "reason": str(error)} for key in matrix}
+    after = evidence_identity(Path(__file__), execution_mode=execution_mode)
     unchanged = all(identity[key] == after[key] for key in ("source_sha", "dataset_sha256"))
-    faults_passed = (
-        exit_code == 0 and unchanged and all(g["status"] == "PASS" for g in groups.values())
-    )
+    matrix_passed = bool(groups) and all(g["status"] == "PASS" for g in groups.values())
     groups["J10"] = {"status": "BLOCKED", "reason": "live_model_evidence_not_requested"}
-    if not args.faults_only:
+    if not (args.faults_only or args.contracts_only):
         try:
             groups["J10"] = verify_real_model(args.model_reports.resolve(), identity["source_sha"])
         except (OSError, ValueError, KeyError, TypeError) as error:
             groups["J10"] = {"status": "BLOCKED", "reason": str(error)}
-    final = evidence_identity(Path(__file__), execution_mode="fault_injection")
-    clean = (
-        unchanged
-        and not any(stage["tracked_source_dirty"] for stage in (identity, after, final))
-        and all(identity[key] == final[key] for key in ("source_sha", "dataset_sha256"))
+    final = evidence_identity(Path(__file__), execution_mode=execution_mode)
+    unchanged = unchanged and all(
+        identity[key] == final[key] for key in ("source_sha", "dataset_sha256")
     )
+    clean = unchanged and not any(
+        stage["tracked_source_dirty"] for stage in (identity, after, final)
+    )
+    matrix_passed = exit_code == 0 and unchanged and matrix_passed
+    contracts_passed = (
+        matrix_passed
+        and bool(CONTRACT_CASES)
+        and all(groups[key]["status"] == "PASS" for key in CONTRACT_CASES)
+    )
+    faults_passed = matrix_passed and not args.contracts_only
     accepted = faults_passed and clean and groups["J10"]["status"] == "PASS"
     report = {
         **identity,
         "tracked_source_dirty": not clean,
-        "scope": "WG10 fault regressions; excludes long-running production acceptance",
+        "scope": (
+            "Cross-module engineering contracts; excludes full WG10 and production acceptance"
+            if args.contracts_only
+            else "WG10 fault regressions and cross-module contracts; excludes long-running production acceptance"
+        ),
+        "matrix_sources": matrix,
         "versions": versions,
         "pytest_exit_code": exit_code,
         "junit": trial_artifact(junit) if junit.is_file() else None,
         "collection": trial_artifact(collection) if collection.is_file() else None,
         "groups": groups,
+        "contracts_passed": contracts_passed,
         "faults_passed": faults_passed,
         "wg10_accepted": accepted,
-        "status": "PASS" if accepted else "FAIL" if not faults_passed else "BLOCKED",
+        "status": "PASS" if accepted else "FAIL" if not matrix_passed else "BLOCKED",
     }
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(
         json.dumps(
-            {"faults_passed": faults_passed, "wg10_accepted": accepted, "report": str(report_path)}
+            {
+                "contracts_passed": contracts_passed,
+                "faults_passed": faults_passed,
+                "wg10_accepted": accepted,
+                "report": str(report_path),
+            }
         )
     )
-    return 0 if accepted or (args.faults_only and faults_passed) else 1
+    return 0 if accepted or ((args.faults_only or args.contracts_only) and matrix_passed) else 1
 
 
 if __name__ == "__main__":

@@ -91,7 +91,14 @@ class Store:
 
     def _validate_current(self, run, metadata, generation):
         assert metadata["generation"] == generation
-        validate_runtime_goal(run)
+        # Match the host's first-admission exception; existing evidence still
+        # requires its original goal, including after that goal was removed.
+        if (
+            run.metadata.get("runtime_goal_contract")
+            or metadata.get("calls")
+            or run.metadata.get("runtime_goal_digest")
+        ):
+            validate_runtime_goal(run)
         if self.auth_error:
             raise XiaoxBindingError(self.auth_error, "authority revoked")
 

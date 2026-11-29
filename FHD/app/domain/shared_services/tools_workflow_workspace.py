@@ -494,6 +494,9 @@ def _registered_router_employee(
         context_only=action == "context",
     )
     ok = bool(result.get("success")) and (not bool(result.get("blocked_by_risk_gate")))
+    from app.application.employee_runtime.result_verifier import pending_employee_result
+
+    pending = pending_employee_result(result)
     artifacts = []
     if ok:
         from app.application.tools.workflow_spreadsheet_scope import employee_output_receipts
@@ -501,8 +504,15 @@ def _registered_router_employee(
         artifacts = employee_output_receipts(employee_id, result, runtime_context, workspace_root)
     return {
         "success": ok,
-        "message": "员工执行完成" if ok else str(result.get("error") or "员工执行失败"),
+        "message": (
+            "员工任务已接收，尚待原任务完成"
+            if pending
+            else "员工执行完成"
+            if ok
+            else str(result.get("error") or "员工执行失败")
+        ),
         "employee_id": employee_id,
         "data": result,
         "artifacts": artifacts,
+        **pending,
     }

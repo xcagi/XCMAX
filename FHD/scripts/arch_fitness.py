@@ -26,6 +26,206 @@ BASELINE_FILE = Path(__file__).resolve().parent / "arch_fitness_baseline.txt"
 VIOLATIONS: list[str] = []
 WARNINGS: list[str] = []
 
+# Only admission/delegation seams: vendor I/O and fixed workflow iteration are
+# intentionally outside this contract. Include both sides of the admin move.
+_AGENT_ADAPTERS = {
+    "application/ai_chat_app_service.py": {
+        "AIChatApplicationService._process_chat_impl": "app.application.agent_runtime.chat.run_runtime_chat",
+    },
+    "application/employee_runtime/agent_runner.py": {
+        "run_employee_agent_loop": "app.application.agent_runtime.gateway.run_runtime_task"
+    },
+    "application/group_chat/employee_registry.py": {
+        "_default_completion": "app.application.agent_runtime.gateway.run_runtime_task_async"
+    },
+    "fastapi_routes/mobile_extensions/backends.py": {
+        "execute_employee": "app.application.employee_runtime.executor.execute_employee_task_local"
+    },
+    "application/attachment_evidence.py": {"collect_evidence": ""},
+    "application/super_employee/development.py": {
+        "DevelopmentWorkflow.run_dev_task_loop_locked": "self._coding.run_once",
+    },
+    "application/super_employee_service.py": {
+        "SuperEmployeeService.invoke": "app.application.super_employee.canonical.submit",
+        "SuperEmployeeService.invoke_stream": "app.application.super_employee.canonical.submit",
+    },
+    "application/employee_runtime/task_continuity.py": {
+        "TaskContinuityRuntime.dispatch": "orchestrator.start_run_from_plan",
+    },
+    **{
+        f"{root}/employee_run.py": {
+            "EmployeeRunner.run": "self._backend.execute",
+            "execute_admitted_employee": "execute",
+        }
+        for root in ("fastapi_routes/admin_control", "application/admin_control")
+    },
+    **{
+        f"{root}/employee_backend.py": {
+            "CanonicalEmployeeBackend.execute": "app.application.agent_orchestrator.tool_executor.execute_with_tool_deadline",
+        }
+        for root in ("fastapi_routes/admin_control", "application/admin_control")
+    },
+}
+_RAW_AGENT_CALLS = {
+    "chat_completion",
+    "chat_completion_openai_format",
+    "mod_employee_complete",
+    "execute_tool",
+    "AgentToolExecutor",
+    "_invoke_native",
+    "_invoke_native_stream",
+}
+
+
+def _agent_body_nodes(node: ast.AST):
+    """Inspect executed syntax; a nested helper is visited only when called."""
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            yield from _agent_body_nodes(child)
+
+
+def _agent_call_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return f"{_agent_call_name(node.value)}.{node.attr}"
+    return ""
+
+
+def check_agent_entrypoints() -> None:
+    """A01: adapters delegate once and cannot grow a private model/tool loop."""
+    for relative, contracts in _AGENT_ADAPTERS.items():
+        path = APP_DIR / relative
+        if not path.is_file():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        functions = {}
+        aliases = {}
+        for node in ast.walk(tree):
+            scope = parents.get(node)
+            while scope is not None and not isinstance(
+                scope, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                scope = parents.get(scope)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names, parent = [node.name], parents.get(node)
+                while parent is not None:
+                    if isinstance(parent, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                        names.insert(0, parent.name)
+                    parent = parents.get(parent)
+                functions[".".join(names)] = node
+            elif isinstance(node, ast.ImportFrom):
+                package = ["app", *Path(relative).parts[:-1]]
+                module = node.module or ""
+                if node.level:
+                    module = ".".join(package[: len(package) + 1 - node.level] + module.split("."))
+                aliases.setdefault(scope, {}).update(
+                    {a.asname or a.name: f"{module}.{a.name}" for a in node.names}
+                )
+            elif isinstance(node, ast.Import):
+                aliases.setdefault(scope, {}).update(
+                    {
+                        a.asname or a.name.split(".")[0]: a.name
+                        if a.asname
+                        else a.name.split(".")[0]
+                        for a in node.names
+                    }
+                )
+
+        def call_name(node):
+            name = _agent_call_name(node.func)
+            if name == "asyncio.to_thread" and node.args:
+                name = _agent_call_name(node.args[0])
+            first, *rest = name.split(".")
+            scope = node
+            while scope is not None:
+                if first in aliases.get(scope, {}):
+                    first = aliases[scope][first]
+                    break
+                scope = parents.get(scope)
+            return ".".join([first, *rest])
+
+        def local_target(name, caller):
+            candidates = [name, f"{caller}.{name}"]
+            if name.startswith("self."):
+                candidates.append(f"{caller.rsplit('.', 1)[0]}.{name[5:]}")
+            return next((candidate for candidate in candidates if candidate in functions), "")
+
+        calls = {
+            name: [node for node in _agent_body_nodes(body) if isinstance(node, ast.Call)]
+            for name, body in functions.items()
+        }
+        for entry, delegate in contracts.items():
+            if entry not in functions:
+                continue  # A moved entry may remain only as a compatibility import.
+            reachable, pending = set(), [entry]
+            while pending:
+                current = pending.pop()
+                if not current or current in reachable:
+                    continue
+                reachable.add(current)
+                pending.extend(local_target(call_name(node), current) for node in calls[current])
+            dispatching = {
+                name
+                for name in reachable
+                if delegate and any(call_name(c) == delegate for c in calls[name])
+            }
+            while expanded := {
+                name
+                for name in reachable - dispatching
+                if any(local_target(call_name(c), name) in dispatching for c in calls[name])
+            }:
+                dispatching.update(expanded)
+            errors = []
+            if delegate and entry not in dispatching:
+                errors.append(f"{entry} must delegate to {delegate}")
+            elif (
+                delegate
+                and delegate != "self._coding.run_once"
+                and sum(call_name(node) == delegate for name in reachable for node in calls[name])
+                != 1
+            ):
+                errors.append(f"{entry} must contain exactly one {delegate} dispatch")
+            for name in reachable:
+                for node in calls[name]:
+                    target = call_name(node)
+                    if (
+                        target.rsplit(".", 1)[-1] in _RAW_AGENT_CALLS
+                        or target in {"subprocess.run", "subprocess.Popen"}
+                        or target.endswith((".chat.completions.create", ".responses.create"))
+                    ):
+                        errors.append(f"{name}:{node.lineno} bypasses the kernel via {target}")
+                for loop in _agent_body_nodes(functions[name]):
+                    if not isinstance(
+                        loop,
+                        (
+                            ast.For,
+                            ast.AsyncFor,
+                            ast.While,
+                            ast.ListComp,
+                            ast.SetComp,
+                            ast.DictComp,
+                            ast.GeneratorExp,
+                        ),
+                    ):
+                        continue
+                    if any(
+                        isinstance(node, ast.Call)
+                        and (
+                            call_name(node) == delegate
+                            and bool(delegate)
+                            or local_target(call_name(node), name) in dispatching
+                        )
+                        for node in _agent_body_nodes(loop)
+                    ):
+                        errors.append(f"{name}:{loop.lineno} repeats admitted execution")
+            if errors:
+                VIOLATIONS.append(
+                    f"[agent-kernel] {path.relative_to(REPO_ROOT)} — " + "; ".join(errors)
+                )
+
 
 def _violation_key(violation: str) -> str:
     """基线键：`[check-type] path`（不含行号与行数后缀）。"""
@@ -63,7 +263,8 @@ def _is_excluded_path(path: Path) -> bool:
 
 def _count_lines(path: Path) -> int:
     try:
-        return sum(1 for _ in path.open(encoding="utf-8", errors="replace"))
+        with path.open(encoding="utf-8", errors="replace") as source:
+            return sum(1 for _ in source)
     except (OSError, UnicodeDecodeError):
         return 0
 
@@ -195,11 +396,15 @@ def main(argv: list[str] | None = None) -> int:
     check_no_giant_files_in_app()
     check_no_giant_files_in_modstore_server()
     check_legacy_boundary()
+    check_agent_entrypoints()
 
     for warning in WARNINGS:
         print(f"  WARNING: {warning}")
 
     if args.update_baseline:
+        if any(v.startswith("[agent-kernel]") for v in VIOLATIONS):
+            print("FAIL: agent entrypoint regressions cannot become architecture debt.")
+            return 1
         keys = sorted({_violation_key(v) for v in VIOLATIONS})
         body = (
             "# Architecture debt snapshot. New keys fail the gate; remove keys as files are split.\n"
@@ -211,7 +416,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     baseline = _load_baseline_keys()
-    new_violations = [v for v in VIOLATIONS if _violation_key(v) not in baseline]
+    new_violations = [
+        v for v in VIOLATIONS if v.startswith("[agent-kernel]") or _violation_key(v) not in baseline
+    ]
     baselined = len(VIOLATIONS) - len(new_violations)
 
     if baselined:

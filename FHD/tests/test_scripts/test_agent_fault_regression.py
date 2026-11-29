@@ -1,6 +1,7 @@
 """Negative controls for WG10 evidence, not simulated Agent acceptance."""
 
 import json
+from pathlib import Path
 from xml.etree import ElementTree
 
 import pytest
@@ -115,6 +116,119 @@ def test_j10_cannot_certify_a_new_head_after_faults_completed(tmp_path, monkeypa
 
 
 def test_selectors_do_not_repeat_file_and_specific_node():
-    selected = runner.selectors()
+    selected = runner.selectors({**runner.CASES, **runner.CONTRACT_CASES})
     assert len(selected) == len(set(selected))
     assert all("::" not in item or item.split("::")[0] not in selected for item in selected)
+
+
+@pytest.fixture
+def reported_run(matrix, tmp_path, monkeypatch):
+    from scripts.dev import benchmark_evidence
+
+    monkeypatch.setattr(runner, "CONTRACT_CASES", {"C01": ("tests/test_fault.py",)})
+    monkeypatch.setattr(runner.importlib.metadata, "version", lambda name: "test-version")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k omitted --lf")
+    state = {"exit_code": 0, "identity_calls": 0, "change_at": None, "model_calls": 0}
+
+    def identity(*args, **kwargs):
+        state["identity_calls"] += 1
+        changed = state["identity_calls"] == state["change_at"]
+        return {
+            "source_sha": ("b" if changed else "a") * 40,
+            "dataset_sha256": "d" * 64,
+            "tracked_source_dirty": False,
+            "execution_mode": kwargs["execution_mode"],
+        }
+
+    def execute(command, environment):
+        assert environment["PYTEST_ADDOPTS"] == ""
+        assert "xfail_strict=true" in command
+        assert command.count("tests/test_fault.py") == 1
+        state["native_tools_required"] = environment["REQUIRE_RESILIENCE_TOOLS"]
+        destination = next(
+            item.split("=", 1)[1] for item in command if item.startswith("--junitxml=")
+        )
+        Path(destination).write_bytes(matrix[0].read_bytes())
+        Path(environment["XCAGI_FAULT_COLLECTION_PATH"]).write_bytes(matrix[1].read_bytes())
+        return state["exit_code"]
+
+    def real_model(*args):
+        state["model_calls"] += 1
+        return {"status": "PASS"}
+
+    monkeypatch.setattr(benchmark_evidence, "evidence_identity", identity)
+    monkeypatch.setattr(runner, "run_pytest", execute)
+    monkeypatch.setattr(runner, "verify_real_model", real_model)
+
+    def run(*mode):
+        output = tmp_path / "report"
+        code = runner.main([*mode, "--output", str(output)])
+        return code, json.loads((output / "wg10.json").read_text())
+
+    return run, state
+
+
+@pytest.mark.parametrize("mode", ["--contracts-only", "--faults-only", None])
+def test_report_never_promotes_selected_contracts_to_full_acceptance(reported_run, mode):
+    run, state = reported_run
+    code, report = run(*([mode] if mode else []))
+    assert code == 0
+    assert report["contracts_passed"] is True
+    assert report["faults_passed"] is (mode != "--contracts-only")
+    assert report["wg10_accepted"] is (mode is None)
+    assert state["model_calls"] == (1 if mode is None else 0)
+    if mode == "--contracts-only":
+        assert set(report["matrix_sources"]) == {"C01"}
+        assert set(report["groups"]) == {"C01", "J10"}
+        assert report["groups"]["J10"]["status"] == "BLOCKED"
+        assert report["status"] == "BLOCKED"
+        assert state["native_tools_required"] == "0"
+    else:
+        assert set(report["matrix_sources"]) == {"J01", "C01"}
+
+
+@pytest.mark.parametrize("tag", ["skipped", "failure", "error"])
+def test_contract_entrypoint_rejects_failed_skipped_and_xfailed_receipts(matrix, reported_run, tag):
+    tree = ElementTree.parse(matrix[0])
+    ElementTree.SubElement(tree.getroot()[0], tag, type="pytest.xfail")
+    tree.write(matrix[0])
+    code, report = reported_run[0]("--contracts-only")
+    assert code == 1
+    assert report["contracts_passed"] is report["faults_passed"] is report["wg10_accepted"] is False
+
+
+def test_contract_entrypoint_rejects_missing_parameter_receipt(matrix, reported_run):
+    tree = ElementTree.parse(matrix[0])
+    tree.getroot().remove(tree.getroot()[0])
+    tree.write(matrix[0])
+    code, report = reported_run[0]("--contracts-only")
+    assert code == 1
+    assert report["groups"]["C01"]["status"] == "BLOCKED"
+    assert report["contracts_passed"] is False
+
+
+@pytest.mark.parametrize("change_at", [2, 3])
+def test_contract_evidence_cannot_certify_source_changed_during_or_after_execution(
+    reported_run, change_at
+):
+    run, state = reported_run
+    state["change_at"] = change_at
+    code, report = run("--contracts-only")
+    assert code == 1
+    assert report["tracked_source_dirty"] is True
+    assert report["contracts_passed"] is False
+
+
+def test_passing_junit_does_not_override_failed_pytest_exit(reported_run):
+    run, state = reported_run
+    state["exit_code"] = 2
+    code, report = run("--contracts-only")
+    assert code == 1
+    assert report["contracts_passed"] is False
+    assert report["pytest_exit_code"] == 2
+
+
+def test_subset_and_full_fault_selection_are_mutually_exclusive():
+    with pytest.raises(SystemExit) as error:
+        runner.main(["--contracts-only", "--faults-only"])
+    assert error.value.code == 2

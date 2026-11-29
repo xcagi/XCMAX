@@ -223,65 +223,37 @@ def _run_seeds(loop) -> list[dict]:
         chain_ok = chain_ok and step_result.get("success") is True and len(matched) == 1
         record(f"S{step:02d}", "long_conversation", chain_ok, f"step={step} id={carried}")
 
-    from app.application.employee_runtime.executor import execute_employee_task_local
+    from sqlalchemy.orm import sessionmaker
 
-    workspace = loop.tmp / "seed-handoff"
-    workspace.mkdir()
-    employees = workspace / "employees"
-    employees.mkdir()
-    for employee_id in ("employee-a", "employee-b"):
-        (employees / f"{employee_id}.json").write_text(
-            json.dumps(
-                {"employee_id": employee_id, "tenant_id": "11", "available": True},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-    started = execute_employee_task_local(
-        "employee-a",
-        "查询种子客户甲",
-        {
-            "continuity_action": "start",
-            "workspace_root": str(workspace),
-            "tenant_id": "11",
-            "user_id": "11",
-            "goal": "查询种子客户甲",
-            "steps": [{"tool": "list_customers", "params": {"filters": {"keyword": "种子客户甲"}}}],
-        },
-        user_id=11,
-        workspace_root=str(workspace),
-        runtime_context=loop.context("seed-21"),
+    from tests.fixtures.employee_business_chain import run_customer_handoff
+
+    proof = run_customer_handoff(
+        sessionmaker(bind=engine, expire_on_commit=False),
+        loop.context("seed-21"),
+        keyword="种子客户甲",
+        plan_id="seed-21-handoff",
     )
-    parent = str(started.get("task_id") or "")
-    record("S21", "handoff", bool(parent), f"task={parent} code={started.get('error_code')}")
-    handed = execute_employee_task_local(
-        "employee-a",
-        "交给员工乙",
-        {
-            "continuity_action": "handoff",
-            "workspace_root": str(workspace),
-            "tenant_id": "11",
-            "user_id": "11",
-            "task_id": parent,
-            "target_employee": "employee-b",
-            "permissions": ["customers.query"],
-            "delegated_tool": "customers",
-            "delegated_action": "query",
-            "delegated_params": {"keyword": "种子客户甲"},
-        },
-        user_id=11,
-        workspace_root=str(workspace),
-        runtime_context=loop.context("seed-22"),
+    parent = proof["task_id"]
+    original, child = proof["receipts"]
+    record(
+        "S21",
+        "handoff",
+        original["status"] == "completed"
+        and original["verified"]
+        and original["durable"]
+        and any(row.get("id") == own_id for row in original["output"].get("data", [])),
+        f"canonical parent={parent} status={original['status']}",
     )
-    handoff = handed.get("handoff") or {}
     owned_after_handoff = [row for row in _units(engine) if row["id"] == own_id][0]
     record(
         "S22",
         "handoff",
-        owned_after_handoff["customer_name"] == "种子客户甲"
+        proof["complete"]
+        and child["employee_id"] == "employee-b"
+        and owned_after_handoff["customer_name"] == "种子客户甲"
         and owned_after_handoff["tenant_id"] == 11
-        and handoff.get("status") in {"succeeded", "handoff_reconciliation_required"},
-        str(handoff.get("status") or handed.get("error_code")),
+        and any(row.get("id") == own_id for row in child["output"].get("data", [])),
+        f"canonical child={child['run_id']} parent={child['parent_run_id']} status={child['status']}",
     )
     resumed = loop.call(
         "customers",

@@ -158,6 +158,27 @@ describe('GlobalTaskCenter', () => {
 
     wrapper.unmount()
   })
+
+  it('shows all four task facts together and preserves unknown legacy dimensions', async () => {
+    apiMock.listTasks.mockResolvedValue({ success: true, data: [
+      { ...unreadWorkspace, title: '已执行待核验', status: 'blocked', execution_status: 'completed', approval_status: 'approved', verification_status: 'failed', delivery_status: 'withheld' },
+      { ...unreadWorkspace, task_id: 'legacy', title: '历史任务' },
+    ] })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] })
+    await router.push('/')
+    const wrapper = mount(GlobalTaskCenter, { global: { plugins: [createPinia(), router], stubs: { Teleport: true } } })
+    await flushPromises()
+    await wrapper.get('.task-center-trigger').trigger('click')
+    const items = wrapper.findAll('.task-center-item')
+    expect(items[0].findAll('[data-dimension]').map(item => item.text())).toEqual([
+      '执行：已完成', '审批：已批准', '核验：未通过', '交付：暂缓',
+    ])
+    expect(items[1].findAll('[data-dimension]').map(item => item.text())).toEqual([
+      '执行：未确定', '审批：未确定', '核验：未确定', '交付：未确定',
+    ])
+    expect(items[0].find('.workspace-approval-state').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
 
 it('resumes task polling when remounted with the user id already set', async () => {

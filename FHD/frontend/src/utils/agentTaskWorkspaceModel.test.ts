@@ -105,6 +105,17 @@ describe('groupAgentRunsIntoTasks', () => {
     expect(task.progress).toBeUndefined()
   })
 
+  it('carries the current run dimensions without turning a waiting input into approval', () => {
+    const phases = { execution_status: 'completed', approval_status: 'approved', verification_status: 'failed', delivery_status: 'withheld' }
+    const [task] = groupAgentRunsIntoTasks([run({ ...phases, status: 'blocked' })])
+    expect(task.payload?.stateDimensions).toEqual(phases)
+    expect(task.payload?.capabilities).toMatchObject({ approve: false })
+    const [waiting] = groupAgentRunsIntoTasks([run({ status: 'waiting_user' })])
+    expect(waiting.payload?.capabilities).toMatchObject({ approve: false })
+    const [approval] = groupAgentRunsIntoTasks([run({ status: 'waiting_user', approval_status: 'pending' })])
+    expect(approval.payload?.capabilities).toMatchObject({ approve: true })
+  })
+
   it('maps every runtime lifecycle state to a stable task state and stage', () => {
     const cases = [
       ['queued', 'queued', '排队中'],

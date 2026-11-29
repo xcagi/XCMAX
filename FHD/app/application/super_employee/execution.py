@@ -40,6 +40,8 @@ class ExecutionPolicy:
         return self.product_ephemeral_workspace()
 
     def relay_real_workspace(self, context: dict[str, Any]) -> str:
+        if not self._scope.relay_cli_trusted:
+            return ""
         ctx = context if isinstance(context, dict) else {}
         source = str(ctx.get("source") or "").strip().lower()
         is_relay = ctx.get("force_cli_direct") is True or source == "mobile_relay"

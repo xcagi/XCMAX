@@ -207,12 +207,12 @@ class TestLlmCallFromTraceBranches:
         assert result is not None
         assert result.cost_units == 999
 
-    def test_status_normalized_to_completed(self):
-        """Unknown status normalized to completed (branch 282->283)."""
+    def test_unrecognized_status_remains_unknown(self):
+        """Unrecognized provider state cannot manufacture a completed call."""
         trace = {"model": "gpt-4", "status": "weird"}
         result = ct._llm_call_from_trace(trace)
         assert result is not None
-        assert result.status == "completed"
+        assert result.status == "unknown"
 
     def test_status_failed_preserved(self):
         """Failed status preserved."""
@@ -232,6 +232,7 @@ class TestLlmCallFromTraceBranches:
         result = ct._llm_call_from_trace(trace)
         assert result is not None
         assert result.error == "something went wrong"
+        assert result.status == "failed"
 
     def test_call_id_added_when_present(self):
         """call_id added to kwargs when present (branch 292->293)."""
@@ -245,6 +246,7 @@ class TestLlmCallFromTraceBranches:
         trace = {"model": "gpt-4"}
         result = ct._llm_call_from_trace(trace)
         assert result is not None
+        assert result.status == "completed"
         # call_id should be auto-generated
         assert result.call_id  # has a default
 

@@ -52,6 +52,8 @@ def test_rejected_success_stays_unknown_and_preserves_the_original_receipt(statu
     assert "删除成功" not in output["message"]
     assert "核验" in output["message"]
     assert output["run_id"] == output["agent_run_id"] == "original-run"
+    assert output["state_dimensions"]["execution_status"] == "unknown"
+    assert output["state_dimensions"]["verification_status"] == "unknown"
     assert run == original
 
 

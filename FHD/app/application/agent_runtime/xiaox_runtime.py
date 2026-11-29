@@ -67,6 +67,9 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     released_runtime_artifacts,
     withhold_runtime_output,
 )
+from app.domain.task_lifecycle.agent_runtime_results import (
+    runtime_failure_diagnostics as _failure_diagnostics,
+)
 from app.domain.task_lifecycle.execution_mode import METADATA_KEY as _EXECUTION_MODE
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
@@ -487,39 +490,6 @@ def _proposal_contract(
     return schema
 
 
-def _failure_diagnostics(run: AgentRun, result: dict[str, Any]) -> dict[str, str]:
-    """Describe the current failure; recovered attempts remain in their own ledger."""
-    stage = kind = reason = ""
-    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
-        report = run.metadata.get("runtime_goal_verification") or {}
-        stage = "goal_verification"
-        kind = str(
-            result["exit_status"]
-            if result["exit_status"] == "goal_verification_invalid_gap"
-            else report.get("error_code") or "goal_verification_required"
-        )
-        reason = str(report.get("feedback") or result.get("error") or "")
-    elif result.get("execution_state") == "unknown":
-        model_unknown = _model_unsettled(run.metadata.get("xiaox_runtime") or {})
-        stage = "model" if model_unknown else "business"
-        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
-        reason = str(result.get("error") or "")
-    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
-        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
-        kind = str(
-            run.metadata.get("runtime_failure_kind")
-            or result.get("error_code")
-            or result.get("exit_status")
-            or "runtime_failed"
-        )
-        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
-        if kind == "model_call_budget_exhausted":
-            stage = "model"
-        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
-            stage = "planning"
-    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
-
-
 async def run_xiaox_agent(
     *,
     run_id: str,
@@ -846,8 +816,11 @@ async def run_xiaox_agent(
                 if (
                     run.status not in _TERMINAL
                     and run.status != "paused"
-                    # The legacy input projection must not erase an explicit approval gate.
-                    and (run.status, status) != ("waiting_approval", "waiting_user")
+                    # Answer cleanup cannot consume an independent approval/auth gate.
+                    and not (
+                        run.status in {"waiting_approval", "waiting_auth"}
+                        and (answer_to_waiting_input or status == "waiting_user")
+                    )
                 ):
                     run.status = status
                 elif run.status != "completed" and result["ok"]:
@@ -879,6 +852,12 @@ async def run_xiaox_agent(
                     result["file_sources"] = sources
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 metadata["runtime_status"] = runtime_status
+                from app.application.agent_orchestrator.run_state_dimensions import (
+                    run_state_dimensions,
+                )
+
+                result["state_dimensions"] = run_state_dimensions(run)
+                run.final_output["xiaox_result"] = copy.deepcopy(result)
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True
                     run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
@@ -910,6 +889,9 @@ async def run_xiaox_agent(
             # Repository-level Business Harness may further reject a purported success.
             if result["ok"] and saved.run.status != "completed":
                 withhold_runtime_output(result, status=saved.run.status, error="业务结果未通过核验")
+            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+            result["state_dimensions"] = run_state_dimensions(saved.run)
         except asyncio.CancelledError as exc:
             # A disconnect can arrive during browser disposal after the business
             # receipt is already durable. Preserve it across a failed lease write.
@@ -1019,6 +1001,21 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            # A control command can arrive after the answer was committed but
+            # before this continuation is admitted. Recheck the original grant.
+            store._validate_current(_run, metadata, generation)
+            if answer_to_waiting_input and _run.status in {"waiting_approval", "waiting_auth"}:
+                raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+            if _run.status in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}:
+                # The original receipts and explicit answer were checked above.
+                # Synchronous continuations use the same durable queued edge as
+                # the worker path before a new execution attempt can start.
+                _run.status = "queued"
+                _run.add_event(
+                    "runtime.continuation.queued",
+                    "原任务续跑已就绪",
+                    {"generation": generation},
+                )
             now = time.time()
             reserve = initialize_verification_budget(
                 _run,

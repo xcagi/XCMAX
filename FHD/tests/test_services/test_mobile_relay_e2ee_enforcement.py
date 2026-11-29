@@ -56,7 +56,7 @@ def test_plaintext_task_is_rejected_after_public_key_registered(relay_e2ee) -> N
         relay_e2ee.service.create_task(
             user_id=7501,
             relay_id=desktop["relay_id"],
-            kind="codex.invoke",
+            kind="git.diff",
             payload={"message": "客户A 欠款明细"},
         )
 
@@ -68,7 +68,7 @@ def test_encrypted_payload_is_stored_as_ciphertext_only(relay_e2ee) -> None:
     task = relay_e2ee.service.create_task(
         user_id=7501,
         relay_id=desktop["relay_id"],
-        kind="codex.invoke",
+        kind="git.diff",
         payload=envelope,
     )
 
@@ -90,7 +90,7 @@ def test_plaintext_result_is_rejected_and_encrypted_result_accepted(relay_e2ee) 
     task = relay_e2ee.service.create_task(
         user_id=7501,
         relay_id=desktop["relay_id"],
-        kind="codex.invoke",
+        kind="git.diff",
         payload=envelope,
     )
 
@@ -122,7 +122,7 @@ def test_e2ee_error_marker_is_allowed(relay_e2ee) -> None:
     desktop = _paired_with_public_key(relay_e2ee)
     envelope, _, _ = e2ee.seal_payload({"message": "hello"}, desktop["public_key"])
     task = relay_e2ee.service.create_task(
-        user_id=7501, relay_id=desktop["relay_id"], kind="codex.invoke", payload=envelope
+        user_id=7501, relay_id=desktop["relay_id"], kind="git.diff", payload=envelope
     )
 
     completed = relay_e2ee.service.complete_desktop_task(

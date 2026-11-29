@@ -1,4 +1,4 @@
-"""COVERAGE_RAMP Phase 2 (p2-p2): persistence, conversation handlers, kitten_report,
+"""COVERAGE_RAMP Phase 2 (p2-p2): persistence, kitten_report,
 domain session_context, infrastructure rag/payment, ai_engines helpers (mocked I/O)."""
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from app.domain.context.session_context import (
     planner_workflow_interrupt_reply,
     runtime_context_after_workflow_interrupt,
 )
-from app.domain.shared_services.conversation.handlers import HandlersMixin
 from app.domain.shared_services.kitten_report.docx_export import _html_to_plain, build_kitten_docx
 from app.domain.shared_services.kitten_report.financial_plugins import (
     FinancialReportPlugin,
@@ -44,59 +43,6 @@ from app.infrastructure.persistence.compat_db.writes import _customer_pg_row_sel
 from app.infrastructure.rag.citation_tracker import CitationTracker
 from app.infrastructure.rag.hybrid_retriever import HybridRetriever, RetrievedChunk
 from app.infrastructure.rag.semantic_chunker import SemanticChunker
-
-# ---------------------------------------------------------------------------
-# conversation handlers (hard rules + greeting/goodbye/help)
-# ---------------------------------------------------------------------------
-
-
-class _HandlerStub(HandlersMixin):
-    def __init__(self) -> None:
-        self.history: list[tuple[str, str, str]] = []
-
-    def add_to_history(self, user_id: str, role: str, content: str) -> None:
-        self.history.append((user_id, role, content))
-
-
-@pytest.mark.parametrize(
-    "message,action_type",
-    [
-        ("导出客户列表", "export_customers_xlsx"),
-        ("进入工作模式", "set_work_mode"),
-        ("退出工作模式", "set_work_mode"),
-        ("查看客户列表", "show_customers"),
-        ("产品列表", "show_products"),
-        ("进入监控模式", "show_monitor"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_handlers_hard_rules(message: str, action_type: str) -> None:
-    svc = _HandlerStub()
-    out = svc._check_hard_rules(message)
-    assert out is not None
-    assert out["action"] == "auto_action"
-    assert out["data"]["type"] == action_type
-
-
-@pytest.mark.asyncio
-async def test_handlers_greeting_and_goodbye() -> None:
-    svc = _HandlerStub()
-    ctx = SimpleNamespace(user_id="u1")
-    greet = await svc._handle_greeting("你好", ctx)
-    assert greet["action"] == "greeting"
-    bye = await svc._handle_goodbye("再见", ctx)
-    assert bye["action"] == "goodbye"
-    assert len(svc.history) == 4
-
-
-@pytest.mark.asyncio
-async def test_handlers_help() -> None:
-    svc = _HandlerStub()
-    ctx = SimpleNamespace(user_id="u2")
-    out = await svc._handle_help("帮助", ctx)
-    assert out["action"] == "help"
-    assert "发货单" in out["text"]
-
 
 # ---------------------------------------------------------------------------
 # kitten_report service / docx / financial plugins

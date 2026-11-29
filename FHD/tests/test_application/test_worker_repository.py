@@ -13,9 +13,112 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.worker_repository import (
     ClaimedRunRepository,
+    TaskStorageMismatch,
     WorkerLeaseLost,
+    assert_shared_task_storage,
 )
 from app.db.models.agent import AgentTaskExecutionRecord
+
+
+@pytest.fixture
+def storage_pair(tmp_path):
+    engines = [create_engine(f"sqlite:///{tmp_path / name}") for name in ("one.db", "two.db")]
+    factories = [sessionmaker(bind=engine) for engine in engines]
+    runs = [SQLAlchemyAgentRunRepository(session_factory=factory) for factory in factories]
+    queues = [SQLAlchemyTaskExecutionRepository(session_factory=factory) for factory in factories]
+    run = AgentRun(
+        user_id="owner", message="same identifier in separate HOST databases", status="queued"
+    )
+    try:
+        for repository, queue in zip(runs, queues):
+            repository.save(run)
+            queue.enqueue(run)
+        yield SimpleNamespace(
+            engines=engines, factories=factories, runs=runs, queues=queues, run=run
+        )
+    finally:
+        for engine in engines:
+            engine.dispose()
+
+
+def test_dispatcher_rejects_cross_database_even_when_run_identity_matches(storage_pair):
+    from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
+
+    state = storage_pair
+    assert assert_shared_task_storage(state.runs[0], state.queues[0]) is state.engines[0]
+    with pytest.raises(TaskStorageMismatch, match="HOST database"):
+        AgentTaskDispatcher(run_repository=state.runs[0], execution_repository=state.queues[1])
+    for repository, queue in zip(state.runs, state.queues):
+        assert repository.get(state.run.run_id).status == "queued"
+        assert queue.get(state.run.run_id).execution_count == 0
+
+
+@pytest.mark.parametrize("sql_runs", [False, True])
+def test_dispatcher_rejects_mixed_storage_but_accepts_explicit_memory(storage_pair, sql_runs):
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
+    from app.application.agent_orchestrator.task_execution_repository import (
+        InMemoryTaskExecutionRepository,
+    )
+
+    memory_runs, memory_queue = InMemoryAgentRunRepository(), InMemoryTaskExecutionRepository()
+    memory_runs.save(storage_pair.run)
+    memory_queue.enqueue(storage_pair.run)
+    AgentTaskDispatcher(run_repository=memory_runs, execution_repository=memory_queue)
+    with pytest.raises(TaskStorageMismatch, match="matching SQL storage"):
+        AgentTaskDispatcher(
+            run_repository=storage_pair.runs[0] if sql_runs else memory_runs,
+            execution_repository=memory_queue if sql_runs else storage_pair.queues[0],
+        )
+    assert memory_queue.get(storage_pair.run.run_id).execution_count == 0
+    assert storage_pair.queues[0].get(storage_pair.run.run_id).execution_count == 0
+
+
+@pytest.mark.parametrize("changed", ["runs", "queue"])
+@pytest.mark.parametrize("when", ["before_dispatch", "before_claim"])
+def test_dispatcher_rechecks_current_database_before_claim(
+    storage_pair, monkeypatch, changed, when
+):
+    from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
+
+    state = storage_pair
+    runs, queue = state.runs[0], state.queues[0]
+    dispatcher = AgentTaskDispatcher(run_repository=runs, execution_repository=queue)
+
+    def switch():
+        (runs if changed == "runs" else queue)._session_factory = state.factories[1]
+
+    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
+    monkeypatch.setattr(
+        dispatcher, "_diagnose_runs", switch if when == "before_claim" else lambda: None
+    )
+    if when == "before_dispatch":
+        switch()
+    with pytest.raises(TaskStorageMismatch, match="HOST database"):
+        dispatcher._dispatch_available()
+    assert dispatcher.snapshot()["active_count"] == 0
+    for factory in state.factories:
+        with factory() as db:
+            assert db.get(AgentTaskExecutionRecord, state.run.run_id).execution_count == 0
+    # Coordinated HOST reconfiguration remains valid; there is no permanent process binding.
+    runs._session_factory = queue._session_factory = state.factories[1]
+    assert assert_shared_task_storage(runs, queue) is state.engines[1]
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_xiaox_storage_mismatch_keeps_original_error_protocol(storage_pair, monkeypatch, memory):
+    from app.application.agent_orchestrator.task_execution_repository import (
+        InMemoryTaskExecutionRepository,
+    )
+    from app.infrastructure.xiaox import queued_runtime
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    queue = InMemoryTaskExecutionRepository() if memory else storage_pair.queues[1]
+    monkeypatch.setattr(queued_runtime, "get_task_execution_repository", lambda: queue)
+    with pytest.raises(XiaoxBindingError) as error:
+        queued_runtime.durable_queue(storage_pair.runs[0])
+    assert error.value.code == "durable_storage_required"
+    assert storage_pair.queues[1].get(storage_pair.run.run_id).execution_count == 0
 
 
 def test_late_worker_cleanup_keeps_replacement_heartbeat(tmp_path, monkeypatch):

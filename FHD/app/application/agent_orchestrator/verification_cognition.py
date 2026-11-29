@@ -86,8 +86,25 @@ def verified_plan_admission(step, output: dict, context: dict) -> bool:
 def normalize_tool_execution_result(step, output: dict, context: dict) -> dict:
     """Apply the common result contract after checking this host admission kind."""
     from app.application.agent_orchestrator.result_verification import pending_execution_receipt
-    from app.domain.task_lifecycle.results import normalize_execution_result
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_admission,
+    )
+    from app.domain.task_lifecycle.results import (
+        execution_result_outcome_unknown,
+        execution_result_wait_reason,
+        normalize_execution_result,
+    )
 
+    if execution_result_outcome_unknown(output, include_execution=True):
+        return {
+            **output,
+            "success": False,
+            "outcome": "unknown",
+            "retryable": False,
+            "reconciliation_required": True,
+        }
+    if verified_employee_admission(step, output, context):
+        return output
     # Only scoped readback admits a plan receipt, regardless of its action.
     if (step.tool_id, step.action) == ("enterprise_cognition", "plan") or plan_admission_receipt(
         output
@@ -98,8 +115,12 @@ def normalize_tool_execution_result(step, output: dict, context: dict) -> dict:
         if output.get("success") is True:
             return {**normalized, "success": False, "retryable": False}
         return normalized
-    if pending_execution_receipt(output) or _original_employee_delegation(step, output, context):
-        return output
+    if (
+        pending_execution_receipt(output, include_blocked=True)
+        or execution_result_wait_reason(output)
+        or _original_employee_delegation(step, output, context)
+    ):
+        return {**output, "success": False, "retryable": False}
     return normalize_execution_result(output)
 
 

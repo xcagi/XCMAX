@@ -362,6 +362,46 @@ def _client(
     return TestClient(app, raise_server_exceptions=False)
 
 
+def test_original_call_receipts_share_authorized_run_readback():
+    from app.application.agent_orchestrator.run_models import LLMCall
+
+    repository = get_agent_run_repository()
+    run = AgentRun(
+        user_id="u1",
+        message="read original pending calls",
+        metadata={
+            "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+            "xiaox_runtime": {
+                "model_requests": {
+                    "original-model-request": {"state": "unknown", "model": "m", "attempt": 1}
+                }
+            },
+        },
+    )
+    run.llm_calls = [LLMCall(call_id="original-model-request", model="m", status="unknown")]
+    run.tool_calls = [
+        ToolCall("step", "node", "test", "write", output={"success": False, "outcome": "unknown"})
+    ]
+    repository.save(run)
+    original = repository.get(run.run_id).to_dict()
+    owner = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = owner.get(f"/api/agent/runs/{run.run_id}")
+    assert response.status_code == 200
+    receipts = response.json()["data"]["call_receipts"]
+    assert {row["kind"] for row in receipts} == {"model", "tool"}
+    assert all(row["execution"]["status"] == "unknown" for row in receipts)
+    assert len([row for row in receipts if row["request_id"] == "original-model-request"]) == 1
+    for client in (
+        _client(user_id="other", tenant_id="7", mod_authorization={"mod_id": "mod-a"}),
+        _client(tenant_id="8", mod_authorization={"mod_id": "mod-a"}),
+        _client(tenant_id="7", mod_authorization={"mod_id": "mod-b"}),
+    ):
+        denied = client.get(f"/api/agent/runs/{run.run_id}")
+        assert denied.status_code == 403
+        assert "original-model-request" not in denied.text
+    assert repository.get(run.run_id).to_dict() == original
+
+
 def test_retry_rejects_recovery_state_without_legacy_non_retryable_flag():
     repository = get_agent_run_repository()
     run = AgentRun(
@@ -574,9 +614,15 @@ def test_record_observed_tool_rejects_write_or_unknown_tools() -> None:
 )
 def test_observed_receipt_classification_survives_sql_storage_and_bounded_view(trusted_actor, case):
     from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
 
     actor = trusted_actor(role="admin")
     set_agent_run_repository_for_tests(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    set_task_execution_repository_for_tests(
+        SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    )
     output = {"success": True}
     if case == "deep_unknown":
         child = {"outcome_unknown": True}

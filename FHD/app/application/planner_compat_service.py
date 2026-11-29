@@ -73,7 +73,6 @@ from app.fastapi_routes.xcagi_compat_chat_helpers import (
     _xcagi_planner_stream_bytes_async,
 )
 from app.infrastructure.llm.client import llm_client_factory_scope, request_llm_mode
-from app.infrastructure.llm.client import set_mode as set_llm_mode
 from app.utils.operational_errors import BOUNDARY_ERRORS as BOUNDARY_ERRORS
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -250,7 +249,6 @@ def _application() -> CompatChatApplication:
         _admission(),
         executor,
         _fast_paths(),
-        set_llm_mode,
         assert_p2_elevated_claim_or_raise,
         resolve_ai_tier,
         _xcagi_chat_timeout_seconds,
@@ -310,12 +308,13 @@ async def _with_attachment_evidence(
         scope = artifact_scope_from_context(body.context)
         if scope is None or not isinstance(raw_ids, (list, tuple, set)) or not raw_ids:
             return body, []
+        # Legacy artifacts retain only an owned, fixed preview. Keep the caller's
+        # attachment_upload_ids intact for canonical goal admission to validate
+        # and read; ArtifactRecord has no durable artifact-to-upload mapping.
         evidence = await collect_evidence(
             body.message,
             list(raw_ids),
             store=ArtifactStore(scope=scope),
-            user_id=scope.owner_user_id,
-            memory_context=body.context,
         )
         block = evidence_system_block(evidence["evidence"])
         manifest = evidence.get("manifest") or []

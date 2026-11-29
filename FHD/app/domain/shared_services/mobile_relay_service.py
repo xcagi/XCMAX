@@ -215,6 +215,7 @@ class MobileRelayService:
         kind: str,
         payload: dict[str, Any] | None = None,
         client_request_id: str | None = None,
+        runtime_context: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         return cast(
             dict[str, Any] | None,
@@ -224,6 +225,7 @@ class MobileRelayService:
                 kind=kind,
                 payload=payload,
                 client_request_id=client_request_id,
+                runtime_context=runtime_context,
             ),
         )
 

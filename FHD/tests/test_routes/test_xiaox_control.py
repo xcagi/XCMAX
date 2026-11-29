@@ -11,7 +11,7 @@ from app.application.agent_orchestrator import AgentOrchestrator, set_agent_run_
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_repository import (
-    InMemoryTaskExecutionRepository,
+    SQLAlchemyTaskExecutionRepository,
     set_task_execution_repository_for_tests,
 )
 from app.fastapi_routes.domains.agent.agent_routes import router
@@ -37,7 +37,9 @@ def control_setup(trusted_actor, monkeypatch):
     actor = trusted_actor(permissions=["customer.edit", "product.view"])
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     set_agent_run_repository_for_tests(repository)
-    set_task_execution_repository_for_tests(InMemoryTaskExecutionRepository())
+    set_task_execution_repository_for_tests(
+        SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    )
     run = AgentRun(
         user_id=str(actor.user_id), message="原任务", status="running", intent="xiaox.runtime"
     )

@@ -49,8 +49,6 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
     This is explicitly a local fixture, not a real-model qualification or score.
     Shared synthetic evidence does not substitute business verification results.
     """
-    import weakref
-
     import httpx
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -75,9 +73,6 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
     from tests.fixtures.xiaox_qualification import synthetic_qualification
 
     repository = SQLAlchemyAgentRunRepository(session_factory=host_db.HostSessionLocal)
-    stack.enter_context(
-        patch.object(task_execution_repository, "_OPEN_REPOSITORIES", weakref.WeakSet())
-    )
     queue = SQLAlchemyTaskExecutionRepository(session_factory=host_db.HostSessionLocal)
     state = SimpleNamespace(
         repository=repository, queue=queue, inputs=[], reviews=[], receipts=[], servers=[]

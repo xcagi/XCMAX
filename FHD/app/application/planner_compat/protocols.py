@@ -86,10 +86,6 @@ class ChatTurn:
     channel: str
     kitten_extra: Payload | None = None
 
-    @property
-    def is_batch(self) -> bool:
-        return self.channel == "compat_chat_batch"
-
     def planner_context(self) -> Context:
         context = dict(self.context or {})
         if self.body.system_prompt:

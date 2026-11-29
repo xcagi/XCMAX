@@ -8,6 +8,7 @@ import pytest
 import app.application.ai_group_chat_service as group_chat_module
 from app.application.ai_group_chat_service import AiGroupChatService
 from app.domain.enterprise_org_layers import resolve_enterprise_org_layer
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
 
@@ -151,6 +152,7 @@ def make_service(
     employees=None,
     mode: str = "admin",
     executor=None,
+    runtime_context=None,
 ) -> AiGroupChatService:
     return AiGroupChatService(
         storage_root=tmp_path,
@@ -159,6 +161,7 @@ def make_service(
         department_loader=fake_enterprise_departments if mode == "enterprise" else fake_departments,
         employee_loader=(employees if callable(employees) else (lambda: employees or [])),
         mode=mode,
+        runtime_context=runtime_context,
     )
 
 
@@ -653,32 +656,44 @@ def test_preferred_single_dispatch_target_prioritizes_dev_work_over_review_word(
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_dispatches_super_employees_via_mobile_relay(
+async def test_super_development_group_submits_each_employee_once_to_public_core(
     tmp_path: Path,
+    trusted_actor,
 ):
-    class FakeRelay:
-        def __init__(self):
-            self.created: list[dict] = []
+    owner = trusted_actor(user_id=9, role="admin", tier="admin")
+    invocations: list[dict] = []
+    core_receipts: list[dict] = []
 
-        def list_desktops(self, *, user_id: int):
-            return [
-                {
-                    "relay_id": "old-relay",
-                    "status": "paired",
-                    "last_seen_at": "2026-01-01T00:00:00Z",
-                },
-                {
-                    "relay_id": "fresh-relay",
-                    "status": "paired",
-                    "last_seen_at": "2026-01-01T00:00:10Z",
-                },
-            ]
+    class PublicCoreBoundary:
+        def __init__(self, employee_id):
+            self.employee_id = employee_id
 
-        def create_task(self, *, user_id: int, relay_id: str, kind: str, payload: dict):
-            self.created.append(
-                {"user_id": user_id, "relay_id": relay_id, "kind": kind, "payload": payload}
+        def invoke(self, *, user_id, message, context):
+            invocations.append(
+                {
+                    "employee_id": self.employee_id,
+                    "user_id": user_id,
+                    "message": message,
+                    "context": context,
+                }
             )
-            return {"task_id": f"relay-task-{len(self.created)}", "status": "queued"}
+            # Boundary fixture: the core registered the task, but has not approved
+            # or executed it. Actual SQL approval/relay coverage lives in its suite.
+            receipt = {
+                "agent_run_id": f"core-run-{self.employee_id}",
+                "task_id": f"core-task-{self.employee_id}",
+                "dispatch": {"accepted": False, "status": "waiting_approval"},
+                "assistant_message": {"body": "外部工具任务等待审批，尚未执行。"},
+                "approval": {
+                    "run_id": f"core-run-{self.employee_id}",
+                    "grant": {"scope": ["super_employee.execute"], "fixture": True},
+                },
+            }
+            core_receipts.append(receipt)
+            return receipt
+
+    def forbidden_relay():
+        raise AssertionError("Unapproved group tasks may only enter the public core")
 
     async def completion(messages):
         system = messages[0]["content"]
@@ -693,14 +708,15 @@ async def test_super_development_group_dispatches_super_employees_via_mobile_rel
             }
         return {"success": True, "content": "收到，先判断再派工。", "error": ""}
 
-    relay = FakeRelay()
     svc = AiGroupChatService(
         storage_root=tmp_path,
         completion_fn=completion,
         department_loader=fake_departments,
         employee_loader=lambda: [],
+        runtime_context=owner.context,
     )
-    svc._mobile_relay_service = lambda: relay  # type: ignore[method-assign]
+    svc._mobile_relay_service = forbidden_relay
+    svc._super_employee_service = PublicCoreBoundary
     group = svc.create_group(user_id=9, name="超级开发部")
     for member in [
         {
@@ -729,54 +745,92 @@ async def test_super_development_group_dispatches_super_employees_via_mobile_rel
         branch_context="mobile-group/relay-clean",
     )
 
-    assert [item["kind"] for item in relay.created] == [
-        "codex.invoke",
-        "cursor.invoke",
-        "claude.invoke",
-    ]
-    assert {item["relay_id"] for item in relay.created} == {"fresh-relay"}
+    expected = ["codex-super-employee", "cursor-super-employee", "claude-super-employee"]
+    assert [item["employee_id"] for item in invocations] == expected
+    assert all(item["user_id"] == owner.user_id for item in invocations)
     reports = [m for m in result["messages"] if m.get("kind") == "work_report"]
-    assert [m["status"] for m in reports] == ["queued", "queued", "queued"]
-    assert [m["payload"]["raw"]["dispatcher"] for m in reports] == [
-        "mobile_relay",
-        "mobile_relay",
-        "mobile_relay",
+    assert [m["status"] for m in reports] == ["waiting_approval"] * 3
+    assert all(m["payload"]["success"] is False for m in reports)
+    assert [m["payload"]["raw"]["agent_run_id"] for m in reports] == [
+        f"core-run-{employee_id}" for employee_id in expected
     ]
-    assert [m["payload"]["raw"]["task_id"] for m in reports] == [
-        "relay-task-1",
-        "relay-task-2",
-        "relay-task-3",
+    assert [m["payload"]["raw"]["agent_task_id"] for m in reports] == [
+        f"core-task-{employee_id}" for employee_id in expected
     ]
-    messages = [item["payload"]["message"] for item in relay.created]
+    for report, receipt in zip(reports, core_receipts, strict=True):
+        raw = report["payload"]["raw"]
+        assert raw["run_id"] == raw["agent_run_id"]
+        assert raw["approval"] == receipt["approval"]
+        assert raw["approval"] is not receipt["approval"]
+        assert raw["approval"]["grant"] is not receipt["approval"]["grant"]
+        receipt["approval"]["grant"]["scope"].append("changed-after-projection")
+        assert raw["approval"]["grant"]["scope"] == ["super_employee.execute"]
+    assert all(not m["payload"]["raw"]["task_id"] for m in reports)
+    assert all(m.get("kind") != "work_progress" for m in result["messages"])
+    messages = [item["message"] for item in invocations]
     assert len(set(messages)) == 3
     original_task = "全链路移动端派工链路测试，多个模块一起验收"
     assert all(f"原始需求：{original_task}" in message for message in messages)
-    assert all(
-        item["payload"]["context"]["original_task"] == original_task for item in relay.created
-    )
-    assert all(item["payload"]["branch"] == "mobile-group/relay-clean" for item in relay.created)
-    assert all(
-        item["payload"]["context"]["branch"] == "mobile-group/relay-clean" for item in relay.created
-    )
-    assert {item["payload"]["context"]["assignment_focus"] for item in relay.created} == {
+    assert all(item["context"]["original_task"] == original_task for item in invocations)
+    assert all(item["context"]["branch"] == "mobile-group/relay-clean" for item in invocations)
+    assert {item["context"]["assignment_focus"] for item in invocations} == {
         "服务端链路、数据状态、接口和自动化测试证据",
         "移动端体验、前端交互和可见 UI 验证",
         "方案拆解、风险评审、验收标准和最终收口",
     }
+    assert len({item["context"]["turn_id"] for item in invocations}) == 3
+    for item in invocations:
+        assert item["context"]["_actor_authorization"] == owner.context["_actor_authorization"]
+        assert item["context"]["group_id"] == group["id"]
+        assert item["context"]["group_message_id"] == result["messages"][0]["id"]
+        assert item["context"]["mode"] == "task"
+    persisted = [
+        m
+        for m in svc.get_messages(user_id=9, group_id=group["id"])
+        if m.get("kind") == "work_report"
+    ]
+    assert [m["payload"]["raw"] for m in persisted] == [m["payload"]["raw"] for m in reports]
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_relay_dispatch_returns_immediate_progress(
+async def test_super_development_group_projects_existing_core_receipt_as_immediate_progress(
     tmp_path: Path,
+    trusted_actor,
 ):
-    class FakeRelay:
-        def list_desktops(self, *, user_id: int):
-            return [
-                {"relay_id": "relay-1", "status": "paired", "last_seen_at": "2026-01-01T00:00:00Z"}
-            ]
+    owner = trusted_actor(user_id=9, role="admin", tier="admin")
+    invocations: list[dict] = []
 
-        def create_task(self, *, user_id: int, relay_id: str, kind: str, payload: dict):
-            return {"task_id": "relay-task-progress", "status": "queued"}
+    class CoreReceiptProjection:
+        def invoke(self, *, user_id, message, context):
+            invocations.append({"user_id": user_id, "message": message, "context": context})
+            # Only exercise the group UI projection of an already-issued core receipt.
+            return {
+                "dispatch": {
+                    "task_id": "relay-task-progress",
+                    "request_id": "relay-task-progress",
+                    "status": "queued",
+                    "accepted": True,
+                    "dispatcher": "mobile_relay",
+                },
+                "assistant_message": {"body": "原核心任务已排队"},
+            }
+
+        def list_messages(self, *, user_id, limit):
+            assert user_id == owner.user_id
+            assert limit == 200
+            return []
+
+    class ReadOnlyRelay:
+        def get_task(self, *, user_id, task_id):
+            assert user_id == owner.user_id
+            assert task_id == "relay-task-progress"
+            return {"task_id": task_id, "status": "queued"}
+
+        def list_desktops(self, **_kwargs):
+            raise AssertionError("Group entry cannot select a new relay outside the core")
+
+        def create_task(self, **_kwargs):
+            raise AssertionError("Projecting a core receipt cannot submit another relay task")
 
     async def completion(messages):
         system = messages[0]["content"]
@@ -796,8 +850,10 @@ async def test_super_development_group_relay_dispatch_returns_immediate_progress
         completion_fn=completion,
         department_loader=fake_departments,
         employee_loader=lambda: [],
+        runtime_context=owner.context,
     )
-    svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+    svc._mobile_relay_service = ReadOnlyRelay
+    svc._super_employee_service = lambda _employee_id: CoreReceiptProjection()
     group = svc.create_group(user_id=9, name="超级开发部")
     for member in [
         {
@@ -825,6 +881,12 @@ async def test_super_development_group_relay_dispatch_returns_immediate_progress
         dispatch=True,
     )
 
+    assert len(invocations) == 1
+    assert invocations[0]["user_id"] == owner.user_id
+    assert (
+        invocations[0]["context"]["_actor_authorization"] == owner.context["_actor_authorization"]
+    )
+    assert invocations[0]["context"]["mode"] == "task"
     kinds = [m.get("kind") for m in result["messages"]]
     assert "discussion" in kinds
     assert "work_report" in kinds

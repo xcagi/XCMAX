@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { coverageEvidence, executionEvidence, identity, sha256, verifyArtifacts } from '../../scripts/ci/frontend_shard_evidence.mjs'
-import { mergeShards, runShard } from '../../scripts/ci/frontend_shards.mjs'
+import { context, mergeShards, runShard } from '../../scripts/ci/frontend_shards.mjs'
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'xcmax-frontend-shards-'))
 after(() => rmSync(root, { recursive: true, force: true }))
@@ -72,6 +72,7 @@ test('artifact verification rejects missing, duplicate, stale and altered eviden
     duplicate: dir => mutate(dir, manifest => { manifest.index = 2 }),
     missingFile: dir => mutate(dir, manifest => { manifest.selected = [] }),
     staleConfig: dir => mutate(dir, manifest => { manifest.config_sha256 = 'old' }),
+    foreignScope: dir => mutate(dir, manifest => { manifest.scope_sha256 = 'foreign' }),
     symlink: dir => {
       const filename = path.join(dir, 'shard-1/blob.json')
       rmSync(filename)
@@ -95,6 +96,74 @@ test('artifact verification rejects missing, duplicate, stale and altered eviden
     change(directory)
     assert.throws(() => verifyArtifacts(directory, 2, expected, ['tests/a.test.js', 'tests/b.test.js'], '5.0.5', 'config'), name)
   }
+})
+
+test('real PR merge uses one scope for native collection, execution and source coverage', { timeout: 60000 }, () => {
+  const repo = path.join(root, 'scoped')
+  const fixture = path.join(repo, 'FHD/frontend')
+  mkdirSync(path.join(fixture, 'src'), { recursive: true })
+  mkdirSync(path.join(fixture, 'tests'))
+  mkdirSync(path.join(repo, 'FHD/config'))
+  mkdirSync(path.join(repo, 'FHD/metrics'))
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Scope test')
+  git('config', 'user.email', 'scope@example.invalid')
+  writeFileSync(path.join(repo, '.git/info/exclude'), 'node_modules/\n')
+  symlinkSync(path.join(frontend, 'node_modules'), path.join(fixture, 'node_modules'), 'dir')
+  put(path.join(fixture, 'package.json'), { type: 'module' })
+  copyFileSync(path.join(frontend, 'package-lock.json'), path.join(fixture, 'package-lock.json'))
+  copyFileSync(path.join(frontend, 'vitest.polyfill.cjs'), path.join(fixture, 'vitest.polyfill.cjs'))
+  writeFileSync(path.join(fixture, 'src/math.js'), 'export function pick(flag) { return flag ? 1 : 0 }\n')
+  for (const [name, value] of [['true', true], ['false', false]]) {
+    writeFileSync(path.join(fixture, `tests/${name}.test.js`), `import { test, expect } from 'vitest'\nimport { pick } from '../src/math.js'\ntest('pick ${name}', () => expect(pick(${value})).toBe(${Number(value)}))\n`)
+  }
+  writeFileSync(path.join(fixture, 'tests/unrelated.test.js'), "throw Error('unrelated suite must not be imported')\n")
+  writeFileSync(path.join(fixture, 'vitest.config.js'), "export default { test: { include: ['tests/*.test.js'], maxWorkers: 1, coverage: { provider: 'v8', include: ['src/**/*.js'], reporter: ['json', 'json-summary'], thresholds: { lines: 92, branches: 81, functions: 90, statements: 92 } } } }\n")
+  writeFileSync(path.join(repo, 'FHD/pyproject.toml'), '[tool.coverage.report]\nfail_under=78\n')
+  put(path.join(repo, 'FHD/metrics/coverage_ratchet_baseline.json'), { frontend_floors: { lines: 92, branches: 81, functions: 90, statements: 92 } })
+  put(path.join(repo, 'FHD/config/business_contract_floor.json'), { required_tests: {} })
+  put(path.join(repo, 'FHD/config/ci_test_scopes.json'), { schema: 1, groups: [
+    { name: 'math', paths: ['FHD/frontend/src/math.js'], frontend: ['FHD/frontend/tests/true.test.js', 'FHD/frontend/tests/false.test.js'] },
+  ] })
+  git('add', 'FHD')
+  git('commit', '-qm', 'base')
+  git('checkout', '-qb', 'feature')
+  writeFileSync(path.join(fixture, 'src/math.js'), 'export function pick(flag) { return flag ? 1 : 0 }\n// changed\n')
+  git('add', 'FHD/frontend/src/math.js')
+  git('commit', '-qm', 'feature')
+  const head = git('rev-parse', 'HEAD')
+  git('checkout', '-q', 'main')
+  git('merge', '--no-ff', '-qm', 'merge', 'feature')
+  const source = git('rev-parse', 'HEAD')
+  const manifest = path.join(repo, 'scope.json')
+  const scopeTool = fileURLToPath(new URL('../../scripts/ci/pr_test_scope.py', import.meta.url))
+  const planned = spawnSync('python3', [scopeTool, 'create', '--root', repo, '--source', source, '--head', head, '--output', manifest], { encoding: 'utf8' })
+  assert.equal(planned.status, 0, planned.stderr)
+  const env = { ...process.env, ...expected, GITHUB_SHA: source, FRONTEND_SOURCE_SHA: source,
+    GITHUB_EVENT_NAME: 'pull_request', CI_TEST_SCOPE: manifest, FRONTEND_SHARD_TOTAL: '2', CI: 'true' }
+  const ctx = context(fixture, env)
+  const shards = path.join(fixture, 'shards')
+  mkdirSync(shards)
+  for (let index = 1; index <= 2; index++) runShard({ ...ctx, env: { ...env, FRONTEND_SHARD_INDEX: String(index) } }, path.join(shards, `shard-${index}`))
+  mergeShards(ctx, shards)
+  const summary = get(path.join(fixture, '.frontend-merge/summary.json'))
+  assert.equal(summary.tests, 2)
+  assert.equal(summary.measurement, 'pr-scope')
+  assert.equal(summary.global_coverage, false)
+  const measured = get(path.join(fixture, '.frontend-merge/scoped-coverage.json'))
+  assert.equal(measured.status, 'passed')
+  assert.equal(measured.global_coverage, false)
+  assert.deepEqual(measured.files, ['src/math.js'])
+  assert.equal(existsSync(path.join(repo, 'FHD/metrics/coverage-history.jsonl')), false)
+  const narrowed = get(manifest)
+  narrowed.lanes.frontend.tests.pop()
+  put(manifest, narrowed)
+  assert.throws(() => context(fixture, env), /Verify PR test scope/)
 })
 
 test('real Vitest V8 four-shard merge equals full run and rejects coverage-free blobs', { timeout: 120000 }, () => {

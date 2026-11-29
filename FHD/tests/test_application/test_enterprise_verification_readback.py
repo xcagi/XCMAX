@@ -35,10 +35,6 @@ def cognition(dynamic_chat_runtime, monkeypatch, tmp_path):
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, _ = _seed_order(actor)
     repository = state.repository
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: repository,
-    )
     goals = GoalService(actor.factory)
     execution = EnterpriseExecutionService(
         goals=goals,

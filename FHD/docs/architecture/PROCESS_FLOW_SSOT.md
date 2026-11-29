@@ -2,7 +2,7 @@
 
 > **本文件为 XCMAX「工作流程 + 交付流程」的唯一真相源（SSOT）**，供 AGI 编排（Agent Orchestrator / Workflow Engine / NeuroBus 事件驱动）消费。
 > 本文件约束跨组件职责与迁移验收；账号授权、事件、版本和发布仍分别服从已登记领域的规范。实现现状以指定提交的源码与实际回执为证，文档不能覆盖运行事实。
-> 最后更新：2026-11-23 · 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
+> 最后更新：2026-11-30（本轮 §2.1–2.2 执行入口、状态、回执与恢复收敛）· 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
 
 ---
 
@@ -30,9 +30,15 @@
 
 ### 2.1 智能对话与业务工作流的唯一执行链
 
-新聊天、语音/compat 聊天、agent 型员工和自然语言 `/api/agent/runs` 由固定本地 Codex `0.171.0` 执行。独立路由同时绑定已验收的请求别名、实际响应模型和网关协议；禁止故障转移与响应身份纳入资格，LiteLLM 路径逐次核对原始零重试/零换模计数，标准 Responses 不盲发非标准参数。新任务的配置或独立模型资格证缺失时明确阻断；已经持久化的旧计划、审批和澄清仍在原任务恢复。显式业务工具、人工操作和开发超级员工保留各自已授权的入口；本节不代表 §9 的全部消费者已完成统一。
+新聊天、语音/compat 聊天、员工对话与协作上下文、群聊模型回复、agent 型员工和自然语言 `/api/agent/runs` 共用 `agent_runtime.gateway` 与固定本地 Codex `0.171.0`。独立路由同时绑定已验收的请求别名、实际响应模型和网关协议；禁止故障转移与响应身份纳入资格，LiteLLM 路径逐次核对原始零重试/零换模计数，标准 Responses 不盲发非标准参数。新任务的配置或独立模型资格证缺失时明确阻断；已经持久化的计划、审批和澄清仍在原任务恢复。只读回复保留空工具范围；群聊子请求绑定已保存的原消息，不能以客户端字段扩权。
 
 宿主首次保存原请求、约束、授权附件及来源摘要，不先生成完整计划。Codex `0.171.0` 是唯一通用模型工具循环：发现能力、取得完整 ToolSpec 与 `schema_digest`、执行当前动作、观察原回执、继续或纠正。原 SQL 任务和 AgentOrchestrator 为动作登记子任务，审批绑定原参数与工具合同；正式业务图继续由 LangGraph 处理依赖、分支和检查点。通用 Planner、整图修复、执行前覆盖审核、员工/浏览器第二模型循环与 `execute_plan` 均已移除。
+
+A01 的外围入口只适配身份、输入和回执，不拥有独立重派循环。管理端员工只调用一次原适配器；开发 CLI 验收失败保留第一次输出与工作树，不自动再次执行。附件兼容入口只读取当前账号已授权工件的固定预览，文件语义与动作选择仍交同一 Runtime；新上传继续由原附件准入核对归属与内容摘要。
+
+Codex、Claude、Cursor、Trae 的外部执行原语通过同一 `super_employee.execute` 注册动作进入固定计划，保留有效管理员会话、原凭据与工具范围，并由原核心审批参数；工厂能力不能替代审批。桌面队列绑定原 run/step/call、账号、设备和载荷摘要，领取时重新核验，桌面只执行该次已批准调用。手机原加密载荷保持密文，审批等待与原中继查询沿同一请求恢复。受理回执只表示排队；后到结果由原核验与恢复机制回读，不能重派或仅凭 ACK 把任务完成。外部工具完成回执的核验不等于代码、部署或业务产物已通过验收。
+
+员工连续性的新任务将已注册动作映射为固定 `PlanGraph`，由 `AgentOrchestrator` 的原 SQL 记录、权限、审批与恢复处理；每次执行及恢复均重建员工原参数门。`.xcmax/employee_task_ledger.json` 仅保留历史读取和独立验真，不再保存新执行状态或运行 `tools/*.py`。旧 `split/handoff/chain/compress`、局部 `execute_limit` 和无法绑定原 SQL run 的恢复请求明确拒绝自动重放，不能把旧 JSON task_id 猜成新任务；原核心的员工协作 DAG 与注册交接仍使用原父子回执。历史协议退休的负控不计作其原业务能力继续运行的证据。
 
 每轮动作结束后，独立业务核验先回读 SQL、文件或同会话页面事实；无工具的目标审计再核对原始请求、全部持久补答和当前证据。报告与原目标及证据摘要绑定，缺口返回同一 thread 继续，执行—核验最多三轮。审计按规模分配输出预算，格式错误或截断只重试一次，并受原任务剩余时限/模型调用数/费用控制。等待输入、审批、活动调用、未知效果或用量不明优先暂停；动作成功、模型结束或最终回复丢失都不自动完成原目标。
 
@@ -50,10 +56,32 @@
 
 状态类型与迁移规则归 `domain/task_lifecycle/machine.py`，AgentRun 与执行队列的内存/SQL 仓储都在持久化前校验。兼容词 `planning/retrying` 映射为当前 running 阶段，`waiting_user/completed` 映射为 `waiting_approval/succeeded`；业务子步骤与核验状态保持各自含义。已规划但未执行的任务保持 queued，审批、澄清和暂停恢复以原快照 CAS 保存合法等待或 queued，再由原执行入口保存 running。`waiting_approval/waiting_input/waiting_auth/paused/blocked` 保留等待原因；`unknown` 无须附带额外 metadata 也禁止普通保存重开。`succeeded/completed/failed/timed_out/cancelled/rejected` 的迟到写入不能改写已确认状态；安全失败续跑、过期执行检查点恢复及独立业务回执结算分别使用原验证事务，不是普通保存的放行开关。
 
+任务详情和摘要以 `run_state_dimensions` 从同一 SQL 账本证据投影四类独立状态；生命周期 `status` 保留调度和控制语义。Run JSON 保存四维读模型，Task 的 `metadata.state_dimensions` 支持列表/SSE；反序列化始终按原证据重建，不接受外部自报状态。对话和工具结果信封将四维放入独立 `state_dimensions` 对象，避免混入原业务结果分类；子任务的此派生视图不参与原执行证据摘要。
+
+| 维度 | 权威事实与边界 |
+|---|---|
+| `execution_status` | 原工具回执、子任务事实及实际执行阶段；完成表示执行器已产出结果，不等于业务核验通过。未知效果继续保持 `unknown`，核验超时不抹去已完成执行。 |
+| `approval_status` | 原等待步骤、审批凭据、参数摘要与拒绝/过期记录；补充输入、授权等待或等待子任务不自动成为 `pending`。展示已批准不替代执行时重新校验权限与原审批。 |
+| `verification_status` | 已绑定原调用的独立核验报告和目标核验检查点；`failed`、`inconclusive`、`pending`、`blocked` 分开表示未通过、无有效结论、可恢复等待和门禁阻断。 |
+| `delivery_status` | `ready` 只表示可交付；原会话消息提交后，按 user/tenant/Mod/session/revision/turn/run 与冻结结果摘要保存 message IDs 才记 `delivered`。此状态不代表已读或客户签收。 |
+
+核验与交付更新复用现有 CAS，普通迟到保存不能删除已提交的其他阶段证据。消息已提交但交付账本 ACK 丢失时，只读核对原消息摘要并补回交付回执；失败重试不重跑模型或业务工具。验证入口为 `test_run_state_dimensions.py`、`test_state_dimension_consumers.py`、`test_xiaox_chat_delivery.py` 及任务展示回归；代码验证、正式 CI、主干合入与生产实证分别记录。
+
+异常分类与恢复动作由 `domain/task_lifecycle/failure_protocol.py` 在上述回执语义上统一判定：`failure_kind` 记录原因，`recovery_action` 记录下一步，`retryable/outcome/reconciliation_required` 保留兼容投影。工具异常、步骤边界、受控修复、补偿和模型诊断消费同一判定；程序错误不获得重试许可，已派发且效果未知时优先核对原回执。只读性来自宿主 ToolSpec 与本次调用范围，不能由模型或返回体自报；模型调用另须保留原计量回执与预算约束。
+
+补偿按受信工具注册表逆序处理，沿原权限、预算、步骤身份和独立核验执行。未开始、等待审批、已尝试但未核验及确认成功分别保留；只有核验通过才写入 `compensated_node_ids`。恢复读取原补偿步骤，未知效果不再派发，历史结果随原 run 持久化。补偿成功不改变原任务失败结论，已撤销的前置步骤不能沿旧计划恢复或重试，后续工作须基于当前业务状态新建任务；目标缺口修补继续使用原 Xiaox 核验反馈，不能把核验失败解释为撤销所有已确认业务效果。专项入口为 `test_failure_protocol.py`、`test_step_execution_errors.py`、`test_compensation.py`、`test_readonly_tool_retry.py` 与原模型网关回归；生产长时、真实模型及客户端验收分别取证。
+
 本次以代码和可重复回归核对以下缺口；这是入口与状态的审计范围，不是全仓业务域成熟度评分。
+
+下表 A03 行记录 SQL 持久化事实源的候选代码与本地 scoped SQLite 验证入口；PostgreSQL 与正式 CI 待核。沿用 `uv.lock` 锁定的 SQLAlchemy 2.0.51（MIT），没有新增依赖或第二套状态仓库。
 
 | 缺口 | 当前实现 | 验证入口 |
 |---|---|---|
+| 任意已实例化仓库可用同一 run_id 覆盖权威审批状态 | A03 候选代码：`locate_task_execution` 在 worker 内只查 dispatcher 实际绑定的 queue，其他场景查询 `get_task_execution_repository()` 的 canonical queue；测试显式绑定，不按存活仓库或 pytest 环境改变查询语义；缺行或 SQL 故障不回退其他数据库 | 本地 scoped SQLite：`test_task_execution_authority.py`，含重开数据库、真实 worker 作用域、同键异库与读错拒绝；PostgreSQL/正式 CI 待核 |
+| run/task 与 queue 分属不同数据库仍认领任务 | A03 候选代码：复用现有 HOST SQL 绑定，在 dispatcher 初始化与认领前核对运行、任务投影和队列同源；拒绝异库及 SQL/内存混接 | 本地 scoped SQLite：`test_worker_repository.py`；PostgreSQL/正式 CI 待核 |
+| 跨 run 的快照 CAS 或 task 保存另写执行事实 | A03 候选代码：CAS 的原、新 run_id 必须相同；task 执行字段从持久 run 派生，核对任务身份与版本，已读操作仅修改受控展示字段 | 本地 scoped SQLite：`test_agent_task_admission.py`；PostgreSQL/正式 CI 待核 |
+| 列表、详情与状态流拼接不同提交版本 | A03 候选代码：task/run/queue/控制命令使用同一独立只读 SQL 快照；SQLite 显式事务并启用 query_only，PostgreSQL 使用 REPEATABLE READ READ ONLY；既有回执补写先完成，读取失败或快照失效拒绝发布结果；SSE 缓存键与实际快照使用同一固定数据库绑定，切库不能污染另一数据库的缓存 | 本地 scoped SQLite：`test_agent_state_snapshot.py`、`test_agent_task_scope_queries.py`、任务路由回归；PostgreSQL/正式 CI 待核 |
+| 旧 run 快照覆盖已落库的模型调用回执与费用摘要 | A03 候选代码：在原 run 写锁及身份边界内合并同一调用的回执，拒绝冲突，重复观测不重复计量；调用量、已记账量与已有输出摘要从保存的回执派生，累计费用保留已计子任务成本 | 本地 scoped SQLite：`test_agent_model_receipt_persistence.py`，两个独立 engine 读写同一文件；模型与子任务预算回归；正式 CI 待核 |
 | 同一 task 的并发创建和旧 plan 先查后写导致重复执行 | 现有 SQL 事务原子登记 task/run；败选者只读；失败整体回滚 | `test_agent_task_admission.py`：独立 session、真实副作用计数、普通/续接/子任务 |
 | 迟到保存抢占 active_run 或复活终态 | task 投影检查 attempt/run/version；持久补答与原任务续接须通过原快照 CAS，普通迟到保存不能替换新代或终态 | 同上及 `test_codex_goal_lifecycle.py`，内存与独立 SQLite 仓储 |
 | 失效 worker 写入副作用账本、过期租约把未知写入重试 | 认领、状态及副作用登记使用同一 owner/版本条件；未知写结果保留 `unknown` | `test_task_execution_repository.py`、`test_native_task_recovery.py` |
@@ -77,6 +105,7 @@
 
 剩余边界必须继续公开：
 
+- A01 继续收敛旧员工 JSON 与执行入口；A03 只收紧既有 SQL 状态权威、并发写入和读取一致性，不替代 A01 的功能迁移验收。
 - 普通聊天、手机员工和新 LAN 超级员工请求可按原 turn 查询；新中继请求可按原 relay 与客户端请求键查询。旧客户端未携带稳定键、旧 outbox 未保存原身份、或历史回执已按旧策略删除时，不能凭空找回或自动重建任务；只能停止重发并保留待核对。
 - 管理端员工执行必须提供稳定请求键；缺键拒绝为未开始，不再直接调用员工运行器。注册能力及管理端同步路径的原子准入不冒充后台 SQL 队列租约；`_execute_with_durable_lease` 的 metadata 也不是分布式锁。
 - Web 管理端不再自动切换到缺少原键回读契约的 market 或旧 Mod HTTP 执行口；新本机入口不可用时明确阻断。已有员工执行器和 Mod 组件仍由新本机入口调用，部署须保持前后端同版。

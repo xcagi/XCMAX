@@ -40,13 +40,7 @@ class ChatTurnExecutor:
             receipt["turn_id"] = str(turn_id)
         token = observed_chat_run.set(receipt)
         try:
-            call = (
-                self.backends.mainline(turn.body, trace.context, message=turn.message)
-                if turn.is_batch
-                else self.backends.mainline(
-                    turn.body, trace.context, kitten_extra=turn.kitten_extra
-                )
-            )
+            call = self.backends.mainline(turn.body, trace.context, kitten_extra=turn.kitten_extra)
             payload = await self.await_timeout(call, timeout=timeout)
             if payload.get("run_id") or payload.get("agent_run_id"):
                 return payload
@@ -54,12 +48,6 @@ class ChatTurnExecutor:
         except TimeoutError:
             return {**self.responses.timeout(timeout), **receipt, "observation_timeout": True}
         except RECOVERABLE_ERRORS as exc:
-            if turn.is_batch:
-                error = self.responses.http_error(exc)
-                detail = error.detail if isinstance(error.detail, str) else str(error.detail)
-                return trace.attach(
-                    {"success": False, "message": detail, "response": detail}, mainline=True
-                )
             raise self.responses.http_error(exc) from exc
         finally:
             observed_chat_run.reset(token)

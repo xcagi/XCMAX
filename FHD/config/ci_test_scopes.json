@@ -1,0 +1,219 @@
+{
+  "schema": 1,
+  "groups": [
+    {
+      "name": "agent-runtime",
+      "reason": "Shared admission, durable run/step/call receipts, approval/recovery, conversation routing and desktop relay authority; includes replacements for retired chat runtime tests.",
+      "paths": [
+        "FHD/app/application/agent_orchestrator/*",
+        "FHD/app/application/agent_runtime/*",
+        "FHD/app/application/ai_chat/*",
+        "FHD/app/application/employee_runtime/*",
+        "FHD/app/application/super_employee*",
+        "FHD/app/application/group_chat/*",
+        "FHD/app/application/ai_group_chat_service.py",
+        "FHD/app/application/desktop_relay/*",
+        "FHD/app/application/planner_compat*",
+        "FHD/app/application/attachment_evidence.py",
+        "FHD/app/application/capability_catalog.py",
+        "FHD/app/domain/task_lifecycle/*",
+        "FHD/app/domain/shared_services/conversation/*",
+        "FHD/app/domain/shared_services/mobile_relay*",
+        "FHD/app/domain/shared_services/tools_workflow_dispatch.py",
+        "FHD/app/domain/shared_services/tools_workflow_workspace.py",
+        "FHD/app/fastapi_routes/domains/agent/*",
+        "FHD/app/fastapi_routes/admin_control/employee_run.py",
+        "FHD/app/fastapi_routes/im_super_employee_routes.py",
+        "FHD/app/fastapi_routes/mobile_extensions/routes_relay.py",
+        "FHD/app/fastapi_routes/mobile_extensions/routes_super_employee.py",
+        "FHD/app/fastapi_routes/mobile_extensions/routes_tasks.py",
+        "FHD/app/infrastructure/xiaox/*",
+        "FHD/app/infrastructure/llm/retry_policy.py",
+        "FHD/app/mod_sdk/mod_employee_llm.py",
+        "FHD/assets/evals/*",
+        "FHD/config/risk_actions.registry.json",
+        "FHD/tests/fixtures/employee_business_chain.py",
+        "FHD/tests/fixtures/employee_closed_loop.py",
+        "FHD/tests/fixtures/employee_execution_faults.py",
+        "FHD/tests/fixtures/relay_native.py",
+        "FHD/tests/fixtures/xiaox_http_runtime.py",
+        "FHD/tests/fixtures/xiaox_runtime.py",
+        "FHD/scripts/dev/run_agent_fault_regression.py",
+        "FHD/tests/test_phase6_p4_backend.py",
+        "FHD/tests/test_services/test_conversation_api.py",
+        "FHD/tests/test_services/test_conversation_api_helpers.py",
+        "FHD/tests/test_services/test_conversation_intent.py",
+        "FHD/tests/test_services/test_conversation_intent_nonblocking.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_agent*.py",
+        "FHD/tests/test_application/test_approval*.py",
+        "FHD/tests/test_application/test_call_receipt*.py",
+        "FHD/tests/test_application/test_chat_*.py",
+        "FHD/tests/test_application/test_compensat*.py",
+        "FHD/tests/test_application/test_context_budget*.py",
+        "FHD/tests/test_application/test_continuity*.py",
+        "FHD/tests/test_application/test_conversation_turn*.py",
+        "FHD/tests/test_application/test_cross_module*.py",
+        "FHD/tests/test_application/test_employee*.py",
+        "FHD/tests/test_application/test_enterprise_*.py",
+        "FHD/tests/test_application/test_goal_verification*.py",
+        "FHD/tests/test_application/test_plan_confirmation*.py",
+        "FHD/tests/test_application/test_planner_*.py",
+        "FHD/tests/test_application/test_queue_approval*.py",
+        "FHD/tests/test_application/test_readonly_tool*.py",
+        "FHD/tests/test_application/test_registered_capabilit*.py",
+        "FHD/tests/test_application/test_result_verification*.py",
+        "FHD/tests/test_application/test_run_state*.py",
+        "FHD/tests/test_application/test_stale_run*.py",
+        "FHD/tests/test_application/test_state_dimension*.py",
+        "FHD/tests/test_application/test_step_*.py",
+        "FHD/tests/test_application/test_super_employee*.py",
+        "FHD/tests/test_application/test_task_*.py",
+        "FHD/tests/test_application/test_terminal_metric*.py",
+        "FHD/tests/test_application/test_tool_*.py",
+        "FHD/tests/test_application/test_unified_call*.py",
+        "FHD/tests/test_application/test_verification_*.py",
+        "FHD/tests/test_application/test_worker_*.py",
+        "FHD/tests/test_application/test_workspace_resume*.py",
+        "FHD/tests/test_application/test_xiaox*.py",
+        "FHD/tests/test_application/test_ai_group*.py",
+        "FHD/tests/test_domain/test_*task*.py",
+        "FHD/tests/test_domain/test_agent*.py",
+        "FHD/tests/test_domain/test_failure*.py",
+        "FHD/tests/test_routes/test_*agent*.py",
+        "FHD/tests/test_routes/test_xiaox*.py",
+        "FHD/tests/test_routes/test_admin_employee*.py",
+        "FHD/tests/test_routes/test_mobile*.py",
+        "FHD/tests/test_services/test_conversation*.py",
+        "FHD/tests/test_services/test_mobile_relay*.py",
+        "FHD/tests/test_mobile*.py",
+        "FHD/tests/test_attachment_evidence.py",
+        "FHD/tests/test_infrastructure/test_llm_retry_policy.py",
+        "FHD/tests/test_scripts/test_agent_fault_regression.py",
+        "FHD/tests/application/test_employee*.py"
+      ]
+    },
+    {
+      "name": "task-workspace",
+      "reason": "Run projection, workspace routing and task center presentation share state and navigation contracts.",
+      "paths": [
+        "FHD/frontend/src/components/chat/TaskWorkspaceContextBar.*",
+        "FHD/frontend/src/components/task-center/GlobalTaskCenter.*",
+        "FHD/frontend/src/composables/useRoutedTaskWorkspace.*",
+        "FHD/frontend/src/composables/useWorkflowEmployeeDesks*",
+        "FHD/frontend/src/stores/agentTaskCenter.*",
+        "FHD/frontend/src/utils/agentTaskWorkspaceModel.*",
+        "FHD/frontend/src/utils/taskWorkspacePresentation.*",
+        "FHD/frontend/src/utils/workflowEmployeeTaskState.*",
+        "FHD/frontend/src/api/agentRuns.ts",
+        "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts"
+      ],
+      "frontend": [
+        "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts",
+        "FHD/frontend/src/components/chat/TaskWorkspaceContextBar.test.*",
+        "FHD/frontend/src/components/task-center/GlobalTaskCenter.test.*",
+        "FHD/frontend/src/composables/useRoutedTaskWorkspace.test.*",
+        "FHD/frontend/src/stores/agentTaskCenter.test.*",
+        "FHD/frontend/src/utils/agentTaskWorkspaceModel.test.*",
+        "FHD/frontend/src/utils/taskWorkspacePresentation.test.*",
+        "FHD/frontend/src/utils/workflowEmployeeTaskState.test.*",
+        "FHD/frontend/src/composables/useWorkflowEmployeeDesks*.test.*"
+      ]
+    },
+    {
+      "name": "ci-evidence",
+      "reason": "Exercise the existing native collectors, partitions, evidence gates and coverage merge with scoped and full fixtures.",
+      "paths": [
+        "FHD/scripts/ci/backend_shard*.py",
+        "FHD/scripts/ci/frontend_shard*.mjs",
+        "FHD/scripts/ci/pr_test_scope.py",
+        "FHD/config/ci_test_scopes.json",
+        "scripts/dev/change_classifier.py",
+        "scripts/dev/test_change_classifier.py",
+        "FHD/.github/workflows/ci-cd.yml",
+        ".github/workflows/fhd-ci-cd.yml",
+        "FHD/.github/workflows/agent-cross-module-contracts.yml",
+        ".github/workflows/fhd-agent-cross-module-contracts.yml",
+        "FHD/tests/test_ci/frontend_shards.test.mjs",
+        "FHD/tests/test_ci/backend_shard_fixtures.py",
+        "FHD/tests/test_ci/conftest.py",
+        "FHD/.github/workflows/ci-mobile-flutter.yml",
+        ".github/workflows/fhd-ci-mobile-flutter.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_ci/test_backend_shard*.py",
+        "FHD/tests/test_ci/test_pr_test_scope.py",
+        "FHD/tests/test_ci/test_business_contract_evidence.py",
+        "FHD/tests/test_ci/test_workflow_gate_contracts.py",
+        "FHD/tests/test_ci/test_shard_order_contracts.py"
+      ],
+      "frontend": [
+        "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts",
+        "FHD/frontend/src/components/chat/TaskWorkspaceContextBar.test.*",
+        "FHD/frontend/src/components/task-center/GlobalTaskCenter.test.*",
+        "FHD/frontend/src/composables/useRoutedTaskWorkspace.test.*",
+        "FHD/frontend/src/stores/agentTaskCenter.test.*",
+        "FHD/frontend/src/utils/agentTaskWorkspaceModel.test.*",
+        "FHD/frontend/src/utils/taskWorkspacePresentation.test.*",
+        "FHD/frontend/src/utils/workflowEmployeeTaskState.test.*",
+        "FHD/frontend/src/composables/useWorkflowEmployeeDesks*.test.*"
+      ]
+    },
+    {
+      "name": "source-governance",
+      "reason": "Architecture and size accounting changes retain their existing guard and ratchet tests.",
+      "paths": [
+        "FHD/scripts/arch_fitness.py",
+        "FHD/scripts/arch_fitness_baseline.txt",
+        "FHD/scripts/dev/layer_ratchet_baseline.json",
+        "config/source_growth_reviews.json",
+        "FHD/metrics/line_baseline.json"
+      ],
+      "backend": [
+        "FHD/tests/test_dev/test_dev_guards.py",
+        "FHD/tests/test_ci/test_maintainability_ratchets.py"
+      ]
+    },
+    {
+      "name": "documentation",
+      "reason": "Documentation and generated capability pages retain the existing SSOT drift and publication checks; they do not select a runtime suite.",
+      "paths": [
+        "*.md",
+        "FHD/docs/*",
+        "成都修茈科技有限公司/capabilities/*"
+      ]
+    },
+    {
+      "name": "mobile-original-run-stream-and-identity",
+      "reason": "MobileApiClient shares chat, admin and task SSE handling; cover original-run receipts, cancellation/ambiguity, session revocation, task approval and paired relay identity.",
+      "paths": [
+        "FHD/mobile-flutter-poc/lib/src/api/mobile_api_chat.part.dart",
+        "FHD/mobile-flutter-poc/lib/src/data/mobile_repository_git_relay.part.dart"
+      ],
+      "mobile": [
+        "FHD/mobile-flutter-poc/test/mobile_super_employee_stream_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_turn_receipt_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_lan_ambiguous_dispatch_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_api_contract_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_session_store_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_session_lifecycle_test.dart",
+        "FHD/mobile-flutter-poc/test/native_task_clarification_test.dart",
+        "FHD/mobile-flutter-poc/test/native_task_approval_snapshot_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_task_models_test.dart",
+        "FHD/mobile-flutter-poc/test/chat_stream_frame_batcher_test.dart",
+        "FHD/mobile-flutter-poc/test/chat_bubble_receipt_test.dart",
+        "FHD/mobile-flutter-poc/test/mobile_relay_pairing_test.dart",
+        "FHD/mobile-flutter-poc/test/relay_e2ee_test.dart"
+      ]
+    },
+    {
+      "name": "modstore-backend-workflow",
+      "reason": "The existing modstore-ci-backend-python workflow owns these Modstore route and test changes.",
+      "paths": [
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/llm_responses.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_openai_responses.py"
+      ]
+    }
+  ]
+}

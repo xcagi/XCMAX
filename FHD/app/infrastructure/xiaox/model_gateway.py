@@ -962,6 +962,14 @@ async def forward_responses(request: Request):
             if isinstance(error, _ModelOutputItemError):
                 details["response_item"] = error.diagnostic
 
+            from app.domain.task_lifecycle.failure_protocol import recovery_decision
+
+            # The gateway may have settled a rejection or found storage uncertainty
+            # since the transport diagnostic. Decide from those final facts.
+            details["recovery_action"] = recovery_decision({"success": False, **details})[
+                "recovery_action"
+            ]
+
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
                 if call is not None:

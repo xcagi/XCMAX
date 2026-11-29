@@ -58,6 +58,7 @@ from app.domain.shared_services.mobile_relay_desktop_client import (
     start_desktop_relay_poller,
     stop_desktop_relay_poller,
 )
+from tests.fixtures.relay_native import execute_native_worker
 
 
 def _setup_shared_0(tmp_path, monkeypatch):
@@ -86,7 +87,7 @@ def _assert_shared_mode_cleared_when_code_0(self, _shared_literal_0):
         "payload": {"message": "do something", "context": {"mode": _shared_literal_0}},
     }
     mock_svc = MagicMock()
-    mock_svc.invoke.return_value = {
+    mock_svc._invoke_native.return_value = {
         "dispatch": {"status": "completed"},
         "assistant_message": {"status": "completed", "body": "ok"},
     }
@@ -94,8 +95,8 @@ def _assert_shared_mode_cleared_when_code_0(self, _shared_literal_0):
         "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
         return_value=mock_svc,
     ):
-        _execute_task(task)
-    call_kwargs = mock_svc.invoke.call_args[1]
+        execute_native_worker(_execute_task, task)
+    call_kwargs = mock_svc._invoke_native.call_args[1]
     assert "mode" not in call_kwargs["context"]
 
 
@@ -104,7 +105,7 @@ def _assert_shared_codex_accepted_with_terminal_message_1(
 ):
     task = {"kind": "codex.invoke", "payload": {"message": "do something"}}
     mock_svc = MagicMock()
-    mock_svc.invoke.return_value = {
+    mock_svc._invoke_native.return_value = {
         "dispatch": {"accepted": True, "request_id": "req-1", "task_id": "task-1"}
     }
     terminal_msg = {
@@ -129,7 +130,7 @@ def _assert_shared_codex_accepted_with_terminal_message_1(
             },
         ),
     ):
-        result = _execute_task(task)
+        result = execute_native_worker(_execute_task, task)
     assert result.get("ok") is _shared_literal_2
     assert result.get("_relay_status") == _shared_literal_3
 
@@ -139,12 +140,12 @@ def _assert_shared_cursor_kind_completed_ok_2(
 ):
     task = {"kind": _shared_literal_0, "payload": {_shared_literal_1: _shared_literal_2}}
     mock_svc = MagicMock()
-    mock_svc.invoke.return_value = {
+    mock_svc._invoke_native.return_value = {
         "dispatch": {"status": "completed"},
         "assistant_message": {"status": "completed", "body": "ok"},
     }
     with patch(_shared_literal_3, return_value=mock_svc):
-        result = _execute_task(task)
+        result = execute_native_worker(_execute_task, task)
     assert result.get("ok") is True
 
 
@@ -792,7 +793,7 @@ class TestExecuteTaskAdditional:
             "created_by_user_id": 1,
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "done"},
         }
@@ -800,7 +801,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.ClaudeSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("ok") is True
         assert result.get("_relay_status") == "completed"
 
@@ -810,7 +811,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "failed", "body": "执行失败"},
         }
@@ -818,7 +819,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.ClaudeSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("ok") is False
         assert result.get("_relay_status") == "failed"
 
@@ -837,14 +838,14 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"accepted": False, "reason": "busy"},
         }
         with patch(
             "app.domain.shared_services.mobile_relay_desktop_client.CursorSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("_relay_status") == "blocked"
         assert "busy" in result["error"]
 
@@ -865,7 +866,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {
                 "accepted": True,
                 "request_id": "req-1",
@@ -887,7 +888,7 @@ class TestExecuteTaskAdditional:
                 },
             ),
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("_relay_status") == "blocked"
         assert "task_id=" not in result["error"]
 
@@ -898,7 +899,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {
                 "accepted": True,
                 "request_id": "req-1",
@@ -920,7 +921,7 @@ class TestExecuteTaskAdditional:
                 },
             ),
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("_relay_status") == "blocked"
         assert "task_id=task-xyz" in result["error"]
 
@@ -930,7 +931,7 @@ class TestExecuteTaskAdditional:
             "payload": {"body": "do via body"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -938,10 +939,10 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("ok") is True
         # Verify message was extracted from body
-        call_kwargs = mock_svc.invoke.call_args
+        call_kwargs = mock_svc._invoke_native.call_args
         assert call_kwargs[1]["message"] == "do via body"
 
     def test_message_from_prompt_field(self) -> None:
@@ -968,7 +969,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something", "branch": "feature/test"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -976,8 +977,8 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            _execute_task(task)
-        call_kwargs = mock_svc.invoke.call_args[1]
+            execute_native_worker(_execute_task, task)
+        call_kwargs = mock_svc._invoke_native.call_args[1]
         assert call_kwargs["context"]["branch"] == "feature/test"
 
     def test_branch_not_overriding_existing_context_branch(self) -> None:
@@ -990,7 +991,7 @@ class TestExecuteTaskAdditional:
             },
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -998,8 +999,8 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            _execute_task(task)
-        call_kwargs = mock_svc.invoke.call_args[1]
+            execute_native_worker(_execute_task, task)
+        call_kwargs = mock_svc._invoke_native.call_args[1]
         assert call_kwargs["context"]["branch"] == "feature/existing"
 
     def test_workspace_root_from_payload_is_forwarded_to_context(self) -> None:
@@ -1012,7 +1013,7 @@ class TestExecuteTaskAdditional:
             },
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -1020,8 +1021,8 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.TraeSuperEmployeeService",
             return_value=mock_svc,
         ):
-            _execute_task(task)
-        call_kwargs = mock_svc.invoke.call_args[1]
+            execute_native_worker(_execute_task, task)
+        call_kwargs = mock_svc._invoke_native.call_args[1]
         assert call_kwargs["context"]["workspace_root"] == "/Users/a4243342/Desktop/XCMAX"
         assert call_kwargs["context"]["source"] == "mobile_relay"
 
@@ -1049,7 +1050,7 @@ class TestExecuteTaskAdditional:
             },
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -1057,17 +1058,18 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            _execute_task(task)
-        call_kwargs = mock_svc.invoke.call_args[1]
+            execute_native_worker(_execute_task, task)
+        call_kwargs = mock_svc._invoke_native.call_args[1]
         assert call_kwargs["context"]["mode"] == "chat"
 
-    def test_user_id_from_payload(self) -> None:
+    def test_payload_cannot_replace_claimed_owner(self) -> None:
         task = {
             "kind": "codex.invoke",
+            "created_by_user_id": 7,
             "payload": {"message": "do something", "user_id": 99},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -1075,16 +1077,16 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            _execute_task(task)
-        call_kwargs = mock_svc.invoke.call_args[1]
-        assert call_kwargs["user_id"] == 99
+            execute_native_worker(_execute_task, task)
+        call_kwargs = mock_svc._invoke_native.call_args[1]
+        assert call_kwargs["user_id"] == 7
 
     def test_payload_not_dict_uses_empty(self) -> None:
         task = {
             "kind": "codex.invoke",
             "payload": "not-a-dict",
         }
-        result = _execute_task(task)
+        result = execute_native_worker(_execute_task, task)
         assert "error" in result
         assert "message" in result["error"]
 
@@ -1097,7 +1099,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.handle_git_op",
             return_value={"ok": True},
         ) as mock_handle:
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result == {"ok": True}
         mock_handle.assert_called_once_with("git.merge", {"branch": "feature/x"})
 
@@ -1114,7 +1116,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.handle_git_op",
             return_value={"ok": True, "merged": True},
         ) as mock_handle:
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result == {"ok": True, "merged": True}
         mock_handle.assert_called_once()
 
@@ -1123,7 +1125,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "ok"},
         }
@@ -1131,7 +1133,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("ok") is True
 
     def test_completed_no_assistant_message(self) -> None:
@@ -1141,7 +1143,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": "not-a-dict",
         }
@@ -1149,7 +1151,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         # assistant_message not a dict -> {} -> classify as completed/ok
         assert result.get("ok") is True
 
@@ -1160,7 +1162,7 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"status": "completed"},
             "assistant_message": {"status": "completed", "body": "执行失败"},
         }
@@ -1168,7 +1170,7 @@ class TestExecuteTaskAdditional:
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("ok") is False
         assert result.get("_relay_status") == "failed"
 
@@ -1179,14 +1181,14 @@ class TestExecuteTaskAdditional:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc.invoke.return_value = {
+        mock_svc._invoke_native.return_value = {
             "dispatch": {"accepted": False},
         }
         with patch(
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = _execute_task(task)
+            result = execute_native_worker(_execute_task, task)
         assert result.get("_relay_status") == "blocked"
         assert "Codex/MCP" in result["error"]
 

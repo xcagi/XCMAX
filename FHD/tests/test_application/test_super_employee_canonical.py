@@ -1,0 +1,211 @@
+"""External tools use the real SQL core and live administrator authorization."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from app.application.agent_orchestrator import AgentOrchestrator
+from app.application.agent_orchestrator.approval_grant import consume_approval_grant
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.super_employee import canonical
+from app.application.super_employee.profiles import CODEX_PROFILE
+from app.application.super_employee_service import SuperEmployeeService
+from app.db.models.user import Session as UserSession
+from app.domain.app_pure.execution_scope import FACTORY_TOKEN_ENV, factory_context
+from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+
+
+@pytest.fixture
+def core(trusted_actor, monkeypatch, tmp_path):
+    actor = trusted_actor(role="admin", tier="admin", tenant_id=None)
+    with actor.factory.begin() as db:
+        session = db.get(UserSession, actor.session_row_id)
+        session.account_kind, session.market_is_admin = "admin", True
+    context = request_runtime_context(actor.request)
+    repo = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repository._agent_run_repository", repo
+    )
+    service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path / "messages")
+    monkeypatch.setattr(canonical, "external_service", lambda tool: service)
+    # Keep the real executor, registry, approval, SQL and verification paths.
+    # Process isolation has its own tests; native effects here are fixture callbacks.
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.tool_process.execute_isolated",
+        lambda executor, step, context, deadline: executor.execute(step, runtime_context=context),
+    )
+    monkeypatch.setattr(service, "_fetch_para_task", lambda task: None)
+    context.update(request_id="original-request", mode="chat", force_cli_direct=True)
+    return SimpleNamespace(actor=actor, repo=repo, service=service, context=context)
+
+
+def approve(core, response):
+    run = core.repo.get(response["run_id"])
+    assert response.get("approval"), run.error
+    claims = consume_approval_grant(
+        response["approval"]["grant"], run=run, principal_id=str(core.actor.user_id)
+    )
+    return AgentOrchestrator(repository=core.repo).continue_run(
+        run.run_id,
+        approved_by=str(core.actor.user_id),
+        approved_step_id=claims["step_id"],
+        runtime_context=core.context,
+    )
+
+
+def test_public_invocation_requires_real_actor_and_current_admin(core, trusted_actor, monkeypatch):
+    monkeypatch.setattr(core.service, "_invoke_native", lambda **kw: pytest.fail("native bypass"))
+    response = core.service.invoke(user_id=core.actor.user_id, message="task", context={})
+    assert response["error_code"] == "super_employee_identity_required"
+    enterprise = trusted_actor(role="user")
+    monkeypatch.setenv(FACTORY_TOKEN_ENV, "factory-secret-canary")
+    response = core.service.invoke(
+        user_id=enterprise.user_id, message="task", context=factory_context(base=enterprise.context)
+    )
+    assert response["error_code"] == "super_employee_admin_required"
+    assert not core.repo.list_recent()
+
+
+def test_public_sync_and_stream_share_waiting_sql_run_without_native_execution(core, monkeypatch):
+    monkeypatch.setattr(core.service, "_invoke_native", lambda **kw: pytest.fail("native bypass"))
+    monkeypatch.setattr(
+        core.service, "_invoke_native_stream", lambda **kw: pytest.fail("stream bypass")
+    )
+    monkeypatch.setenv(FACTORY_TOKEN_ENV, "factory-secret-canary")
+    context = factory_context(base=core.context)
+    first = core.service.invoke(user_id=core.actor.user_id, message="task", context=context)
+
+    async def stream():
+        return [
+            event
+            async for event in core.service.invoke_stream(
+                user_id=core.actor.user_id, message="task", context=context
+            )
+        ]
+
+    events = asyncio.run(stream())
+    assert (
+        first["execution_state"] == events[-1]["result"]["execution_state"] == "waiting_approval"
+    ), core.repo.get(first["run_id"]).error
+    assert first["run_id"] == events[-1]["result"]["run_id"]
+    assert first["success"] is False and first["dispatch"]["accepted"] is False
+    assert not any(event["type"] == "token" for event in events)
+    run = core.repo.get(first["run_id"])
+    assert run.metadata["persistence"]["durable"] is True
+    assert run.steps[0].risk == "high" and run.steps[0].idempotent is False
+    assert run.steps[0].attempt_count == 0 and run.tool_calls == []
+    assert "factory-secret-canary" not in json.dumps(run.to_dict())
+    assert len(core.repo.list_recent()) == 1
+    assert (
+        core.service._messages.read_dispatch_request(core.actor.user_id, "original-request") is None
+    )
+    changed = core.service.invoke(
+        user_id=core.actor.user_id, message="another task", context=context
+    )
+    assert changed["error_code"] == "execution_idempotency_conflict"
+
+
+def test_real_approval_dispatches_once_through_default_executor_and_verifies_outbox(
+    core, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(
+        core.service,
+        "_compose_direct_chat_reply",
+        lambda text, ctx: (calls.append((text, ctx)) or "original output", "codex_cli"),
+    )
+    initial = core.service.invoke(user_id=core.actor.user_id, message="task", context=core.context)
+    assert calls == []
+    completed = approve(core, initial)
+    assert completed.status == "completed", (
+        completed.error,
+        completed.steps[0].output,
+        completed.tool_calls[0].metadata.get("verification") if completed.tool_calls else None,
+    )
+    assert len(calls) == 1
+    assert len(completed.tool_calls) == 1
+    assert completed.tool_calls[0].tool_id == "super_employee"
+    replay = core.service.invoke(user_id=core.actor.user_id, message="task", context=core.context)
+    assert replay["run_id"] == completed.run_id and replay["success"] is True
+    assert replay["assistant_message"]["body"] == "original output"
+    assert len(calls) == 1
+    request = core.service._messages.read_dispatch_request(core.actor.user_id, "original-request")
+    assert request["raw_context"]["agent_run_id"] == completed.run_id
+    assert "_actor_authorization" not in request["raw_context"]
+
+
+def test_accepted_para_receipt_never_becomes_completed(core, monkeypatch):
+    core.context.update(mode="task", force_cli_direct=False)
+    calls = []
+
+    def dispatch(request):
+        calls.append(request["request_id"])
+        return core.service._dispatching._persist_receipt(
+            request,
+            {
+                "status": "accepted",
+                "accepted": True,
+                "dispatcher": "para_api",
+                "task_id": "remote-original",
+            },
+        )
+
+    monkeypatch.setattr(core.service, "_dispatch", dispatch)
+    initial = core.service.invoke(user_id=core.actor.user_id, message="task", context=core.context)
+    pending = approve(core, initial)
+    assert pending.status != "completed"
+    assert calls == ["original-request"]
+    replay = core.service.invoke(user_id=core.actor.user_id, message="task", context=core.context)
+    assert replay["execution_state"] == "queued"
+    assert replay["success"] is False
+    assert replay["dispatch"]["status"] == "accepted"
+    assert calls == ["original-request"]
+
+
+def test_factory_rotation_cannot_use_old_approval(core, monkeypatch):
+    monkeypatch.setenv(FACTORY_TOKEN_ENV, "first-capability")
+    context = factory_context(base=core.context)
+    initial = core.service.invoke(user_id=core.actor.user_id, message="task", context=context)
+    monkeypatch.setenv(FACTORY_TOKEN_ENV, "replacement-capability")
+    monkeypatch.setattr(
+        core.service, "_invoke_native", lambda **kw: pytest.fail("revoked capability")
+    )
+    stopped = approve(core, initial)
+    assert stopped.status in {"blocked", "failed"}
+    assert not stopped.tool_calls
+
+
+def test_platform_scope_exception_never_admits_business_mutations_without_tenant(core):
+    from app.application.capability_catalog import _approval_required_actions, workflow_registry
+
+    registry = workflow_registry(core.context)
+    approvals = _approval_required_actions(registry)
+    assert approvals == {("super_employee", "execute")}
+    assert "create" not in registry.get("customers", {}).get("actions", {})
+    assert "create" not in registry.get("products", {}).get("actions", {})
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        {"employee_tool_allowlist": ["products.search"]},
+        {"_credential_authorization": {"key_id": "missing-narrow-key"}},
+    ],
+)
+def test_public_adapter_preserves_original_narrow_authorization(core, monkeypatch, restriction):
+    monkeypatch.setattr(
+        core.service, "_invoke_native", lambda **kwargs: pytest.fail("scope was widened")
+    )
+    response = core.service.invoke(
+        user_id=core.actor.user_id, message="task", context={**core.context, **restriction}
+    )
+    run = core.repo.get(response["run_id"])
+    assert run.status in {"failed", "blocked"}
+    assert not run.tool_calls and not response.get("approval")
+    for key, value in restriction.items():
+        assert run.metadata["runtime_context"][key] == value

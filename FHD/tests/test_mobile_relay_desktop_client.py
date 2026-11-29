@@ -6,6 +6,8 @@ import time
 
 import pytest
 
+from tests.fixtures.relay_native import execute_native_worker
+
 
 def test_relay_poll_backoff_is_bounded_and_resets():
     from app.services import mobile_relay_desktop_client as relay
@@ -184,7 +186,7 @@ def test_execute_task_waits_for_real_codex_result(monkeypatch):
     from app.services import mobile_relay_desktop_client as relay
 
     class FakeCodexService:
-        def invoke(self, **kwargs):
+        def _invoke_native(self, **kwargs):
             return {
                 "dispatch": {
                     "request_id": "req-1",
@@ -207,13 +209,14 @@ def test_execute_task_waits_for_real_codex_result(monkeypatch):
             ]
 
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", FakeCodexService)
-    result = relay._execute_task(
+    result = execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "relay-task-1",
             "kind": "codex.invoke",
             "created_by_user_id": 7,
             "payload": {"message": "修复并测试"},
-        }
+        },
     )
 
     assert result["_relay_status"] == "completed"
@@ -224,7 +227,7 @@ def test_execute_task_marks_blocked_terminal_result_as_blocked(monkeypatch):
     from app.services import mobile_relay_desktop_client as relay
 
     class FakeCodexService:
-        def invoke(self, **kwargs):
+        def _invoke_native(self, **kwargs):
             return {
                 "dispatch": {
                     "request_id": "req-blocked",
@@ -247,13 +250,14 @@ def test_execute_task_marks_blocked_terminal_result_as_blocked(monkeypatch):
             ]
 
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", FakeCodexService)
-    result = relay._execute_task(
+    result = execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "relay-task-blocked",
             "kind": "codex.invoke",
             "created_by_user_id": 7,
             "payload": {"message": "修复并测试移动端派工闭环"},
-        }
+        },
     )
 
     assert result["_relay_status"] == "blocked"
@@ -278,7 +282,8 @@ def test_execute_task_routes_explicit_merge_message_to_git_op(monkeypatch):
     monkeypatch.setattr(relay, "handle_git_op", fake_handle_git_op)
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", ShouldNotRunCodex)
 
-    result = relay._execute_task(
+    result = execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "relay-task-merge",
             "kind": "codex.invoke",
@@ -289,7 +294,7 @@ def test_execute_task_routes_explicit_merge_message_to_git_op(monkeypatch):
                     "_TARGET_CURRENT_feat/quality-to-9_CHECK_GIT_STATUS_FIRST"
                 )
             },
-        }
+        },
     )
 
     assert result["reply"] == "merged"
@@ -302,7 +307,7 @@ def test_execute_task_does_not_treat_generic_merge_word_as_git_op(monkeypatch):
     from app.services import mobile_relay_desktop_client as relay
 
     class FakeCodexService:
-        def invoke(self, **kwargs):
+        def _invoke_native(self, **kwargs):
             return {
                 "dispatch": {"status": "completed", "accepted": True},
                 "assistant_message": {
@@ -320,7 +325,8 @@ def test_execute_task_does_not_treat_generic_merge_word_as_git_op(monkeypatch):
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", FakeCodexService)
     monkeypatch.setattr(relay, "handle_git_op", fail_git_op)
 
-    result = relay._execute_task(
+    result = execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "relay-task-generic-merge",
             "kind": "codex.invoke",
@@ -329,7 +335,7 @@ def test_execute_task_does_not_treat_generic_merge_word_as_git_op(monkeypatch):
                 "message": "合并首页和个人资料页的交互逻辑，修复测试",
                 "context": {"branch": "mobile-group/task-123"},
             },
-        }
+        },
     )
 
     assert result["_relay_status"] == "completed"
@@ -340,7 +346,7 @@ def test_execute_task_blocks_progress_body_without_evidence(monkeypatch):
     from app.services import mobile_relay_desktop_client as relay
 
     class FakeCodexService:
-        def invoke(self, **kwargs):
+        def _invoke_native(self, **kwargs):
             return {
                 "dispatch": {
                     "request_id": "req-progress",
@@ -363,13 +369,14 @@ def test_execute_task_blocks_progress_body_without_evidence(monkeypatch):
             ]
 
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", FakeCodexService)
-    result = relay._execute_task(
+    result = execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "relay-task-progress",
             "kind": "codex.invoke",
             "created_by_user_id": 7,
             "payload": {"message": "修复超级开发部任务讨论和验收假阳性"},
-        }
+        },
     )
 
     assert result["_relay_status"] == "blocked"
@@ -381,7 +388,7 @@ def test_execute_task_marks_dispatch_unavailable_as_blocked(monkeypatch):
     from app.services import mobile_relay_desktop_client as relay
 
     class FakeCodexService:
-        def invoke(self, **kwargs):
+        def _invoke_native(self, **kwargs):
             return {
                 "dispatch": {
                     "request_id": "req-2",
@@ -392,13 +399,14 @@ def test_execute_task_marks_dispatch_unavailable_as_blocked(monkeypatch):
             }
 
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", FakeCodexService)
-    result = relay._execute_task(
+    result = execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "relay-task-2",
             "kind": "codex.invoke",
             "created_by_user_id": 7,
             "payload": {"message": "打包 APK"},
-        }
+        },
     )
 
     assert result["_relay_status"] == "blocked"
@@ -488,7 +496,7 @@ class _CaptureCodexService:
 
     captured: dict = {}
 
-    def invoke(self, **kwargs):
+    def _invoke_native(self, **kwargs):
         type(self).captured = dict(kwargs.get("context") or {})
         return {
             "dispatch": {"request_id": "r", "status": "completed", "accepted": True},
@@ -507,7 +515,8 @@ def test_execute_task_workorder_forces_local_cli_and_keeps_code_mode(monkeypatch
     from app.services import mobile_relay_desktop_client as relay
 
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", _CaptureCodexService)
-    relay._execute_task(
+    execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "wo-1",
             "kind": "codex.invoke",
@@ -520,7 +529,7 @@ def test_execute_task_workorder_forces_local_cli_and_keeps_code_mode(monkeypatch
                     "work_order_id": "wo-1",
                 },
             },
-        }
+        },
     )
     ctx = _CaptureCodexService.captured
     assert ctx.get("force_cli_direct") is True
@@ -533,13 +542,14 @@ def test_execute_task_freechat_strips_mode_but_still_forces_cli(monkeypatch):
     from app.services import mobile_relay_desktop_client as relay
 
     monkeypatch.setattr(relay, "CodexSuperEmployeeService", _CaptureCodexService)
-    relay._execute_task(
+    execute_native_worker(
+        relay._execute_task,
         {
             "task_id": "chat-1",
             "kind": "codex.invoke",
             "created_by_user_id": 7,
             "payload": {"message": "你好", "context": {"mode": "code"}},
-        }
+        },
     )
     ctx = _CaptureCodexService.captured
     assert ctx.get("force_cli_direct") is True

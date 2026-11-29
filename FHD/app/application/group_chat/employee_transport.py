@@ -15,24 +15,31 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
 class EmployeeTransport:
-    def __init__(self, providers: EmployeeProviders, create_relay: CreateRelayTask) -> None:
+    def __init__(
+        self,
+        providers: EmployeeProviders,
+        create_relay: CreateRelayTask,
+        runtime_context: dict[str, Any] | None = None,
+    ) -> None:
         self.providers = providers
         self.create_relay = create_relay
+        self.runtime_context = dict(runtime_context or {})
 
     def invoke_super_employee_task(
         self, *, employee_id: str, task: str, input_data: dict[str, Any], user_id: int
     ) -> dict[str, Any]:
-        relay_result = self.create_relay(
-            employee_id=employee_id, task=task, input_data=input_data, user_id=user_id
+        from app.application.group_chat.employee_registry import _group_runtime_context
+
+        runtime = _group_runtime_context(
+            self.runtime_context, {"employee_id": employee_id, "task": task, "input": input_data}
         )
-        if relay_result is not None:
-            return relay_result
         service = self.providers.super_employee(employee_id)
         branch_context = str(input_data.get("branch_context") or input_data.get("branch") or "")
         result = service.invoke(
             user_id=int(user_id),
             message=task,
             context={
+                **runtime,
                 "mode": "task",
                 "source": "mobile_ai_group",
                 "group_id": input_data.get("group_id"),
@@ -77,6 +84,10 @@ class EmployeeTransport:
             "dispatch_request_id": str(dispatch.get("request_id") or ""),
             "task_id": str(dispatch.get("task_id") or ""),
             "dispatcher": str(dispatch.get("dispatcher") or ""),
+            "run_id": str(result.get("run_id") or result.get("agent_run_id") or ""),
+            "agent_run_id": str(result.get("agent_run_id") or ""),
+            "agent_task_id": str(result.get("task_id") or ""),
+            "approval": result.get("approval"),
             "branch_context": branch_context,
             "reconciliation_required": uncertain,
         }
@@ -112,31 +123,8 @@ class EmployeeTransport:
                 user_id=int(user_id),
                 relay_id=relay_id,
                 kind=kind,
-                payload={
-                    "message": task,
-                    **(
-                        {"branch": input_data.get("branch_context") or input_data.get("branch")}
-                        if input_data.get("branch_context") or input_data.get("branch")
-                        else {}
-                    ),
-                    "context": {
-                        "source": "mobile_ai_group",
-                        "client_surface": "ai_group",
-                        "mode": "code",
-                        "group_id": input_data.get("group_id"),
-                        "group_name": input_data.get("group_name"),
-                        "work_order_id": input_data.get("work_order_id"),
-                        "employee_id": employee_id,
-                        "original_task": input_data.get("original_task") or task,
-                        "assigned_task": input_data.get("assigned_task") or task,
-                        "assignment_focus": input_data.get("assignment_focus") or "",
-                        **(
-                            {"branch": input_data.get("branch_context") or input_data.get("branch")}
-                            if input_data.get("branch_context") or input_data.get("branch")
-                            else {}
-                        ),
-                    },
-                },
+                payload=dict(input_data.get("_relay_payload") or {}),
+                runtime_context=dict(input_data.get("_runtime_context") or {}),
             )
         except RECOVERABLE_ERRORS:
             return unknown

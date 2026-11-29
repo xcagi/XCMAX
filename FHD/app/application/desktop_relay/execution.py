@@ -46,6 +46,15 @@ class RelayTaskExecutor:
         payload: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, dict) else {}
         if kind in GIT_OP_KINDS:
             return self.ports.git_op(kind, payload)
+        from app.application.desktop_relay.authorization import VerifiedRelayExecution
+
+        claim = task.get("_verified_relay_execution")
+        if not isinstance(claim, VerifiedRelayExecution) or not claim.consume(task):
+            return {
+                "error": "外部工具缺少已验证的原任务领取凭据",
+                "error_code": "canonical_relay_claim_required",
+                "_relay_status": "blocked",
+            }
         message = str(
             payload.get("message")
             or payload.get("body")
@@ -85,8 +94,18 @@ class RelayTaskExecutor:
             tool_label = "Codex"
         else:
             return {"error": f"暂不支持的任务类型：{kind}"}
-        user_id = int(task.get("created_by_user_id") or payload.get("user_id") or 1)
-        context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+        user_id = claim.user_id
+        raw_context = payload.get("context")
+        context = raw_context if isinstance(raw_context, dict) else {}
+        from app.application.super_employee.canonical import _OPTIONS
+
+        context = {key: value for key, value in context.items() if key in _OPTIONS}
+        context.update(
+            request_id=claim.origin.get("request_id", str(task.get("task_id") or "")),
+            agent_run_id=claim.origin["run_id"],
+            agent_step_id=claim.origin["step_id"],
+            agent_call_id=claim.origin["call_id"],
+        )
         branch = str(payload.get("branch") or "").strip()
         if not isinstance(context, dict):
             context = {}
@@ -101,12 +120,25 @@ class RelayTaskExecutor:
         )
         context = {
             **context,
+            "_verified_relay_execution": claim,
             "source": "mobile_relay",
             "relay_task_id": str(task.get("task_id") or ""),
             "client_surface": orig_surface or "mobile",
             "target_devices": ["all"],
             "force_cli_direct": True,
         }
+        from app.domain.app_pure.execution_scope import CapabilityGrant, factory_context
+
+        if claim.origin.get("scope") == "factory":
+            context = factory_context(
+                workspace_id=str(claim.origin.get("workspace_id") or "xcmax"), base=context
+            )
+            if not CapabilityGrant.resolve(context).is_factory:
+                return {
+                    "error": "桌面端未配置原任务所需工厂能力",
+                    "error_code": "factory_capability_unavailable",
+                    "_relay_status": "blocked",
+                }
         if branch and (not str(context.get("branch") or "").strip()):
             context["branch"] = branch
         if workspace_root and (not str(context.get("workspace_root") or "").strip()):
@@ -122,7 +154,7 @@ class RelayTaskExecutor:
         }:
             context.pop("mode", None)
         try:
-            result = service.invoke(user_id=user_id, message=message, context=context)
+            result = service._invoke_native(user_id=user_id, message=message, context=context)
             raw_dispatch = result.get("dispatch")
             dispatch: JsonObject = raw_dispatch if isinstance(raw_dispatch, dict) else {}
             dispatch_status = str(dispatch.get("status") or "").strip().lower()

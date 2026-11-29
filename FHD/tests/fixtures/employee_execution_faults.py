@@ -118,6 +118,9 @@ def observe_tool_timeout(root: Path, context: dict) -> dict:
             "process_exited": exited,
             "resources_released": exited and not getattr(executor, "_tool_cleanup_failed", False),
             "task_state": stored.tool_calls[0].metadata.get("execution_status", ""),
+            "replay_blocked": stored.metadata.get("non_retryable") is True
+            and (stored.metadata.get("recovery") or {}).get("state")
+            == "manual_reconciliation_required",
             "task_id": run.run_id,
             "pids": pids,
             "tool_call_id": stored.tool_calls[0].call_id,

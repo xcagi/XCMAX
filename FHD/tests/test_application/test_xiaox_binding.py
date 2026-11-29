@@ -516,14 +516,18 @@ def test_split_child_identities_block_replay_without_mutation(trusted_actor):
 @pytest.mark.parametrize("mixed", [False, True])
 def test_unmigrated_binding_cannot_be_recreated_or_closed(trusted_actor, mixed):
     store, run, grant = make_binding(trusted_actor())
-    legacy = store.repository.get(run.run_id)
+    previous = store.repository.get(run.run_id)
+    legacy = copy.deepcopy(previous)
     legacy.intent = "codex.runtime"
     legacy.metadata["runtime_type"] = "codex"
     legacy.metadata["codex_runtime"] = copy.deepcopy(legacy.metadata["xiaox_runtime"])
     if not mixed:
         legacy.metadata.pop("xiaox_runtime")
-    store.repository.save(legacy)
-    before = store.repository.get(run.run_id).to_dict()
+    assert store.repository.save_if_unchanged(legacy, previous)
+    persisted = store.repository.get(run.run_id)
+    assert ("xiaox_runtime" in persisted.metadata) is mixed
+    assert persisted.metadata["codex_runtime"] == previous.metadata["xiaox_runtime"]
+    before = persisted.to_dict()
     for operation in (
         lambda: store.get(run.run_id),
         lambda: store.authenticate(grant.mcp_token),

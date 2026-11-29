@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.application.agent_orchestrator import run_terminal_metrics
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
+    LLMCall,
     RunContextScope,
     RunEvent,
     utc_now_iso,
@@ -29,6 +30,18 @@ from app.application.agent_orchestrator.run_record_mapping import (
     _command_record_to_model,
     _record_to_run,
     _task_record_to_model,
+)
+from app.application.agent_orchestrator.run_state_dimensions import (
+    _run_evidence_snapshot as _run_evidence_snapshot,
+)
+from app.application.agent_orchestrator.run_state_dimensions import (
+    valid_control_update as valid_control_update,
+)
+from app.application.agent_orchestrator.run_state_dimensions import (
+    valid_stream_interruption_update as valid_stream_interruption_update,
+)
+from app.application.agent_orchestrator.run_state_dimensions import (
+    valid_stream_tool_audit_update as valid_stream_tool_audit_update,
 )
 from app.application.agent_orchestrator.task_models import (
     AgentTask,
@@ -236,6 +249,54 @@ def _valid_planning_replacement(run: AgentRun, previous: AgentRun) -> bool:
     )
 
 
+def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
+    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
+    from app.application.agent_orchestrator.run_model_support import (
+        merge_llm_call,
+        refresh_llm_totals,
+    )
+
+    snapshots = [run, *([previous] if previous else [])]
+    total_floor = max(
+        int(snapshot.metadata.get("ai_cost_units_total") or 0) for snapshot in snapshots
+    )
+    non_model_cost = max(
+        int(snapshot.metadata.get("ai_cost_units_total") or 0)
+        - sum(
+            int(call.cost_units or 0)
+            for call in {call.call_id: call for call in snapshot.llm_calls}.values()
+        )
+        for snapshot in snapshots
+    )
+    calls: dict[str, LLMCall] = {}
+    for call in [*(previous.llm_calls if previous else []), *run.llm_calls]:
+        prior = calls.get(call.call_id)
+        calls[call.call_id] = merge_llm_call(prior, call) if prior else copy.deepcopy(call)
+    run.llm_calls = list(calls.values())
+    if run.llm_calls:
+        # Child accounting can precede display projections of its tool calls.
+        # Retain that original amount while adding newly observed model costs.
+        run.metadata["cost_units_total"] = max(
+            sum(int(call.cost_units or 0) for call in run.tool_calls),
+            *(int(snapshot.metadata.get("cost_units_total") or 0) for snapshot in snapshots),
+        )
+        refresh_llm_totals(run)
+        run.metadata["ai_cost_units_total"] = max(
+            total_floor,
+            run.metadata["ai_cost_units_total"],
+            non_model_cost + run.metadata["llm_cost_units_total"],
+        )
+        refresh_ai_budget_metadata(run)
+        # Refresh projections after terminal-output preservation. They are
+        # derived from the retained receipts, never independent state writers.
+        previous_output = previous.final_output if previous is not None else {}
+        if "llm_calls" in run.final_output or "llm_calls" in previous_output:
+            run.final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
+        for key in ("llm_token_total", "llm_cost_units_total", "ai_cost_units_total"):
+            if key in run.final_output or key in previous_output:
+                run.final_output[key] = run.metadata[key]
+
+
 def preserve_run_evidence(
     run: AgentRun,
     previous: AgentRun | None,
@@ -250,6 +311,7 @@ def preserve_run_evidence(
     if previous is None:
         if allow_verified_xiaox_recovery or allow_checkpoint_recovery:
             raise ValueError("恢复投影必须绑定已存在的原任务")
+        _preserve_llm_receipts(run, None)
         return
     _validate_run_status(previous.status)
     old = previous.metadata
@@ -295,6 +357,14 @@ def preserve_run_evidence(
         raise ValueError("run identity cannot change")
     if (task_id := _explicit_task_id(previous)) and _explicit_task_id(run) != task_id:
         raise LegacyTransitionError("run task identity cannot change")
+    from app.application.agent_orchestrator.run_model_support import preserve_model_requests
+
+    preserve_model_requests(run, previous, compare_and_swap=allow_planning_replacement)
+    from app.application.agent_orchestrator.run_state_dimensions import preserve_phase_evidence
+
+    preserve_phase_evidence(
+        run, previous, cas=allow_planning_replacement or allow_verified_xiaox_recovery
+    )
     generation, prior_generation = _planning_generation(run), _planning_generation(previous)
     if generation or prior_generation:
         if generation != prior_generation:
@@ -303,6 +373,7 @@ def preserve_run_evidence(
                     "planning generation replacement requires the original snapshot CAS"
                 )
             assert_legacy_transition("agent", previous.status, run.status)
+            _preserve_llm_receipts(run, previous)
             return
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
     if old.get("non_retryable") and not (settled_pending or settled_xiaox):
@@ -468,120 +539,7 @@ def preserve_run_evidence(
         )
     ):
         assert_legacy_transition("agent", previous.status, run.status, retryable=allow_safe_retry)
-
-
-def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
-    """The CAS seam may add an observation marker, never rewrite execution facts."""
-    before, after = previous.to_dict(), run.to_dict()
-    if previous.status not in {
-        "queued",
-        "planning",
-        "running",
-        "retrying",
-        "blocked",
-        "cancelled",
-        "paused",
-    }:
-        return False
-    if previous.status == "blocked" and not previous.metadata.get("stream_interruption"):
-        return False
-    if run.status not in {"running", "blocked", "cancelled", "paused"}:
-        return False
-    state = run.metadata.get("stream_interruption")
-    if not isinstance(state, dict) or state.get("replay_allowed") is not False:
-        return False
-    if (
-        state.get("business_outcome") != "unknown"
-        or run.final_output.get("stream_interruption") != state
-    ):
-        return False
-    if run.status in {"cancelled", "paused"} and (
-        (previous.metadata.get("control") or {}).get("state") != run.status
-        or previous.status != run.status
-    ):
-        return False
-    if run.status not in {"cancelled", "paused"} and (run.status == "running") != bool(
-        state.get("worker_pending")
-    ):
-        return False
-    recovery = previous.metadata.get("recovery")
-    recovery = recovery if isinstance(recovery, dict) else {}
-    if run.metadata.get("non_retryable") is not True or run.metadata.get("recovery") != {
-        **recovery,
-        "state": "manual_reconciliation_required",
-        "stream_interruption": state,
-    }:
-        return False
-    for snapshot in (before, after):
-        snapshot["metadata"] = {
-            key: value
-            for key, value in snapshot["metadata"].items()
-            if key not in {"non_retryable", "recovery"}
-        }
-    for key in ("metadata", "final_output"):
-        before[key] = {k: v for k, v in before[key].items() if k != "stream_interruption"}
-        after[key] = {k: v for k, v in after[key].items() if k != "stream_interruption"}
-    events = after.pop("events")
-    prior_events = before.pop("events")
-    if len(events) != len(prior_events) + 1 or events[:-1] != prior_events:
-        return False
-    if events[-1].get("event_type") != "run.observation_interrupted":
-        return False
-    for key in ("status", "updated_at"):
-        before.pop(key)
-        after.pop(key)
-    return before == after
-
-
-def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
-    """Accept precisely the lifecycle's pause/cancel delta, including its replay gate."""
-    from app.application.agent_orchestrator.run_lifecycle import RunLifecycleMixin
-
-    control = run.metadata.get("control") or {}
-    if run.status not in {"paused", "cancelled"} or control.get("state") != run.status:
-        return False
-    expected = copy.deepcopy(previous)
-    RunLifecycleMixin._mark_controlled(
-        expected,
-        "pause" if run.status == "paused" else "cancel",
-        requested_by=control.get("requested_by", ""),
-        command_id=control.get("command_id", ""),
-    )
-    if run.status == "paused":
-        expected.metadata["control"]["resume_status"] = (
-            previous.status
-            if previous.status
-            in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
-            else "running"
-        )
-    before, after = expected.to_dict(), run.to_dict()
-    events = after.pop("events")
-    before.pop("events")
-    original = [event.to_dict() for event in previous.events]
-    if events[: len(original)] != original or any(
-        event.get("event_type") not in {"run.paused", "run.cancelled"}
-        for event in events[len(original) :]
-    ):
-        return False
-    before.pop("updated_at")
-    after.pop("updated_at")
-    return before == after
-
-
-def valid_stream_tool_audit_update(run: AgentRun, previous: AgentRun) -> bool:
-    before, after = copy.deepcopy(previous.to_dict()), copy.deepcopy(run.to_dict())
-    old = before["metadata"].pop("stream_tool_audit", [])
-    new = after["metadata"].pop("stream_tool_audit", [])
-    if len(new) != len(old) + 1 or new[:-1] != old:
-        return False
-    events, prior_events = after.pop("events"), before.pop("events")
-    if len(events) != len(prior_events) + 1 or events[:-1] != prior_events:
-        return False
-    if events[-1].get("event_type") != "tool.receipt_observed":
-        return False
-    before.pop("updated_at")
-    after.pop("updated_at")
-    return before == after
+    _preserve_llm_receipts(run, previous)
 
 
 class SQLAlchemyAgentRunRepository:
@@ -1049,21 +1007,69 @@ class SQLAlchemyAgentRunRepository:
             ]
 
     def save_task(self, task: AgentTask) -> AgentTask:
+        """Backfill the run projection or acknowledge its result; never write execution facts."""
         self._ensure_schema()
         with self._session_scope() as db:
-            current = self._task_record_to_model(self._lock_task_record(db, task))
+            from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+
+            # Keep the run -> task lock order used by save_in_session. A late
+            # acknowledgement cannot publish an older projection over a new run.
+            run = None
+            if task.active_run_id:
+                db.query(AgentRunRecord).filter_by(run_id=task.active_run_id).update(
+                    {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+                )
+                run_record = db.get(AgentRunRecord, task.active_run_id, populate_existing=True)
+                run = self._record_to_run(run_record) if run_record is not None else None
+                if run is None:
+                    raise ValueError("任务账本缺少执行记录")
+                projection = task_from_run(run)
+                if (projection.tenant_id, projection.user_id, projection.task_id) != (
+                    task.tenant_id,
+                    task.user_id,
+                    task.task_id,
+                ):
+                    raise ValueError("任务投影与原执行记录身份不一致")
+                current = self._task_record_to_model(self._lock_task_record(db, projection))
+            else:
+                # Historical task-only rows remain readable/acknowledgeable;
+                # this presentation API cannot create a new execution authority.
+                query = db.query(AgentTaskRecord).filter_by(
+                    tenant_id=task.tenant_id, user_id=task.user_id, task_id=task.task_id
+                )
+                query.update(
+                    {AgentTaskRecord.updated_at: AgentTaskRecord.updated_at},
+                    synchronize_session=False,
+                )
+                task_record = query.populate_existing().one_or_none()
+                if task_record is None:
+                    raise ValueError("任务账本缺少执行记录")
+                current = self._task_record_to_model(task_record)
             if (current.active_run_id, current.attempt, current.updated_at) != (
                 task.active_run_id,
                 task.attempt,
                 task.updated_at,
             ):
                 return current
-            self._save_task_record(db, task)
-        return self.get_task(
-            user_id=task.user_id,
-            task_id=task.task_id,
-            tenant_id=task.tenant_id,
-        ) or copy.deepcopy(task)
+            saved = copy.deepcopy(current)
+            if run is not None:
+                saved = task_from_run(run, existing=saved)
+            saved.updated_at = current.updated_at
+            read_at = task.metadata.get("read_at")
+            if saved.status == current.status == "completed" and (
+                current.attention_state == ""
+                or (
+                    current.attention_state == "result_unread"
+                    and task.attention_state == ""
+                    and isinstance(read_at, str)
+                    and read_at
+                )
+            ):
+                saved.attention_state = ""
+                if current.attention_state == "result_unread":
+                    saved.metadata["read_at"] = read_at
+            self._save_task_record(db, saved)
+        return copy.deepcopy(saved)
 
     def get_task(
         self, *, user_id: str, task_id: str, tenant_id: str | None = None

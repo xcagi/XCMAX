@@ -289,7 +289,7 @@ class TestLlmCallFromTrace:
         ):
             result = ct._llm_call_from_trace(trace)
         assert result is not None
-        assert result.status == "completed"
+        assert result.status == "unknown"
 
     def test_call_id_set_when_present(self):
         trace = {
@@ -348,8 +348,9 @@ class TestAppendLlmCallsToRun:
             billing_status="unmetered",
         )
         run.llm_calls.append(pre_call)
-        # Now try to append another call with the same signature
+        # A repeated observation of the original call must not charge it again.
         dup_call = LLMCall(
+            call_id=pre_call.call_id,
             provider_id="openai",
             provider="openai",
             model="gpt-4",

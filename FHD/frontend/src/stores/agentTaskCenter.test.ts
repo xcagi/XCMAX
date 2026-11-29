@@ -122,6 +122,7 @@ describe('agent task center store', () => {
   })
 
   it('loads independent task state and approves through the durable run contract', async () => {
+    apiMock.listTasks.mockResolvedValueOnce({ success: true, data: [{ ...task, approval_status: 'pending' }] })
     const store = useAgentTaskCenterStore()
     await store.refresh()
 
@@ -143,6 +144,21 @@ describe('agent task center store', () => {
     expect(apiMock.continueRun).toHaveBeenCalledWith('run-1', { approval_grant: 'grant-1' })
     expect(apiMock.listTasks).toHaveBeenCalledTimes(2)
     expect(apiMock.getTask).toHaveBeenCalledTimes(4)
+  })
+
+  it('counts actual approvals separately from input, verification and delivery waits', async () => {
+    apiMock.listTasks.mockResolvedValueOnce({ success: true, data: [
+      { ...task, task_id: 'approval', approval_status: 'pending' },
+      { ...task, task_id: 'input', attention_state: 'input_required', approval_status: 'not_required' },
+      { ...task, task_id: 'legacy', approval_status: undefined },
+      { ...task, task_id: 'verification', status: 'blocked', execution_status: 'completed', verification_status: 'pending' },
+      { ...task, task_id: 'delivery', status: 'completed', execution_status: 'completed', verification_status: 'passed', delivery_status: 'failed' },
+    ] })
+    const store = useAgentTaskCenterStore()
+    await store.refresh()
+    expect(store.approvalCount).toBe(1)
+    expect(store.attentionCount).toBe(5)
+    expect(store.tasks.find(item => item.task_id === 'delivery')?.execution_status).toBe('completed')
   })
 
   it.each(['blocked', 'unknown'])('preserves verified file progress across coarse %s snapshots for the same run only', async (status) => {

@@ -1,0 +1,354 @@
+"""Real merge trees and collectors reject missing, stale or narrowed PR scopes."""
+
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.ci.backend_shard_aggregate import aggregate
+from scripts.ci.backend_shards import seal, verify
+from scripts.ci.pr_test_scope import (
+    build_scope,
+    mobile_evidence,
+    read_scope,
+    run_mobile,
+    scoped_coverage,
+)
+
+FHD = Path(__file__).resolve().parents[2]
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+
+@pytest.fixture
+def merge_repo(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.name", "Scope test")
+    git(root, "config", "user.email", "scope@example.invalid")
+    files = {
+        "FHD/pyproject.toml": '[tool.pytest.ini_options]\ntestpaths=["tests"]\n[tool.coverage.run]\nsource=["app"]\nbranch=true\n[tool.coverage.report]\nfail_under=78\n',
+        "FHD/app/example.py": "def pick(value):\n    return 1 if value else 0\n",
+        "FHD/app/__init__.py": "",
+        "FHD/scripts/ci/frontend_shards.mjs": "// fixture evidence verifier\n",
+        "FHD/tests/test_example.py": "from app.example import pick\ndef test_pick():\n    assert pick(True)==1\n    assert pick(False)==0\n",
+        "FHD/tests/test_core.py": "def test_core(): assert True\n",
+        "FHD/tests/test_unrelated.py": "raise AssertionError('unrelated test was imported')\n",
+        "FHD/config/business_contract_floor.json": json.dumps(
+            {"required_tests": {"core": "tests/test_core.py::test_core"}}
+        ),
+        "FHD/config/ci_test_scopes.json": json.dumps(
+            {
+                "schema": 1,
+                "groups": [
+                    {
+                        "name": "example",
+                        "paths": ["FHD/app/example.py", "FHD/config/business_contract_floor.json"],
+                        "backend": ["FHD/tests/test_example.py"],
+                    }
+                ],
+            }
+        ),
+        "FHD/metrics/coverage_ratchet_baseline.json": json.dumps(
+            {
+                "backend_branch_floor": 69,
+                "behavior_floors": {"lines": 78, "branches": 69},
+                "frontend_floors": {"lines": 92},
+            }
+        ),
+    }
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "base")
+    git(root, "checkout", "-qb", "feature")
+    (root / "FHD/app/example.py").write_text(files["FHD/app/example.py"] + "# changed\n")
+    (root / "FHD/tests/test_changed.py").write_text("def test_changed(): assert True\n")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "feature")
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "--no-ff", "-qm", "merge", "feature")
+    source = git(root, "rev-parse", "HEAD")
+    return root, head, source
+
+
+def bind_scope(merge_repo, monkeypatch):
+    root, head, source = merge_repo
+    scope = build_scope(root, source, head)
+    filename = root / "scope.json"
+    filename.write_text(json.dumps(scope))
+    monkeypatch.setenv("CI_TEST_SCOPE", str(filename))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    return root, scope, filename
+
+
+def test_scope_contains_changed_tests_and_base_business_floor(merge_repo, monkeypatch):
+    root, scope, _ = bind_scope(merge_repo, monkeypatch)
+    assert read_scope(root) == scope
+    assert scope["lanes"]["backend"]["tests"] == [
+        "tests/test_changed.py",
+        "tests/test_core.py",
+        "tests/test_example.py",
+    ]
+    assert scope["base_sha"] == git(root, "rev-parse", "HEAD^1")
+    assert scope["source_tree"] == git(root, "rev-parse", "HEAD^{tree}")
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    ["missing-test", "foreign-source", "wrong-base", "changed-source", "changed-verifier"],
+)
+def test_scope_rejects_narrowing_foreign_trees_and_dirty_sources(
+    merge_repo, monkeypatch, corruption
+):
+    root, scope, filename = bind_scope(merge_repo, monkeypatch)
+    if corruption == "missing-test":
+        scope["lanes"]["backend"]["tests"].pop()
+    elif corruption == "foreign-source":
+        scope["source_sha"] = scope["head_sha"]
+    elif corruption == "wrong-base":
+        scope["base_sha"] = scope["head_sha"]
+    elif corruption == "changed-source":
+        (root / "FHD/app/example.py").write_text("changed after planning")
+    else:
+        (root / "FHD/scripts/ci/frontend_shards.mjs").write_text("changed verifier after planning")
+    filename.write_text(json.dumps(scope))
+    with pytest.raises(ValueError):
+        read_scope(root)
+
+
+@pytest.mark.parametrize("deleted_test", [False, True])
+def test_unknown_path_never_falls_back_to_full_suite(merge_repo, deleted_test):
+    root, _, _ = merge_repo
+    git(root, "checkout", "-qb", "other")
+    if deleted_test:
+        git(root, "rm", "FHD/tests/test_changed.py")
+    else:
+        (root / "unknown.py").write_text("unknown = True\n")
+        git(root, "add", "unknown.py")
+    git(root, "commit", "-qm", "unknown")
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "--no-ff", "-qm", "other merge", "other")
+    with pytest.raises(ValueError, match="unmapped PR paths"):
+        build_scope(root, git(root, "rev-parse", "HEAD"), head)
+
+
+def test_missing_pr_manifest_is_not_a_full_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    with pytest.raises(ValueError, match="full-suite fallback is forbidden"):
+        read_scope(tmp_path)
+
+
+def run_backend_scope(root, scope, *arguments):
+    env = {
+        **os.environ,
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTHONPATH": os.pathsep.join((str(root / "FHD"), str(FHD))),
+        "GITHUB_SHA": scope["source_sha"],
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "BACKEND_SOURCE_SHA": scope["source_sha"],
+        "BACKEND_SHARD_TOTAL": "1",
+        "BACKEND_SHARD_INDEX": "1",
+        "BACKEND_SHARD_MODE": "full",
+        "BACKEND_SHARD_MANIFEST": str(root / "execution.json"),
+    }
+    env.pop("BACKEND_TIMINGS_FILE", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests",
+            "-q",
+            "-p",
+            "scripts.ci.backend_shards",
+            *arguments,
+        ],
+        cwd=root / "FHD",
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return json.loads((root / "execution.json").read_text())
+
+
+def test_actual_backend_collector_runs_exact_scope_without_importing_unrelated_test(
+    merge_repo, monkeypatch
+):
+    root, scope, _ = bind_scope(merge_repo, monkeypatch)
+    evidence = run_backend_scope(root, scope)
+    assert evidence["assigned_files"] == scope["lanes"]["backend"]["tests"]
+    assert len(evidence["selected"]) == 3
+    assert evidence["configuration"]["pr_scope_sha256"]
+
+
+def test_real_backend_scope_aggregate_checks_changed_source_without_global_ratchet(
+    merge_repo, monkeypatch
+):
+    root, scope, _ = bind_scope(merge_repo, monkeypatch)
+    evidence = run_backend_scope(
+        root,
+        scope,
+        "-p",
+        "pytest_cov.plugin",
+        "--cov",
+        "--cov-branch",
+        "--cov-fail-under=0",
+        "--cov-report=",
+        f"--junitxml={root / 'results.xml'}",
+    )
+    directory = root / "shards/shard-1"
+    directory.mkdir(parents=True)
+    for mode in ("full", "behavior"):
+        (directory / f"{mode}.json").write_text(json.dumps({**evidence, "mode": mode}))
+        shutil.copyfile(root / "results.xml", directory / f"{mode}.xml")
+        shutil.copyfile(root / "FHD/.coverage", directory / f".coverage.{mode}")
+    seal(directory)
+    monkeypatch.chdir(root / "FHD")
+    for key in ("GITHUB_SHA", "BACKEND_SOURCE_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+        monkeypatch.setenv(key, evidence[key])
+    monkeypatch.setenv("BACKEND_SHARD_TOTAL", "1")
+    monkeypatch.delenv("BACKEND_TIMINGS_FILE", raising=False)
+    aggregate(root / "shards")
+    for mode in ("full", "behavior"):
+        measured = json.loads(Path(f"scoped-coverage-{mode}.json").read_text())
+        assert measured["status"] == "passed" and measured["global_coverage"] is False
+        assert measured["files"] == ["app/example.py"]
+    timings = json.loads(Path("backend-aggregate-timings.json").read_text())
+    assert timings["status"] == "success"
+    assert all(not stage["name"].startswith("ratchet-") for stage in timings["stages"])
+    assert not Path("metrics/coverage-history.jsonl").exists()
+
+
+@pytest.mark.parametrize("problem", ["removed", "skipped-parameter"])
+def test_base_floor_node_cannot_disappear_while_its_file_remains(merge_repo, monkeypatch, problem):
+    root, _, _ = merge_repo
+    git(root, "checkout", "-qb", "remove-contract")
+    replacement = (
+        "def test_replacement(): assert True\n"
+        if problem == "removed"
+        else (
+            "import pytest\n@pytest.mark.parametrize('value', [False, True])\n"
+            "def test_core(value):\n    if value: pytest.skip('missing required parameter')\n"
+        )
+    )
+    (root / "FHD/tests/test_core.py").write_text(replacement)
+    (root / "FHD/config/business_contract_floor.json").write_text('{"required_tests": {}}')
+    git(root, "add", "FHD/tests/test_core.py", "FHD/config/business_contract_floor.json")
+    git(root, "commit", "-qm", "remove required node but retain file")
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "--no-ff", "-qm", "merge removal", "remove-contract")
+    root, scope, _ = bind_scope((root, head, git(root, "rev-parse", "HEAD")), monkeypatch)
+    assert scope["required_backend_nodes"] == ["tests/test_core.py::test_core"]
+    evidence = run_backend_scope(root, scope)
+    directory = root / "shards/shard-1"
+    directory.mkdir(parents=True)
+    for mode in ("full", "behavior"):
+        (directory / f"{mode}.json").write_text(json.dumps({**evidence, "mode": mode}))
+        (directory / f"{mode}.xml").write_text("<testsuite/>")
+        (directory / f".coverage.{mode}").write_bytes(b"coverage-test")
+    seal(directory)
+    expected = {
+        key: evidence[key]
+        for key in ("GITHUB_SHA", "BACKEND_SOURCE_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")
+    }
+    monkeypatch.delenv("BACKEND_TIMINGS_FILE", raising=False)
+    with pytest.raises(ValueError, match="Required base/source business test did not pass"):
+        verify(root / "shards", 1, "full", expected, source_root=root / "FHD")
+
+
+def test_scoped_coverage_preserves_numeric_floors_and_never_writes_global_history(merge_repo):
+    root, head, source = merge_repo
+    scope = build_scope(root, source, head)
+    report = root / "coverage.json"
+    raw = {
+        "files": {
+            "app/example.py": {
+                "summary": {
+                    "covered_lines": 3,
+                    "num_statements": 3,
+                    "covered_branches": 2,
+                    "num_branches": 2,
+                }
+            }
+        }
+    }
+    report.write_text(json.dumps(raw))
+    measured = scoped_coverage(root, scope, "backend", report)
+    assert measured["status"] == "passed" and measured["global_coverage"] is False
+    raw["files"]["app/example.py"]["summary"]["covered_branches"] = 0
+    report.write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="coverage"):
+        scoped_coverage(root, scope, "backend", report)
+    assert not (root / "FHD/metrics/coverage-history.jsonl").exists()
+
+
+def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(tmp_path):
+    filename = tmp_path / "test/example_test.dart"
+    events = [
+        {"type": "start"},
+        {"type": "allSuites", "count": 1},
+        {"type": "suite", "suite": {"id": 1, "path": str(filename)}},
+        {"type": "group", "group": {"id": 1, "suiteID": 1, "parentID": None, "testCount": 1}},
+        {"type": "testStart", "test": {"id": 1, "name": "works", "suiteID": 1, "groupIDs": [1]}},
+        {"type": "testDone", "testID": 1, "result": "success", "hidden": False, "skipped": False},
+        {"type": "done", "success": True},
+    ]
+    assert mobile_evidence(events, ["test/example_test.dart"], tmp_path)["tests"] == 1
+    for bad in (
+        events[:-1],
+        events[:5] + events[6:],
+        events[:-1] + [{"type": "error"}, events[-1]],
+    ):
+        with pytest.raises(ValueError):
+            mobile_evidence(bad, ["test/example_test.dart"], tmp_path)
+    foreign = copy.deepcopy(events)
+    foreign[2]["suite"]["path"] = str(tmp_path / "test/foreign_test.dart")
+    with pytest.raises(ValueError):
+        mobile_evidence(foreign, ["test/example_test.dart"], tmp_path)
+    omitted = copy.deepcopy(events)
+    omitted[3]["group"]["testCount"] = 2
+    with pytest.raises(ValueError, match="every collected test"):
+        mobile_evidence(omitted, ["test/example_test.dart"], tmp_path)
+    skipped = copy.deepcopy(events)
+    skipped[5]["skipped"] = True
+    with pytest.raises(ValueError, match="skipped"):
+        mobile_evidence(skipped, ["test/example_test.dart"], tmp_path)
+    relative = copy.deepcopy(events)
+    relative[2]["suite"]["path"] = "test/example_test.dart"
+    assert mobile_evidence(relative, ["test/example_test.dart"], tmp_path)["files"] == [
+        "test/example_test.dart"
+    ]
+
+
+@pytest.mark.parametrize("key", ["GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"])
+def test_mobile_scope_refuses_missing_execution_identity(tmp_path, monkeypatch, key):
+    for name, value in {
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(key)
+    with pytest.raises(ValueError, match="exact source, run and attempt"):
+        run_mobile(
+            tmp_path,
+            {"source_sha": "a" * 40, "lanes": {"mobile": {"tests": []}}},
+            tmp_path / "evidence",
+        )

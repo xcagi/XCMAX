@@ -315,9 +315,11 @@ def _execute_claimed_cross_module(
             )
         return chain._workflow_receipt(request_id, success=False, loaded_from_storage=True)
     previous = copy.deepcopy(run)
-    run.status = "running"
+    if run.status == "queued":
+        run.status = "running"
+        run.add_event("run.started", "原跨模块任务开始执行", {"execution_count": execution_count})
     if not orchestrator._repo.save_if_unchanged(run, previous):
-        raise WorkerLeaseLost("cross-module run changed before execution")
+        raise WorkerLeaseLost("cross-module run changed before its claimed execution")
     products = list(checkpoint.get("qualifying") or [])
     source = Path(checkpoint["source_path"])
     result_path = Path(checkpoint["result_path"])

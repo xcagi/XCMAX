@@ -1541,6 +1541,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 if run.metadata.get("non_retryable"):
                     terminal = _verified_catalog_terminal(run, step)
                     if terminal is None:
+                        from app.domain.task_lifecycle.failure_protocol import recovery_decision
                         from app.domain.task_lifecycle.results import execution_result_pending_state
 
                         run.status, run.error = "blocked", step.error
@@ -1548,8 +1549,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         if pending and pending != "unknown":
                             return {**step.output, "success": False, "execution_state": pending}
                         return {
+                            **step.output,
+                            **recovery_decision(step.output),
                             "success": False,
-                            "outcome": "unknown",
                             "message": step.error or "结果需要人工核对",
                         }
                     # Readback is a current projection, not a rewrite of the

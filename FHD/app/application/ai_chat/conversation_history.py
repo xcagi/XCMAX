@@ -11,6 +11,11 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app.application.ai_chat.queued_chat_delivery import (
+    prepare_chat_delivery,
+    reconcile_queued_chat_reply,
+    record_persisted_chat_delivery,
+)
 from app.infrastructure.modstore_transport import safe_route_metadata
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -324,6 +329,7 @@ def persist_chat_turn(
     _settle_queued: bool = False,
     _repair_retry: bool = False,
     _source_guard: Callable[[Any], AbstractContextManager[bool]] | None = None,
+    _delivery_result_digest: str = "",
 ) -> dict[str, Any]:
     """
     在请求携带 session_id / conversation_id 时，将会话与工具结果摘要写入 ai_conversations，
@@ -342,6 +348,7 @@ def persist_chat_turn(
         or raw_inner.get("text")
         or (response_data.get("message") if not response_data.get("success") else "")
     )
+    original_response = response_data
     response_data = _storage_safe(response_data)
     session_id = str(context.get("conversation_id") or context.get("session_id") or "").strip()
     if (
@@ -362,6 +369,15 @@ def persist_chat_turn(
     if not owners or None in owners or len(set(owners)) != 1:
         return {"status": "not_authorized"}
     history_user_id = str(owners[0])
+    delivery_attempt = (
+        None
+        if _settle_queued
+        else prepare_chat_delivery(history_user_id, context, original_response)
+    )
+    if delivery_attempt is not None:
+        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+        _delivery_result_digest = canonical_digest(delivery_attempt[3])
 
     inner = response_data.get("data") if isinstance(response_data.get("data"), dict) else {}
     if not isinstance(inner, dict):
@@ -471,6 +487,8 @@ def persist_chat_turn(
     queued = response_data.get("runtime") == "xiaox" and status == "queued"
     if queued or _settle_queued:
         harness_metadata["queued_reply"] = True
+    if _delivery_result_digest:
+        harness_metadata["delivery_result_digest"] = _delivery_result_digest
     turn_id = str(context.get("turn_id") or "").strip()
     user_fingerprint = uuid.uuid5(
         uuid.NAMESPACE_URL,
@@ -553,6 +571,8 @@ def persist_chat_turn(
             assistant,
         ],
     )
+    if delivery_attempt is not None:
+        record_persisted_chat_delivery(delivery_attempt, message_ids)
     if queued and summary.get("run_id") and turn_id:
         reconcile_queued_chat_reply(context, turn_id, str(summary["run_id"]))
     from app.application.ai_chat.active_conversation import remember_active_conversation
@@ -570,127 +590,6 @@ def persist_chat_turn(
         "revision": context.get("_conversation_revision", 0),
         "turn_id": turn_id,
     }
-
-
-def reconcile_queued_chat_reply(
-    context: dict[str, Any],
-    turn_id: str,
-    run_id: str,
-    *,
-    run: AgentRun | None = None,
-    publish: bool = True,
-) -> bool:
-    """Project the committed outcome of the original queue turn into its chat message."""
-    from app.application.agent_orchestrator.run_models import RunContextScope
-    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
-    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-    from app.application.agent_runtime.chat import runtime_chat_payload
-    from app.application.agent_runtime.gateway import public_runtime_result
-    from app.application.ai_chat.queued_chat_delivery import _queued_chat_source_guard
-    from app.application.task_conversation_store import durable_user_id
-    from app.domain.shared_services.conversation_service import ConversationRevisionError
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-    from app.infrastructure.tenant_scope import tenant_scope
-    from app.request_active_mod_ctx import reset_request_active_mod_id, set_request_active_mod_id
-
-    owner = durable_user_id(context.get("local_user_id") or context.get("actor_id"))
-    tenant_id = context.get("tenant_id")
-    tenant = durable_user_id(tenant_id)
-    mod = str(context.get("mod_id") or "")
-    session = str(context.get("conversation_id") or context.get("session_id") or "")
-    revision = context.get("_conversation_revision")
-    if not owner or (tenant_id and tenant is None) or not session or type(revision) is not int:
-        return False
-    try:
-        repository = get_agent_run_repository()
-        if not isinstance(repository, SQLAlchemyAgentRunRepository):
-            return False
-        observed = run
-        run = repository.get(run_id)
-        if observed is not None and (run is None or run.to_dict() != observed.to_dict()):
-            return False
-        if (
-            run is None
-            or run.run_id != run_id
-            or run.user_id != str(owner)
-            or run.metadata.get("runtime_type") != "xiaox"
-        ):
-            return False
-        saved_tenant = (run.metadata.get("runtime_context") or {}).get("tenant_id")
-        if tenant is None and saved_tenant not in (None, ""):
-            return False
-        if not RunContextScope(str(tenant or saved_tenant), mod, session, revision).matches(run):
-            return False
-        key = canonical_digest({"turn_id": turn_id, "owner": run.user_id})
-        receipt = (run.metadata.get("runtime_requests") or {}).get(key) or {}
-        if receipt.get("turn_id") != turn_id:
-            return False
-        if receipt.get("state") == "returned":
-            result = receipt.get("result")
-        else:
-            from app.infrastructure.xiaox.queued_runtime import recover_interrupted_queue_request
-
-            result = recover_interrupted_queue_request(repository, run, key)
-            if result is not None:
-                # Recovery itself commits the original returned receipt. Fence
-                # that new snapshot, never the pre-recovery read or a later control.
-                run = repository.get(run_id)
-                if run is None:
-                    return False
-                receipt = (run.metadata.get("runtime_requests") or {}).get(key) or {}
-                if receipt.get("state") != "returned" or receipt.get("result") != result:
-                    return False
-        repair_retry = False
-        pending = run.metadata.get("_xiaox_queued_request") or {}
-        latest = (run.metadata.get("runtime_requests") or {}).get(pending.get("request_key"), {})
-        if (
-            run.status == "completed"
-            and receipt.get("state") == "returned"
-            and isinstance(result, dict)
-            and result.get("ok") is False
-            and pending.get("request_key") != key
-            and pending.get("task") == run.message
-            and pending.get("input_data") == run.metadata.get("_xiaox_input_data")
-            and pending.get("answer_to_waiting_input") is False
-            and latest.get("state") == "returned"
-            and isinstance(latest.get("result"), dict)
-            and latest["result"].get("ok") is True
-            and latest["result"].get("execution_state") == "completed"
-            and latest["result"].get("output")
-            == (run.final_output.get("xiaox_result") or {}).get("output")
-        ):
-            # A same-input retry has its own receipt; the original chat turn must
-            # follow that terminal outcome without replacing unrelated later turns.
-            result = latest["result"]
-            repair_retry = True
-        if not publish or not isinstance(result, dict) or result.get("run_id") != run_id:
-            return False
-        if (
-            run.status in {"paused", "cancelled", "rejected"}
-            and result.get("execution_state") != run.status
-        ):
-            return False
-        payload = runtime_chat_payload(public_runtime_result(result), conversation_id=session)
-        token = set_request_active_mod_id(mod)
-        try:
-            with tenant_scope(tenant):
-                ack = persist_chat_turn(
-                    str(owner),
-                    "",
-                    {**context, "turn_id": turn_id},
-                    payload,
-                    _settle_queued=True,
-                    _repair_retry=repair_retry,
-                    _source_guard=lambda db: _queued_chat_source_guard(db, run),
-                )
-                return bool(ack["message_ids"])
-        finally:
-            reset_request_active_mod_id(token)
-    except ConversationRevisionError:
-        return False
-    except RECOVERABLE_ERRORS:
-        logger.warning("queued chat reply could not update its original receipt", exc_info=True)
-        return False
 
 
 def retry_stored_chat_turn(

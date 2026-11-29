@@ -14,6 +14,41 @@ class WorkerLeaseLost(RuntimeError):
     pass
 
 
+class TaskStorageMismatch(ValueError):
+    """Run facts and execution claims cannot be read from different stores."""
+
+
+def assert_shared_task_storage(run_repository: object, execution_repository: object) -> object:
+    """Check the current HOST bind; explicit memory adapters remain testable together."""
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_repository import (
+        InMemoryTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    if isinstance(run_repository, ClaimedRunRepository):
+        run_repository = run_repository._repository
+    if isinstance(run_repository, InMemoryAgentRunRepository) and isinstance(
+        execution_repository, InMemoryTaskExecutionRepository
+    ):
+        return None
+    if not isinstance(run_repository, SQLAlchemyAgentRunRepository) or not isinstance(
+        execution_repository, SQLAlchemyTaskExecutionRepository
+    ):
+        raise TaskStorageMismatch("task run and execution queue require matching SQL storage")
+    with (
+        run_repository.transaction(read_only=True) as runs,
+        execution_repository.transaction(read_only=True) as executions,
+    ):
+        bind = runs.get_bind()
+        if bind is not executions.get_bind():
+            raise TaskStorageMismatch("task run and execution queue must share the HOST database")
+        return bind
+
+
 def lock_execution_claim(db, *, run_id, owner_id, execution_count):
     """Hold the queue row's conditional write lock until the caller commits."""
     from app.application.agent_orchestrator.run_models import utc_now_iso

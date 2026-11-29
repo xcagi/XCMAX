@@ -541,7 +541,7 @@ def test_cross_module_start_cas_preserves_a_competing_control(tmp_path, monkeypa
         previous = env["runs"].get(run.run_id).to_dict()
         execution = env["queue"].get(run.run_id).to_dict()
         history = env["queue"].lifecycle(run.run_id)
-        with pytest.raises(WorkerLeaseLost, match="run changed before execution"):
+        with pytest.raises(WorkerLeaseLost, match="run changed before"):
             execute_claimed_cross_module(
                 AgentOrchestrator(),
                 run,

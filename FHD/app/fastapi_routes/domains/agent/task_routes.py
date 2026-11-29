@@ -25,7 +25,9 @@ from app.application.agent_orchestrator.cross_module_chain import (
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.application.agent_orchestrator.state_snapshot import task_state_snapshot
 from app.application.agent_orchestrator.task_dispatcher import get_agent_task_dispatcher
+from app.application.agent_orchestrator.task_execution_models import TaskExecutionRepository
 from app.application.agent_orchestrator.task_execution_repository import (
     get_task_execution_repository,
 )
@@ -173,6 +175,7 @@ def _task_envelope(
     *,
     include_runs: bool = True,
     executions: dict[str, Any] | None = None,
+    execution_repository: TaskExecutionRepository | None = None,
     viewer: AgentPrincipal | None = None,
 ) -> dict[str, Any]:
     if include_runs:
@@ -193,7 +196,7 @@ def _task_envelope(
             active = None
         runs = []
     if executions is None:
-        executions = get_task_execution_repository().list_for_run_ids(
+        executions = (execution_repository or get_task_execution_repository()).list_for_run_ids(
             [run.run_id for run in runs] or ([active.run_id] if active is not None else [])
         )
     execution = None
@@ -225,9 +228,36 @@ def _task_envelope(
     return cast("dict[str, Any]", payload)
 
 
-def _execution_map(tasks: list[Any]) -> dict[str, Any]:
+def _execution_map(
+    tasks: list[Any], *, queue: TaskExecutionRepository | None = None
+) -> dict[str, Any]:
     run_ids = [str(task.active_run_id or "") for task in tasks if task.active_run_id]
-    return get_task_execution_repository().list_for_run_ids(run_ids)
+    return (queue or get_task_execution_repository()).list_for_run_ids(run_ids)
+
+
+def _read_task_envelope(
+    repository: AgentRunRepository,
+    task_id: str,
+    principal: AgentPrincipal,
+    *,
+    include_runs: bool = True,
+) -> dict[str, Any] | JSONResponse:
+    with task_state_snapshot(repository, get_task_execution_repository()) as (runs, queue):
+        orchestrator = AgentOrchestrator(repository=runs)
+        task = orchestrator.get_task(
+            user_id=principal.user_id, task_id=task_id, tenant_id=principal.tenant_id
+        )
+        if task is None or not task_scope_matches(orchestrator, task, principal):
+            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+        return success(
+            _task_envelope(
+                orchestrator,
+                task,
+                include_runs=include_runs,
+                execution_repository=queue,
+                viewer=principal,
+            )
+        )
 
 
 def _task_stream_envelope(task: Any, executions: dict[str, Any]) -> dict[str, Any]:
@@ -245,8 +275,10 @@ def _task_stream_envelope(task: Any, executions: dict[str, Any]) -> dict[str, An
     return cast("dict[str, Any]", payload)
 
 
-def _task_progress_overview(tasks: list[Any]) -> dict[str, int]:
-    executions = _execution_map(tasks)
+def _task_progress_overview(
+    tasks: list[Any], *, queue: TaskExecutionRepository | None = None
+) -> dict[str, int]:
+    executions = _execution_map(tasks, queue=queue)
     snapshots = [_task_stream_envelope(task, executions) for task in tasks]
     percents: list[int] = []
     for item in snapshots:
@@ -278,28 +310,29 @@ def list_agent_tasks(
 ) -> dict[str, Any] | JSONResponse:
     try:
         repository = get_agent_run_repository()
-        orchestrator = AgentOrchestrator(repository=repository)
         _backfill_task_records(repository, principal)
-        tasks = scoped_tasks(
-            orchestrator,
-            principal=principal,
-            limit=limit,
-            include_archived=include_archived,
-        )
-        executions = _execution_map(tasks)
-        return success(
-            [
-                _task_envelope(
-                    orchestrator,
-                    task,
-                    include_runs=False,
-                    executions=executions,
-                    viewer=principal,
-                )
-                for task in tasks
-            ],
-            count=len(tasks),
-        )
+        with task_state_snapshot(repository, get_task_execution_repository()) as (runs, queue):
+            orchestrator = AgentOrchestrator(repository=runs)
+            tasks = scoped_tasks(
+                orchestrator,
+                principal=principal,
+                limit=limit,
+                include_archived=include_archived,
+            )
+            executions = _execution_map(tasks, queue=queue)
+            return success(
+                [
+                    _task_envelope(
+                        orchestrator,
+                        task,
+                        include_runs=False,
+                        executions=executions,
+                        viewer=principal,
+                    )
+                    for task in tasks
+                ],
+                count=len(tasks),
+            )
     except RECOVERABLE_ERRORS:
         return internal_error_response("list agent tasks")
 
@@ -342,12 +375,17 @@ def get_agent_task_runtime(
                 == str((principal.mod_authorization or {}).get("mod_id") or "")
             ):
                 active_count += 1
-        tasks = scoped_tasks(
-            AgentOrchestrator(),
-            principal=principal,
-            limit=200,
-            include_archived=False,
-        )
+        with task_state_snapshot(get_agent_run_repository(), get_task_execution_repository()) as (
+            runs,
+            queue,
+        ):
+            tasks = scoped_tasks(
+                AgentOrchestrator(repository=runs),
+                principal=principal,
+                limit=200,
+                include_archived=False,
+            )
+            progress = _task_progress_overview(tasks, queue=queue)
         executor = {}
         if principal.is_admin:
             import socket
@@ -366,7 +404,7 @@ def get_agent_task_runtime(
                 "running": bool(snapshot["running"]),
                 "max_workers": int(cast(Any, snapshot["max_workers"])),
                 "active_count": active_count,
-                "progress": _task_progress_overview(tasks),
+                "progress": progress,
                 **executor,
             }
         )
@@ -466,21 +504,24 @@ async def stream_agent_tasks(
     authorize: StreamAuthorizer = Depends(require_stream_authorizer),
 ) -> StreamingResponse:
     repository = get_agent_run_repository()
-    orchestrator = AgentOrchestrator(repository=repository)
 
-    def encode_snapshot() -> str:
-        tasks = scoped_tasks(
-            orchestrator,
-            principal=principal,
-            limit=200,
-            include_archived=False,
-        )
-        executions = _execution_map(tasks)
-        snapshot = [_task_stream_envelope(task, executions) for task in tasks]
-        return json.dumps(json_safe(snapshot), ensure_ascii=False, sort_keys=True)
+    def encode_snapshot(storage: object) -> str:
+        with task_state_snapshot(
+            repository, get_task_execution_repository(), expected_storage=storage
+        ) as (runs, queue):
+            tasks = scoped_tasks(
+                AgentOrchestrator(repository=runs),
+                principal=principal,
+                limit=200,
+                include_archived=False,
+            )
+            executions = _execution_map(tasks, queue=queue)
+            snapshot = [_task_stream_envelope(task, executions) for task in tasks]
+            return json.dumps(json_safe(snapshot), ensure_ascii=False, sort_keys=True)
 
     def cached_snapshot() -> str:
-        return _cached_task_snapshot(_task_view_key(repository, principal), encode_snapshot)
+        key = _task_view_key(repository, principal)
+        return _cached_task_snapshot(key, lambda: encode_snapshot(key[1]))
 
     async def event_stream():
         previous = ""
@@ -530,15 +571,7 @@ def get_agent_task(
             )
 
             project_rejected_approval(active)
-            task = (
-                orchestrator.get_task(
-                    user_id=principal.user_id,
-                    task_id=task_id,
-                    tenant_id=principal.tenant_id,
-                )
-                or task
-            )
-        return success(_task_envelope(orchestrator, task, viewer=principal))
+        return _read_task_envelope(get_agent_run_repository(), task_id, principal)
     except RECOVERABLE_ERRORS:
         return internal_error_response("get agent task")
 
@@ -562,7 +595,9 @@ def mark_agent_task_read(
             task.attention_state = ""
             task.metadata = {**dict(task.metadata or {}), "read_at": utc_now_iso()}
             task = orchestrator.save_task(task)
-        return success(_task_envelope(orchestrator, task, include_runs=False, viewer=principal))
+        return _read_task_envelope(
+            get_agent_run_repository(), task_id, principal, include_runs=False
+        )
     except RECOVERABLE_ERRORS:
         return internal_error_response("mark agent task read")
 

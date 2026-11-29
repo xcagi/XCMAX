@@ -28,7 +28,11 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
-from app.application.agent_orchestrator.worker_repository import lock_execution_claim
+from app.application.agent_orchestrator.worker_repository import (
+    TaskStorageMismatch,
+    assert_shared_task_storage,
+    lock_execution_claim,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
@@ -41,29 +45,56 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def admit_runtime_request(run: AgentRun, key: str, digest: str, turn_id: str) -> None:
+    """Bind a newly admitted request and its outer chat identity in the owning CAS."""
+    requests = run.metadata.setdefault("runtime_requests", {})
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    outer_key = pending.get("request_key")
+    worker = bool(
+        isinstance(outer_key, str)
+        and turn_id == pending.get("worker_turn_id")
+        and turn_id == "queue_" + canonical_digest([run.run_id, outer_key])
+        and pending.get("state") == "queued"
+        and (requests.get(outer_key) or {}).get("state") == "queued"
+    )
+    requests[key] = {
+        "digest": digest,
+        "state": "admitted",
+        "turn_id": turn_id,
+        "created_at": utc_now_iso(),
+    }
+    run.metadata["runtime_current_request_key"] = outer_key if worker else key
+
+
 def durable_queue(repository: SQLAlchemyAgentRunRepository) -> SQLAlchemyTaskExecutionRepository:
     queue = get_task_execution_repository()
-    if not isinstance(queue, SQLAlchemyTaskExecutionRepository):
+    if not isinstance(repository, SQLAlchemyAgentRunRepository) or not isinstance(
+        queue, SQLAlchemyTaskExecutionRepository
+    ):
         raise XiaoxBindingError("durable_storage_required", "后台运行需要持久化任务队列")
-    with repository.transaction(read_only=True) as db, queue.transaction(read_only=True) as queued:
-        if db.get_bind() is not queued.get_bind():
-            raise XiaoxBindingError("durable_storage_required", "任务和队列必须使用同一数据库")
+    try:
+        assert_shared_task_storage(repository, queue)
+    except TaskStorageMismatch as exc:
+        raise XiaoxBindingError("durable_storage_required", "任务和队列必须使用同一数据库") from exc
     return queue
 
 
 def stage_queued_request(
-    run: AgentRun, request_key: str, payload: dict[str, Any]
+    run: AgentRun, request_key: str, payload: dict[str, Any], *, claimed: bool = False
 ) -> dict[str, Any]:
     XiaoxBindingStore._reject_legacy_binding(run)
+    # A replacement worker stages its next request under the existing run lease;
+    # that request is queued internally, while the claimed run remains active.
+    run.status = "running" if claimed else "queued"
     result = {
         **base_runtime_result(run.run_id),
-        "execution_state": "queued",
-        "exit_status": "queued",
+        "execution_state": run.status,
+        "exit_status": run.status,
         "resume_required": True,
-        "output": "任务已受理，正在等待后台执行。",
+        "output": "原任务执行已恢复。" if claimed else "任务已受理，正在等待后台执行。",
     }
-    run.status = "queued"
     run.error = ""
+    run.metadata["runtime_current_request_key"] = request_key
     run.metadata["_xiaox_queued_request"] = {
         **copy.deepcopy(payload),
         "request_key": request_key,
@@ -71,11 +102,15 @@ def stage_queued_request(
         "generation": run.metadata["xiaox_runtime"].get("generation", 0),
         "state": "queued",
     }
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+    result["state_dimensions"] = run_state_dimensions(run)
     run.metadata["runtime_requests"][request_key].update(
         state="queued", result=copy.deepcopy(result)
     )
     run.final_output["xiaox_result"] = copy.deepcopy(result)
-    run.add_event("runtime.queued", "原任务已进入后台执行队列")
+    if not claimed:
+        run.add_event("runtime.queued", "原任务已进入后台执行队列")
     return result
 
 
@@ -201,7 +236,7 @@ def recover_abandoned_goal_verification(
         float(job.get("observed_at") or job.get("started_at") or 0),
     )
 
-    def recover(run: AgentRun, current: dict[str, Any]) -> AgentRun | None:
+    def recover(run: AgentRun, current: dict[str, Any]) -> None:
         checkpoint = run.metadata.get(JOB_KEY) or {}
         if (
             current.get("generation") != metadata.get("generation")
@@ -330,15 +365,6 @@ def recover_abandoned_goal_verification(
         )
         if claimed:
             _return_queue_result(run, pending["request_key"], result)
-        run.add_event(
-            "runtime.goal.verification.recovered",
-            "原核验执行者已退出，仅恢复核验",
-            {
-                "job_id": checkpoint["job_id"],
-                "generation": current["generation"],
-            },
-        )
-        parked = copy.deepcopy(run) if claimed and retryable else None
         if claimed and retryable:
             key = f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
             if key in run.metadata["runtime_requests"]:
@@ -360,14 +386,22 @@ def recover_abandoned_goal_verification(
                     "history": copy.deepcopy(run.metadata.get("_xiaox_history")),
                     "answer_to_waiting_input": False,
                 },
+                claimed=True,
             )
-        return parked
+        run.add_event(
+            "runtime.goal.verification.recovered",
+            "原核验执行者已退出，仅恢复核验",
+            {
+                "job_id": checkpoint["job_id"],
+                "generation": current["generation"],
+            },
+        )
 
     from app.db.models.agent import AgentRunRecord
 
     previous = binding.run
     current = copy.deepcopy(previous)
-    parked = recover(current, current.metadata["xiaox_runtime"])
+    recover(current, current.metadata["xiaox_runtime"])
     with store.repository.transaction() as db:
         # The claimed repository fences the original queue lease first. Share
         # the run fence with control admission before checking pause/cancel.
@@ -375,12 +409,7 @@ def recover_abandoned_goal_verification(
             {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
         )
         store._validate_control(previous)
-        expected = previous
-        if parked is not None:
-            if not store.repository.save_if_unchanged_in_session(db, parked, previous):
-                raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
-            expected = parked
-        if not store.repository.save_if_unchanged_in_session(db, current, expected):
+        if not store.repository.save_if_unchanged_in_session(db, current, previous):
             raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
     return True
 

@@ -292,6 +292,7 @@ def test_rate_limited_model_retries_respect_budget_disconnect_and_billing(
     assert ledger.get_model_wallet("71")["balance_units"] == (98 if status == 200 else 100)
     rows = list(store.binding.metadata["model_requests"].values())
     assert rows[0]["state"] == "failed" and rows[0]["cost_units"] == 0
+    assert rows[0]["diagnostic"]["recovery_action"] == "retry"
     assert not store.binding.metadata.get("model_reconciliation_required")
     if status == 429:
         assert result.headers["Retry-After"] == header
@@ -360,6 +361,7 @@ def test_settlement_storage_failure_reports_native_status_without_redispatch(
     assert diagnostic["sqlite_error_name"] == result_name
     assert diagnostic["sqlite_error_code"] == getattr(sqlite3, result_name)
     assert diagnostic["outcome"] == "unknown" and diagnostic["retryable"] is False
+    assert diagnostic["recovery_action"] == "reconcile"
     assert diagnostic["stream_phase"] == "settlement"
     assert len(calls) == 1
 
@@ -899,6 +901,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
     row = next(iter(store.binding.metadata["model_requests"].values()))
     assert row["state"] == "unknown"
     assert row["diagnostic"]["output_started"] is True
+    assert row["diagnostic"]["recovery_action"] == "reconcile"
     assert row["diagnostic"]["stream_phase"] == phase
     assert row["diagnostic"]["stream_frame"] == 2
     if phase == "delta_item":

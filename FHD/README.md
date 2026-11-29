@@ -36,6 +36,11 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
+模型和工具统一回读 `xcagi.call-receipt.v1`：已授权任务 API 与 Xiaox 原业务回执的 `call_receipts` 从上述 SQL 原记录派生，包含 task/run/step/call/request、租户、尝试、执行、独立核验、用量、时序及原记录摘要。预留或未决模型请求也可读；缺少计量为 `null`，不假设零消耗。执行完成不替代业务核验，未知结果不重放；投影视图不授予重试权限、不写第二份账本，也不进入原快照 CAS。相同原调用按身份去重并保留终态，不按用量相似性合并。此适配只表达宿主授权和证据语义，继续复用既有 SQLAlchemy 事务与结果核验器，版本和许可不变。
+异常与补偿沿用上述检查点、SQL 账本和独立核验器；退避仍复用已锁定的 [Tenacity 9.1.4](https://github.com/jd/tenacity/tree/9.1.4)（Apache-2.0）。`domain/task_lifecycle/failure_protocol.py` 只把宿主确认的异常、派发和副作用事实投影为恢复动作，不执行重试或创建状态存储。通用重试库不掌握本产品的原请求回执、审批范围与补偿核验，故这些判定保留为薄适配；`RECOVERABLE_ERRORS` 仅定义捕获边界，不代表可再次执行。协议与验证范围见[流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
+A01 入口收敛和历史 JSON 续跑协议的退休边界统一维护于 [唯一执行链](docs/architecture/PROCESS_FLOW_SSOT.md#21-智能对话与业务工作流的唯一执行链)。员工及群聊回复使用原 Runtime，固定业务计划继续使用原 AgentOrchestrator；架构门禁阻止薄适配器重新引入模型选工具或自行重派。固定预览、已签名员工包的工具原语与外部 CLI 进程读写不作为第二个 Agent 内核。
+旧聊天的 `ApiMixin`、`ConversationLlmMixin`、`IntentMixin` 和 `HandlersMixin` 已删除；调用方使用 `AIChatApplicationService`，经 `agent_runtime.chat` 转发至现役内核。会话配置、身份、历史、记忆及权限仍由原模块维护。超级员工的历史消息回读只消费原请求记录，不注入生成回复或启动 CLI 的能力；旧会话工作树创建、进程全局模式切换与不可达批量分支也已清退。离线评测通过现有 Runtime 计量接口和实际账本读回验证用量，不再实例化旧聊天执行器。本次清退不新增组件或依赖；员工连续性及外部工具执行入口的迁移须另按当前代码和原回执验收，不能由这些无消费者模块的删除推定完成。
+
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。
 
 独立目标核验沿用固定 Codex SDK `0.171.0`、仓库内 LangGraph 检查点及现有 SQLAlchemy 任务、租约、请求和计费账本。产品适配只保存原目标、完整回执、候选回复、模型路由和核验器版本的摘要，以及已结算模型响应与未完成目标；通用编排组件不掌握这些宿主授权与业务证据，因此在原运行时增加适配，不另建 Agent Runtime。执行阶段从原调用、费用和活跃时长预算中预留核验资源；调用和费用通常保留四分之一、至少一次完整核验，核验总调用上限至多三次。补偿前仍须留出下一次核验资源，所有请求消耗原账本，不补充原总预算；同一核验检查点最多尝试三次（含首次）。未决副作用或模型费用继续等待原账本对账；核验恢复不启动 SDK 执行，缺口补偿仍经过原工具权限、审批与幂等入口。
@@ -174,13 +179,19 @@ Webhook 接收方对每个业务分片须返回 HTTP 200/201 的 JSON 提交回�
 工作组10统一入口（从 `FHD/` 执行）：
 
 ```bash
+# 跨模块定向回归：审批、原回执、恢复、核验与交付；不需要模型凭据或 Toxiproxy。
+python scripts/dev/run_agent_fault_regression.py --contracts-only
 # PR 工程回归；须安装上表固定版本 Toxiproxy，可用 TOXIPROXY_SERVER_BIN 指定路径。
 python scripts/dev/run_agent_fault_regression.py --faults-only
 # 完整 WG10 验收：同时重验已有真实模型流水线的原始报告和全部三轮 JSONL。
 python scripts/dev/run_agent_fault_regression.py --model-reports test_reports
 ```
 
-`faults-junit.xml` 与 `wg10.json` 记录当前 SHA、源码是否修改、依赖版本和逐项结果。缺用例、skip/xfail、失败、未生成报告均不算通过；`--faults-only` 成功只表示 J01–J09 工程场景通过，`wg10_accepted` 仍为 false。完整验收复用 `verify_task_benchmark_evidence.py`，拒绝旧 SHA、脏源码、缺失或改动的原始回执、规则兜底和观察模式；J10 沿用现有 13×3 留出集及 0.4 门槛，不冒充工作组11的 99% / 长周期目标。
+`faults-junit.xml` 与 `wg10.json` 记录当前 SHA、源码是否修改、依赖版本和逐项结果。缺用例、skip/xfail、失败、未生成报告均不算通过；`--faults-only` 成功只表示 J01–J09 与 C01–C03 工程场景通过，`wg10_accepted` 仍为 false。完整验收复用 `verify_task_benchmark_evidence.py`，拒绝旧 SHA、脏源码、缺失或改动的原始回执、规则兜底和观察模式；J10 沿用现有 13×3 留出集及 0.4 门槛，不冒充工作组11的 99% / 长周期目标。
+
+跨模块矩阵继续由同一入口维护：C01 核对审批、任务与执行队列的事务，以及 HTTP 消费者看到的原业务和文件身份；C02 在提交前、提交后丢确认、恢复排队等断点核对原回执与业务不重复；C03 核对独立核验、撤权、租约和交付边界。复用 pytest、SQLAlchemy、原生子进程与已有外部服务替身，不增加故障运行时。模型替身和合成工作簿只证明这些生产代码的工程契约。
+
+`--contracts-only` 的成功字段是 `contracts_passed`；`faults_passed` 与 `wg10_accepted` 始终为 false。报告的 `matrix_sources` 列出实际选择的测试入口，原生 collection 与 JUnit 逐个参数实例匹配。完整和 `--faults-only` 模式也包含 C01–C03。对应 CI 只按这些模块及其依赖的路径触发，始终保留诊断制品；真实模型、PostgreSQL、真机与长周期验收仍须各自原始证据。
 
 | 项目 | 固定回归入口与真实边界 |
 |---|---|
@@ -309,8 +320,8 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 | `sales.execute_closed_loop` | 原批准客户、产品、币种、行金额、交付量、原幂等出库流水及后续库存变动链，与实际账簿和原会计凭证独立核对 | 凭据未知、历史收款缺少可验证会计归属或当前账簿不一致时不放行；账内收款不能代替银行原始到账凭据 |
 | `sales.confirm/cancel/deliver/invoice/payment/credit_note` | 执行前冻结原订单观察，执行后按原租户/Mod 读取订单状态、出库流水、收款分配及平衡分录；非原幂等键的新动作不能借用旧流水 | 需当前订单/账簿读取权限；缺失记录、并发歧义、金额/数量不符仍待核验；证明请求后置状态，不推断因果 |
 | `enterprise_cognition.bind_goal/plan/evaluate` | 原目标哈希、原父子任务准入及冻结观察对应的 MemoryV2 记录 | 方案准入不等于业务完成，待审批子任务不可被核验终结；记忆仍按原确认、拒绝、纠正流程治理 |
-| `employee.execute` 的 clerk 显式 start | 原员工账本中的服务端任务、账号、租户、工作区与创建事件；只核验准入，业务结果保持 pending/success=False | 准入回执不证明后续执行；子任务实际执行与业务完成需要各自原始回执 |
-| `employee.execute` 的 `run_tools/child_return/chain` 收尾 | 原任务与全部必需子任务集合、父子关系、账号/租户/工作区、原计划与执行回执逐项核对，继续读取原独立核验与文件证据 | 任一必需子任务未完成、原账本/来源/权限变化或原回执缺失均不放行；不把其它 continuity 操作自动视为已核验 |
+| `employee.execute` 的已注册连续性计划 | 原 SQL 子 run、首次调用、计划摘要、员工权限门与工作区逐项绑定，再回读每个原工具回执 | 缺少父子关联、权限已撤销、参数或证据变化均不放行；重读与恢复不重派已完成动作 |
+| 历史 clerk 准入与 `run_tools/child_return/chain` 收尾 | 只读原 JSON 任务与必需子任务、账号/租户/工作区、原计划和注册交接回执 | 仅用于历史核对，旧协议不再执行；准入不证明业务完成，未核对结果不能自动重放 |
 | `purchase.create_order/update_order/approve_order/cancel_order/create_inbound` | 原租户和审批订单、价格/数量/供应商范围，以及收货、库存和应付关联按原事务与独立 SQL 读回核验；创建单号绑定原 run/step/tenant | 缺原订单、额度或归属不符时拒绝；受理与材料回执不能替代真实业务记录，结果未知时禁止重放 |
 | `elt_import.execute` 的六类 SQL 目标 | 执行前冻结原预演、审批计划及来源摘要；执行后独立回读原行级账本及 `dynamic_table`、客户、产品、客户产品、采购单、发货记录的真实字段、归属与关联 | 同内容去重仍须核对真实目标；计划、来源、租户或数据不符时不放行。考勤、导出、知识库、Webhook 等其他目标尚无本适配器，保持待核验；未知执行不能因读回成功而重放 |
 | `browser.observe/execute`、`computer_execute`、具备后置条件的 AIOPEN/MCP 写动作 | 原调用冻结断言；原制品/效果记录的实际观察与文件字节，或同一屏幕/浏览器代次的新只读观察 | 明确 DOM、像素、页面或文件范围及 `business_effect_verified=false`；历史记录不证明当前状态，缺条件、丢失会话或权限不足仍待核对 |
@@ -518,6 +529,8 @@ MODstore `VIBE_AGENT_V2` 保持默认关闭。脚本循环沿用原 AgentLoop �
 
 统一执行入口与任务状态继续复用上述 LangGraph、SQLAlchemy 和现有 task/run/step、审批、轮次回执组件。`domain/task_lifecycle/machine.py` 定义状态类型与合法迁移，AgentRun 和执行队列的内存/SQL 保存入口共用该规则；兼容名称仅在原 adapters 中映射。规划就绪保留 queued，审批与补答先以原快照 CAS 入队，执行前再保存 running；同态队列回执不清租约。安全重启恢复与独立核验结算分别复核原检查点、租约或被冻结的回执，普通保存不能借这些例外重开 unknown。产品适配只约束原授权、身份与业务证据，不新增状态引擎或调度服务。复用与对照来源如下，具体缺口和未完成的验收见 [流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
 
+执行、审批、核验、交付分别读取原执行回执、审批证据、独立核验检查点和原消息提交回执；界面可同时呈现执行完成与核验未通过。四维投影及原会话交付摘要是本产品的身份绑定适配，现成工作流组件不能代替这些业务事实；继续使用上述固定版本的运行时和 SQL 事务，不引入通用状态机或另一执行器。交付失败仅恢复原消息，`delivered` 不代表已读或客户签收。
+
 | 缺口对应能力 | 固定来源与许可 | 本次使用方式 |
 |---|---|---|
 | 持久执行、原步骤恢复与审批中断 | 上述 LangGraph 1.2.10 / checkpoint 4.3.0，MIT | 使用仓库内已吸收实现，接通原 run；不把检查点解释为外部写入恰好一次。 |
@@ -527,6 +540,8 @@ MODstore `VIBE_AGENT_V2` 保持默认关闭。脚本循环沿用原 AgentLoop �
 | Web 流式解析和原回执展示 | [eventsource-parser 4.1.3](https://github.com/rexxars/eventsource-parser)，MIT，`frontend/package-lock.json` | 继续使用现有 SSE 组件；修正消费侧的受理、等待、未知和完成判断。 |
 | Redis 回放与租约协议回归 | [fakeredis 2.41.0](https://github.com/cunla/fakeredis-py)，BSD-3-Clause，开发依赖固定 `fakeredis[lua]` | Lua extra 执行现有租约脚本；CI 必须安装，缺失时报错而非跳过。仅用于协议回归，不代替真实 Redis 服务的恢复验收。 |
 | 手机离线队列和请求身份恢复 | [Drift 2.35.4](https://github.com/simolus3/drift)，MIT，`mobile-flutter-poc/pubspec.lock` | 复用现有 SQLite/outbox 及迁移机制保存原 turn；已发送任务只能读取原回执。 |
+
+SQL 状态事实源的候选实现沿用 `uv.lock` 锁定的 SQLAlchemy 2.0.51（MIT），没有新增依赖。worker 内只查询实际绑定的执行队列，其他状态查询使用显式配置的 canonical queue，禁止扫描任意已实例化仓库；run、task 与 queue 必须使用当前同一 HOST SQL 绑定。同一 run 的快照 CAS 约束版本写入，task 执行字段从持久 run 派生，旧快照保存保留已落库的模型回执；任务列表、详情和状态流在独立只读事务内读取一致快照，缓存绑定实际读取的数据库，读取失败或快照失效拒绝发布结果。本地 scoped SQLite 验证与 PostgreSQL、正式 CI 的待核项分列于上述流程 SSOT；旧员工 JSON 的收敛及功能迁移继续由 A01 验收。
 
 通用开源运行时不能替本仓决定授权主体、审批计划指纹、父子任务归属或业务写回凭证，因此这些校验保留在现有接缝中。缺少原回执时保留 `unknown`；本地测试不代表真实模型、移动端构建、生产 PostgreSQL 或已部署产品验收。
 

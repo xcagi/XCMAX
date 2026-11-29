@@ -84,6 +84,9 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
         assert stored_step["output"] == stored_call["output"]
         assert stored_step["finished_at"] == stored_call["finished_at"] != ""
         assert stored_step["attempt_count"] == stored_call["metadata"]["attempt_count"] == 1
+        assert stored_call["metadata"]["execution_status"] == (
+            "unknown" if unknown else "succeeded"
+        )
         if unknown:
             assert {key: stored_step["output"][key] for key in receipt} == receipt
             assert stored_step["output"].get("error_code") != "tool_timeout_unknown"

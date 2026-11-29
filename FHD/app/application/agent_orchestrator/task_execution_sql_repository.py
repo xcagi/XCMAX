@@ -6,7 +6,6 @@ import random
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
 from typing import Any, cast
 
 from sqlalchemy import Table, and_, or_
@@ -44,11 +43,6 @@ class SQLAlchemyTaskExecutionRepository:
         self._jitter_ratio = jitter_ratio
         self._approval_timeout_seconds = approval_timeout_seconds
         self._rng = rng or random.Random()
-        from app.application.agent_orchestrator.task_execution_repository import (
-            remember_open_repository,
-        )
-
-        remember_open_repository(self)
         self._schema_ready = False
         self._schema_bind: object | None = None
         self._schema_lock = threading.RLock()
@@ -660,78 +654,9 @@ class SQLAlchemyTaskExecutionRepository:
             return SessionBook(db).get("agent", tenant, str(run_id or ""))
 
     def _expire_approvals(self, db: Session, book: Any, current: str) -> None:
-        from sqlalchemy import inspect
+        from app.application.agent_orchestrator.task_approval_expiry import expire_sql_approvals
 
-        from app.application.agent_orchestrator.run_record_mapping import _record_to_run
-        from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
-        from app.domain.task_lifecycle.control import remember
-
-        moment = datetime.fromisoformat(current.replace("Z", "+00:00"))
-        has_runs: bool | None = None
-        rows = (
-            db.query(AgentTaskExecutionRecord)
-            .filter(AgentTaskExecutionRecord.state.in_(tuple(APPROVAL_STATES)))
-            .with_for_update()
-            .all()
-        )
-        for record in rows:
-            body = book.get("agent", str(record.tenant_id or ""), str(record.run_id))
-            started = str(body.get("approval_requested_at") or record.updated_at or "")
-            if not started:
-                continue
-            age = (moment - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
-            if age < self._approval_timeout_seconds:
-                continue
-            # Xiaox parents park on delegated receipts, clarification or a
-            # paused turn. Their child approval owns the human deadline. Read
-            # the original run so rows persisted before this fix are safe too.
-            # A standalone queue can exist before run storage is provisioned.
-            if has_runs is None:
-                has_runs = inspect(db.connection()).has_table(AgentRunRecord.__tablename__)
-            saved = db.get(AgentRunRecord, record.run_id) if has_runs else None
-            parent = _record_to_run(saved) if saved is not None else None
-            if (
-                parent is not None
-                and parent.metadata.get("runtime_type") == "xiaox"
-                and parent.user_id == record.user_id
-                and tenant_id_of_run(parent) == str(record.tenant_id or "")
-            ):
-                continue
-            previous = str(record.state)
-            # SQLite ignores FOR UPDATE. The expired snapshot must win a
-            # conditional write before it can reject or replace lifecycle data.
-            if (
-                db.query(AgentTaskExecutionRecord)
-                .filter(
-                    AgentTaskExecutionRecord.run_id == record.run_id,
-                    AgentTaskExecutionRecord.state == previous,
-                    AgentTaskExecutionRecord.execution_count == record.execution_count,
-                    AgentTaskExecutionRecord.updated_at == record.updated_at,
-                    AgentTaskExecutionRecord.lease_owner == record.lease_owner,
-                    AgentTaskExecutionRecord.lease_expires_at == record.lease_expires_at,
-                )
-                .update(
-                    {
-                        AgentTaskExecutionRecord.state: "rejected",
-                        AgentTaskExecutionRecord.last_error_code: "approval_timeout",
-                        AgentTaskExecutionRecord.finished_at: current,
-                        AgentTaskExecutionRecord.updated_at: current,
-                    },
-                    synchronize_session=False,
-                )
-                != 1
-            ):
-                continue
-            body = book.get("agent", str(record.tenant_id or ""), str(record.run_id))
-            remember(
-                body,
-                at=current,
-                source=previous,
-                target="rejected",
-                code="approval_timeout",
-                actor="",
-            )
-            book.put("agent", str(record.tenant_id or ""), str(record.run_id), body)
+        expire_sql_approvals(db, book, current, timeout_seconds=self._approval_timeout_seconds)
 
     def clear(self) -> None:
         self._ensure_schema()

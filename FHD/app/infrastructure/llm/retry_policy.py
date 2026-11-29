@@ -12,6 +12,7 @@ import httpx
 from openai import APIConnectionError
 from tenacity import RetryCallState, Retrying, wait_exponential, wait_random
 
+from app.domain.task_lifecycle.failure_protocol import recovery_decision
 from app.infrastructure.chat_stream_lifetime import StreamStopped
 
 _SAFE_TRANSPORT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -147,4 +148,5 @@ def model_failure_details(
         details["stream_phase"] = stream_phase
     if stream_frame is not None:
         details["stream_frame"] = stream_frame
+    details["recovery_action"] = recovery_decision({"success": False, **details})["recovery_action"]
     return details

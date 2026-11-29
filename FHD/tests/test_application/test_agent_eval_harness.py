@@ -9,6 +9,21 @@ from evals import run_agent_eval as eval_module
 from evals.run_agent_eval import DEFAULT_TASKS_PATH, run_eval
 
 
+def test_llm_usage_eval_reads_back_the_current_runtime_meter(monkeypatch):
+    task = next(row for row in eval_module.load_tasks() if row["kind"] == "llm_trace")
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
+    result = run_eval()
+    assert result["execution_mode"] == "fixture_local"
+    assert result["passed"] == result["total"] == 1
+    case = result["results"][0]
+    assert case["failed_checks"] == []
+    trace = case["details"]["trace"]
+    assert trace == case["details"]["entries"][0]
+    assert trace["source"] == "agent_eval"
+    assert trace["run_id"] == task["id"]
+    assert trace["billing_source"] == "model_usage_ledger"
+
+
 def test_agent_eval_harness_baseline_passes(monkeypatch) -> None:
     from app.application.agent_orchestrator import orchestrator
 
@@ -56,6 +71,145 @@ def test_agent_eval_harness_baseline_passes(monkeypatch) -> None:
     )
     assert missing_spec["details"]["response"]["error_code"] == "SHIPMENT_SPEC_REQUIRED"
     assert missing_spec["details"]["publish_call_count"] == 0
+
+
+def test_employee_eval_admits_original_sql_plan_without_business_completion(monkeypatch):
+    from app import db as host_db
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.task_execution_repository import (
+        get_task_execution_repository,
+    )
+    from app.application.employee_runtime.task_continuity import ledger_path
+    from app.db.models.sales import SalesOrder
+    from app.infrastructure.workspace import workspace_root
+
+    task = next(
+        row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
+    )
+    review = eval_module._review_fixture_run
+    observed = {}
+
+    def inspect_admission(client, run, repository, checks, expected):
+        parent_grant = client.get(f"/api/agent/runs/{run.run_id}").json()["approval"]["grant"]
+        run = review(client, run, repository, checks, expected)
+        assert run.status == "completed", (
+            run.error,
+            [
+                (call.status, call.error, call.metadata.get("verification"))
+                for call in run.tool_calls
+            ],
+            get_task_execution_repository().get(run.run_id),
+            utc_now_iso(),
+        )
+        call = run.tool_calls[0]
+        child_id = call.output["data"]["agent_run_id"]
+        child = repository.get(child_id)
+        assert child.status == "waiting_user" and child.tool_calls == []
+        assert child.steps[0].tool_id == "sales" and child.steps[0].attempt_count == 0
+        assert child.metadata["runtime_context"]["parent_run_id"] == run.run_id
+        assert not ledger_path(workspace_root()).exists()
+        evidence = call.metadata["verification"]["checks"][0]["evidence"]
+        assert evidence["task_id"] == child_id and evidence["scope"] == "task_admission"
+        assert evidence["admission_verified"] is True
+        assert evidence["business_effect_verified"] is False
+        business = run.final_output["business_result"]
+        assert business["status"] == "pending_approval" and business["success"] is False
+        child_view = client.get(f"/api/agent/runs/{child_id}").json()
+        child_grant = child_view["approval"]["grant"]
+        assert child_grant and child_grant != parent_grant
+        denied = client.post(
+            f"/api/agent/runs/{child_id}/continue", json={"approval_grant": parent_grant}
+        )
+        assert denied.status_code in {403, 409}
+        queue = get_task_execution_repository()
+        assert queue.get(child_id) is None
+        admitted = client.post(
+            f"/api/agent/runs/{child_id}/continue", json={"approval_grant": child_grant}
+        )
+        assert admitted.status_code == 202, admitted.text
+        assert queue.get(child_id).state == "queued"
+        assert repository.get(child_id).tool_calls == []
+        with host_db.HostSessionLocal() as db:
+            assert db.query(SalesOrder).count() == 0
+        observed["child_id"] = child_id
+        return run
+
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
+    monkeypatch.setattr(eval_module, "_review_fixture_run", inspect_admission)
+    result = run_eval()
+    assert result["passed"] == 1, result["results"][0]["failed_checks"]
+    assert result["coverage"]["task_admission_verified"] == 1
+    assert result["coverage"]["business_effect_verified"] == 0
+    assert observed["child_id"]
+
+
+def test_employee_eval_rejects_unbound_or_uncertain_sql_admission(monkeypatch):
+    import copy
+
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_admission,
+        verify_canonical_employee_completion,
+    )
+    from app.application.employee_runtime.task_continuity import _project_run
+    from app.db.models.agent import AgentRunRecord
+
+    task = next(
+        row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
+    )
+    review = eval_module._review_fixture_run
+    checked = []
+
+    def inspect_admission(client, run, repository, checks, expected):
+        run = review(client, run, repository, checks, expected)
+        assert run.status == "completed"
+        step, call = run.steps[0], run.tool_calls[0]
+        child_id = call.output["data"]["agent_run_id"]
+        original = repository.get(child_id)
+        context = copy.deepcopy(original.metadata["runtime_context"])
+        for fault in (
+            "other_parent_same_name",
+            "foreign_tenant",
+            "unknown",
+            "changed_step",
+            "forged_receipt",
+        ):
+            child, output = copy.deepcopy(original), copy.deepcopy(call.output)
+            if fault == "other_parent_same_name":
+                child.metadata["runtime_context"]["parent_run_id"] = "run_foreign_parent"
+            elif fault == "foreign_tenant":
+                child.metadata["runtime_context"]["tenant_id"] = "foreign-tenant"
+            elif fault == "unknown":
+                child.metadata["recovery"] = {"state": "manual_reconciliation_required"}
+            elif fault == "changed_step":
+                child.steps[0].params["customer_name"] = "Another customer"
+            # Corrupt stored evidence directly: the verifier must distrust even
+            # a schema-valid SQL row paired with a matching fabricated receipt.
+            with repository.transaction() as db:
+                record = db.get(AgentRunRecord, child_id)
+                original_json = record.payload_json
+                record.payload_json = json.dumps(child.to_dict())
+            try:
+                output["data"] = _project_run(child, "clerk")
+                if fault == "forged_receipt":
+                    output["data"]["agent_run_id"] = "run_missing_original"
+                report = verify_canonical_employee_completion(
+                    run, step, call, output, context, "clerk"
+                )
+                assert report["status"] != "verified", (fault, report)
+                assert not verified_employee_admission(step, output, context), fault
+                checked.append(fault)
+            finally:
+                with repository.transaction() as db:
+                    db.get(AgentRunRecord, child_id).payload_json = original_json
+        assert repository.get(child_id).to_dict() == original.to_dict()
+        assert len(run.tool_calls) == 1 and original.tool_calls == []
+        return run
+
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
+    monkeypatch.setattr(eval_module, "_review_fixture_run", inspect_admission)
+    result = run_eval()
+    assert result["passed"] == 1, result["results"][0]["failed_checks"]
+    assert len(checked) == 5
 
 
 @pytest.mark.parametrize("invalid_review", ["missing", "foreign_goal"])
@@ -130,7 +284,6 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     original_owners = tool_permission._LIVE_OWNERS
     original_path = tool_permission._idempotency_path()
     original_queue = queues._task_execution_repository
-    original_open = queues._OPEN_REPOSITORIES
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def run_task(_task):
@@ -170,7 +323,6 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     else:
         assert run_eval()["passed"] == 1
     assert queues._task_execution_repository is original_queue
-    assert queues._OPEN_REPOSITORIES is original_open
     assert tool_permission._IDEMPOTENCY is original_claims
     assert tool_permission._LIVE_OWNERS is original_owners
     assert "evaluation-only" not in original_claims

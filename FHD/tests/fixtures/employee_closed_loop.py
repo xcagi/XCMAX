@@ -6,7 +6,6 @@ import hashlib
 import os
 import sqlite3
 import tempfile
-import weakref
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -283,10 +282,27 @@ def judge_tool_timeout(
     process_exited: bool,
     resources_released: bool,
     task_state: str,
+    receipt: dict | None = None,
+    replay_blocked: bool = False,
 ) -> str:
     """A deadline that expires before the tool process is running is not a pass."""
     if not process_started or not process_exited or not resources_released:
         return "FAIL"
+    if task_state == "unknown":
+        # Process timeout does not establish whether a business effect happened.
+        # Accept the separate unknown outcome only with the original deadline
+        # receipt and the persisted no-replay fence.
+        receipt = receipt or {}
+        return (
+            "PASS"
+            if receipt.get("error_code") == "tool_timeout_unknown"
+            and receipt.get("success") is False
+            and receipt.get("outcome") == "unknown"
+            and receipt.get("retryable") is False
+            and receipt.get("reconciliation_required") is True
+            and replay_blocked
+            else "FAIL"
+        )
     if task_state not in {"timed_out", "timeout"}:
         return "FAIL"
     return "PASS"
@@ -541,9 +557,7 @@ class ClosedLoopRun:
         self._patches.syspath_prepend(str(Path(__file__).resolve().parents[2]))
         from app.application.agent_orchestrator import task_execution_repository as task_queues
 
-        # Failed setup tracebacks retain queue objects after their temp database
-        # is removed; give this acceptance run its own registry and restore both.
-        self._patches.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        # Restore the caller's explicit authority even if setup or execution fails.
         self._patches.setattr(task_queues, "_task_execution_repository", None)
         tmp = tempfile.TemporaryDirectory(prefix="closed-loop-")
         self._tmpdir = tmp
@@ -567,6 +581,11 @@ class ClosedLoopRun:
 
         factory = seed_employee_identity(
             engine, session_id="employee-acceptance-session", username="employee-acceptance"
+        )
+        self._patches.setattr(
+            task_queues,
+            "_task_execution_repository",
+            task_queues.SQLAlchemyTaskExecutionRepository(session_factory=factory),
         )
         self._patches.setattr(host_db, "HostSessionLocal", factory)
         self._patches.setattr(db_session, "SessionLocal", factory)
