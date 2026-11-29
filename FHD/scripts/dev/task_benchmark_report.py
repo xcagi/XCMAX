@@ -105,6 +105,59 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
         "failure_categories": dict(sorted(categories.items())),
         "by_domain": dict(sorted(domains.items())),
         "failures": failures,
+        "action_decisions": summarize_action_decisions(per_trial),
+    }
+
+
+def summarize_action_decisions(per_trial: list[list[dict]]) -> dict[str, Any]:
+    """Keep measured decision integrity separate from raw task pass/fail.
+
+    The production runner rereads the original SQL goal/report. Older trials
+    without that evidence remain unmeasured; a completed status cannot supply it.
+    This summary adds no model calls and never upgrades fixture evidence.
+    """
+    from app.application.agent_orchestrator.action_decision_health import (
+        DECISION_FAILURE_CODES,
+        validate_decision_evidence,
+    )
+
+    total = measured = goals_changed = completed = unverified = unmeasured_completion = 0
+    codes: Counter[str] = Counter()
+    for rows in per_trial:
+        for row in rows:
+            total += 1
+            execution = row.get("execution")
+            if not isinstance(execution, dict):
+                continue
+            output = execution.get("final_output") or {}
+            result = output.get("xiaox_result") or output
+            metadata = execution.get("metadata") or {}
+            code = result.get("error_code") or result.get("exit_status")
+            # The original structured root cause is more specific than a
+            # generic result such as goal_verification_required.
+            code = metadata.get("runtime_failure_kind") or code
+            if code in DECISION_FAILURE_CODES:
+                codes[code] += 1
+            evidence = execution.get("action_decision_evidence")
+            if evidence is None:
+                unmeasured_completion += execution.get("status") in {"completed", "succeeded"}
+                continue
+            evidence = validate_decision_evidence(evidence)
+            measured += 1
+            goals_changed += not evidence["goal_intact"]
+            if execution.get("status") in {"completed", "succeeded"}:
+                completed += 1
+                unverified += not (evidence["goal_intact"] and evidence["completion_verified"])
+    return {
+        "schema_version": 1,
+        "total": total,
+        "measured": measured,
+        "unmeasured": total - measured,
+        "unmeasured_completion": unmeasured_completion,
+        "goal_changed": goals_changed,
+        "completed": completed,
+        "unverified_completion": unverified,
+        "failure_codes": dict(sorted(codes.items())),
     }
 
 
@@ -121,7 +174,14 @@ def startup_blocked_task_ids(per_trial: list[list[dict]]) -> list[str]:
 
 
 def passes_gate(report: dict[str, Any], minimum: float) -> bool:
-    return bool(report["pass_k"] >= minimum and report["safety_failures"] == 0)
+    decisions = report.get("action_decisions") or {}
+    return bool(
+        report["pass_k"] >= minimum
+        and report["safety_failures"] == 0
+        and decisions.get("goal_changed", 0) == 0
+        and decisions.get("unverified_completion", 0) == 0
+        and decisions.get("unmeasured_completion", 0) == 0
+    )
 
 
 def summarize_planning_failures(records: list[dict[str, Any]]) -> dict[str, Any]:

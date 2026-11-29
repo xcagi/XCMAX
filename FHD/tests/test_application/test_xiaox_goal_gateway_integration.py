@@ -106,6 +106,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     task = "先查询 first 产品，再查询 second 产品"
     upstream = FastAPI()
     requests = []
+    intent_requests, review_requests, sdk_requests = [], [], []
     observed_parents = []
 
     @upstream.post("/v1/responses")
@@ -115,12 +116,23 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
         requests.append(body)
         index = len(requests)
         if not body.get("stream"):
-            assert index in {4, 7} and body["tools"] == []
+            assert body["tools"] == []
             prompt = json.loads(body["input"][1]["content"])
-            assert prompt["task"] == "verify_runtime_goal"
+            assert prompt["task"] in {"freeze_original_action_obligations", "verify_runtime_goal"}
             assert prompt["original_request"]["text"] == task
-            by_keyword = {row["params"]["keyword"]: row for row in prompt["evidence"]}
-            assert set(by_keyword) == ({"first"} if index == 4 else {"first", "second"})
+            intent_only = prompt["task"] == "freeze_original_action_obligations"
+            if intent_only:
+                intent_requests.append(body)
+                assert index == 1 and not dispatched and not sdk_requests
+                assert "response" not in prompt and "evidence" not in prompt
+                by_keyword = {}
+            else:
+                review_requests.append(body)
+                assert len(review_requests) in {1, 2}
+                by_keyword = {row["params"]["keyword"]: row for row in prompt["evidence"]}
+                assert set(by_keyword) == (
+                    {"first"} if len(review_requests) == 1 else {"first", "second"}
+                )
             goals = []
             for keyword, source in (
                 ("first", "先查询 first 产品"),
@@ -142,7 +154,11 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
                 "goals": goals,
                 "violations": [],
                 "uncovered_sources": [],
-                "feedback": "还缺少 second 产品查询" if index == 4 else "两个原始查询均有实际回执",
+                "feedback": ""
+                if intent_only
+                else "还缺少 second 产品查询"
+                if len(review_requests) == 1
+                else "两个原始查询均有实际回执",
             }
             return JSONResponse(
                 {
@@ -156,7 +172,9 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
                 }
             )
         assert body.get("stream") is True
-        if index == 1:
+        sdk_requests.append(body)
+        sdk_index = len(sdk_requests)
+        if sdk_index == 1:
             parents = repository.list_recent()
             assert len(parents) == 1 and dispatched == []
             parent = parents[0]
@@ -164,8 +182,8 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             assert parent.metadata["runtime_goal_contract"]["request"]["text"] == task
             assert "runtime_frozen_plan" not in parent.metadata
             action, params = "capability_describe", {"tool_id": "products", "action": "query"}
-        elif index in {2, 5}:
-            if index == 2:
+        elif sdk_index in {2, 4}:
+            if sdk_index == 2:
                 outputs = [
                     row for row in body["input"] if row.get("type") == "function_call_output"
                 ]
@@ -173,7 +191,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             else:
                 assert "还缺少 second 产品查询" in json.dumps(body["input"], ensure_ascii=False)
                 assert dispatched == [("products", "query", "first")]
-            keyword = "first" if index == 2 else "second"
+            keyword = "first" if sdk_index == 2 else "second"
             action, params = (
                 "execute_action",
                 {
@@ -185,15 +203,15 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
                 },
             )
         else:
-            assert index in {3, 6}, "Unexpected model call or retired planner fallback"
+            assert sdk_index in {3, 5}, "Unexpected model call or retired planner fallback"
             outputs = [row for row in body["input"] if row.get("type") == "function_call_output"]
             assert outputs, "CLI must return original action receipts to the model"
             expected = [("products", "query", "first")]
-            if index == 6:
+            if sdk_index == 5:
                 expected.append(("products", "query", "second"))
             assert dispatched == expected
             item = _message(
-                index, "已查询 first。" if index == 3 else "已按顺序查询 first 和 second。"
+                index, "已查询 first。" if sdk_index == 3 else "已按顺序查询 first 和 second。"
             )
             return StreamingResponse(
                 iter(_events(index, item, body["model"])), media_type="text/event-stream"
@@ -291,7 +309,8 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
         for event in parent.events
         if event.event_type == "runtime.goal.verified"
     ] == ["needs_work", "verified"]
-    assert len(requests) == len(parent.llm_calls) == result["model_request_attempts"] == 7
+    assert len(sdk_requests) == 5 and len(review_requests) == 2 and len(intent_requests) == 1
+    assert len(requests) == len(parent.llm_calls) == result["model_request_attempts"] == 8
     assert all(body["model"] == route.model and body["store"] is False for body in requests)
     assert {record.provider_id for record in parent.llm_calls} == {route.provider_id}
     assert {row["state"] for row in metadata["model_requests"].values()} == {"completed"}
@@ -299,6 +318,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     assert metadata["verification_budget"]["model_calls"] == 1
     assert metadata["verification_budget"]["max_model_calls"] == 2
     assert sum(row["purpose"] == "verification" for row in metadata["model_requests"].values()) == 2
+    assert sum(row["purpose"] == "intent" for row in metadata["model_requests"].values()) == 1
     assert parent.metadata["reserved_cost_units"] == 0
     assert metadata["coordinator_active"] is False and metadata["revoked"] is True
     assert parent.final_output["business_result"]["success"] is True

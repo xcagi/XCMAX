@@ -92,6 +92,8 @@ domains:
       - FHD/CHANGELOG.md
       - specs/product-lines-3-plus-2.md
       - README.md
+      - FHD/README.md
+      - docs/autonomy.md
       - FHD/docs/architecture/AIOPEN_FULL_SURFACE.md
       - FHD/docs/architecture/PROCESS_FLOW_SSOT.md
       - FHD/docs/architecture/PRODUCT_VERSION_SSOT.md

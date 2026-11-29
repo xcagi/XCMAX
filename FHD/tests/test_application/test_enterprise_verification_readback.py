@@ -19,6 +19,7 @@ from app.application.enterprise_cognition.service import EnterpriseCognitionServ
 from app.application.tools.enterprise_cognition import execute_enterprise_cognition
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_enterprise_acceptance import _seed_order
 from tests.test_application.test_sales_verification_readback import verify
@@ -31,6 +32,7 @@ def cognition(dynamic_chat_runtime, monkeypatch, tmp_path):
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     state = dynamic_chat_runtime
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write", objective_kind="write")
     actor = state.actor
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, _ = _seed_order(actor)

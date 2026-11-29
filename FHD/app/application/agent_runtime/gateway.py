@@ -54,6 +54,8 @@ _PRIVATE_KEYS = frozenset(
         "verification_feedback",
         "runtime_goal_verification",
         "runtime_goal_verification_task",
+        "runtime_action_obligations",
+        "react_progress",
         "verification_budget",
         "verification_response",
         "active_phase",

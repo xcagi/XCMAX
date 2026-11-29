@@ -459,7 +459,7 @@ def reconcile_stale_running_runs(
             and ((_load_payload(record.payload_json).get("metadata") or {}).get(JOB_KEY) or {}).get(
                 "state"
             )
-            in {"running", "pending", "needs_work", "verified", "blocked"}
+            in {"running", "pending", "needs_work", "verified", "blocked", "intent_ready"}
         ]
     for run_id in direct_ids:
         try:
@@ -502,7 +502,7 @@ def reconcile_stale_running_runs(
             if (
                 metadata.get("runtime_type") == "xiaox"
                 and verification.get("state")
-                in {"running", "pending", "needs_work", "verified", "blocked"}
+                in {"running", "pending", "needs_work", "verified", "blocked", "intent_ready"}
                 and verification.get("generation") == runtime.get("generation")
                 and runtime.get("coordinator_active")
                 and (

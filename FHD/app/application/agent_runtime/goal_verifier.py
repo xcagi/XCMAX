@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from app.application.agent_runtime.action_intent import assess_intent, intent_payload
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
@@ -26,6 +27,10 @@ from app.application.agent_runtime.goal_verification_task import (
     review_repair_checkpoint,
 )
 from app.application.agent_runtime.instructions import GOAL_REVIEW_RULES as _RULES
+from app.domain.task_lifecycle.action_obligations import (
+    ACTION_OBLIGATIONS_KEY,
+    validate_action_obligations,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     REPAIRABLE_GOAL_REVIEW_ERRORS,
@@ -43,6 +48,24 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_runtime_goal,
 )
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_state
+from app.domain.task_lifecycle.goal_review_models import (
+    _file_citation_catalogue as _file_citation_catalogue,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _resolve_file_citations as _resolve_file_citations,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _review_evidence_view as _review_evidence_view,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _review_json_text as _review_json_text,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _unique_json_object as _unique_json_object,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _verbatim_blocks as _verbatim_blocks,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
@@ -106,133 +129,6 @@ def language_continuity_feedback(request: dict[str, Any], response: str) -> str:
 
 def _finish_report(report: dict[str, Any]) -> dict[str, Any]:
     return {**report, "report_digest": canonical_digest(report)}
-
-
-def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Send outcome facts once; keep full receipts for host-side verification."""
-    view = []
-    for row in rows:
-        receipt = row["receipt"]
-        verification = receipt.get("verification") or {}
-        calls = []
-        for call in receipt.get("tool_calls") or []:
-            item = {
-                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
-            }
-            if call.get("params") != row.get("params"):
-                item["params"] = call.get("params")
-            calls.append(item)
-        view.append(
-            {
-                "evidence_id": row["evidence_id"],
-                "tool_id": row["tool_id"],
-                "action": row["action"],
-                "params": row["params"],
-                "read_only": row["read_only"],
-                "state": row["state"],
-                "receipt": {
-                    key: receipt.get(key)
-                    for key in (
-                        "success",
-                        "verified",
-                        "status",
-                        "message",
-                        "pending_approval",
-                        "needs_user_input",
-                        "reconciliation_required",
-                    )
-                }
-                | {
-                    "verification": {
-                        "status": verification.get("status"),
-                        "accepted": verification.get("accepted"),
-                        "steps": [
-                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
-                            for step in verification.get("steps") or []
-                        ],
-                    },
-                    "tool_calls": calls,
-                    "artifacts": [
-                        {
-                            key: artifact.get(key)
-                            for key in (
-                                "artifact_id",
-                                "artifact_type",
-                                "name",
-                                "uri",
-                                "mime_type",
-                            )
-                        }
-                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
-                        for artifact in receipt.get("artifacts") or []
-                    ],
-                },
-            }
-        )
-    return view
-
-
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in goal review JSON")
-    return result
-
-
-def _review_json_text(value: str) -> str:
-    """Unwrap one presentation fence; all JSON and host checks still apply."""
-    text = value.strip()
-    lines = text.splitlines()
-    if len(lines) >= 3 and lines[0].lower() in {"```", "```json"} and lines[-1] == "```":
-        return "\n".join(lines[1:-1]).strip()
-    return text
-
-
-def _verbatim_blocks(text: str) -> list[str]:
-    lines = text.splitlines(keepends=True)
-    stride = max(1, math.ceil(len(lines) / 128))
-    blocks = []
-    for start in range(0, len(lines), stride):
-        block = "".join(lines[start : start + stride]).strip()
-        for offset in range(0, len(block), 4000):
-            if bounded := block[offset : offset + 4000].strip():
-                blocks.append(bounded)
-    return blocks
-
-
-def _file_citation_catalogue(
-    file_evidence: dict[str, dict[str, Any]],
-) -> tuple[
-    dict[str, dict[str, Any]],
-    dict[str, tuple[str, str]],
-]:
-    documents = {}
-    sources: dict[str, tuple[str, str]] = {}
-    for identity, source in file_evidence.items():
-        blocks = {}
-        for block in _verbatim_blocks(source["text"]):
-            block_id = f"s{len(sources) + 1}"
-            sources[block_id] = (identity, block)
-            blocks[block_id] = block
-        documents[identity] = {key: value for key, value in source.items() if key != "text"}
-        documents[identity]["blocks"] = blocks
-    return documents, sources
-
-
-def _resolve_file_citations(
-    review: dict[str, Any],
-    sources: dict[str, tuple[str, str]],
-    responses: dict[str, str],
-) -> None:
-    for goal in review["goals"]:
-        if "file_citations" in goal:
-            for cite in goal["file_citations"]:
-                identity, source = sources[cite.pop("source_block_id")]
-                cite.update(
-                    evidence_id=identity,
-                    source_excerpt=source,
-                    response_excerpt=responses[cite.pop("response_block_id")],
-                )
 
 
 def _verify_plan_capabilities(
@@ -325,6 +221,7 @@ def verify_runtime_goal(
     plan_delivery: PlanVerdict | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     replay_response: dict[str, Any] | None = None,
+    intent_only: bool = False,
 ) -> dict[str, Any]:
     """Tool-free review; one extra format request requires the original task's budget."""
     from openai import APIError, APITimeoutError, DefaultHttpxClient, OpenAI
@@ -341,7 +238,9 @@ def verify_runtime_goal(
     validate_runtime_goal(binding.run)
     contract = copy.deepcopy(binding.run.metadata["runtime_goal_contract"])
     answers = goal_answers(binding.run)
-    if contract["scope"].get("plan_delivery_version") == 1:
+    if intent_only:
+        output = ""
+    elif contract["scope"].get("plan_delivery_version") == 1:
         output = plan_delivery.output if plan_delivery else ""
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
     report: dict[str, Any] = {
@@ -358,6 +257,20 @@ def verify_runtime_goal(
         "error_code": "goal_verification_unavailable",
         "attempts": [],
     }
+    previous_obligations = binding.run.metadata.get(ACTION_OBLIGATIONS_KEY)
+    obligations = None
+    if intent_only:
+        report["review_phase"] = "intent"
+    elif previous_obligations is not None:
+        try:
+            obligations = validate_action_obligations(contract, answers, previous_obligations)
+        except ValueError:
+            report.update(
+                error_code="action_obligations_changed",
+                feedback="原行动义务或补答发生变化，须先核对原始意图。",
+            )
+            return _finish_report(report)
+        report["action_obligations"] = obligations
     input_identity = {
         key: report[key] for key in ("goal_digest", "evidence_digest", "response_digest")
     }
@@ -414,7 +327,7 @@ def verify_runtime_goal(
         return _finish_report(report)
     if repair_context and replay_response is None:
         return _finish_report(report)
-    if contract["scope"].get("plan_delivery_version") == 1:
+    if not intent_only and contract["scope"].get("plan_delivery_version") == 1:
         if not plan_delivery or not plan_delivery.proof:
             unavailable = bool(plan_delivery and plan_delivery.unavailable)
             report.update(
@@ -426,7 +339,7 @@ def verify_runtime_goal(
             )
             return _finish_report(report)
         report["plan_delivery"] = plan_delivery.proof
-    file_evidence = runtime_file_evidence(contract, snapshot)
+    file_evidence = None if intent_only else runtime_file_evidence(contract, snapshot)
     stale_files: set[str] = set()
     if file_evidence is not None and (
         recalled := {
@@ -445,11 +358,15 @@ def verify_runtime_goal(
         }
     previous = binding.run.metadata.get("runtime_goal_verification")
     if (
-        isinstance(previous, dict)
+        not intent_only
+        and isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
         and previous.get("status") in {"verified", "needs_work"}
+        and previous.get("action_obligations") == obligations
     ):
-        coverage = goal_report_coverage(contract, rows, output, answers, previous)
+        coverage = goal_report_coverage(
+            contract, rows, output, answers, previous, obligations=obligations
+        )
         # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
         if coverage["completed"]:
             if any(
@@ -485,6 +402,7 @@ def verify_runtime_goal(
                 snapshot,
                 output,
                 file_evidence=file_evidence,
+                obligations=obligations,
             ):
                 invalid = {
                     key: copy.deepcopy(value)
@@ -533,7 +451,7 @@ def verify_runtime_goal(
         key: value for key, value in contract["request"].items() if key != "context_evidence"
     }
     action_catalog: dict[str, list[str]] | None = None
-    if contract["scope"].get("requested_deliverable") == "action_plan":
+    if not intent_only and contract["scope"].get("requested_deliverable") == "action_plan":
         from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
         action_catalog = {}
@@ -579,6 +497,16 @@ def verify_runtime_goal(
         "response": output,
         "output_schema": schema,
     }
+    if intent_only:
+        payload = intent_payload(payload, previous_obligations)
+        wire_validator = Draft202012Validator(payload["output_schema"])
+    elif obligations is not None:
+        payload["frozen_obligations"] = obligations
+        payload["rules"].append(
+            "必须逐项保留 frozen_obligations 的 goal_id/source_id/source/kind；"
+            "缺回执的动作保持 unmet，不可改成 reply、删除或合并；"
+            "原义务未覆盖的新动作不能由本次结果核验授权。"
+        )
     if repair_context:
         payload["review_repair"] = repair_context["wire"]
     if file_evidence is not None:
@@ -793,8 +721,18 @@ def verify_runtime_goal(
                     if not wire_validator.is_valid(decoded):
                         raise ValueError("Invalid goal review references")
                     _resolve_file_citations(decoded, source_blocks, response_blocks)
+                if intent_only:
+                    diagnostic["state"] = "intent_reviewed"
+                    return _finish_report(
+                        assess_intent(report, decoded, contract, answers, previous_obligations)
+                    )
                 review, errors = validate_goal_review(
-                    decoded, contract, snapshot, output, file_evidence=file_evidence
+                    decoded,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                    obligations=obligations,
                 )
             except (ValueError, TypeError, ValidationError):
                 diagnostic["state"] = "invalid_format"
@@ -819,6 +757,7 @@ def verify_runtime_goal(
                     output,
                     file_evidence=file_evidence,
                     require_completion=False,
+                    obligations=obligations,
                 )
                 if defects and all(
                     item.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for item in defects
@@ -897,6 +836,7 @@ def verify_runtime_goal(
                 snapshot,
                 output,
                 file_evidence=file_evidence,
+                obligations=obligations,
             ):
                 # Invalid provenance or evidence is a review defect, never an
                 # instruction to dispatch an invented "missing" operation.

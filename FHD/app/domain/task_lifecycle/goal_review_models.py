@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -183,3 +184,232 @@ def preserves_source_bindings(
         ):
             return False
     return True
+
+
+def review_schema(
+    contract: dict[str, Any],
+    *,
+    action_catalog: dict[str, list[str]] | None = None,
+    file_evidence: dict[str, dict[str, Any]] | None = None,
+    receipt_ids: tuple[str, ...] = (),
+    source_block_ids: tuple[str, ...] = (),
+    response_block_ids: tuple[str, ...] = (),
+    answers: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    from app.domain.task_lifecycle.agent_runtime_contract import plan_navigation_entries
+
+    schema = GoalReview.model_json_schema()
+    assessment = schema["$defs"]["GoalAssessment"]
+    properties = assessment["properties"]
+    properties["evidence_ids"]["items"]["enum"] = ["response", *receipt_ids]
+    assessment["allOf"] = [
+        {
+            "if": {"properties": {"kind": {"enum": ["reply", "planned_action"]}}},
+            "then": {
+                "properties": {"evidence_ids": {"items": {"const": "response"}, "maxItems": 1}}
+            },
+        }
+    ]
+    sources = goal_source_catalogue(contract, answers)
+    properties["source_id"]["enum"] = list(sources)
+    source_kinds: dict[tuple[str, ...], list[str]] = {}
+    for identity, source in sources.items():
+        source_kinds.setdefault(tuple(source["allowed_kinds"]), []).append(identity)
+    for source_types, identities in source_kinds.items():
+        bound: dict[str, Any] = {"properties": {"kind": {"enum": list(source_types)}}}
+        if source_types == ("reply", "constraint"):
+            bound["properties"].update(
+                status={"enum": ["satisfied", "unmet"]},
+                evidence_ids={"items": {"const": "response"}, "maxItems": 1},
+            )
+            bound["if"] = {"properties": {"kind": {"const": "constraint"}}}
+            bound["then"] = {"properties": {"evidence_ids": {"minItems": 1}}}
+        assessment["allOf"].append(
+            {"if": {"properties": {"source_id": {"enum": identities}}}, "then": bound}
+        )
+    plan_content = schema["properties"]["plan_content"]
+    if contract["scope"].get("plan_delivery_version") == 1:
+        plan_content.pop("default")
+        plan_content.pop("anyOf")
+        plan_content["enum"] = ["steps", "narrative"]
+        schema["required"].append("plan_content")
+    else:
+        schema["properties"].pop("plan_content")
+    kinds = properties["kind"]["enum"]
+    if contract["scope"].get("requested_deliverable") == "action_plan":
+        kinds.remove("read")
+        kinds.remove("write")
+        # Use the same tenant-visible business identities as MCP tools/list.
+        # Transport tool names and inaccessible tool/action pairs are not business operations.
+        if action_catalog:
+            schema["$defs"]["PlannedToolCall"]["oneOf"] = [
+                {"properties": {"tool_id": {"const": tool_id}, "action": {"enum": actions}}}
+                for tool_id, actions in action_catalog.items()
+            ]
+        elif action_catalog is not None:
+            properties["planned_calls"]["maxItems"] = 0
+    else:
+        kinds.remove("planned_action")
+    if entries := plan_navigation_entries(contract):
+        ids = schema["$defs"]["PlannedNavigation"]["properties"]["navigation_id"]
+        ids["enum"] = [entry["id"] for entry in entries]
+    else:
+        properties.pop("planned_navigation")
+        schema["$defs"].pop("PlannedNavigation")
+    if file_evidence is None:
+        properties.pop("file_basis")
+        properties.pop("file_citations")
+        schema["$defs"].pop("FileCitation")
+    else:
+        schema["properties"]["feedback_disposition"].pop("default")
+        schema["required"].append("feedback_disposition")
+        properties["file_basis"].pop("anyOf")
+        properties["file_basis"].pop("default")
+        properties["file_basis"]["enum"] = ["independent", "passages", "complete"]
+        assessment["allOf"].append(
+            {
+                "if": {"properties": {"kind": {"enum": ["read", "reply"]}}},
+                "then": {"required": ["file_basis"]},
+            }
+        )
+        if source_block_ids and response_block_ids:
+            schema["$defs"]["FileCitation"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["source_block_id", "response_block_id"],
+                "properties": {
+                    "source_block_id": {"type": "string", "enum": list(source_block_ids)},
+                    "response_block_id": {"type": "string", "enum": list(response_block_ids)},
+                },
+            }
+        else:
+            properties["file_citations"].update(maxItems=0, items=False)
+            schema["$defs"].pop("FileCitation")
+    return schema
+
+
+def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Send outcome facts once; keep full receipts for host-side verification."""
+    view = []
+    for row in rows:
+        receipt = row["receipt"]
+        verification = receipt.get("verification") or {}
+        calls = []
+        for call in receipt.get("tool_calls") or []:
+            item = {
+                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
+            }
+            if call.get("params") != row.get("params"):
+                item["params"] = call.get("params")
+            calls.append(item)
+        view.append(
+            {
+                "evidence_id": row["evidence_id"],
+                "tool_id": row["tool_id"],
+                "action": row["action"],
+                "params": row["params"],
+                "read_only": row["read_only"],
+                "state": row["state"],
+                "receipt": {
+                    key: receipt.get(key)
+                    for key in (
+                        "success",
+                        "verified",
+                        "status",
+                        "message",
+                        "pending_approval",
+                        "needs_user_input",
+                        "reconciliation_required",
+                    )
+                }
+                | {
+                    "verification": {
+                        "status": verification.get("status"),
+                        "accepted": verification.get("accepted"),
+                        "steps": [
+                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
+                            for step in verification.get("steps") or []
+                        ],
+                    },
+                    "tool_calls": calls,
+                    "artifacts": [
+                        {
+                            key: artifact.get(key)
+                            for key in (
+                                "artifact_id",
+                                "artifact_type",
+                                "name",
+                                "uri",
+                                "mime_type",
+                            )
+                        }
+                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
+                        for artifact in receipt.get("artifacts") or []
+                    ],
+                },
+            }
+        )
+    return view
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate key in goal review JSON")
+    return result
+
+
+def _review_json_text(value: str) -> str:
+    """Unwrap one presentation fence; all JSON and host checks still apply."""
+    text = value.strip()
+    lines = text.splitlines()
+    if len(lines) >= 3 and lines[0].lower() in {"```", "```json"} and lines[-1] == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return text
+
+
+def _verbatim_blocks(text: str) -> list[str]:
+    lines = text.splitlines(keepends=True)
+    stride = max(1, math.ceil(len(lines) / 128))
+    blocks = []
+    for start in range(0, len(lines), stride):
+        block = "".join(lines[start : start + stride]).strip()
+        for offset in range(0, len(block), 4000):
+            if bounded := block[offset : offset + 4000].strip():
+                blocks.append(bounded)
+    return blocks
+
+
+def _file_citation_catalogue(
+    file_evidence: dict[str, dict[str, Any]],
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, tuple[str, str]],
+]:
+    documents = {}
+    sources: dict[str, tuple[str, str]] = {}
+    for identity, source in file_evidence.items():
+        blocks = {}
+        for block in _verbatim_blocks(source["text"]):
+            block_id = f"s{len(sources) + 1}"
+            sources[block_id] = (identity, block)
+            blocks[block_id] = block
+        documents[identity] = {key: value for key, value in source.items() if key != "text"}
+        documents[identity]["blocks"] = blocks
+    return documents, sources
+
+
+def _resolve_file_citations(
+    review: dict[str, Any],
+    sources: dict[str, tuple[str, str]],
+    responses: dict[str, str],
+) -> None:
+    for goal in review["goals"]:
+        if "file_citations" in goal:
+            for cite in goal["file_citations"]:
+                identity, source = sources[cite.pop("source_block_id")]
+                cite.update(
+                    evidence_id=identity,
+                    source_excerpt=source,
+                    response_excerpt=responses[cite.pop("response_block_id")],
+                )

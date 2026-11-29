@@ -234,8 +234,8 @@ def actor_tool_denial(
 
         try:
             permitted = api_key_permits_execution(ctx, tool_id, action)
-        except OSError:
-            permitted = False
+        except RECOVERABLE_ERRORS as exc:
+            return _authorization_failure(exc, ctx, tool_id, action)
         if not permitted:
             return _denial(
                 "tool_permission_denied",
@@ -388,16 +388,43 @@ def actor_tool_denial(
             action=spec.action,
             reason="actor_binding_rejected",
         )
-    except RECOVERABLE_ERRORS:
-        return _denial(
-            "tool_permission_denied",
-            "权限校验失败，已拒绝执行",
-            context=ctx,
-            tool_id=spec.tool_id,
-            action=spec.action,
-            reason="permission_check_failed",
-        )
+    except RECOVERABLE_ERRORS as exc:
+        return _authorization_failure(exc, ctx, spec.tool_id, spec.action)
     return None
+
+
+def _authorization_failure(error: Exception, context: dict, tool_id: str, action: str) -> dict:
+    from app.application.capability_catalog import capability_failure
+
+    failure = capability_failure(error, stage="tool_authorization")
+    return {
+        **_denial(
+            failure["error_code"],
+            failure["message"],
+            context=context,
+            tool_id=tool_id,
+            action=action,
+            reason=failure["cause_type"],
+            event_type="tool.authority_check_failed",
+        ),
+        **failure,
+    }
+
+
+def record_tool_authority_event(run: Any, step: Any, failure: dict, context: dict) -> None:
+    run.add_event(
+        "tool.authority_check_failed" if failure.get("failure_stage") else "tool.permission_denied",
+        str(failure.get("message") or "工具授权检查未通过"),
+        {
+            "step_id": step.step_id,
+            "tool_id": step.tool_id,
+            "action": step.action,
+            "reason": str(failure.get("reason") or failure.get("error_code") or ""),
+            "user_id": str(context.get("user_id") or ""),
+            "execution_started": False,
+            **{key: failure[key] for key in ("failure_stage", "cause_type") if key in failure},
+        },
+    )
 
 
 def _gate_state(state: str) -> str:

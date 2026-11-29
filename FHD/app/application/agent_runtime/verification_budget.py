@@ -95,7 +95,8 @@ def active_verification_job_id(run: Any, metadata: dict[str, Any]) -> str:
     job = run.metadata.get(JOB_KEY) or {}
     identity = job.get("job_id")
     if (
-        metadata.get("active_phase") == "verification"
+        metadata.get("active_phase") in {"verification", "intent"}
+        and job.get("phase", "verification") == metadata.get("active_phase")
         and job.get("state") == "running"
         and isinstance(identity, str)
         and 0 < len(identity) <= 160
@@ -109,7 +110,9 @@ def active_verification_job_id(run: Any, metadata: dict[str, Any]) -> str:
 def phase_deadline(run: Any, metadata: dict[str, Any]) -> float:
     """The execution phase must leave the reserved review time unused."""
     deadline = metadata.get("deadline_at")
-    if not active_verification_job_id(run, metadata):
+    if metadata.get("active_phase") != "verification" or not active_verification_job_id(
+        run, metadata
+    ):
         deadline = metadata.get("execution_deadline_at", deadline)
     if not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
         return 0.0

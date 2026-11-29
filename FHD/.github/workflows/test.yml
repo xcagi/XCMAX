@@ -22,6 +22,7 @@ on:
       - "FHD/scripts/ci/check_repo_hygiene.sh"
       - "FHD/scripts/dev/verify_version_anchors.py"
       - "FHD/scripts/dev/check_requirements_lock.py"
+      - "FHD/scripts/dev/task_benchmark_report.py"
       - "FHD/.github/workflows/test.yml"
       - "scripts/dev/publish_ci_workflows_to_root.py"
       - ".github/workflows/fhd-test.yml"
@@ -44,6 +45,7 @@ on:
       - "FHD/scripts/ci/check_repo_hygiene.sh"
       - "FHD/scripts/dev/verify_version_anchors.py"
       - "FHD/scripts/dev/check_requirements_lock.py"
+      - "FHD/scripts/dev/task_benchmark_report.py"
       - "FHD/.github/workflows/test.yml"
       - "scripts/dev/publish_ci_workflows_to_root.py"
       - ".github/workflows/fhd-test.yml"
@@ -64,6 +66,35 @@ jobs:
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Select changed action-decision contracts
+        id: decision-scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          paths = subprocess.check_output(
+              ["git", "diff", "--name-only", "HEAD^", "HEAD"], text=True
+          ).splitlines() if os.environ["EVENT_NAME"] == "pull_request" else []
+          prefixes = (
+              "FHD/app/application/agent_runtime/", "FHD/app/application/agent_orchestrator/",
+              "FHD/app/application/capability_catalog.py",
+              "FHD/app/infrastructure/xiaox/", "FHD/app/domain/task_lifecycle/",
+              "FHD/tests/test_application/test_action_", "FHD/tests/test_application/test_agent_diagnostic",
+              "FHD/tests/test_application/test_agent_run_diagnostics.py", "FHD/.github/workflows/test.yml",
+              "FHD/tests/test_scripts/test_action_decision_evaluation.py", "FHD/tests/benchmarks/task_success_runner.py",
+              "FHD/scripts/dev/task_benchmark_report.py", "FHD/app/infrastructure/observability/metrics.py",
+              "FHD/tests/fixtures/xiaox_", "FHD/tests/test_application/test_goal_verification",
+              "FHD/tests/test_application/test_capability_failure_feedback.py", ".github/workflows/fhd-test.yml",
+          )
+          selected = os.environ["EVENT_NAME"] != "pull_request" or any(path.startswith(prefixes) for path in paths)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("run=" + str(selected).lower() + "\n")
+          PY
 
       - name: Fail on tracked secrets or dependency caches
         shell: bash
@@ -133,11 +164,22 @@ jobs:
           SECRET_KEY: "ci-agent-eval-secret-at-least-32-bytes"
         run: python assets/evals/run_agent_eval.py --junitxml agent-eval-results/junit.xml
 
+      - name: Action-decision startup and regression contracts
+        if: steps.decision-scope.outputs.run == 'true'
+        run: |
+          python -m pytest tests/test_application/test_action_decision_*.py \
+            tests/test_application/test_action_proposal_feedback.py \
+            tests/test_application/test_capability_failure_feedback.py \
+            tests/test_application/test_agent_run_diagnostics.py \
+            tests/test_application/test_agent_diagnostic_evidence.py \
+            tests/test_scripts/test_action_decision_evaluation.py \
+            -q --tb=short --junitxml=agent-eval-results/action-decision.xml
+
       - name: Preserve offline Agent contract diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: agent-contracts-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: FHD/agent-eval-results/junit.xml
+          path: FHD/agent-eval-results/*.xml
           if-no-files-found: warn
           retention-days: 7

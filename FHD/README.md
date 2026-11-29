@@ -34,6 +34,12 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 
 ## 开源组件选型
 
+行动决策稳定性（003）复用下列固定 Codex SDK、LangGraph、SQLAlchemy、原 `AgentToolExecutor`、容错与独立核验入口。产品适配在 SDK 执行前，只按冻结请求与已接受补答识别必要义务，保存在同一 SQL 任务；结果核验必须保持这些义务的来源、身份和行动类型。新补答只能补充义务，冲突进入原待补充状态；缺失或过期的义务不能派发新工具，已完成及未知结果仍按原回执恢复。这一抽取也由模型完成，不能据结构校验宣称语义识别准确率已通过。
+
+意图核对通常消耗原执行阶段的一次模型调用，格式修订与恢复请求也逐次计入原调用和费用预算，并保留后续执行与最终核验资源；额度不足明确阻断，不能静默提高调用、费用或时长上限。原 SQL 元数据保存继续次数和无进展状态；只有新增可核验业务事实、严格减少未完成义务或接受新补答才解除相应停滞，回复换字、调用号变化和缺口交替不算进展。三次连续无进展停止继续尝试，重启不补充已消耗预算。目录、授权服务与工具门禁故障保留各自失败阶段及错误类型，不冒充用户权限拒绝。
+
+默认 `TaskDispatcher.start()` 运行无模型、无业务调用的七项决策合同自检；既有范围 CI、13×3 真实模型与数据库留出报告、SQL 诊断工单及 AI Self-Heal 接入决策退化证据。修复候选仍遵守原权限与合并策略。48 项施工口径及尚缺的真实验收见[自治运维手册](../docs/autonomy.md#003-行动决策稳定性2026-11-30)；启动自检和受控回归只证明相应合同，不等于真实模型或长期自主运行验收。
+
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。

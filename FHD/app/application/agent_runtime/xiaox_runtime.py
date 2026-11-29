@@ -22,6 +22,15 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
+from app.application.agent_runtime.action_proposal import (
+    dispatch_action_proposal as _dispatch_action_proposal,
+)
+from app.application.agent_runtime.action_proposal import (
+    proposal_contract as _proposal_contract,
+)
+from app.application.agent_runtime.action_proposal import (
+    write_proposal_options as _write_proposal_options,
+)
 from app.application.agent_runtime.goal_verification_task import (
     begin_verification,
     compensable_verification,
@@ -37,7 +46,9 @@ from app.application.agent_runtime.verification_budget import (
     initialize_verification_budget,
     verification_reserve,
 )
+from app.application.capability_catalog import CapabilityCatalogError
 from app.application.tool_execution_deadline import remaining_invocation_seconds
+from app.domain.task_lifecycle.action_obligations import needs_intent_review
 from app.domain.task_lifecycle.adapters import canonicalize
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES as _ACTIVE,
@@ -49,7 +60,15 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result as _base_result,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
+    classification_metadata,
+    released_runtime_artifacts,
+    withhold_runtime_output,
+)
+from app.domain.task_lifecycle.agent_runtime_results import (
     classify_runtime_result as _classify,
+)
+from app.domain.task_lifecycle.agent_runtime_results import (
+    failure_diagnostics as _failure_diagnostics,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
     model_unsettled as _model_unsettled,
@@ -63,11 +82,13 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_verified as _receipt_verified,
 )
-from app.domain.task_lifecycle.agent_runtime_results import (
-    released_runtime_artifacts,
-    withhold_runtime_output,
-)
 from app.domain.task_lifecycle.execution_mode import METADATA_KEY as _EXECUTION_MODE
+from app.domain.task_lifecycle.react_progress import (
+    CONTROL_KEY,
+    admit_turn,
+    ensure_control,
+    observe_review,
+)
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
@@ -88,6 +109,7 @@ def _input_text(
     input_data: Any,
     *,
     goal: dict[str, Any] | None = None,
+    action_obligations: dict[str, Any] | None = None,
     answers: list[dict[str, Any]] | None = None,
     recalled_attachment: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> str:
@@ -102,6 +124,7 @@ def _input_text(
                     "request": request.get("text"),
                     "input_data": request.get("input_data"),
                     "answers": answers or [],
+                    "required_goals": (action_obligations or {}).get("goals") or [],
                     "constraints": (goal.get("scope") or {}).get("constraints") or {},
                     **(
                         {"requested_deliverable": goal["scope"]["requested_deliverable"]}
@@ -206,17 +229,6 @@ def _budget_stop_reason(binding: Any) -> str:
         }:
             return str(reason)
     return ""
-
-
-def _classification_metadata(binding: Any) -> dict[str, Any]:
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
-
-    return {
-        **binding.metadata,
-        "goal_contract": binding.run.metadata.get("runtime_goal_contract"),
-        "goal_verification": binding.run.metadata.get("runtime_goal_verification"),
-        "goal_answers": goal_answers(binding.run),
-    }
 
 
 def _write_goal_unmet(review: dict[str, Any]) -> bool:
@@ -352,174 +364,6 @@ def _failed_business_details(rows: list[dict[str, Any]]) -> list[str]:
     return details[:3]
 
 
-def _dispatch_action_proposal(
-    bridge: Any,
-    token: str,
-    run_id: str,
-    output: str,
-    options: dict[str, tuple[str, str]],
-) -> dict[str, Any]:
-    """Resolve the advertised pair, then run ordinary MCP authority and schema checks."""
-    try:
-        payload = json.loads(output)
-    except (TypeError, ValueError):
-        return {}
-    if not isinstance(payload, dict) or not isinstance(payload.get("capability"), str):
-        return {}
-    pair = options.get(payload["capability"])
-    if pair is None:
-        return {
-            "dispatched": False,
-            "status": "not_started",
-            "error_code": "proposal_capability_unavailable",
-        }
-    tool_id, action = pair
-    selected = {"tool_id": tool_id, "action": action}
-    params = payload.get("params")
-    if payload.keys() != {"capability", "params"} or not isinstance(params, dict):
-        return {
-            "dispatched": False,
-            **selected,
-            "status": "not_started",
-            "error_code": "proposal_shape_invalid",
-        }
-    try:
-        described = bridge.invoke(token, "capability_describe", selected)
-        digest = str((described.get("capability") or {}).get("schema_digest") or "")
-        if not digest:
-            return {}
-        call_id = (
-            "host-"
-            + hashlib.sha256(
-                json.dumps(
-                    [run_id, tool_id, action, params],
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    default=str,
-                ).encode()
-            ).hexdigest()[:32]
-        )
-        receipt = bridge.invoke(
-            token,
-            "execute_action",
-            {
-                **selected,
-                "params": params,
-                "schema_digest": digest,
-                "call_id": call_id,
-            },
-        )
-    except RECOVERABLE_ERRORS as exc:
-        return {
-            "dispatched": False,
-            **selected,
-            "error_code": getattr(exc, "code", "action_dispatch_failed"),
-        }
-    return {
-        "dispatched": receipt.get("status") != "not_started",
-        **selected,
-        "call_id": call_id,
-        "status": receipt.get("status"),
-        "error_code": receipt.get("error_code"),
-        **(
-            {"schema_violation": receipt["schema_violation"]}
-            if receipt.get("schema_violation")
-            else {}
-        ),
-        "success": receipt.get("success") is True,
-        "verified": receipt.get("verified") is True,
-    }
-
-
-def _write_proposal_options(bridge: Any, token: str) -> dict[str, tuple[str, str]]:
-    options: dict[str, tuple[str, str]] = {}
-    offset = 0
-    for _ in range(9):
-        try:
-            found = bridge.invoke(
-                token, "capability_search", {"query": "", "limit": 30, "offset": offset}
-            )
-        except RECOVERABLE_ERRORS:
-            break
-        for row in found.get("capabilities") or []:
-            if row["read_only"] is False:
-                tool_id, action = row["tool_id"], row["action"]
-                options[f"{tool_id}.{action}"] = (tool_id, action)
-        next_offset = found.get("next_offset")
-        if type(next_offset) is not int or next_offset <= offset:
-            break
-        offset = next_offset
-    return options
-
-
-def _proposal_contract(
-    bridge: Any,
-    token: str,
-    options: dict[str, tuple[str, str]],
-    denial: dict[str, Any],
-) -> dict[str, Any] | None:
-    if not options:
-        return None
-    schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["capability", "params"],
-        "properties": {"capability": {"enum": list(options)}, "params": {"type": "object"}},
-    }
-    selected = f"{denial.get('tool_id')}.{denial.get('action')}"
-    if selected in options and (
-        denial.get("schema_violation") or denial.get("error_code") == "proposal_shape_invalid"
-    ):
-        tool_id, action = options[selected]
-        try:
-            response = bridge.invoke(
-                token, "capability_describe", {"tool_id": tool_id, "action": action}
-            )
-        except RECOVERABLE_ERRORS:
-            return schema
-        params = (response.get("capability") or {}).get("input_schema")
-        if (
-            isinstance(params, dict)
-            and len(json.dumps(params, ensure_ascii=False).encode()) <= 16384
-        ):
-            schema["if"] = {"properties": {"capability": {"const": selected}}}
-            schema["then"] = {"properties": {"params": params}}
-    return schema
-
-
-def _failure_diagnostics(run: AgentRun, result: dict[str, Any]) -> dict[str, str]:
-    """Describe the current failure; recovered attempts remain in their own ledger."""
-    stage = kind = reason = ""
-    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
-        report = run.metadata.get("runtime_goal_verification") or {}
-        stage = "goal_verification"
-        kind = str(
-            result["exit_status"]
-            if result["exit_status"] == "goal_verification_invalid_gap"
-            else report.get("error_code") or "goal_verification_required"
-        )
-        reason = str(report.get("feedback") or result.get("error") or "")
-    elif result.get("execution_state") == "unknown":
-        model_unknown = _model_unsettled(run.metadata.get("xiaox_runtime") or {})
-        stage = "model" if model_unknown else "business"
-        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
-        reason = str(result.get("error") or "")
-    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
-        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
-        kind = str(
-            run.metadata.get("runtime_failure_kind")
-            or result.get("error_code")
-            or result.get("exit_status")
-            or "runtime_failed"
-        )
-        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
-        if kind == "model_call_budget_exhausted":
-            stage = "model"
-        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
-            stage = "planning"
-    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
-
-
 async def run_xiaox_agent(
     *,
     run_id: str,
@@ -565,6 +409,7 @@ async def run_xiaox_agent(
     turn_deadline: asyncio.Timeout | None = None
     fatal_error: Exception | None = None
     verification_only = False
+    intent_blocked = False
 
     def mutate(fn: Callable[[AgentRun, dict[str, Any]], None]) -> Any:
         def guarded(run: AgentRun, metadata: dict[str, Any]) -> None:
@@ -589,7 +434,7 @@ async def run_xiaox_agent(
         mutate(reserve)
         return consumed
 
-    async def review_candidate(output, rows, *, plan_delivery=None):
+    async def review_candidate(output, rows, *, plan_delivery=None, intent_only=False):
         from app.application.agent_runtime.goal_verifier import verify_runtime_goal
         from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -601,8 +446,10 @@ async def run_xiaox_agent(
             rows=rows,
             output=reviewed_output,
             raw_output=output,
+            **({"phase": "intent"} if intent_only else {}),
         )
-        verify_artifact_bytes(rows)
+        if not intent_only:
+            verify_artifact_bytes(rows)
         binding = store.get(run_id)
         replay = job.get("progress")
         if not replay or replay.get("state") != "response_received":
@@ -653,6 +500,7 @@ async def run_xiaox_agent(
             consume_format_retry=consume_format_retry,
             on_progress=progress,
             replay_response=replay,
+            **({"intent_only": True} if intent_only else {}),
             **({"plan_delivery": plan_delivery} if plan_delivery is not None else {}),
         )
         if (
@@ -671,6 +519,12 @@ async def run_xiaox_agent(
             generation=generation,
             review=review,
         )
+        if not intent_only:
+
+            def progress_review(run: AgentRun, metadata: dict[str, Any]) -> None:
+                observe_review(run, metadata, rows, reviewed_output)
+
+            mutate(progress_review)
         return review
 
     def revoke(reason: str, *, release_coordinator: bool = False) -> None:
@@ -726,7 +580,7 @@ async def run_xiaox_agent(
             status: RunStatus = _classify(
                 result,
                 rows,
-                _classification_metadata(binding),
+                classification_metadata(binding.run),
                 completion_mode,
                 "completed" if verification_interrupted else runtime_status,
             )
@@ -803,6 +657,11 @@ async def run_xiaox_agent(
                     ),
                 )
                 verification = run.metadata.get(JOB_KEY) or {}
+                decision_stop = (metadata.get(CONTROL_KEY) or {}).get("stop_reason")
+                if decision_stop:
+                    result["decision_stop_reason"] = decision_stop
+                    if verification.get("state") in {"needs_work", "intent_ready"}:
+                        verification.update(state="blocked", terminal_code=decision_stop)
                 if verification.get("state") == "needs_work" and result.get("error_code") in {
                     "goal_verification_budget_exhausted",
                     "goal_verification_invalid_gap",
@@ -950,8 +809,24 @@ async def run_xiaox_agent(
                 raise XiaoxBindingError("reconciliation_required", error)
             checkpoint = previous.run.metadata.get(JOB_KEY) or {}
             if (
-                checkpoint.get("state") in {"pending", "running", "blocked"}
+                (
+                    checkpoint.get("state") in {"pending", "running", "blocked"}
+                    or (
+                        checkpoint.get("state") == "intent_ready"
+                        and (
+                            checkpoint.get("execution_started") is not True
+                            or checkpoint.get("resume_candidate") is not None
+                        )
+                    )
+                )
                 and not verification_only
+                and not (
+                    answer_to_waiting_input
+                    and checkpoint.get("phase") == "intent"
+                    and checkpoint.get("error_code")
+                    in {"action_intent_unresolved", "action_intent_conflict"}
+                    and previous.metadata.get("waiting_input")
+                )
             ):
                 raise XiaoxBindingError(
                     "goal_verification_not_resumable",
@@ -961,7 +836,7 @@ async def run_xiaox_agent(
                 _classify(
                     result,
                     rows,
-                    _classification_metadata(previous),
+                    classification_metadata(previous.run),
                     completion_mode,
                     "completed",
                 )
@@ -971,7 +846,7 @@ async def run_xiaox_agent(
                 _classify(
                     result,
                     rows,
-                    _classification_metadata(previous),
+                    classification_metadata(previous.run),
                     completion_mode,
                     "completed",
                 )
@@ -1082,6 +957,51 @@ async def run_xiaox_agent(
 
             mutate(bind_goal)
         binding = store.get(run_id)
+        checkpoint = binding.run.metadata.get(JOB_KEY) or {}
+        if checkpoint.get("phase") == "intent":
+            verification_only = False
+        if not binding.metadata.get("waiting_input") and needs_intent_review(binding.run):
+            rows = store.receipt_snapshot(run_id)
+            remaining = float(binding.metadata["deadline_at"]) - time.time()
+            async with asyncio.timeout(max(0, remaining)):
+                intent_review = await review_candidate("", rows, intent_only=True)
+            binding = store.get(run_id)
+            intent_blocked = needs_intent_review(binding.run)
+            if intent_blocked:
+                verification_only = False
+                result.update(
+                    error_code=intent_review.get("error_code") or "action_intent_unresolved",
+                    error=intent_review.get("feedback") or "原任务意图尚未明确，行动义务已保留。",
+                )
+                unresolved = intent_review.get("review") or {}
+                questions = [
+                    *(unresolved.get("violations") or []),
+                    *(unresolved.get("uncovered_sources") or []),
+                ]
+                if questions and intent_review.get("error_code") in {
+                    "action_intent_unresolved",
+                    "action_intent_conflict",
+                }:
+                    question = "原任务有待明确的信息或冲突，请确认：\n" + "\n".join(questions)
+
+                    def clarify_intent(run: AgentRun, metadata: dict[str, Any]) -> None:
+                        store._validate_current(run, metadata, generation)
+                        metadata["waiting_input"] = {
+                            "question": question[:12000],
+                            "created_at": time.time(),
+                        }
+                        run.add_event("runtime.input_required", question[:12000])
+
+                    mutate(clarify_intent)
+                    binding = store.get(run_id)
+        checkpoint = binding.run.metadata.get(JOB_KEY) or {}
+        if (
+            checkpoint.get("phase") == "intent"
+            and checkpoint.get("state") == "intent_ready"
+            and checkpoint.get("resume_candidate") is not None
+            and resumable_verification(binding.run, rows, respect_backoff=False)
+        ):
+            verification_only = True
         skill_rules = [
             rule
             for evidence in (binding.run.metadata.get("runtime_goal_contract") or {})
@@ -1101,6 +1021,7 @@ async def run_xiaox_agent(
             # The same SQL worker lease/grant owns the review. No SDK thread,
             # MCP action or business step is resumed by this branch.
             job = binding.run.metadata[JOB_KEY]
+            job = job.get("resume_candidate") or job
             output = job["raw_output"]
             plan_delivery = None
             if (
@@ -1119,9 +1040,15 @@ async def run_xiaox_agent(
             turn_deadline = asyncio.timeout(timeout)
             async with turn_deadline:
                 await review_candidate(output, rows, plan_delivery=plan_delivery)
-        elif store.get(run_id).metadata.get("waiting_input"):
+        elif intent_blocked or store.get(run_id).metadata.get("waiting_input"):
             runtime_status = "completed"
         else:
+
+            def initialize_progress(run: AgentRun, metadata: dict[str, Any]) -> None:
+                ensure_control(run, metadata, rows)
+
+            mutate(initialize_progress)
+            binding = store.get(run_id)
             goal_feedback = _compensation_feedback(binding, rows)
             remaining = float(binding.metadata["deadline_at"]) - time.time()
             if remaining <= 0:
@@ -1179,6 +1106,7 @@ async def run_xiaox_agent(
                         quoted_history,
                         input_data,
                         goal=binding.run.metadata.get("runtime_goal_contract"),
+                        action_obligations=binding.run.metadata.get("runtime_action_obligations"),
                         answers=goal_answers(binding.run),
                         recalled_attachment=await asyncio.to_thread(
                             recalled_attachment_view, binding.run, binding.context
@@ -1202,7 +1130,23 @@ async def run_xiaox_agent(
                     proposal_options: dict[str, tuple[str, str]] = {}
                     proposal_submitted = False
                     denied_proposal: dict[str, Any] = {}
-                    for attempt in range(3):
+                    for attempt in range(int(pinned.get("max_model_calls", 24))):
+                        denied_turn = ""
+
+                        def reserve_turn(run: AgentRun, metadata: dict[str, Any]) -> None:
+                            nonlocal denied_turn
+                            store._validate_current(run, metadata, generation)
+                            denied_turn = admit_turn(run, metadata, rows)
+                            checkpoint = run.metadata.get(JOB_KEY) or {}
+                            if not denied_turn and checkpoint.get("phase") == "intent":
+                                # Commit consumption with admission before the SDK can
+                                # produce effects. A ready checkpoint cannot replay this turn.
+                                checkpoint["execution_started"] = True
+
+                        mutate(reserve_turn)
+                        if denied_turn:
+                            result["decision_stop_reason"] = denied_turn
+                            break
                         texts.clear()
                         result.pop("goal_response", None)
                         runtime_status = "running"
@@ -1406,7 +1350,7 @@ async def run_xiaox_agent(
                         binding = store.get(run_id)
                         if (
                             review.get("status") != "needs_work"
-                            or attempt == 2
+                            or (binding.metadata.get(CONTROL_KEY) or {}).get("stop_reason")
                             or binding.run.metadata[JOB_KEY].get("state") != "needs_work"
                         ):
                             break
@@ -1494,6 +1438,15 @@ async def run_xiaox_agent(
             ),
             error="Xiaox 运行未完成，原任务和执行回执已保留",
         )
+        if isinstance(exc, CapabilityCatalogError):
+            result.update(
+                error=str(exc),
+                **{
+                    key: exc.result[key]
+                    for key in ("error_code", "failure_stage", "cause_type", "retry_scope")
+                    if key in exc.result
+                },
+            )
         if isinstance(exc, ImportError):
             logger.error("Xiaox component import failed: %s", exc.name or type(exc).__name__)
             result.update(

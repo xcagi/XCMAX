@@ -658,6 +658,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 node.tool_id, node.action, context, steps[node.node_id].params
             )
             if denial is not None:
+                if denial.get("failure_stage"):
+                    return str(denial["message"])
                 return "计划权限复核未通过，拒绝续跑"
         registry = _execution_registry(context, plan)
         if validate_required_params(plan, registry):
@@ -1019,7 +1021,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return
 
         # LangGraph schedules nodes; StepExecution retains permission, idempotency, billing, approval and audit.
-        from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+        from app.application.agent_orchestrator.tool_permission import (
+            actor_tool_denial,
+            record_tool_authority_event,
+        )
 
         approved = str(approved_step_id or "").strip()
         steps_by_node = {step.node_id: step for step in run.steps}
@@ -1087,27 +1092,14 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 if step.status in {"pending", "waiting_user"}:
                     step.error = run.error
                     step.output = {
-                        "success": False,
-                        "error_code": code,
+                        **denial,
                         "reason": reason,
-                        "message": run.error,
                         "user_id": str(runtime_context.get("user_id") or ""),
                         "tool_id": node.tool_id,
                         "action": node.action,
                         "task_id": run.run_id,
                     }
-                run.add_event(
-                    "tool.permission_denied",
-                    run.error,
-                    {
-                        "step_id": step.step_id,
-                        "tool_id": node.tool_id,
-                        "action": node.action,
-                        "reason": reason,
-                        "user_id": str(runtime_context.get("user_id") or ""),
-                        "execution_started": False,
-                    },
-                )
+                record_tool_authority_event(run, step, denial, runtime_context)
                 run.add_event(
                     "workflow.plan_audit_rejected",
                     "完整计划权限预检未通过，未执行任何节点",
@@ -1423,16 +1415,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 step.status, step.output = "failed", denial
                 step.error = str(denial.get("message") or "tool_permission_denied")
                 run.status, run.error = "failed", step.error
-                run.add_event(
-                    "tool.permission_denied",
-                    step.error,
-                    {
-                        "step_id": step.step_id,
-                        "tool_id": tool_id,
-                        "action": action,
-                        "reason": str(denial.get("reason") or denial.get("error_code") or ""),
-                    },
-                )
+                record_tool_authority_event(run, step, denial, runtime_context)
                 return denial
             while True:
                 if approved in {

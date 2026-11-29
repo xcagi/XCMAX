@@ -30,13 +30,17 @@ def test_owned_deadline_interrupts_verification_without_cancelling_worker(
 ):
     import time
 
+    from app.application.agent_runtime import goal_verifier
     from app.application.tool_execution_deadline import invocation_deadline
 
     invoke, _ = setup_runtime
     store = Store()
     release_verifier = threading.Event()
+    original_verifier = goal_verifier.verify_runtime_goal
 
     def verify_goal(*_args, **_kwargs):
+        if _kwargs.get("intent_only"):
+            return original_verifier(*_args, **_kwargs)
         release_verifier.wait(5)
         return {}
 
@@ -68,6 +72,8 @@ def test_paused_verification_resumes_only_its_frozen_candidate(setup_runtime, mo
     original_verifier = goal_verifier.verify_runtime_goal
 
     def paused(*_args, **_kwargs):
+        if _kwargs.get("intent_only"):
+            return original_verifier(*_args, **_kwargs)
         store.run.status = "paused"
         raise XiaoxBindingError("paused", "原任务已暂停")
 
@@ -102,6 +108,8 @@ def test_third_recoverable_verification_failure_is_terminal(setup_runtime, monke
 
     def timeout(*args, **kwargs):
         report = original_verifier(*args, **kwargs)
+        if kwargs.get("intent_only"):
+            return report
         report.update(
             status="unavailable",
             accepted=False,
@@ -147,6 +155,8 @@ def test_original_active_time_controls_verification_recovery_not_waiting_wall_ti
     original_verifier = goal_verifier.verify_runtime_goal
 
     def interrupted(*_args, **_kwargs):
+        if _kwargs.get("intent_only"):
+            return original_verifier(*_args, **_kwargs)
         if exhausted:
             store.run.metadata["xiaox_runtime"]["active_seconds"] = config.turn_timeout_seconds
         raise TimeoutError("injected review deadline")
@@ -191,14 +201,17 @@ def test_recovered_missing_goals_reach_next_execution_only_with_a_review_budget(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
     original_verifier = goal_verifier.verify_runtime_goal
+    done = goal("整理销售数据", goal_id="sales", evidence_ids=["run-child"])
+    missing = goal("说明统计口径", goal_id="explain", kind="reply", status="unmet", evidence_ids=[])
+    store.intent_review = review({**done, "status": "unmet", "evidence_ids": []}, missing)
 
     def interrupted(*_args, **_kwargs):
+        if _kwargs.get("intent_only"):
+            return original_verifier(*_args, **_kwargs)
         raise TimeoutError("injected first review timeout")
 
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", interrupted)
     assert not asyncio.run(invoke(store, Transport(store)))["ok"]
-    done = goal("整理销售数据", goal_id="sales", evidence_ids=["run-child"])
-    missing = goal("说明统计口径", goal_id="explain", kind="reply", status="unmet", evidence_ids=[])
     store.reviews = [review(done, missing, feedback="数据回执已核验，只补统计口径说明。")]
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", original_verifier)
     verification_only_transport = Transport(store)
@@ -243,6 +256,8 @@ def test_review_calls_consumed_by_format_repair_stop_same_turn_compensation(
 
     def consumed_review(*args, **kwargs):
         report = original_verifier(*args, **kwargs)
+        if kwargs.get("intent_only"):
+            return report
         metadata = store.run.metadata["xiaox_runtime"]
         metadata["model_requests"] = {
             "settled-review-" + str(index): {"purpose": "verification", "state": "completed"}
@@ -283,11 +298,18 @@ def test_unexpected_task_error_finalizes_original_run_before_propagating(
         raise failure
 
     if failure_stage == "verification":
+        from app.application.agent_runtime import goal_verifier
+
+        original_verifier = goal_verifier.verify_runtime_goal
+
+        def broken_review(*args, **kwargs):
+            if kwargs.get("intent_only"):
+                return original_verifier(*args, **kwargs)
+            return broken_callback(*args, **kwargs)
+
         # The verifier runs after the model's successful terminal event. That
         # transport event must not skip failure finalization either.
-        monkeypatch.setattr(
-            "app.application.agent_runtime.goal_verifier.verify_runtime_goal", broken_callback
-        )
+        monkeypatch.setattr(goal_verifier, "verify_runtime_goal", broken_review)
 
     with pytest.raises(TypeError) as raised:
         asyncio.run(
@@ -379,6 +401,7 @@ def test_original_callback_error_survives_finalization_storage_failure(
     store = Store(rows=[receipt(status="unknown", verified=False, success=False)])
     failure = TypeError("original callback failure")
     transport = ShutdownTransport(store)
+    callback_failed = False
 
     def unavailable(*_args, **_kwargs):
         raise RuntimeError("secondary finalization storage failure")
@@ -386,7 +409,14 @@ def test_original_callback_error_survives_finalization_storage_failure(
     if failure_stage == "revocation":
         monkeypatch.setattr(store, "close", unavailable)
     elif failure_stage == "snapshot":
-        monkeypatch.setattr(store, "receipt_snapshot", unavailable)
+        snapshot = store.receipt_snapshot
+
+        def snapshot_after_callback(run_id):
+            if callback_failed:
+                unavailable()
+            return snapshot(run_id)
+
+        monkeypatch.setattr(store, "receipt_snapshot", snapshot_after_callback)
     elif failure_stage == "interrupt":
 
         async def broken_interrupt():
@@ -407,6 +437,8 @@ def test_original_callback_error_survives_finalization_storage_failure(
         monkeypatch.setattr(store, "update", terminal_unavailable)
 
     def broken_callback(_event):
+        nonlocal callback_failed
+        callback_failed = True
         raise failure
 
     with pytest.raises(TypeError) as raised:

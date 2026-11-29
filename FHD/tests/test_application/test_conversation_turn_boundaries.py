@@ -506,7 +506,8 @@ async def test_attachment_context_keeps_full_evidence_and_original_turn_identity
     parent = await asyncio.to_thread(runtime.compiled.drain, payload["run_id"])
     assert parent.status == "completed", parent.error
     assert len(observed) == 1 and collect.await_args.kwargs["user_id"] == "1"
-    assert len(runtime.compiled.model_requests) == 1
+    assert len(runtime.compiled.model_requests) == 2
+    assert len(runtime.compiled.intent_requests) == len(runtime.compiled.review_requests) == 1
     assert all(
         "FINAL-EVIDENCE-MARKER" in json.dumps(prompt) for prompt in runtime.compiled.model_requests
     )

@@ -83,6 +83,19 @@ def review(*goals, violations=None, feedback="", feedback_disposition="none"):
     }
 
 
+def bind_declared_intent(run, *goals):
+    """Declare controlled input semantics for non-model fixtures, never infer from tools."""
+    from app.domain.task_lifecycle.action_obligations import build_action_obligations
+
+    semantics = review(*[{**goal, "status": "unmet", "evidence_ids": []} for goal in goals])
+    run.metadata["runtime_action_obligations"] = build_action_obligations(
+        run.metadata["runtime_goal_contract"],
+        goal_answers(run),
+        semantics,
+        report_digest=canonical_digest(semantics),
+    )
+
+
 def response(payload, *, status="completed", output=None, text=None):
     return {
         "id": "resp-fixture",

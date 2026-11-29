@@ -274,6 +274,9 @@ def test_history_import_is_once_and_cannot_become_instructions(setup_runtime):
         {"role": "assistant", "content": "未经核验的历史描述"},
     ]
     store.run.metadata["_xiaox_input_data"] = {"original_reference": "原查询范围"}
+    store.run.metadata["_xiaox_history"] = [
+        row for row in history if row["role"] in {"user", "assistant"}
+    ]
     contract = build_goal_contract(store.run, history=history)
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]

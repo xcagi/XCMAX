@@ -124,6 +124,7 @@ def test_stream_entry_stages_order_with_explicit_quantity_and_price(
             "call_id": "generate",
         }
     ]
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
     state.review = lambda prompt: pytest.fail("pending write must stop before final review")
     with patch("app.bootstrap.get_shipment_app_service", return_value=shipment_svc):
         events = _events(
@@ -226,6 +227,7 @@ def test_stream_missing_spec_requests_clarification_without_document(
         return observed["question"]
 
     state.script = ask_units
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
     state.review = lambda prompt: pytest.fail("missing units are not a completed goal")
     monkeypatch.setattr("app.application.get_ai_chat_app_service", lambda: service)
     generator = MagicMock()
@@ -243,7 +245,8 @@ def test_stream_missing_spec_requests_clarification_without_document(
     assert parent.metadata["runtime_goal_contract"]["request"]["text"] == ISSUE_MESSAGE
     assert parent.status == "waiting_user" and not parent.tool_calls
     assert len(state.transports) == 1 and not hasattr(service, "_pending_workflows")
-    assert state.model_requests == []
+    assert len(state.intent_requests) == len(state.model_requests) == 1
+    assert state.review_requests == []
     generator.generate.assert_not_called()
 
 
@@ -282,6 +285,7 @@ def test_mainline_uses_owned_upload_not_caller_file_path(
 
     state = dynamic_chat_runtime
     state.actions = []
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="reply")
 
     def inspect_turn(binding):
         original = binding.run.metadata["runtime_goal_contract"]["request"]

@@ -54,6 +54,8 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
             from app.db.models.agent import AgentTaskExecutionRecord
             from app.domain.task_lifecycle.control import SessionBook
 
+            if store.get(run_id).run.metadata[JOB_KEY].get("phase") == "intent":
+                return finish(store, run_id, **kwargs)
             if after_commit:
                 if fault.endswith("_after_blocked"):
                     store.update(
@@ -138,11 +140,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
         ),
     )
 
-    def review(prompt):
-        if fault in {"unknown_transport", "queued_process_loss_unknown"}:
-            import httpx
-
-            raise httpx.ReadTimeout("injected response loss after request admission")
+    def declared_goals(prompt):
         value = fixture_goal_review(prompt, kind="reply" if reply_only else "write")
         if fault.endswith("_after_needs_work"):
             value["goals"].append(
@@ -156,6 +154,16 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
                     "reason": "The original business purpose still needs explaining.",
                 }
             )
+        return value
+
+    state.intent = declared_goals
+
+    def review(prompt):
+        if fault in {"unknown_transport", "queued_process_loss_unknown"}:
+            import httpx
+
+            raise httpx.ReadTimeout("injected response loss after request admission")
+        value = declared_goals(prompt)
         # Metering completes in the real gateway, but the local verifier sees
         # its own deadline elapse before accepting the response. No wall sleep.
         if not after_commit or fault.endswith(("_after_pending", "_after_blocked")):
@@ -187,6 +195,10 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     if "process_loss" in fault:
         monkeypatch.setattr(xiaox_runtime, "finish_verification", finish)
     state.review = lambda _prompt: pytest.fail("a settled original review must not be billed again")
+    state.intent = lambda _prompt: pytest.fail(
+        "the frozen original intent must not be billed again"
+    )
+    assert len(state.intent_requests) == 1
     state.parent_id = result["run_id"]
     state.first_result = result
     state.original_parent = state.repository.get(state.parent_id)
@@ -246,7 +258,7 @@ def test_settled_timeout_recovers_only_verification_and_original_business_receip
     assert saved.metadata[JOB_KEY]["state"] == "verified"
     assert saved.metadata[JOB_KEY]["attempts"] == 2
     assert len(state.transports) == 1 and len(state.dispatches) == 1
-    assert len(state.model_requests) == 1, "parsing a settled response must not repeat billing"
+    assert len(state.review_requests) == 1, "parsing a settled response must not repeat billing"
     assert state.names() == ["verification-only-customer"]
     current_rows = XiaoxBindingStore(reopened).receipt_snapshot(state.parent_id)
     assert current_rows == state.original_rows
@@ -300,7 +312,7 @@ def test_concurrent_recovery_scanners_publish_one_original_queue_request(
     )
     saved = state.drain(state.parent_id)
     assert saved.final_output["xiaox_result"]["business_completed"] is True
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
 
 
 def test_scanner_cursor_reaches_a_due_review_after_an_incompatible_older_checkpoint(
@@ -344,7 +356,7 @@ def test_scanner_cursor_reaches_a_due_review_after_an_incompatible_older_checkpo
     assert cursor == {}, "an exhausted scan must wrap instead of abandoning older pending rows"
     saved = state.drain(state.parent_id)
     assert saved.final_output["xiaox_result"]["business_completed"] is True
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
     assert stale.repository.get(stale.run_id).metadata[JOB_KEY]["attempts"] == 1
 
 
@@ -373,7 +385,7 @@ def test_unknown_model_charge_does_not_schedule_another_review_or_business_actio
     after = state.repository.get(state.parent_id)
     assert after.metadata["xiaox_runtime"]["model_requests"] == before
     assert not after.final_output["xiaox_result"]["business_completed"]
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
     assert (
         XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
     )
@@ -400,7 +412,7 @@ def test_recovery_queue_rechecks_controls_without_dispatch(
     assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == 0
     saved = state.repository.get(state.parent_id)
     assert not saved.final_output["xiaox_result"]["ok"]
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
     assert state.names() == ["verification-only-customer"]
 
 
@@ -483,7 +495,7 @@ def test_startup_and_new_queue_lease_recover_a_process_loss_after_settled_review
     )
     assert after.metadata["xiaox_runtime"]["active_seconds"] < 120
     assert state.queue.get(state.parent_id).state == "succeeded"
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
     assert (
         XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
     )
@@ -508,7 +520,7 @@ def test_startup_parks_expired_synchronous_review_then_original_scanner_recovers
     assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == 1
     after = state.drain(state.parent_id)
     assert after.final_output["xiaox_result"]["business_completed"] is True
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
 
 
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
@@ -516,6 +528,14 @@ def test_startup_parks_expired_synchronous_review_then_original_scanner_recovers
 def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim(
     pending_business_review, monkeypatch, fault
 ):
+    state = pending_business_review
+    _assert_abandoned_recovery_is_atomic(state, monkeypatch, fault)
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
+    assert len(state.intent_requests) == 1
+    assert state.names() == ["verification-only-customer"]
+
+
+def _assert_abandoned_recovery_is_atomic(state, monkeypatch, fault):
     from contextlib import contextmanager
     from datetime import datetime, timedelta
 
@@ -527,7 +547,6 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
         recover_abandoned_goal_verification,
     )
 
-    state = pending_business_review
     _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
     execution = state.queue.claim("restarted-verifier", lease_seconds=120)
@@ -603,8 +622,6 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
             SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)
             == before["control"]
         )
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
-    assert state.names() == ["verification-only-customer"]
 
 
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss_unknown"], indirect=True)
@@ -624,7 +641,7 @@ def test_process_loss_does_not_clear_an_unknown_model_charge_or_start_a_new_revi
     assert after.metadata["xiaox_runtime"]["model_requests"] == before
     assert not after.final_output["xiaox_result"]["ok"]
     assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == 0
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
 
 
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
@@ -657,7 +674,7 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
     assert after.final_output["xiaox_result"]["retryable"] is False
     assert not after.final_output["xiaox_result"].get("reconciliation_required", False)
     assert checkpoint.enqueue_pending_goal_verifications(repository=state.repository) == 0
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
 
 
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
@@ -712,7 +729,7 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
         after = SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)["effects"]
     assert after == before
     assert state.queue.get(state.parent_id).state == "unknown"
-    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
 
 
 @pytest.mark.parametrize(
@@ -742,7 +759,7 @@ def test_committed_review_recovers_after_process_loss_before_runtime_finalizatio
     assert stale_run_reconciler.reconcile_stale_running_runs() == 0
     saved = state.drain(state.parent_id)
     result = saved.final_output["xiaox_result"]
-    assert len(state.transports) == len(state.model_requests) == 1
+    assert len(state.transports) == len(state.review_requests) == 1
     assert len(state.dispatches) == len(state.original_rows)
     assert (
         XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
@@ -764,6 +781,65 @@ def test_committed_review_recovers_after_process_loss_before_runtime_finalizatio
 
 
 @pytest.mark.parametrize(
+    "pending_business_review", ["queued_process_loss_after_verified"], indirect=True
+)
+@pytest.mark.parametrize("manifest", ["missing", "changed"])
+def test_committed_verified_recovery_requires_authoritative_action_obligations(
+    pending_business_review, monkeypatch, manifest
+):
+    import json
+
+    from app.db.models.agent import AgentRunRecord
+    from app.domain.task_lifecycle import agent_runtime_results
+    from app.infrastructure.xiaox.queued_runtime import (
+        _ClaimedRuntimeRepository,
+        recover_abandoned_goal_verification,
+    )
+
+    state = pending_business_review
+    assert state.crash_run.metadata[JOB_KEY]["state"] == "verified"
+    assert state.crash_run.metadata["runtime_goal_verification"]["action_obligations"]
+    _restore_last_pre_crash_commit(state)
+    _forbid_execution(monkeypatch)
+
+    def no_completed_projection(*_args, **_kwargs):
+        pytest.fail("unbound completed evidence must be rejected before completion projection")
+
+    monkeypatch.setattr(agent_runtime_results, "classify_runtime_result", no_completed_projection)
+    execution = state.queue.claim("original-proof-recovery", lease_seconds=120)
+    assert execution is not None
+    queued = state.queue.get(state.parent_id).to_dict()
+    # Inject record loss/corruption after admission so the recovery transaction
+    # must revalidate it independently of the queue's earlier authority check.
+    original = state.repository.get(state.parent_id)
+    if manifest == "missing":
+        original.metadata.pop("runtime_action_obligations")
+    else:
+        original.metadata["runtime_action_obligations"]["digest"] = "changed"
+    with state.actor.factory.begin() as db:
+        db.get(AgentRunRecord, state.parent_id).payload_json = json.dumps(
+            original.to_dict(), ensure_ascii=False
+        )
+    store = XiaoxBindingStore(
+        _ClaimedRuntimeRepository(state.repository, execution, "original-proof-recovery")
+    )
+    with pytest.raises(XiaoxBindingError) as denied:
+        recover_abandoned_goal_verification(store, state.parent_id, claimed=True)
+    assert denied.value.code == (
+        "goal_verification_changed" if manifest == "missing" else "goal_changed"
+    )
+    current = state.repository.get(state.parent_id).to_dict()
+    # Refreshing the original child receipt may advance only its observation time.
+    assert {key: value for key, value in current.items() if key != "updated_at"} == {
+        key: value for key, value in original.to_dict().items() if key != "updated_at"
+    }
+    assert state.queue.get(state.parent_id).to_dict() == queued
+    assert len(state.transports) == len(state.review_requests) == len(state.dispatches) == 1
+    assert len(state.intent_requests) == 1
+    assert state.names() == ["verification-only-customer"]
+
+
+@pytest.mark.parametrize(
     "pending_business_review", ["queued_process_loss_after_needs_work"], indirect=True
 )
 def test_committed_gap_report_recovers_to_original_compensation_without_repeating_the_write(
@@ -782,7 +858,23 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
         "app.application.agent_orchestrator.tool_executor.AgentToolExecutor.execute", no_more_writes
     )
     state.script = lambda _binding, _text: "该客户用于记录业务往来；原客户已创建并核验。"
-    state.review = lambda prompt: fixture_goal_review(prompt, kind="write")
+
+    def complete_review(prompt):
+        value = fixture_goal_review(prompt, kind="write")
+        value["goals"].append(
+            {
+                "goal_id": "missing-explanation",
+                "source_id": "request",
+                "source": prompt["original_request"]["text"],
+                "kind": "reply",
+                "status": "satisfied",
+                "evidence_ids": ["response"],
+                "reason": "The original business purpose has now been explained.",
+            }
+        )
+        return value
+
+    state.review = complete_review
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
     assert stale_run_reconciler.reconcile_stale_running_runs() == 0
     saved = state.drain(state.parent_id)
@@ -794,7 +886,7 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
         ("running", "completed"),
     ]
     assert len(state.dispatches) == 1 and state.names() == ["verification-only-customer"]
-    assert len(state.transports) == len(state.model_requests) == 2
+    assert len(state.transports) == len(state.review_requests) == 2
     assert any(
         entry.get("source") == "independent_goal_compensation"
         for entry in saved.metadata["runtime_requests"].values()

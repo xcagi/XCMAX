@@ -199,6 +199,100 @@ def evaluate(runtime, **scope):
     )
 
 
+@pytest.mark.parametrize("fault", [None, "missing", "changed", "approval_missing"])
+def test_xiaox_outcome_requires_authoritative_action_obligations(runtime, monkeypatch, fault):
+    from app.domain.task_lifecycle.action_obligations import ACTION_OBLIGATIONS_KEY
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        GOAL_PROTOCOL,
+        build_goal_contract,
+        canonical_digest,
+        goal_evidence_snapshot,
+    )
+    from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+    from tests.fixtures.verified_effect import attach_fixture_verified_write
+    from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal, review
+
+    child = runtime.run
+    parent = AgentRun(user_id=child.user_id, message=child.message, status="completed")
+    context = copy.deepcopy(child.metadata["runtime_context"])
+    context["task_id"] = "parent-order-17"
+    parent.metadata.update(runtime_type="xiaox", runtime_context=context)
+    apply_task_context(parent, context)
+    child.metadata["runtime_context"]["parent_run_id"] = parent.run_id
+    step, original_call = child.steps[0], child.tool_calls.pop()
+    operation = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
+    child.metadata["plan"]["nodes"] = [{"node_id": step.node_id, **operation}]
+    child.metadata["plan_sha256"] = canonical_hash(child.metadata["plan"])
+    child.events[0].data["plan_sha256"] = child.metadata["plan_sha256"]
+    call = attach_fixture_verified_write(child, monkeypatch)
+    call.started_at, call.finished_at = original_call.started_at, original_call.finished_at
+    call.permission = original_call.permission
+    if fault == "approval_missing":
+        child.events = []
+    runtime.repo.save(child)
+    original_child = runtime.repo.get(child.run_id).to_dict()
+
+    contract = build_goal_contract(parent)
+    parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    declared = goal(parent.message, goal_id="delivery", kind="write", evidence_ids=[child.run_id])
+    bind_declared_intent(parent, declared)
+    row = {
+        **operation,
+        "fingerprint": canonical_digest(operation),
+        "child_run_id": child.run_id,
+        "child_task_id": child.metadata["task_context"]["task_id"],
+        "read_only": False,
+        "created_at": at(-24),
+    }
+    parent.metadata["xiaox_runtime"] = {"version": 1, "calls": {"delivery": row}}
+    receipt = read_call_receipt(XiaoxBindingStore(runtime.repo), XiaoxBinding(parent), row)
+    assert receipt["success"] is receipt["verified"] is True
+    output = "原订单交付已核验。"
+    snapshot = goal_evidence_snapshot(
+        contract, [{**row, "receipt": receipt, "state": receipt["status"]}], output
+    )
+    report = {
+        "protocol": GOAL_PROTOCOL,
+        "status": "verified",
+        "accepted": True,
+        "goal_digest": contract["digest"],
+        "evidence_digest": snapshot["digest"],
+        "response_digest": snapshot["response_digest"],
+        "action_obligations": copy.deepcopy(parent.metadata[ACTION_OBLIGATIONS_KEY]),
+        "review": review(declared),
+    }
+    report["report_digest"] = canonical_digest(report)
+    parent.metadata["runtime_goal_verification"] = report
+    parent.final_output["xiaox_result"] = {
+        "runtime": "xiaox",
+        "ok": True,
+        "business_completed": True,
+        "output": output,
+    }
+    if fault == "missing":
+        parent.metadata.pop(ACTION_OBLIGATIONS_KEY)
+    elif fault == "changed":
+        bind_declared_intent(parent, {**declared, "kind": "reply"})
+    runtime.run = parent
+    runtime.repo.save(parent)
+    result = evaluate(runtime)
+    if fault is None:
+        assert result["status"] == "improved" and result["observation_verified"]
+        assert result["actions"][0]["approval_result"] == "approved"
+        assert result["actions"][0]["permission"] == original_call.permission
+        assert len(runtime.memory.list_memories(runtime.owner)) == 1
+    else:
+        assert result["status"] == "unknown", result
+        assert result["reason_code"] == (
+            "action_receipt_or_approval_missing"
+            if fault == "approval_missing"
+            else "execution_not_verified"
+        )
+        assert runtime.memory.list_memories(runtime.owner) == []
+    assert runtime.repo.get(child.run_id).to_dict() == original_child
+
+
 def test_observation_keeps_business_authority_and_proposes_pending_memory(runtime):
     runtime.repo.save(runtime.run)
     original = runtime.repo.get(runtime.run.run_id)

@@ -30,6 +30,7 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
 from tests.test_application.test_etl_preview_task_boundaries import preview_store as preview_store
 
 
@@ -45,6 +46,9 @@ def _runtime(actor, monkeypatch, tmp_path):
     parent.metadata.update(runtime_type="xiaox", runtime_context=actor.context)
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    # These direct-bridge scenarios explicitly request business changes; their
+    # controlled input semantics still use the production obligation builder.
+    bind_declared_intent(parent, goal(parent.message, kind="write"))
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)

@@ -122,6 +122,7 @@ class AgentTaskDispatcher:
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
         self._goal_verification_cursor: dict[str, str] = {}
+        self._decision_health: dict[str, object] = {}
 
     @property
     def instance_id(self) -> str:
@@ -130,6 +131,11 @@ class AgentTaskDispatcher:
     def start(self) -> None:
         if self._coordinator is not None and self._coordinator.is_alive():
             return
+        from app.application.agent_orchestrator.action_decision_health import (
+            check_action_decision_contracts,
+        )
+
+        self._decision_health = check_action_decision_contracts()
         self._stop.clear()
         self._coordinator = threading.Thread(
             target=self._run_loop,
@@ -176,6 +182,7 @@ class AgentTaskDispatcher:
             "active_count": len(active),
             "active": active,
             "running": bool(self._coordinator and self._coordinator.is_alive()),
+            "action_decision": dict(self._decision_health),
         }
 
     def _run_loop(self) -> None:

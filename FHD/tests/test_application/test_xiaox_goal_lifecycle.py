@@ -66,7 +66,8 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     state.review = lambda prompt: fixture_goal_review(prompt, kind="read")
     waiting = asyncio.run(state.invoke())
     assert waiting["needs_user_input"] and not waiting["business_completed"]
-    assert state.receipts == [] and state.model_requests == []
+    assert state.receipts == [] and state.review_requests == []
+    assert len(state.intent_requests) == len(state.model_requests) == 1
     parent = state.repository.get(waiting["run_id"])
     before_resume_events = len(parent.events)
     contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
@@ -93,9 +94,11 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     assert all(receipt["verified"] for receipt in state.receipts)
     assert result["business_completed"] is (not lost_final), result
     if lost_final:
-        assert not state.model_requests, "lost SDK completion is not an independent goal review"
+        assert not state.review_requests, "lost SDK completion is not an independent goal review"
+        assert len(state.intent_requests) == len(state.model_requests) == 2
     else:
-        assert len(state.model_requests) == 1
+        assert len(state.review_requests) == 1
+        assert len(state.intent_requests) == 2 and len(state.model_requests) == 3
         assert parent.status == "completed" and result["runtime_completed"] is True
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     snapshot = reopened.receipt_snapshot(parent.run_id)
@@ -179,7 +182,8 @@ def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime):
     parent = state.repository.get(result["run_id"])
     assert parent.metadata["xiaox_runtime"]["calls"] == {} and state.receipts == []
     assert parent.metadata["runtime_goal_verification"]["mode"] == "reply"
-    assert len(state.transports) == len(state.model_requests) == 1
+    assert len(state.transports) == len(state.review_requests) == 1
+    assert len(state.intent_requests) == 1 and len(state.model_requests) == 2
 
 
 @pytest.mark.parametrize(
@@ -358,7 +362,8 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     assert dispatches == names(), "recovery dispatched a business write more than once"
     unresolved = unknown_write or failure == "model_unknown"
     if unresolved:
-        assert state.model_requests == [] and result["reconciliation_required"] is True
+        assert state.review_requests == [] and result["reconciliation_required"] is True
+        assert len(state.intent_requests) == len(state.model_requests) == 1
     else:
         accepted = failure != "goal_unmet"
         assert parent.metadata["runtime_goal_verification"]["accepted"] is accepted

@@ -18,6 +18,7 @@ def make_binding(
     *,
     runtime_config=None,
     goal_bound=True,
+    intent_bound=True,
     completion_mode="auto",
     **context,
 ):
@@ -30,6 +31,22 @@ def make_binding(
     if goal_bound:
         contract = build_goal_contract(run)
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+        if intent_bound:
+            from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
+
+            # Explicit synthetic input labels; this fixture does not measure a
+            # real model's interpretation or infer intent from subsequent tools.
+            bind_declared_intent(
+                run,
+                goal("查询", kind="read", status="unmet", evidence_ids=[]),
+                goal(
+                    "生成报告",
+                    goal_id="report",
+                    kind="reply" if completion_mode == "reply" else "write",
+                    status="unmet",
+                    evidence_ids=[],
+                ),
+            )
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)
@@ -241,6 +258,79 @@ def test_missing_goal_never_claims_an_effect(trusted_actor):
         store.claim_call(run.run_id, "unfrozen-effect", **options)
     assert error.value.code == "goal_required"
     assert store.get(run.run_id).metadata["calls"] == {}
+
+
+@pytest.mark.parametrize("state", ["missing", "stale"])
+@pytest.mark.parametrize("read_only", [True, False])
+def test_new_business_claim_requires_current_input_only_intent(trusted_actor, state, read_only):
+    store, run, grant = make_binding(trusted_actor(), intent_bound=state != "missing")
+    if state == "stale":
+        store.update(
+            run.run_id,
+            lambda current, _metadata: current.add_event(
+                "runtime.input_answered", "补答", {"answer": "不要使用之前那个客户"}
+            ),
+        )
+    before = store.get(run.run_id)
+    with pytest.raises(XiaoxBindingError) as error:
+        store.claim_call(
+            run.run_id,
+            "new-after-input-change",
+            tool_id="customers",
+            action="query" if read_only else "create",
+            params={"unit_name": "fixture"},
+            read_only=read_only,
+            generation=grant.binding.metadata["generation"],
+        )
+    assert error.value.code == "action_intent_required"
+    after = store.get(run.run_id)
+    assert after.metadata["calls"] == before.metadata["calls"] == {}
+    assert after.run.metadata.get("reserved_cost_units") == before.run.metadata.get(
+        "reserved_cost_units"
+    )
+
+
+@pytest.mark.parametrize("call_id", ["original", "renamed-model-call"])
+def test_stale_intent_can_read_original_effect_without_new_claim_or_reservation(
+    trusted_actor, call_id
+):
+    store, run, grant = make_binding(trusted_actor())
+    options = {
+        "tool_id": "customers",
+        "action": "create",
+        "params": {"unit_name": "original"},
+        "read_only": False,
+        "generation": grant.binding.metadata["generation"],
+    }
+    original, created = store.claim_call(run.run_id, "original", **options)
+    assert created
+    store.record_call(
+        run.run_id,
+        "original",
+        child_run_id="original-child",
+        receipt={
+            "run_id": "original-child",
+            "task_id": original["child_task_id"],
+            "status": "completed",
+            "success": True,
+            "verified": True,
+        },
+    )
+    store.update(
+        run.run_id,
+        lambda current, _metadata: current.add_event(
+            "runtime.input_answered", "补答", {"answer": "先核对之前的结果"}
+        ),
+    )
+    before = store.get(run.run_id)
+    existing, created = store.claim_call(run.run_id, call_id, **options)
+    after = store.get(run.run_id)
+    assert not created and existing["receipt"] == before.metadata["calls"]["original"]["receipt"]
+    assert existing["child_task_id"] == original["child_task_id"]
+    assert after.run.metadata.get("reserved_cost_units") == before.run.metadata.get(
+        "reserved_cost_units"
+    )
+    assert len({call["child_task_id"] for call in after.metadata["calls"].values()}) == 1
 
 
 @pytest.mark.parametrize("goal_mode", [None, "reply"])

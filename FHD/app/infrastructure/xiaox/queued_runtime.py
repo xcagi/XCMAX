@@ -135,9 +135,12 @@ def recover_abandoned_goal_verification(
         _identity,
         compensable_verification,
         interrupted_verification,
+        recovery_request_key,
+        resumable_verification,
         verify_artifact_bytes,
     )
     from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
+    from app.domain.task_lifecycle.action_obligations import ACTION_OBLIGATIONS_KEY
     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
     from app.domain.task_lifecycle.agent_runtime_results import (
         classification_metadata,
@@ -149,13 +152,19 @@ def recover_abandoned_goal_verification(
     observed = store.get(run_id)
     metadata = observed.metadata
     job = observed.run.metadata.get(JOB_KEY) or {}
+    phase = job.get("phase", "verification")
     current_time = time.time() if now is None else now
     if (
         observed.run.status not in {"planning", "running", "retrying"}
-        or job.get("state") not in {"running", "pending", "needs_work", "verified", "blocked"}
+        or job.get("state")
+        not in {"running", "pending", "needs_work", "verified", "blocked", "intent_ready"}
         or job.get("generation") != metadata.get("generation")
         or not metadata.get("coordinator_active")
         or (not claimed and float(metadata.get("expires_at") or 0) > current_time)
+    ):
+        return False
+    if job.get("state") == "intent_ready" and not resumable_verification(
+        observed.run, _current_rows(metadata), respect_backoff=False
     ):
         return False
     pending = observed.run.metadata.get("_xiaox_queued_request") or {}
@@ -189,11 +198,12 @@ def recover_abandoned_goal_verification(
     store._validate_control(observed.run)
     rows = store.receipt_snapshot(run_id)
     binding = store.get(run_id)
-    if job.get("job_id") != _identity(binding.run, rows, job.get("output", ""))[
+    if job.get("job_id") != _identity(binding.run, rows, job.get("output", ""), phase=phase)[
         "job_id"
     ] or resume_error(store, binding, rows):
         return False
-    verify_artifact_bytes(rows)
+    if phase != "intent":
+        verify_artifact_bytes(rows)
     # Only already observed active time survives a crash. A fresh receipt read
     # above must not charge offline time or reduce the original accumulated use.
     last_observed = max(
@@ -207,21 +217,38 @@ def recover_abandoned_goal_verification(
             current.get("generation") != metadata.get("generation")
             or checkpoint.get("job_id") != job.get("job_id")
             or checkpoint.get("state") != job.get("state")
+            or checkpoint.get("phase", "verification") != phase
             or run.metadata.get("_xiaox_queued_request", {}) != pending
             or (run.metadata.get("runtime_requests", {}).get(worker_key) or {}).get("state")
             != "admitted"
             or model_unsettled(current)
             or checkpoint.get("job_id")
-            != _identity(run, _current_rows(current), checkpoint.get("output", ""))["job_id"]
+            != _identity(run, _current_rows(current), checkpoint.get("output", ""), phase=phase)[
+                "job_id"
+            ]
         ):
             raise XiaoxBindingError("goal_verification_changed", "原核验检查点或请求已变化")
         store._validate_authority(run, current)
         store._validate_control(run)
         current_rows = _current_rows(current)
-        if checkpoint["state"] != "running":
-            report = run.metadata.get("runtime_goal_verification") or {}
+        # Parking a running intent preserves its inputs/settled response but
+        # cannot invent a finished report. A second owner may die before review.
+        interrupted_intent = (
+            phase == "intent"
+            and checkpoint["state"] == "pending"
+            and checkpoint.get("error_code") == "goal_verification_interrupted"
+            and checkpoint.get("intent_report") is None
+            and resumable_verification(run, current_rows, respect_backoff=False)
+        )
+        if checkpoint["state"] != "running" and not interrupted_intent:
+            report = (
+                checkpoint.get("intent_report")
+                if phase == "intent"
+                else run.metadata.get("runtime_goal_verification")
+            ) or {}
             if (
                 report.get("verifier_version") != VERIFIER_VERSION
+                or (phase == "intent") is not (report.get("review_phase") == "intent")
                 or report.get("report_digest") != checkpoint.get("report_digest")
                 or report.get("report_digest")
                 != canonical_digest(
@@ -236,6 +263,10 @@ def recover_abandoned_goal_verification(
                     )
                 )
                 or (
+                    checkpoint["state"] == "intent_ready"
+                    and not resumable_verification(run, current_rows, respect_backoff=False)
+                )
+                or (
                     checkpoint["state"] == "verified"
                     and not goal_report_coverage(
                         run.metadata["runtime_goal_contract"],
@@ -243,6 +274,7 @@ def recover_abandoned_goal_verification(
                         checkpoint["output"],
                         goal_answers(run),
                         report,
+                        obligations=run.metadata.get(ACTION_OBLIGATIONS_KEY),
                     )["completed"]
                 )
             ):
@@ -267,7 +299,7 @@ def recover_abandoned_goal_verification(
         compensating = checkpoint.get("state") == "needs_work"
         if compensating and not compensable_verification(run, current_rows):
             raise XiaoxBindingError("goal_verification_changed", "原核验缺口或剩余预算已变化")
-        retryable = checkpoint.get("state") in {"pending", "needs_work"}
+        retryable = checkpoint.get("state") in {"pending", "needs_work", "intent_ready"}
         current.update(
             revoked=True,
             coordinator_active=False,
@@ -340,7 +372,7 @@ def recover_abandoned_goal_verification(
         )
         parked = copy.deepcopy(run) if claimed and retryable else None
         if claimed and retryable:
-            key = f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
+            key = recovery_request_key(checkpoint)
             if key in run.metadata["runtime_requests"]:
                 raise XiaoxBindingError("binding_conflict", "原核验恢复请求已存在")
             run.metadata["runtime_requests"][key] = {

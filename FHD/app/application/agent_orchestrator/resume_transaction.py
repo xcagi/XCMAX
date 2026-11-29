@@ -140,7 +140,10 @@ def reconcile_xiaox_receipts(
         return None
     store = XiaoxBindingStore(run_repository)
     binding = XiaoxBinding(previous)
-    store._validate_goal(previous, binding.metadata)
+    try:
+        store._validate_goal(previous, binding.metadata)
+    except XiaoxBindingError:
+        return None  # Reject changed obligations before opening the projection transaction.
     rows, children = [], {}
     for call_id, call in binding.metadata["calls"].items():
         receipt = read_call_receipt(store, binding, call)

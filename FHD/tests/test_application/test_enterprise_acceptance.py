@@ -284,28 +284,28 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
         },
     ]
 
+    def intent(prompt):
+        return fixture_goal_review(
+            prompt,
+            kind="write",
+            source="先审批确认订单",
+            evidence_ids=[],
+            status="unmet",
+            objective_kind="write",
+        )
+
     def review(prompt):
         verified = {
             row["action"]: row["evidence_id"]
             for row in prompt["evidence"]
             if row["receipt"].get("verified") is True
         }
-        result = fixture_goal_review(
-            prompt, kind="write", source="先审批确认订单", evidence_ids=[verified["confirm"]]
-        )
-        result["goals"].append(
-            {
-                "goal_id": "original-business-objective",
-                "source_id": "objective",
-                "source": prompt["host_constraints"]["objective"],
-                "kind": "write",
-                "status": "satisfied",
-                "evidence_ids": [verified["deliver"]],
-                "reason": "Verify the original order remaining quantity against independently read delivery receipts",
-            }
-        )
+        result = intent(prompt)
+        for goal, action in zip(result["goals"], ("confirm", "deliver"), strict=True):
+            goal.update(status="satisfied", evidence_ids=[verified[action]])
         return result
 
+    state.intent = intent
     state.review = review
     state.reply = "原订单已按两次原任务审批完成确认和交付。"
     outcomes = OutcomeService(repository=repository, projection=projection, memory_service=memory)
@@ -360,7 +360,8 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
             assert db.get(InventoryLedger, ledger_id).available_quantity == 20
             assert db.query(InventoryTransaction).count() == 0
         assert memory.list_memories(owner) == []
-        assert state.model_requests == [], "one successful child is not the full original goal"
+        assert len(state.intent_requests) == len(state.model_requests) == 1
+        assert state.review_requests == [], "one successful child is not the full original goal"
 
         waiting = state.drain(run.run_id)
         assert waiting.status == "waiting_user", waiting.to_dict()
@@ -379,7 +380,8 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
             completed.metadata.get("runtime_goal_verification"),
         )
         assert completed.final_output["xiaox_result"]["business_completed"] is True
-        assert len(state.model_requests) == 1
+        assert len(state.intent_requests) == len(state.review_requests) == 1
+        assert len(state.model_requests) == 2
         for child in (confirmed, delivered):
             approvals = [event for event in child.events if event.event_type == "step.approved"]
             assert len(approvals) == 1

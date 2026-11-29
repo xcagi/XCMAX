@@ -18,6 +18,7 @@ from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from app.db.models.enterprise_goal import EnterpriseGoalBinding
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_enterprise_goals import Projections, definition
 
@@ -38,6 +39,8 @@ def execution_env(dynamic_chat_runtime, trusted_actor):
     )
     service.test_context = actor.context
     state.enterprise_actor = actor
+
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write", objective_kind="write")
     return service, goals, projections, repo, state, actor.factory
 
 

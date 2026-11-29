@@ -12,7 +12,46 @@ from typing import Any
 
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, build_tool_specs_v2
 from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
-from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
+from app.utils.operational_errors import INFRA_TRANSIENT, RECOVERABLE_ERRORS
+
+
+def capability_failure(error: Exception, *, stage: str = "capability_catalog") -> dict[str, Any]:
+    """Keep dependency/data failures distinct from a proven authorization denial."""
+    unavailable = isinstance(error, INFRA_TRANSIENT)
+    return {
+        "success": False,
+        "verified": False,
+        "status": "not_started",
+        "outcome": "not_executed",
+        "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+        "error_code": f"{stage}_{'unavailable' if unavailable else 'invalid'}",
+        "failure_stage": stage,
+        "cause_type": type(error).__name__,
+        "message": "能力目录或授权检查暂不可用，未派发新动作，请恢复后核对原任务。"
+        if unavailable
+        else "能力目录或授权数据无效，未派发新动作，请修复原配置后核对原任务。",
+        "retryable": unavailable and not isinstance(error, (ImportError, PermissionError)),
+        "retry_scope": "capability_discovery",
+    }
+
+
+class CapabilityCatalogError(ValueError):
+    """Safe public feedback; the original operational exception stays in __cause__."""
+
+    def __init__(self, result: dict[str, Any]) -> None:
+        super().__init__(str(result["message"]))
+        self.result = deepcopy(result)
+        self.code = str(result["error_code"])
+
+
+def capability_allowed(tool_id: str, action: str, context: dict, params=None) -> bool:
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+
+    denial = actor_tool_denial(tool_id, action, context, params or {})
+    if denial and denial.get("failure_stage") == "tool_authorization":
+        raise CapabilityCatalogError(denial)
+    return denial is None
 
 
 def _project_registry(
@@ -66,7 +105,6 @@ def _approval_required_actions(registry: dict[str, Any]) -> set[tuple[str, str]]
 
 
 def _authorized_registry(registry: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.workflow.planning_graph_policy import filter_registry_for_profile
     from app.application.workflow.tool_profile import resolve_tool_execution_profile
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
@@ -94,13 +132,13 @@ def _authorized_registry(registry: dict[str, Any], context: dict[str, Any]) -> d
                 entities = [
                     str(entity)
                     for entity in entity_schema.get("enum", [])
-                    if actor_tool_denial(tool_id, action, trusted, {"entity": entity}) is None
+                    if capability_allowed(tool_id, action, trusted, {"entity": entity})
                 ]
                 if not entities:
                     continue
                 entity_schema["enum"] = entities
                 params["entity"] = entities[0]
-            if actor_tool_denial(tool_id, action, trusted, params) is None:
+            if capability_allowed(tool_id, action, trusted, params):
                 actions[action] = projected
         if actions:
             visible[tool_id] = {**tool, "actions": actions}
@@ -121,23 +159,27 @@ def workflow_registry(
     runtime_context: dict[str, Any] | None = None, *, include_aiopen: bool = False
 ) -> dict[str, Any]:
     """Internal metadata without context; live authorized projection with context."""
-    registry = _project_registry(include_aiopen=include_aiopen)
-    if include_aiopen and "aiopen" in registry:
-        from app.application.aiopen.agent_bridge import supports_aiopen_step
-
-        # Execution preflight may include the existing screen adapter, never
-        # recursive chat/API transports that bypass its bound-step authority.
-        registry["aiopen"]["actions"] = {
-            action: metadata
-            for action, metadata in registry["aiopen"]["actions"].items()
-            if supports_aiopen_step(action)
-        }
-    if runtime_context is None:
-        return registry
     try:
+        registry = _project_registry(include_aiopen=include_aiopen)
+        if include_aiopen and "aiopen" in registry:
+            from app.application.aiopen.agent_bridge import supports_aiopen_step
+
+            # Execution preflight may include the existing screen adapter, never
+            # recursive chat/API transports that bypass its bound-step authority.
+            registry["aiopen"]["actions"] = {
+                action: metadata
+                for action, metadata in registry["aiopen"]["actions"].items()
+                if supports_aiopen_step(action)
+            }
+        if runtime_context is None:
+            return registry
         return _authorized_registry(registry, dict(runtime_context))
-    except RECOVERABLE_ERRORS:
+    except AgentModAuthorizationError:
         return {}
+    except CapabilityCatalogError:
+        raise
+    except RECOVERABLE_ERRORS as exc:
+        raise CapabilityCatalogError(capability_failure(exc)) from exc
 
 
 def authorized_tool_specs(
@@ -152,14 +194,18 @@ def authorized_tool_specs(
     are part of the described digest and are rechecked before every dispatch.
     A worker passes the exact contract it validated for the current action.
     """
-    if specs is None:
-        specs = build_tool_specs_v2()
     try:
+        if specs is None:
+            specs = build_tool_specs_v2()
         registry = _authorized_registry(
             _project_registry(include_aiopen=include_aiopen, specs=specs), context
         )
-    except RECOVERABLE_ERRORS:
+    except AgentModAuthorizationError:
         return {}
+    except CapabilityCatalogError:
+        raise
+    except RECOVERABLE_ERRORS as exc:
+        raise CapabilityCatalogError(capability_failure(exc)) from exc
     return {
         (tool_id, action): replace(
             specs[(tool_id, action)], input_schema=deepcopy(metadata["input_schema"])
@@ -170,7 +216,6 @@ def authorized_tool_specs(
 
 
 def available_employees(context: dict[str, Any]) -> list[dict[str, Any]]:
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.employee_runtime.loader import (
         candidate_pack_ids,
         pack_has_direct_python_runtime,
@@ -185,7 +230,7 @@ def available_employees(context: dict[str, Any]) -> list[dict[str, Any]]:
     employee_actions = (workflow_registry(context).get("employee") or {}).get("actions") or {}
     if not {"list", "execute"}.issubset(employee_actions):
         return []
-    if any(actor_tool_denial("employee", action, context) for action in ("list", "execute")):
+    if not all(capability_allowed("employee", action, context) for action in ("list", "execute")):
         return []
     return [
         {"employee_id": row["pack_id"], **row}
@@ -265,7 +310,7 @@ def discover_capabilities(
             "truncated": len(entries) > size,
             "employees": employees[:size],
         }
-    except RECOVERABLE_ERRORS:
+    except AgentModAuthorizationError:
         return {
             "success": False,
             "error_code": "capability_discovery_denied",
@@ -273,3 +318,7 @@ def discover_capabilities(
             "capabilities": [],
             "employees": [],
         }
+    except CapabilityCatalogError as exc:
+        return {**exc.result, "capabilities": [], "employees": []}
+    except RECOVERABLE_ERRORS as exc:
+        return {**capability_failure(exc), "capabilities": [], "employees": []}

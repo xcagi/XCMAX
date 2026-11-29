@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Sequence
 from typing import Any
 
 from pydantic import ValidationError
@@ -32,6 +31,7 @@ from app.domain.task_lifecycle.goal_review_models import (
 from app.domain.task_lifecycle.goal_review_models import (
     goal_source_catalogue as goal_source_catalogue,
 )
+from app.domain.task_lifecycle.goal_review_models import review_schema as review_schema
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
@@ -53,6 +53,7 @@ def canonical_digest(value: Any) -> str:
 
 
 GOAL_PROTOCOL = "xcmax.agent-goal.v2"
+_UNSPECIFIED_ACTION_OBLIGATIONS = object()
 REPAIRABLE_GOAL_REVIEW_ERRORS = (
     "goal_id_duplicate:",
     "goal_source_unknown:",
@@ -185,106 +186,6 @@ def plan_navigation_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
         ),
         [],
     )
-
-
-def review_schema(
-    contract: dict[str, Any],
-    *,
-    action_catalog: dict[str, list[str]] | None = None,
-    file_evidence: dict[str, dict[str, Any]] | None = None,
-    receipt_ids: tuple[str, ...] = (),
-    source_block_ids: tuple[str, ...] = (),
-    response_block_ids: tuple[str, ...] = (),
-    answers: Sequence[dict[str, Any]] = (),
-) -> dict[str, Any]:
-    schema = GoalReview.model_json_schema()
-    assessment = schema["$defs"]["GoalAssessment"]
-    properties = assessment["properties"]
-    properties["evidence_ids"]["items"]["enum"] = ["response", *receipt_ids]
-    assessment["allOf"] = [
-        {
-            "if": {"properties": {"kind": {"enum": ["reply", "planned_action"]}}},
-            "then": {
-                "properties": {"evidence_ids": {"items": {"const": "response"}, "maxItems": 1}}
-            },
-        }
-    ]
-    sources = goal_source_catalogue(contract, answers)
-    properties["source_id"]["enum"] = list(sources)
-    source_kinds: dict[tuple[str, ...], list[str]] = {}
-    for identity, source in sources.items():
-        source_kinds.setdefault(tuple(source["allowed_kinds"]), []).append(identity)
-    for source_types, identities in source_kinds.items():
-        bound: dict[str, Any] = {"properties": {"kind": {"enum": list(source_types)}}}
-        if source_types == ("reply", "constraint"):
-            bound["properties"].update(
-                status={"enum": ["satisfied", "unmet"]},
-                evidence_ids={"items": {"const": "response"}, "maxItems": 1},
-            )
-            bound["if"] = {"properties": {"kind": {"const": "constraint"}}}
-            bound["then"] = {"properties": {"evidence_ids": {"minItems": 1}}}
-        assessment["allOf"].append(
-            {"if": {"properties": {"source_id": {"enum": identities}}}, "then": bound}
-        )
-    plan_content = schema["properties"]["plan_content"]
-    if contract["scope"].get("plan_delivery_version") == 1:
-        plan_content.pop("default")
-        plan_content.pop("anyOf")
-        plan_content["enum"] = ["steps", "narrative"]
-        schema["required"].append("plan_content")
-    else:
-        schema["properties"].pop("plan_content")
-    kinds = properties["kind"]["enum"]
-    if contract["scope"].get("requested_deliverable") == "action_plan":
-        kinds.remove("read")
-        kinds.remove("write")
-        # Use the same tenant-visible business identities as MCP tools/list.
-        # Transport tool names and inaccessible tool/action pairs are not business operations.
-        if action_catalog:
-            schema["$defs"]["PlannedToolCall"]["oneOf"] = [
-                {"properties": {"tool_id": {"const": tool_id}, "action": {"enum": actions}}}
-                for tool_id, actions in action_catalog.items()
-            ]
-        elif action_catalog is not None:
-            properties["planned_calls"]["maxItems"] = 0
-    else:
-        kinds.remove("planned_action")
-    if entries := plan_navigation_entries(contract):
-        ids = schema["$defs"]["PlannedNavigation"]["properties"]["navigation_id"]
-        ids["enum"] = [entry["id"] for entry in entries]
-    else:
-        properties.pop("planned_navigation")
-        schema["$defs"].pop("PlannedNavigation")
-    if file_evidence is None:
-        properties.pop("file_basis")
-        properties.pop("file_citations")
-        schema["$defs"].pop("FileCitation")
-    else:
-        schema["properties"]["feedback_disposition"].pop("default")
-        schema["required"].append("feedback_disposition")
-        properties["file_basis"].pop("anyOf")
-        properties["file_basis"].pop("default")
-        properties["file_basis"]["enum"] = ["independent", "passages", "complete"]
-        assessment["allOf"].append(
-            {
-                "if": {"properties": {"kind": {"enum": ["read", "reply"]}}},
-                "then": {"required": ["file_basis"]},
-            }
-        )
-        if source_block_ids and response_block_ids:
-            schema["$defs"]["FileCitation"] = {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["source_block_id", "response_block_id"],
-                "properties": {
-                    "source_block_id": {"type": "string", "enum": list(source_block_ids)},
-                    "response_block_id": {"type": "string", "enum": list(response_block_ids)},
-                },
-            }
-        else:
-            properties["file_citations"].update(maxItems=0, items=False)
-            schema["$defs"].pop("FileCitation")
-    return schema
 
 
 def goal_evidence_snapshot(
@@ -591,6 +492,7 @@ def validate_goal_review(
     *,
     file_evidence: dict[str, dict[str, Any]] | None = None,
     require_completion: bool = True,
+    obligations: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """A model can associate facts with goals; it cannot mint execution evidence."""
     review = GoalReview.model_validate(raw)
@@ -783,7 +685,16 @@ def validate_goal_review(
         ):
             # 宿主已结构化的经营义务不能用回复或空证据降级为完成。
             errors.append("宿主绑定的经营目标必须由独立核验的业务回执证明")
-    return review.model_dump(), errors
+    parsed = review.model_dump()
+    if obligations is not None:
+        from app.domain.task_lifecycle.action_obligations import (
+            obligation_review_errors,
+            validate_action_obligations,
+        )
+
+        manifest = validate_action_obligations(contract, snapshot["answers"], obligations)
+        errors.extend(obligation_review_errors(parsed, manifest))
+    return parsed, errors
 
 
 def valid_compensation_review(
@@ -793,6 +704,7 @@ def valid_compensation_review(
     output: str,
     *,
     file_evidence: dict[str, dict[str, Any]] | None = None,
+    obligations: dict[str, Any] | None = None,
 ) -> bool:
     """A missing outcome is actionable only when its original provenance is valid.
 
@@ -808,6 +720,7 @@ def valid_compensation_review(
             output,
             file_evidence=file_evidence,
             require_completion=False,
+            obligations=obligations,
         )
         if errors:
             return False
@@ -837,8 +750,13 @@ def goal_report_coverage(
     output: str,
     answers: list[dict[str, Any]] | None,
     report: Any,
+    *,
+    obligations: Any = _UNSPECIFIED_ACTION_OBLIGATIONS,
 ) -> dict[str, Any]:
-    """Re-evaluate a persisted report against the exact current host evidence."""
+    """Re-evaluate a persisted report against the exact current host evidence.
+
+    Runtime consumers must pass their authoritative obligations, including None.
+    """
     result = {"completed": False, "required": 0, "verified": 0, "mode": "business", "errors": []}
     try:
         snapshot = goal_evidence_snapshot(contract, rows, output, answers)
@@ -866,7 +784,21 @@ def goal_report_coverage(
         ):
             result["errors"] = ["方案缺少宿主验证的交付记录"]
             return result
-        review, errors = validate_goal_review(report.get("review"), contract, snapshot, output)
+        if (
+            obligations is not _UNSPECIFIED_ACTION_OBLIGATIONS
+            and report.get("action_obligations") != obligations
+        ):
+            result["errors"] = ["核验报告与原任务冻结的行动义务不一致"]
+            return result
+        review, errors = validate_goal_review(
+            report.get("review"),
+            contract,
+            snapshot,
+            output,
+            obligations=report.get("action_obligations")
+            if obligations is _UNSPECIFIED_ACTION_OBLIGATIONS
+            else obligations,
+        )
         plan_verified = _plan_proofs_match(review, report.get("plan_capabilities", []))
         if not plan_verified:
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")

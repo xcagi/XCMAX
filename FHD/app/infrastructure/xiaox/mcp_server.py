@@ -8,6 +8,7 @@ import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
+from app.application.capability_catalog import CapabilityCatalogError
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.tools import XiaoxToolBridge, mcp_tool_definitions, schema_violation
 
@@ -25,6 +26,7 @@ class _McpResponse(Response):
         from mcp.server import ServerRequestContext
         from mcp.server.lowlevel import Server
         from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+        from mcp.shared.exceptions import MCPError
         from mcp.types import (
             CallToolRequestParams,
             CallToolResult,
@@ -43,7 +45,12 @@ class _McpResponse(Response):
         async def list_tools(
             _ctx: ServerRequestContext, _params: PaginatedRequestParams | None
         ) -> ListToolsResult:
-            tools = await anyio.to_thread.run_sync(self.bridge.list_tool_definitions, self.token)
+            try:
+                tools = await anyio.to_thread.run_sync(
+                    self.bridge.list_tool_definitions, self.token
+                )
+            except CapabilityCatalogError as exc:
+                raise MCPError(-32000, str(exc), exc.result) from exc
             return ListToolsResult(tools=tools)
 
         async def call_tool(

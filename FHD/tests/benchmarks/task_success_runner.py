@@ -291,6 +291,7 @@ def _execute_goal(task: dict[str, Any]) -> tuple[bool, str, dict[str, Any], list
     from starlette.requests import Request
 
     from app.application.agent_orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.action_decision_health import action_decision_evidence
     from app.application.agent_orchestrator.approval_grant import issue_approval_grant
     from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
     from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
@@ -483,6 +484,7 @@ def _execute_goal(task: dict[str, Any]) -> tuple[bool, str, dict[str, Any], list
     )
     execution = {
         **parent.to_dict(),
+        "action_decision_evidence": action_decision_evidence(parent),
         "runtime_admitted": True,
         "steps": [step.to_dict() for child in children for step in child.steps],
         "tool_calls": [call.to_dict() for child in children for call in child.tool_calls],

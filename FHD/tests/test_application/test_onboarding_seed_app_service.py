@@ -188,12 +188,14 @@ def test_seeded_first_order_from_chat_runs_real_tools_and_persists_after_confirm
         assert parent.status != "completed", (
             "status reads cannot run a model or mint goal completion"
         )
-        assert state.model_requests == []
+        assert len(state.intent_requests) == len(state.model_requests) == 1
+        assert state.review_requests == []
         parent = state.drain(parent_id)
         assert parent.status == "completed", parent.final_output
         assert parent.final_output["xiaox_result"]["business_completed"] is True
         assert parent.metadata["runtime_goal_contract"] == contract
-        assert len(state.model_requests) == 1
+        assert len(state.intent_requests) == len(state.review_requests) == 1
+        assert len(state.model_requests) == 2
         assert len(state.transports) == 2
         assert not hasattr(chat, "_pending_workflows")
         with actor.factory() as db:

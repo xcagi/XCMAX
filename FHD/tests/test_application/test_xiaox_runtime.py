@@ -14,7 +14,7 @@ from app.application.agent_runtime import xiaox_runtime as runtime
 from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.xiaox import XiaoxTransportConfig
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import goal, response, review
+from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.fixtures.xiaox_runtime import Bridge as Bridge
 from tests.fixtures.xiaox_runtime import Store as Store
@@ -347,6 +347,7 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
     parent.metadata["runtime_context"] = actor.context
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    bind_declared_intent(parent, goal(parent.message, kind="reply"))
     repository.save(parent)
     config = XiaoxTransportConfig(
         runtime_root=tmp_path.resolve(),
@@ -516,6 +517,7 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
     )
     frozen = build_goal_contract(store.run)
     store.run.metadata.update(runtime_goal_contract=frozen, runtime_goal_digest=frozen["digest"])
+    bind_declared_intent(store.run, goal(store.run.message, kind="planned_action"))
     transport = Transport(
         store, completed('{"plan":{"kind":"unavailable","reason":"missing_input"}}')
     )

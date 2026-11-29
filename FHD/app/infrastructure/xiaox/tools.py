@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import utc_now_iso
-from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 from app.application.agent_orchestrator.tool_spec import (
     ToolActionSpecV2,
     get_tool_action_spec,
@@ -25,6 +24,11 @@ from app.application.agent_orchestrator.tool_spec import (
     validate_tool_call,
 )
 from app.application.agent_orchestrator.unified_task import create_unified_task
+from app.application.capability_catalog import (
+    CapabilityCatalogError,
+    capability_allowed,
+    capability_failure,
+)
 from app.domain.workbook_write_contract import (
     WORKBOOK_READER,
     WORKBOOK_WRITE_REVIEW,
@@ -47,7 +51,7 @@ from app.infrastructure.xiaox.tool_schemas import (
 from app.infrastructure.xiaox.tool_schemas import (
     schema_violation as schema_violation,
 )
-from app.utils.operational_errors import BOUNDARY_ERRORS
+from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
     from mcp.types import Tool
@@ -151,12 +155,10 @@ class XiaoxToolBridge:
             if (binding.metadata.get("runtime_config") or {}).get("gate_required"):
                 raise XiaoxBindingError("gate_required", "原员工工作空间授权必须恢复后才能执行")
             return
-        from app.utils.operational_errors import RECOVERABLE_ERRORS
-
         try:
             verdict = self.gate(spec.tool_id, spec.action, copy.deepcopy(params))
         except RECOVERABLE_ERRORS as exc:
-            raise XiaoxBindingError("gate_denied", "员工工具授权检查失败，未执行") from exc
+            raise CapabilityCatalogError(capability_failure(exc, stage="tool_gate")) from exc
         if not isinstance(verdict, dict) or verdict.get("ok") is not True:
             reason = (
                 str(verdict.get("reason") or "员工工具授权拒绝")
@@ -188,7 +190,7 @@ class XiaoxToolBridge:
         allowlist = binding.metadata.get("allowed_actions")
         if allowlist is not None and f"{spec.tool_id}.{spec.action}" not in allowlist:
             return False
-        return actor_tool_denial(spec.tool_id, spec.action, binding.context, params or {}) is None
+        return capability_allowed(spec.tool_id, spec.action, binding.context, params)
 
     @contextmanager
     def _scope(self, token: str) -> Iterator[XiaoxBinding]:
@@ -207,11 +209,14 @@ class XiaoxToolBridge:
             from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
 
             allowed = set(allowed_actions)
-            candidates = {
-                key: spec
-                for key, spec in build_tool_specs_v2().items()
-                if f"{key[0]}.{key[1]}" in allowed
-            }
+            try:
+                candidates = {
+                    key: spec
+                    for key, spec in build_tool_specs_v2().items()
+                    if f"{key[0]}.{key[1]}" in allowed
+                }
+            except RECOVERABLE_ERRORS as exc:
+                raise CapabilityCatalogError(capability_failure(exc)) from exc
             if not candidates:
                 return
         specs = authorized_tool_specs(binding.context, include_aiopen=True, specs=candidates)
@@ -264,7 +269,16 @@ class XiaoxToolBridge:
                 name = "execute_action"
             # Execute and observe the same canonical action. Switching between
             # native and generic envelopes cannot disguise unchanged business results.
-            result = self._invoke_bound(binding, name, arguments)
+            try:
+                result = self._invoke_bound(binding, name, arguments)
+            except CapabilityCatalogError as exc:
+                result = copy.deepcopy(exc.result)
+                # Catalog recovery may retry discovery only. It cannot erase an
+                # original business receipt or authorize replay of uncertain work.
+                if binding.metadata.get("calls"):
+                    result.pop("outcome", None)
+                    result.pop("execution", None)
+                    result.update(status="blocked", retryable=False, prior_receipts_preserved=True)
             self.store.observe_tool_result(
                 binding.run_id,
                 name,
@@ -389,7 +403,12 @@ class XiaoxToolBridge:
         """Resolve the same live actor contract for discovery, plan review and execution."""
         from app.application.capability_catalog import authorized_tool_specs
 
-        spec = get_tool_action_spec(str(args.get("tool_id") or ""), str(args.get("action") or ""))
+        try:
+            spec = get_tool_action_spec(
+                str(args.get("tool_id") or ""), str(args.get("action") or "")
+            )
+        except RECOVERABLE_ERRORS as exc:
+            raise CapabilityCatalogError(capability_failure(exc)) from exc
         if spec is not None:
             action_key = (spec.tool_id, spec.action)
             spec = authorized_tool_specs(
@@ -432,6 +451,27 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("identity_override", "模型不得提交身份、授权或执行控制字段")
         return params
 
+    @staticmethod
+    def _unstarted_action(
+        binding: XiaoxBinding, args: dict[str, Any], **failure: Any
+    ) -> dict[str, Any]:
+        result = {"success": False, "verified": False, "status": "not_started", **failure}
+        calls = binding.metadata.get("calls") or {}
+        fingerprint = canonical_digest(
+            {key: args.get(key) for key in ("tool_id", "action", "params")}
+        )
+        if args.get("call_id") in calls or any(
+            call.get("fingerprint") == fingerprint for call in calls.values()
+        ):
+            # A changed precondition cannot rewrite an original effect or approval.
+            result.update(status="blocked", retryable=False, prior_receipts_preserved=True)
+        else:
+            result.update(
+                outcome="not_executed",
+                execution={"outcome": "not_executed", "committed": False, "effect": "none"},
+            )
+        return result
+
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
@@ -448,42 +488,36 @@ class XiaoxToolBridge:
         if blocked:
             # Refuse before claiming the call, so plan mode cannot mint a child task
             # or an approval that a later turn could resume.
-            return {
-                "success": False,
-                "verified": False,
-                "status": "not_started",
-                "error_code": "execution_mode_plan_blocked",
-                "message": blocked,
-            }
+            return self._unstarted_action(
+                binding, args, error_code="execution_mode_plan_blocked", message=blocked
+            )
         self._check_schema(spec, args)
         validation = validate_tool_call(spec.tool_id, spec.action, params)
         schema_valid, _ = validate_schema_object(spec.input_schema, params)
         violation = action_schema_violation(spec, params)
         if not validation.ok or not schema_valid or violation:
             error_code = validation.error_code or "schema_validation_failed"
-            return {
-                "success": False,
-                "verified": False,
-                "status": "not_started",
-                "error_code": error_code,
-                "message": (
+            return self._unstarted_action(
+                binding,
+                args,
+                error_code=error_code,
+                message=(
                     "参数未通过校验，请按当前 input_schema 修正。"
                     if error_code == "schema_validation_failed"
                     else validation.message
                 ),
                 **({"schema_violation": violation} if violation else {}),
-            }
+            )
         if spec.tool_id == "aiopen" and not spec.is_read_only_call(params):
             from app.application.aiopen.agent_bridge import inline_verification
 
             if not inline_verification(params):
-                return {
-                    "success": False,
-                    "verified": False,
-                    "status": "not_started",
-                    "error_code": "verification_required",
-                    "message": "请先提供同 session_id 的明确 verification 后置条件；本次未执行。",
-                }
+                return self._unstarted_action(
+                    binding,
+                    args,
+                    error_code="verification_required",
+                    message="请先提供同 session_id 的明确 verification 后置条件；本次未执行。",
+                )
         self._check_gate(binding, spec, params)
         call_id = args.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
@@ -517,46 +551,39 @@ class XiaoxToolBridge:
                 try:
                     reviewed, changes = review_workbook_write(params, context)
                 except WorkbookFormulaSyntaxError as exc:
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": "workbook_formula_syntax_invalid",
-                        "field_path": exc.field_path,
-                        "message": "工作簿公式未通过语法校验；请修正指定写入项后重试。",
-                    }
+                    return self._unstarted_action(
+                        binding,
+                        args,
+                        error_code="workbook_formula_syntax_invalid",
+                        field_path=exc.field_path,
+                        message="工作簿公式未通过语法校验；请修正指定写入项后重试。",
+                    )
                 except WorkbookPlanError as exc:
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": "workbook_plan_invalid",
-                        "message": str(exc),
-                    }
+                    return self._unstarted_action(
+                        binding, args, error_code="workbook_plan_invalid", message=str(exc)
+                    )
                 except (OSError, ValueError):
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": "workbook_plan_review_failed",
-                        "message": "无法在原工作簿中核验这份计划。请检查附件和相应工作表范围。",
-                    }
+                    return self._unstarted_action(
+                        binding,
+                        args,
+                        error_code="workbook_plan_review_failed",
+                        message="无法在原工作簿中核验这份计划。请检查附件和相应工作表范围。",
+                    )
                 review[WORKBOOK_WRITE_REVIEW] = reviewed
                 isolated_artifact = True
                 if changes and str(context.get("chat_approval_mode") or "").strip() == "auto":
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "status": "not_started",
-                        "error_code": "workbook_manual_approval_required",
-                        "message": "计划会修改原始数据。请保留这些原值，或由用户切换到手动审批后核对变更。",
-                        "required_approval": "manual",
-                        "change_count": len(changes),
-                        "changes": [
+                    return self._unstarted_action(
+                        binding,
+                        args,
+                        error_code="workbook_manual_approval_required",
+                        message="计划会修改原始数据。请保留这些原值，或由用户切换到手动审批后核对变更。",
+                        required_approval="manual",
+                        change_count=len(changes),
+                        changes=[
                             {key: change[key] for key in ("sheet", "ref", "source_ref", "kind")}
                             for change in changes[:20]
                         ],
-                    }
+                    )
                 if changes:
                     approval_preview = "确认工作簿数据修改\n" + "\n".join(
                         f"{change['sheet']} · {change['ref']}  "

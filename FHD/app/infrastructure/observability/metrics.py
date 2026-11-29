@@ -106,6 +106,7 @@ _MODEL_PHASES = frozenset(
 )
 _DIAGNOSTIC_LAYERS = frozenset(
     {
+        "decision",
         "runtime",
         "model",
         "planning",
@@ -119,6 +120,16 @@ _DIAGNOSTIC_LAYERS = frozenset(
 )
 _DIAGNOSTIC_KINDS = frozenset(
     {
+        "completion_unverified",
+        "business_action_required",
+        "action_no_progress",
+        "action_budget_exhausted",
+        "action_obligations_changed",
+        "action_intent_required",
+        "action_obligations_incomplete",
+        "action_intent_unresolved",
+        "action_intent_conflict",
+        "goal_changed",
         "progress_stalled",
         "queue_overdue",
         "lease_expired",

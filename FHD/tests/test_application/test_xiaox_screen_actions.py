@@ -24,6 +24,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
+from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
 from tests.test_application.test_aiopen_agent_bridge import bridge as _screen_fixture
 from tests.test_application.test_aiopen_agent_bridge import sessions as _sessions_fixture
 
@@ -47,6 +48,11 @@ def dynamic_screen(screen_bridge, sessions, monkeypatch, tmp_path):
     parent.metadata.update(runtime_type="xiaox", runtime_context=context)
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    bind_declared_intent(
+        parent,
+        goal("在我的页面写入名称", goal_id="screen-write", kind="write"),
+        goal("核验", goal_id="screen-readback", kind="read"),
+    )
     screen.repository.save(parent)
     store = XiaoxBindingStore(screen.repository)
     grant = store.create(parent.run_id)

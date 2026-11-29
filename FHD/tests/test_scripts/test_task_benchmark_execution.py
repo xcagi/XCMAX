@@ -11,6 +11,7 @@ import pytest
 
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -205,6 +206,7 @@ def test_native_scripted_answer_uses_the_original_parent_and_keeps_write_approva
     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
     state, execute = execute_native_goal
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
     answer = (
         {"reply": "客户甲"}
         if protocol == "reply"
@@ -255,6 +257,7 @@ def test_native_wait_never_resumes_without_a_remaining_scenario_answer(
     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
     state, execute = execute_native_goal
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
     state.script = lambda _binding, _text: state.bridge.invoke(
         state.token, "request_input", {"question": "请提供仓库名称"}
     )["question"]
@@ -278,6 +281,7 @@ def test_native_answer_cannot_resume_while_a_child_write_needs_approval(execute_
     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
     state, execute = execute_native_goal
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
 
     def script(_binding, _text):
         pending = state.execute("customers", "create", {"unit_name": "客户甲"}, "create")

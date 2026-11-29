@@ -451,7 +451,8 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
         )
     )
     assert len(turns) == (2 if eligible else 1), result
-    assert len(state.model_requests) == (2 if eligible else 0), result
+    assert len(state.model_requests) == (3 if eligible else 1), result
+    assert state.model_requests[0]["task"] == "freeze_original_action_obligations"
     assert result["ok"] is eligible, result
     assert names() == (["recovered-customer"] if failure == "write" else [])
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)

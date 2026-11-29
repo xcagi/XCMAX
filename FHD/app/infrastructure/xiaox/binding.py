@@ -20,8 +20,13 @@ from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.domain.task_lifecycle.action_obligations import action_obligations_state
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
+from app.domain.task_lifecycle.agent_runtime_contract import (
+    canonical_digest,
+    goal_answers,
+    validate_runtime_goal,
+)
 
 _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
@@ -202,8 +207,6 @@ class XiaoxBindingStore:
 
     @staticmethod
     def _validate_goal(run: AgentRun, metadata: dict[str, Any]) -> str:
-        from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
-
         legacy_unstarted = (
             "version" not in metadata
             and type(metadata.get("generation")) is int
@@ -238,6 +241,8 @@ class XiaoxBindingStore:
             return ""  # Initial host binding only; claim_call requires the contract.
         try:
             digest = validate_runtime_goal(run)
+            if run.metadata.get("runtime_action_obligations") is not None:
+                action_obligations_state(run)
         except (TypeError, ValueError, KeyError) as exc:
             raise XiaoxBindingError("goal_changed", "原任务目标或授权范围已变化") from exc
         if metadata.get("goal_digest", digest) not in {"", digest}:
@@ -282,6 +287,8 @@ class XiaoxBindingStore:
         allowed_actions: list[str] | None = None,
         runtime_config: dict[str, Any] | None = None,
     ) -> XiaoxGrant:
+        from app.application.agent_runtime.goal_verification_task import rebind_intent
+
         if type(ttl_seconds) is not int or not 30 <= ttl_seconds <= 3600:
             raise XiaoxBindingError("invalid_ttl", "运行授权有效期必须在 30 至 3600 秒之间")
         config = copy.deepcopy(runtime_config or {})
@@ -305,6 +312,7 @@ class XiaoxBindingStore:
             normalized = sorted(set(allowed_actions)) if allowed_actions is not None else None
             if "allowed_actions" in metadata and metadata["allowed_actions"] != normalized:
                 raise XiaoxBindingError("owner_changed", "续跑不能改变原工具授权范围")
+            rebind_intent(run, metadata)
             metadata.update(
                 version=1,
                 identity_digest=_identity(run),
@@ -474,8 +482,21 @@ class XiaoxBindingStore:
         )
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
-            from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
-
+            if (
+                result.get("failure_stage")
+                in {"capability_catalog", "tool_authorization", "tool_gate"}
+                and metadata.get("capability_failure_digest") != signature
+            ):
+                metadata["capability_failure_digest"] = signature
+                run.add_event(
+                    "runtime.capability.failed",
+                    "能力发现或授权服务未完成，原错误分类已保留",
+                    {
+                        key: result[key]
+                        for key in ("error_code", "cause_type", "failure_stage", "retry_scope")
+                        if key in result
+                    },
+                )
             answers = canonical_digest(goal_answers(run))
             history = list(metadata.get("tool_observation_history") or [])
             if metadata.get("tool_observation_answers", answers) != answers:
@@ -602,7 +623,7 @@ class XiaoxBindingStore:
         def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal created
             created = False
-            if metadata.get("active_phase") == "verification":
+            if metadata.get("active_phase") in {"verification", "intent"}:
                 raise XiaoxBindingError("verification_only", "独立核验阶段不能派发业务工具")
             if metadata.get("waiting_input"):
                 raise XiaoxBindingError("waiting_user", "请先补充原任务所需信息")
@@ -630,6 +651,10 @@ class XiaoxBindingStore:
             if matches:
                 calls[call_id] = copy.deepcopy(matches[0])
                 return
+            if action_obligations_state(run) != "current":
+                raise XiaoxBindingError(
+                    "action_intent_required", "原行动义务尚未冻结或补答已变化，请先核对原始意图"
+                )
             level = (run.metadata.get("runtime_context") or {}).get("execution_autonomy_level")
             # Isolated file outputs retain write receipts and reservations, but
             # they do not spend the enterprise's business mutation allowance.

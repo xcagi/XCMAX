@@ -18,6 +18,11 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+from app.application.agent_orchestrator.action_decision_health import (
+    DECISION_FAILURE_CODES,
+    action_decision_evidence,
+    validate_decision_evidence,
+)
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
 _PROTOCOL = "xcagi.agent-diagnostic-reproduction.v1"
@@ -66,6 +71,7 @@ _STAGES = frozenset(
         "handoff",
         "delivery",
         "runtime",
+        "decision",
     ]
 )
 _PUBLIC_CODES = frozenset(
@@ -102,6 +108,7 @@ _PUBLIC_CODES = frozenset(
         "child_receipt_missing",
     ]
 )
+_PUBLIC_CODES = _PUBLIC_CODES | DECISION_FAILURE_CODES | {"completion_unverified"}
 _CONTROL_CODES = _PUBLIC_CODES | {"goal_verification_required", "runtime_failed"}
 _LAYERS = frozenset(
     [
@@ -114,6 +121,7 @@ _LAYERS = frozenset(
         "collaboration",
         "delivery",
         "unknown",
+        "decision",
     ]
 )
 _KINDS = (
@@ -197,7 +205,9 @@ def _model_states(runtime: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
+def _inputs(
+    run, execution, *, now, stale_after_seconds, missing_child_refs, decision_evidence=None
+):
     metadata = run.metadata
     runtime = _dict(metadata.get("xiaox_runtime"))
     result = _dict(run.final_output.get("xiaox_result")) or run.final_output
@@ -210,11 +220,18 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
         )
         for call in run.tool_calls
     }
+    if decision_evidence is None and run.status in {"completed", "succeeded"}:
+        decision_evidence = action_decision_evidence(run)
     return {
         "now": _number(now),
         "stale_after_seconds": _number(stale_after_seconds),
         "missing_child_refs": sorted({_reference(value) for value in missing_child_refs}),
         "run": {
+            **(
+                {"decision_evidence": validate_decision_evidence(decision_evidence)}
+                if decision_evidence is not None
+                else {}
+            ),
             "status": _enum(run.status, _STATES),
             "created_at": _clock(run.created_at),
             "updated_at": _clock(run.updated_at),
@@ -228,6 +245,11 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
                 "execution_state": _enum(result.get("execution_state"), _STATES),
                 "exit_status": _code(result.get("exit_status")),
                 "error_code": _code(result.get("error_code")),
+                **(
+                    {"decision_stop_reason": _code(result["decision_stop_reason"])}
+                    if result.get("decision_stop_reason")
+                    else {}
+                ),
             },
             "xiaox": {
                 "coordinator_active": runtime.get("coordinator_active") is True,
@@ -379,6 +401,7 @@ def replay_reproduction(snapshot: dict[str, Any]) -> dict[str, Any] | None:
             "now": now,
             "stale_after_seconds": stale_after_seconds,
             "missing_child_refs": missing_child_refs,
+            "decision_evidence": inputs["run"].get("decision_evidence"),
         }
         if diagnostic_digest(_inputs(run, execution, **options)) != diagnostic_digest(inputs):
             raise ValueError("diagnostic reproduction contains noncanonical or private fields")
@@ -389,6 +412,7 @@ def replay_reproduction(snapshot: dict[str, Any]) -> dict[str, Any] | None:
                 now=now,
                 stale_after_seconds=stale_after_seconds,
                 missing_child_refs=missing_child_refs,
+                decision_evidence=inputs["run"].get("decision_evidence"),
             )
         )
         if diagnostic_digest(result) != diagnostic_digest(snapshot["expected"]):

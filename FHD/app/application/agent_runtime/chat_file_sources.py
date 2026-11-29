@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from app.domain.task_lifecycle.action_obligations import ACTION_OBLIGATIONS_KEY
 from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_answers,
     goal_evidence_snapshot,
@@ -53,7 +54,14 @@ def released_chat_file_sources(run: AgentRun, result: dict[str, Any]) -> list[Ch
             return []
         contract = run.metadata["runtime_goal_contract"]
         receipts, answers = result.get("business_receipts") or [], goal_answers(run)
-        if not goal_report_coverage(contract, receipts, output, answers, report)["completed"]:
+        if not goal_report_coverage(
+            contract,
+            receipts,
+            output,
+            answers,
+            report,
+            obligations=run.metadata.get(ACTION_OBLIGATIONS_KEY),
+        )["completed"]:
             return []
         snapshot = goal_evidence_snapshot(contract, receipts, output, answers)
         files = runtime_file_evidence(contract, snapshot) or {}

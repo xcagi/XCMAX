@@ -411,10 +411,15 @@ def _claim(
             ):
                 raise HTTPException(409, "The task's effective model changed during this request")
             expected_job = active_verification_job_id(run, metadata)
-            if (verification_job or metadata.get("active_phase") == "verification") and (
-                not verification_job or verification_job != expected_job
-            ):
+            if (
+                verification_job or metadata.get("active_phase") in {"verification", "intent"}
+            ) and (not verification_job or verification_job != expected_job):
                 raise HTTPException(403, "Model request is not bound to the host verification task")
+            intent_only = (
+                bool(verification_job)
+                and (run.metadata.get(JOB_KEY) or {}).get("phase") == "intent"
+            )
+            reviewing = bool(verification_job) and not intent_only
             if metadata.get("model_reconciliation_required"):
                 raise HTTPException(409, "Previous model usage requires reconciliation")
             calls = metadata.setdefault("model_requests", {})
@@ -426,17 +431,20 @@ def _claim(
             if len(calls) >= maximum_calls:
                 raise _ModelCallLimitReached(maximum_calls, len(calls))
             reserved_calls, reserved_cost = verification_reserve(metadata)
-            if verification_job:
+            if reviewing:
                 if metadata.get("verification_budget") and reserved_calls <= 0:
                     raise HTTPException(429, "Independent verification call budget is exhausted")
-            elif len(calls) + reserved_calls >= maximum_calls:
+            elif len(calls) + reserved_calls + int(intent_only) >= maximum_calls:
                 raise HTTPException(
                     429, "Remaining model calls are reserved for independent verification"
                 )
             held = int(run.metadata.get("reserved_cost_units") or 0)
             if budget_exceeded_payload(
                 run,
-                additional_cost_units=held + reserve + (0 if verification_job else reserved_cost),
+                additional_cost_units=held
+                + reserve
+                + (0 if reviewing else reserved_cost)
+                + (reserve if intent_only else 0),
                 scope="xiaox_model",
             ):
                 raise HTTPException(402, "Task model budget is insufficient")
@@ -454,7 +462,11 @@ def _claim(
                 "trace_id": ensure_run_trace(run, live=False)["trace_id"],
                 "route_identity": route.identity,
                 **({"observation": observation} if observation else {}),
-                "purpose": "verification" if verification_job else "execution",
+                "purpose": "intent"
+                if intent_only
+                else "verification"
+                if reviewing
+                else "execution",
                 **(
                     {
                         "verification_job_id": verification_job,
@@ -556,7 +568,7 @@ def _finish(
         )
         if (
             verification_response is not None
-            and call.get("purpose") == "verification"
+            and call.get("purpose") in {"verification", "intent"}
             and call.get("state") == state == "completed"
         ):
             from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -713,7 +725,7 @@ async def forward_responses(request: Request):
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, "Invalid Responses request") from exc
     verification_job = request.headers.get(JOB_HEADER, "")
-    if verification_job or binding.metadata.get("active_phase") == "verification":
+    if verification_job or binding.metadata.get("active_phase") in {"verification", "intent"}:
         if not verification_job or verification_job != active_verification_job_id(
             binding.run, binding.metadata
         ):

@@ -29,10 +29,13 @@ def _invoke(bridge, token, name, arguments):
     return bridge.invoke(token, name, arguments)
 
 
-def _bind_goal(run):
+def _bind_goal(run, *, kind="write"):
+    from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
+
     run.metadata["runtime_type"] = "xiaox"
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    bind_declared_intent(run, goal(run.message, kind=kind))
 
 
 @pytest.fixture
@@ -208,7 +211,7 @@ def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monk
     setup = bridge_setup
     run = AgentRun(user_id=setup.run.user_id, message="查询产品并按结果继续查询", status="running")
     run.metadata["runtime_context"] = setup.actor.context
-    _bind_goal(run)
+    _bind_goal(run, kind="read")
     setup.store.repository.save(run)
     grant = setup.store.create(run.run_id)
     dispatched = []

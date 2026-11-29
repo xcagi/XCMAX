@@ -143,9 +143,19 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
 
 
 def fixture_goal_review(
-    prompt, *, kind, source=None, evidence_ids=None, status="satisfied", feedback=""
+    prompt,
+    *,
+    kind,
+    source=None,
+    evidence_ids=None,
+    status="satisfied",
+    feedback="",
+    objective_kind=None,
 ):
     """Explicit fixture judgement; the production host still checks every proof."""
+    if prompt.get("task") == "freeze_original_action_obligations":
+        assert "response" not in prompt and "evidence" not in prompt
+        status, evidence_ids = "unmet", []
     if evidence_ids is None:
         evidence_ids = (
             ["response"]
@@ -156,7 +166,7 @@ def fixture_goal_review(
                 if row["receipt"].get("verified") is True
             ]
         )
-    return {
+    review = {
         "goals": [
             {
                 "goal_id": "fixture-goal",
@@ -172,6 +182,19 @@ def fixture_goal_review(
         "uncovered_sources": [],
         "feedback": feedback,
     }
+    if objective_kind is not None:
+        review["goals"].append(
+            {
+                "goal_id": "original-business-objective",
+                "source_id": "objective",
+                "source": prompt["host_constraints"]["objective"],
+                "kind": objective_kind,
+                "status": status,
+                "evidence_ids": list(evidence_ids),
+                "reason": "Explicit synthetic judgement of the declared host objective",
+            }
+        )
+    return review
 
 
 def finish_queued_chat(state, ack):
@@ -197,6 +220,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
 
     state = runtime_entry
     state.model_requests, state.admissions, state.transports, state.receipts = [], [], [], []
+    state.intent_requests, state.review_requests = [], []
     state.on_turn = lambda binding: None
     state.actions = None
     state.reply = "本轮模型已结束。"
@@ -204,6 +228,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
     state.review = lambda prompt: pytest.fail(
         "fixture must explicitly declare its independent review"
     )
+    state.intent = None
     drain_claim = state.drain
 
     def drain(run_id):
@@ -226,9 +251,15 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         body = json.loads(request.content)
         assert body["tools"] == [] and body["store"] is False
         prompt = json.loads(body["input"][1]["content"])
-        assert prompt["task"] == "verify_runtime_goal"
+        assert prompt["task"] in {"verify_runtime_goal", "freeze_original_action_obligations"}
         state.model_requests.append(prompt)
-        reviewed = state.review(prompt)
+        if prompt["task"] == "freeze_original_action_obligations":
+            state.intent_requests.append(prompt)
+            assert "response" not in prompt and "evidence" not in prompt
+            reviewed = (state.intent or state.review)(prompt)
+        else:
+            state.review_requests.append(prompt)
+            reviewed = state.review(prompt)
         return httpx.Response(
             200,
             json={

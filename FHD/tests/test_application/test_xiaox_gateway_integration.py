@@ -141,7 +141,10 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         "app.infrastructure.llm.model_admission.admit_model_call", lambda *args, **kwargs: None
     )
     initial_balance = 100
-    task_budget = 96
+    # Input-only admission and clarification each need a complete 32-unit
+    # reservation while retaining execution and final review headroom. Include
+    # already settled usage in the initial allowance; never replenish on resume.
+    task_budget = 100
     ledger.set_model_wallet_balance(str(actor.user_id), initial_balance)
     upstream = FastAPI()
     requests = []
@@ -168,15 +171,21 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             from tests.test_application.test_xiaox_goal_verifier import response
 
             payload = json.loads(body["input"][1]["content"])
-            assert payload["task"] == "verify_runtime_goal" and body["tools"] == []
+            assert (
+                payload["task"] in {"verify_runtime_goal", "freeze_original_action_obligations"}
+                and body["tools"] == []
+            )
+            intent_only = payload["task"] == "freeze_original_action_obligations"
+            if intent_only:
+                assert "response" not in payload and "evidence" not in payload
             goals = [
                 {
                     "goal_id": "reply",
                     "source_id": "request",
                     "source": payload["original_request"]["text"],
                     "kind": "reply",
-                    "status": "satisfied",
-                    "evidence_ids": ["response"],
+                    "status": "unmet" if intent_only else "satisfied",
+                    "evidence_ids": [] if intent_only else ["response"],
                     "reason": "Controlled protocol fixture verifies the recorded reply",
                 }
             ]
@@ -186,8 +195,8 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
                     "source_id": answer["source_id"],
                     "source": answer["answer"],
                     "kind": "reply",
-                    "status": "satisfied",
-                    "evidence_ids": ["response"],
+                    "status": "unmet" if intent_only else "satisfied",
+                    "evidence_ids": [] if intent_only else ["response"],
                     "reason": "Original answer retained",
                 }
                 for number, answer in enumerate(payload["answers"])
@@ -195,7 +204,8 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             return response(
                 {"goals": goals, "violations": [], "uncovered_sources": [], "feedback": ""}
             )
-        if index == 1:
+        sdk_index = sum(bool(body.get("stream")) for body in requests)
+        if sdk_index == 1:
             item = {
                 "type": "function_call",
                 "id": "fc-fixture-1",
@@ -214,7 +224,7 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
                 "content": [
                     {
                         "type": "output_text",
-                        "text": "请确认月份" if index == 2 else "已收到月份回答",
+                        "text": "请确认月份" if sdk_index == 2 else "已收到月份回答",
                         "annotations": [],
                     }
                 ],
@@ -356,7 +366,8 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     assert "waiting_input" not in saved.metadata["xiaox_runtime"]
     assert saved.metadata["xiaox_runtime"]["revoked"] is True
     assert saved.metadata["xiaox_runtime"]["coordinator_active"] is False
-    assert len(requests) == len(saved.llm_calls) == 4
+    assert sum(bool(body.get("stream")) for body in requests) == 3
+    assert len(requests) == len(saved.llm_calls) == 6
     assert {
         entry["state"] for entry in saved.metadata["xiaox_runtime"]["model_requests"].values()
     } == {"completed"}
@@ -371,8 +382,15 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
         )
         == 1
     )
-    assert saved.metadata["ai_cost_units_total"] == 4
-    assert ledger.get_model_wallet(str(actor.user_id))["balance_units"] == initial_balance - 4
+    assert (
+        sum(
+            row["purpose"] == "intent"
+            for row in saved.metadata["xiaox_runtime"]["model_requests"].values()
+        )
+        == 2
+    )
+    assert saved.metadata["ai_cost_units_total"] == 6
+    assert ledger.get_model_wallet(str(actor.user_id))["balance_units"] == initial_balance - 6
     assert all(body["model"] == route.model and body["store"] is False for body in requests)
     assert saved.final_output["business_result"]["status"] == "reply_completed"
     assert saved.final_output["business_result"]["success"] is False

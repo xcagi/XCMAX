@@ -195,6 +195,7 @@ def classification_metadata(run: Any) -> dict[str, Any]:
         **copy.deepcopy(run.metadata["xiaox_runtime"]),
         "goal_contract": run.metadata.get("runtime_goal_contract"),
         "goal_verification": run.metadata.get("runtime_goal_verification"),
+        "action_obligations": run.metadata.get("runtime_action_obligations"),
         "goal_answers": goal_answers(run),
     }
 
@@ -202,7 +203,22 @@ def classification_metadata(run: Any) -> dict[str, Any]:
 def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
     """Describe the current failure; recovered attempts remain in their own ledger."""
     stage = kind = reason = ""
-    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
+    if result.get("execution_state") == "unknown":
+        model_unknown = any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
+        stage = "model" if model_unknown else "business"
+        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
+        reason = str(result.get("error") or "")
+    elif result.get("failure_stage") in {"capability_catalog", "tool_authorization", "tool_gate"}:
+        stage = str(result["failure_stage"])
+        kind = str(result.get("error_code") or "capability_catalog_unavailable")
+        reason = str(result.get("error") or "")
+    elif result.get("exit_status") in {
+        "goal_verification_required",
+        "goal_verification_invalid_gap",
+    }:
         report = run.metadata.get("runtime_goal_verification") or {}
         stage = "goal_verification"
         kind = str(
@@ -211,14 +227,6 @@ def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
             else report.get("error_code") or "goal_verification_required"
         )
         reason = str(report.get("feedback") or result.get("error") or "")
-    elif result.get("execution_state") == "unknown":
-        model_unknown = any(
-            model_unsettled(run.metadata.get(key) or {})
-            for key in ("xiaox_runtime", "codex_runtime")
-        )
-        stage = "model" if model_unknown else "business"
-        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
-        reason = str(result.get("error") or "")
     elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
         stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
         kind = str(
@@ -228,6 +236,10 @@ def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
             or "runtime_failed"
         )
         reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+        if kind == "model_call_budget_exhausted":
+            stage = "model"
+        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
+            stage = "planning"
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
@@ -333,6 +345,11 @@ def classify_runtime_result(
         reviewed_output,
         metadata.get("goal_answers"),
         report,
+        **(
+            {"obligations": metadata["action_obligations"]}
+            if "action_obligations" in metadata
+            else {}
+        ),
     )
     result["goal_coverage"] = coverage
     unavailable_plan = result.pop("plan_unavailable", "")

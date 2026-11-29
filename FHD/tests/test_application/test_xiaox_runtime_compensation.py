@@ -203,6 +203,9 @@ def test_invalid_original_gap_stops_before_another_sdk_turn_or_proposal(
         status="unmet",
         evidence_ids=[],
     )
+    # Admission is independently valid; inject the corrupted source only into
+    # the later result review to retain this recovery-boundary counterexample.
+    store.intent_review = review(*copy.deepcopy(completed_goals), copy.deepcopy(missing))
     if defect == "new_goal":
         missing["source"] = "批准新增付款"
     elif defect == "source_id":
@@ -270,7 +273,11 @@ def test_denied_proposal_returns_error_and_real_write_capabilities(setup_runtime
             result = super().invoke(token, name, arguments)
             if name == "execute_action":
                 return {
+                    "success": False,
+                    "verified": False,
                     "status": "not_started",
+                    "outcome": "not_executed",
+                    "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
                     "error_code": "schema_validation_failed",
                     "schema_violation": schema_violation,
                 }

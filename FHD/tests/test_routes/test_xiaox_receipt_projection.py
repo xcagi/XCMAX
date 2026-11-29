@@ -30,6 +30,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -100,6 +101,12 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     )
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    obligations = [goal("创建客户", goal_id="customer", kind="write")]
+    if scenario.get("reply_goal"):
+        obligations.append(
+            goal(scenario["reply_goal"], goal_id="verification_explanation", kind="reply")
+        )
+    bind_declared_intent(parent, *obligations)
     apply_task_context(parent, context)
     state.repository.save(parent)
     state.queue.enqueue(parent)
@@ -257,7 +264,10 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
                     "reason": "The remaining explanation is bound to the original request",
                 }
             )
-        reviewed, errors = validate_goal_review(raw, contract, snapshot, output)
+        obligations = binding.run.metadata["runtime_action_obligations"]
+        reviewed, errors = validate_goal_review(
+            raw, contract, snapshot, output, obligations=obligations
+        )
         assert not errors, errors
         report = {
             "protocol": GOAL_PROTOCOL,
@@ -265,6 +275,7 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
             "goal_digest": contract["digest"],
             "evidence_digest": snapshot["digest"],
             "response_digest": canonical_digest(output),
+            "action_obligations": copy.deepcopy(obligations),
             "review": reviewed,
             "status": "verified",
             "accepted": True,
@@ -407,9 +418,7 @@ def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent
     indirect=True,
     ids=["missing_original_explanation"],
 )
-def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answer(
-    receipt_task, monkeypatch
-):
+def test_no_progress_stop_survives_changed_candidate_and_plain_resume(receipt_task, monkeypatch):
     from app.application.agent_runtime import goal_verifier
     from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
@@ -442,7 +451,8 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
     assert resume_ready_xiaox_runs(repository=state.repository) == 1
     blocked = state.drain(state.parent_id)
     before = blocked.final_output["xiaox_result"]
-    assert blocked.status == "blocked" and before["retryable"] is True
+    assert blocked.status == "blocked" and before["retryable"] is False
+    assert before["decision_stop_reason"] == "action_no_progress"
     assert before["rounds"] == 3 and before["failure_stage"] == "goal_verification"
     assert not blocked.metadata["xiaox_runtime"].get("goal_format_retry_used")
     assert "条件待核对" in before["failure_reason"]
@@ -470,11 +480,14 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
         assert refreshed.final_output["xiaox_result"][field] == before[field]
     assert resume_ready_xiaox_runs(repository=state.repository) == 0
     assert state.resume_count == 1 and state.effect_count() == 1
-    goal_digest = refreshed.metadata["runtime_goal_digest"]
-    generation = refreshed.metadata["xiaox_runtime"]["generation"]
+    original_goal = {
+        key: copy.deepcopy(refreshed.metadata[key])
+        for key in ("runtime_goal_digest", "runtime_goal_contract", "runtime_action_obligations")
+    }
+    original_runtime = copy.deepcopy(refreshed.metadata["xiaox_runtime"])
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", review)
-    # Compensation changes the candidate, not the completed business action.
-    # An unchanged candidate cannot gain a fourth review of the same evidence.
+    # A different candidate and an ordinary continuation are not new verified
+    # evidence or accepted input; neither can clear the durable no-progress stop.
     state.corrected_answer = "原客户已创建并核验；依据是原审批客户的 SQL 独立回读与回执一致。"
     options = {
         "run_id": state.parent_id,
@@ -487,13 +500,25 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
     queued = gateway.run_runtime_task(**options)
     assert queued["execution_state"] == "queued", queued
     assert gateway.run_runtime_task(**options)["deduplicated"] is True
-    completed = state.drain(state.parent_id)
-    assert completed.status == "completed", completed.final_output
-    assert completed.metadata["runtime_goal_digest"] == goal_digest
-    assert completed.metadata["xiaox_runtime"]["generation"] == generation + 1
-    assert completed.metadata["xiaox_runtime"]["active_seconds"] >= before["active_seconds"]
-    assert state.resume_count == 2 and state.effect_count() == 1
-    assert completed.final_output["xiaox_result"]["failure_kind"] == ""
+    stopped = state.drain(state.parent_id)
+    result = stopped.final_output["xiaox_result"]
+    assert result["ok"] is False and result["retryable"] is False
+    assert (
+        stopped.metadata["runtime_goal_verification_task"]["terminal_code"] == "action_no_progress"
+    )
+    assert {key: stopped.metadata[key] for key in original_goal} == original_goal
+    for key in (
+        "generation",
+        "react_progress",
+        "verification_budget",
+        "model_requests",
+        "reserved_cost_units",
+        "active_seconds",
+        "calls",
+    ):
+        assert stopped.metadata["xiaox_runtime"].get(key) == original_runtime.get(key)
+    assert state.resume_count == state.effect_count() == 1
+    assert len(state.repository.get(state.child_id).tool_calls) == 1
 
 
 def test_repository_rejection_keeps_candidate_out_of_durable_public_result(receipt_task):

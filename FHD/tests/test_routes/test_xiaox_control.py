@@ -23,6 +23,7 @@ from app.infrastructure.xiaox.binding import (
 )
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
 
 _PRIVATE_CONTROL_MARKERS = (
     "/srv/private/xiaox/control.json",
@@ -39,7 +40,10 @@ def control_setup(trusted_actor, monkeypatch):
     set_agent_run_repository_for_tests(repository)
     set_task_execution_repository_for_tests(InMemoryTaskExecutionRepository())
     run = AgentRun(
-        user_id=str(actor.user_id), message="原任务", status="running", intent="xiaox.runtime"
+        user_id=str(actor.user_id),
+        message="创建客户fixture",
+        status="running",
+        intent="xiaox.runtime",
     )
     run.metadata.update(
         runtime_context=actor.context,
@@ -52,6 +56,7 @@ def control_setup(trusted_actor, monkeypatch):
 
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    bind_declared_intent(run, goal("创建客户fixture", goal_id="create-customer", kind="write"))
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id)

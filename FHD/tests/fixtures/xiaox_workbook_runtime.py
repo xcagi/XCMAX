@@ -112,6 +112,13 @@ def workbook_runtime(trusted_actor, monkeypatch, tmp_path, request):
     )
     contract = build_goal_contract(parent, attachments=attachments)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    from tests.fixtures.xiaox_goal_review import bind_declared_intent, goal
+
+    bind_declared_intent(
+        parent,
+        goal("按原模板写入两格并保存公式", goal_id="write", kind="write"),
+        goal("读回工作簿", goal_id="read", kind="read"),
+    )
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)

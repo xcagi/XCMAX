@@ -61,6 +61,7 @@ def _xiaox_execution_evidence(
     run: AgentRun, bound_at: datetime, repository
 ) -> tuple[dict[str, Any], list[dict]]:
     """Read the original approved child effects, never a parent's projected transcript."""
+    from app.domain.task_lifecycle.action_obligations import ACTION_OBLIGATIONS_KEY
     from app.domain.task_lifecycle.agent_runtime_contract import (
         goal_answers,
         goal_report_coverage,
@@ -107,6 +108,7 @@ def _xiaox_execution_evidence(
         str(runtime_result.get("goal_response", runtime_result.get("output")) or ""),
         goal_answers(run),
         run.metadata.get("runtime_goal_verification"),
+        obligations=run.metadata.get(ACTION_OBLIGATIONS_KEY),
     )
     if not coverage["completed"] or coverage["mode"] != "business":
         raise OutcomeEvidenceError("execution_not_verified")

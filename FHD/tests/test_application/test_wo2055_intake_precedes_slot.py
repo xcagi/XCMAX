@@ -15,7 +15,7 @@ from app.application.ai_chat_app_service import AIChatApplicationService
 from app.application.workflow.workflow_types import plan_fingerprint, plan_from_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import finish_queued_chat
+from tests.fixtures.xiaox_http_runtime import finish_queued_chat, fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_xiaox_goal_verifier import verifier as verifier
 
@@ -68,6 +68,7 @@ def test_registered_intake_uses_dynamic_xiaox_and_truthful_original_receipt(
     state.actions = [
         {"tool_id": "client_product_issue", "action": "submit", "params": {}, "call_id": "submit"}
     ]
+    state.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
     state.review = lambda prompt: pytest.fail(
         "unproven remote issue acceptance must not reach final model review"
     )
@@ -79,7 +80,9 @@ def test_registered_intake_uses_dynamic_xiaox_and_truthful_original_receipt(
     app = FastAPI()
     app.include_router(router, prefix="/api")
 
-    context = {"session_id": "issue-2055", "tenant_id": 99, "user_id": 99}
+    # Each parameter owns a new SQL ledger; it must also own its conversation
+    # cache. Reopening the repository below keeps this same conversation.
+    context = {"session_id": "issue-2055-" + actor.session_id, "tenant_id": 99, "user_id": 99}
 
     def send(client, text):
         response = client.post(
@@ -105,14 +108,17 @@ def test_registered_intake_uses_dynamic_xiaox_and_truthful_original_receipt(
     with TestClient(app, headers=actor.headers) as client:
         result = send(client, message)
         assert len(state.transports) == 1
-        assert state.model_requests == []
+        assert len(state.intent_requests) == len(state.model_requests) == 1
+        assert state.review_requests == []
         assert calls == [], "medium-risk submit must wait for explicit approval"
         assert result["runtime"] == "xiaox" and result["requires_confirmation"] is True, result
         parent_id = result["run_id"]
         contract = repo.get(parent_id).metadata["runtime_goal_contract"]
         assert contract["request"]["text"] == message
         result = send(client, "确认")
-        assert result["data"]["action"] == "approval_pending"
+        assert result["data"]["action"] == "approval_pending", json.dumps(
+            result, ensure_ascii=False
+        )
         assert result["run_id"] == parent_id
         assert calls == [], "chat confirmation alone is not workbench approval"
         run_id = result["data"]["data"]["approval_card"]["run_id"]
@@ -155,7 +161,8 @@ def test_registered_intake_uses_dynamic_xiaox_and_truthful_original_receipt(
         run.error,
         [(e.event_type, e.data) for e in run.events],
     )
-    assert state.model_requests == [], (
+    assert len(state.intent_requests) == len(state.model_requests) == 1
+    assert state.review_requests == [], (
         "approval or remote acceptance flags are not final goal proof"
     )
     assert parent.final_output["xiaox_result"]["business_completed"] is False

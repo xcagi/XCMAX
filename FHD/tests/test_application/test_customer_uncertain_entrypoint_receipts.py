@@ -16,7 +16,7 @@ from starlette.requests import Request
 from app.db.models import PurchaseUnit
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import finish_queued_chat
+from tests.fixtures.xiaox_http_runtime import finish_queued_chat, fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -56,6 +56,7 @@ def test_committed_customer_uncertainty_survives_real_entrypoint(
     )
 
     runtime.actions = []
+    runtime.intent = lambda prompt: fixture_goal_review(prompt, kind="write")
     runtime.review = lambda prompt: pytest.fail(
         "unknown committed effects must preempt final model review"
     )
@@ -146,7 +147,8 @@ def test_committed_customer_uncertainty_survives_real_entrypoint(
         assert state["postcommit_reads"] == 1
         assert state["inserts"] == 1  # No automatic duplicate within this request.
         assert len(runtime.admissions) == len(runtime.transports) == 1
-        assert runtime.model_requests == []
+        assert len(runtime.intent_requests) == len(runtime.model_requests) == 1
+        assert runtime.review_requests == []
     finally:
         event.remove(Engine, "after_cursor_execute", after_sql)
         event.remove(Engine, "before_cursor_execute", before_sql)

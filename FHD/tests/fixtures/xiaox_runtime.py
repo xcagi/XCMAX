@@ -43,6 +43,7 @@ class Store:
         self.review_kind = "read"
         self.review_missing = False
         self.reviews = []
+        self.intent_review = None
         contract = build_goal_contract(self.run)
         self.run.metadata.update(
             runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
@@ -215,12 +216,61 @@ def setup_runtime(tmp_path, monkeypatch):
         plan_delivery=None,
         on_progress=None,
         replay_response=None,
+        intent_only=False,
     ):
         store = stores[binding.run_id]
         if plan_delivery is not None:
             output = plan_delivery.output
         contract = binding.run.metadata["runtime_goal_contract"]
         snapshot = goal_evidence_snapshot(contract, rows, output, goal_answers(binding.run))
+        if intent_only:
+            from app.application.agent_runtime.action_intent import assess_intent
+
+            # The test's declared semantic labels supply admission. This double
+            # never infers intent from the SDK candidate text or tool outcomes.
+            source = store.intent_review or (store.reviews[0] if store.reviews else None)
+            goals = (source or {}).get("goals") or [
+                {
+                    "goal_id": "original",
+                    "source_id": "request",
+                    "source": binding.run.message,
+                    "kind": store.review_kind,
+                }
+            ]
+            raw_intent = {
+                "goals": [
+                    {
+                        **{key: goal[key] for key in ("goal_id", "source_id", "source", "kind")},
+                        "status": "unmet",
+                        "evidence_ids": [],
+                        "reason": "Declared input-only fixture",
+                    }
+                    for goal in goals
+                ],
+                "violations": list((store.intent_review or {}).get("violations") or []),
+                "uncovered_sources": list(
+                    (store.intent_review or {}).get("uncovered_sources") or []
+                ),
+                "feedback": "",
+            }
+            base = {
+                "protocol": GOAL_PROTOCOL,
+                "verifier_version": VERIFIER_VERSION,
+                "goal_digest": contract["digest"],
+                "evidence_digest": snapshot["digest"],
+                "response_digest": canonical_digest(output),
+                "review_phase": "intent",
+                "status": "unavailable",
+                "accepted": False,
+            }
+            report = assess_intent(
+                base,
+                raw_intent,
+                contract,
+                goal_answers(binding.run),
+                binding.run.metadata.get("runtime_action_obligations"),
+            )
+            return {**report, "report_digest": canonical_digest(report)}
         ids = [
             row["evidence_id"]
             for row in snapshot["evidence"]
@@ -250,7 +300,10 @@ def setup_runtime(tmp_path, monkeypatch):
         )
         if plan_delivery and plan_delivery.proof:
             raw["plan_content"] = plan_delivery.proof["kind"]
-        reviewed, errors = validate_goal_review(raw, contract, snapshot, output)
+        obligations = binding.run.metadata.get("runtime_action_obligations")
+        reviewed, errors = validate_goal_review(
+            raw, contract, snapshot, output, obligations=obligations
+        )
         accepted = not (
             errors
             or reviewed["violations"]
@@ -267,6 +320,7 @@ def setup_runtime(tmp_path, monkeypatch):
             "status": "verified" if accepted else "needs_work",
             "accepted": accepted,
             "feedback": raw["feedback"],
+            **({"action_obligations": obligations} if obligations is not None else {}),
             **({"plan_delivery": plan_delivery.proof} if plan_delivery else {}),
         }
         return {**report, "report_digest": canonical_digest(report)}

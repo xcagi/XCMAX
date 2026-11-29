@@ -15,6 +15,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from app.application.agent_orchestrator.action_decision_health import (
+    DECISION_FAILURE_CODES,
+    action_decision_evidence,
+    validate_decision_evidence,
+)
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
     build_diagnostic_evidence as _evidence,
 )
@@ -31,7 +36,8 @@ logger = logging.getLogger(__name__)
 _WAITING = {"waiting_user", "waiting_input", "waiting_approval", "waiting_auth", "paused"}
 _ACTIVE = {"queued", "claimed", "planning", "running", "retrying", "submitted", "accepted"}
 # Explicit human/control waits always return None and need no payload hydration.
-_CANDIDATES = _ACTIVE | {"blocked", "unknown", "failed", "timed_out"}
+_RECENT_TERMINAL = {"failed", "timed_out", "completed", "succeeded"}
+_CANDIDATES = _ACTIVE | {"blocked", "unknown"} | _RECENT_TERMINAL
 _LAYERS = {
     "model": "model",
     "planning": "planning",
@@ -48,6 +54,7 @@ _LAYERS = {
     "handoff": "collaboration",
     "delivery": "delivery",
     "runtime": "runtime",
+    "decision": "decision",
 }
 
 
@@ -115,9 +122,20 @@ def diagnose_run(
     now: float,
     stale_after_seconds: float = 300.0,
     missing_child_refs: tuple[str, ...] = (),
+    decision_evidence: dict[str, bool] | None = None,
 ) -> dict[str, Any] | None:
     """Classify structured evidence; a timeout finding is suspicion, not a verdict."""
-    if run.status in {"completed", "succeeded", "cancelled", "rejected"}:
+    if run.status in {"completed", "succeeded"}:
+        facts = (
+            decision_evidence if decision_evidence is not None else action_decision_evidence(run)
+        )
+        if facts is not None:
+            facts = validate_decision_evidence(facts)
+            code = "goal_changed" if not facts["goal_intact"] else "completion_unverified"
+            if not facts["goal_intact"] or not facts["completion_verified"]:
+                return {"layer": "decision", "kind": code, "code": code}
+        return None
+    if run.status in {"cancelled", "rejected"}:
         return None
     queue_state = str(getattr(execution, "state", ""))
     if run.status in _WAITING or queue_state in _WAITING:
@@ -126,6 +144,8 @@ def diagnose_run(
     recovery = _dict(run.metadata.get("verification_recovery"))
     diagnostics = failure_diagnostics(run, result)
     stage, code = diagnostics["failure_stage"], diagnostics["failure_kind"]
+    if code in DECISION_FAILURE_CODES:
+        return {"layer": "decision", "kind": code, "code": code}
     waiting = _waiting_layer(run)
     if waiting:
         updated = _timestamp(run.updated_at)
@@ -164,6 +184,9 @@ def diagnose_run(
         }
     if run.status == "unknown" or queue_state == "unknown":
         return {"layer": "unknown", "kind": "outcome_unknown", "code": "outcome_unknown"}
+    stop_reason = result.get("decision_stop_reason")
+    if stop_reason in {"action_no_progress", "action_budget_exhausted"}:
+        return {"layer": "decision", "kind": stop_reason, "code": stop_reason}
     if stage or run.status in {"failed", "timed_out"}:
         layer = _LAYERS.get(
             stage or str(run.metadata.get("runtime_failure_stage") or ""), "unknown"
@@ -201,8 +224,8 @@ def _eligible(record, cutoff):
     from sqlalchemy import and_, or_
 
     return or_(
-        record.status.in_(_CANDIDATES - {"failed", "timed_out"}),
-        and_(record.status.in_(("failed", "timed_out")), record.updated_at >= cutoff),
+        record.status.in_(_CANDIDATES - _RECENT_TERMINAL),
+        and_(record.status.in_(_RECENT_TERMINAL), record.updated_at >= cutoff),
     )
 
 

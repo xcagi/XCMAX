@@ -15,6 +15,11 @@ from app.application.agent_runtime.verification_budget import (
     VERIFIER_VERSION,
     verification_reserve,
 )
+from app.domain.task_lifecycle.action_obligations import (
+    ACTION_OBLIGATIONS_KEY,
+    build_action_obligations,
+    validate_run_action_obligations,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     REPAIRABLE_GOAL_REVIEW_ERRORS,
@@ -137,7 +142,7 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
         return True
     return any(
         row.get("state") == "completed"
-        and row.get("purpose") == "verification"
+        and row.get("purpose") == ("intent" if job.get("phase") == "intent" else "verification")
         and row.get("verification_job_id") == job.get("job_id")
         and row.get("verification_input_digest") == job.get("input_digest")
         and row.get("verification_version") == VERIFIER_VERSION
@@ -155,7 +160,8 @@ def _retry_state(
     recoverable: bool,
 ) -> dict[str, Any]:
     exhausted = int(job.get("attempts") or 0) >= 3 or bool(
-        metadata.get("verification_budget")
+        job.get("phase") != "intent"
+        and metadata.get("verification_budget")
         and verification_reserve(metadata)[0] <= 0
         and not _settled_response_available(job, metadata)
     )
@@ -165,7 +171,9 @@ def _retry_state(
     }
 
 
-def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
+def _identity(
+    run: Any, rows: list[dict], output: str, *, phase: str = "verification"
+) -> dict[str, Any]:
     validate_runtime_goal(run)
     contract = run.metadata["runtime_goal_contract"]
     snapshot = goal_evidence_snapshot(contract, rows, output, goal_answers(run))
@@ -181,6 +189,7 @@ def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
         "route_digest": canonical_digest(
             (run.metadata.get("xiaox_runtime") or {}).get("runtime_config") or {}
         ),
+        **({"phase": "intent"} if phase == "intent" else {}),
     }
     digest = canonical_digest(identity)
     return {**identity, "input_digest": digest, "job_id": "verify_" + digest}
@@ -233,12 +242,15 @@ def resumable_verification(
     job = run.metadata.get(JOB_KEY) or {}
     metadata = run.metadata.get("xiaox_runtime") or {}
     current_time = time.time() if now is None else now
+    intent_ready = job.get("phase") == "intent" and job.get("state") == "intent_ready"
     if (
-        job.get("state") not in {"pending", "running"}
+        (job.get("state") not in {"pending", "running"} and not intent_ready)
         or job.get("version") != VERIFIER_VERSION
-        or int(job.get("attempts") or 0) >= 3
+        or (not intent_ready and int(job.get("attempts") or 0) >= 3)
+        or (intent_ready and job.get("execution_started") is not False)
         or (
-            metadata.get("verification_budget")
+            job.get("phase") != "intent"
+            and metadata.get("verification_budget")
             and verification_reserve(metadata)[0] <= 0
             and not _settled_response_available(job, metadata)
         )
@@ -250,10 +262,66 @@ def resumable_verification(
     ):
         return False
     try:
+        if intent_ready:
+            report = job.get("intent_report")
+            if not isinstance(report, dict):
+                return False
+            if (
+                report.get("status") != "intent_ready"
+                or report.get("review_phase") != "intent"
+                or report.get("accepted") is not False
+                or report.get("report_digest") != job.get("report_digest")
+                or report.get("report_digest")
+                != canonical_digest(
+                    {key: value for key, value in report.items() if key != "report_digest"}
+                )
+                or build_action_obligations(
+                    run.metadata["runtime_goal_contract"],
+                    goal_answers(run),
+                    report.get("review"),
+                    report_digest=report["report_digest"],
+                )
+                != validate_run_action_obligations(run)
+            ):
+                return False
         job_id = job.get("job_id")
-        return isinstance(job_id, str) and job_id == _identity(run, rows, job["output"])["job_id"]
+        return (
+            isinstance(job_id, str)
+            and job_id
+            == _identity(run, rows, job["output"], phase=job.get("phase", "verification"))["job_id"]
+        )
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def rebind_intent(run: Any, metadata: dict[str, Any]) -> None:
+    """Transfer an unconsumed intent checkpoint with the original grant CAS."""
+    job = run.metadata.get(JOB_KEY) or {}
+    if (
+        job.get("phase") != "intent"
+        or job.get("state") not in {"running", "pending", "intent_ready"}
+        or (job.get("state") == "intent_ready" and job.get("execution_started") is True)
+    ):
+        return
+    if (
+        job.get("execution_started") is True
+        or job.get("generation") != metadata.get("generation")
+        or not resumable_verification(run, _current_rows(metadata), respect_backoff=False)
+    ):
+        raise XiaoxBindingError("goal_verification_changed", "原意图检查点或执行权已变化")
+    job["generation"] = int(metadata["generation"]) + 1
+    if run.status == "queued":
+        run.status = "running"
+
+
+def recovery_request_key(job: dict[str, Any]) -> str:
+    prefix = "compensate_" if job.get("state") == "needs_work" else ""
+    key = f"{prefix}{job['job_id']}_{job['attempts']}"
+    # A new intent owner may die before beginning another review attempt or
+    # executing a ready task. Deduplicate each original grant separately.
+    if job.get("phase") == "intent":
+        key += f"_intent_{job['generation']}"
+    return key
 
 
 def compensable_verification(run: Any, rows: list[dict]) -> bool:
@@ -263,6 +331,7 @@ def compensable_verification(run: Any, rows: list[dict]) -> bool:
     report = run.metadata.get("runtime_goal_verification") or {}
     if (
         job.get("state") != "needs_work"
+        or job.get("phase") == "intent"
         or job.get("version") != VERIFIER_VERSION
         or report.get("verifier_version") != VERIFIER_VERSION
         or report.get("status") != "needs_work"
@@ -300,6 +369,7 @@ def compensable_verification(run: Any, rows: list[dict]) -> bool:
                     run.metadata["runtime_goal_contract"], rows, job["output"], goal_answers(run)
                 ),
                 job["output"],
+                obligations=run.metadata.get(ACTION_OBLIGATIONS_KEY),
             )
         )
     except (KeyError, TypeError, ValueError):
@@ -314,22 +384,36 @@ def begin_verification(
     rows: list[dict],
     output: str,
     raw_output: str | None = None,
+    phase: str = "verification",
 ) -> dict[str, Any]:
     """Commit the exact review input before any metered or independent I/O."""
+
+    if phase not in {"intent", "verification"} or (phase == "intent" and (output or raw_output)):
+        raise XiaoxBindingError("action_intent_invalid", "意图核对不能读取候选答复")
 
     def begin(run: Any, metadata: dict[str, Any]) -> None:
         if metadata.get("generation") != generation:
             raise XiaoxBindingError("token_invalid", "原核验执行权已变化")
-        identity = _identity(run, rows, output)
-        if _identity(run, _current_rows(metadata), output) != identity:
+        identity = _identity(run, rows, output, phase=phase)
+        if _identity(run, _current_rows(metadata), output, phase=phase) != identity:
             raise XiaoxBindingError("goal_verification_changed", "原业务回执已变化，需要重新取证")
         previous = run.metadata.get(JOB_KEY) or {}
+        resume_candidate = None
+        if phase == "intent":
+            if previous.get("phase") == "intent":
+                resume_candidate = previous.get("resume_candidate")
+            elif isinstance(previous.get("output"), str) and previous.get("job_id"):
+                resume_candidate = previous
+        elif previous.get("phase") == "intent":
+            original = previous.get("resume_candidate")
+            previous = original if isinstance(original, dict) else {}
         same = previous.get("job_id") == identity["job_id"]
         attempts = int(previous.get("attempts") or 0) if same else 0
         if attempts >= 3:
             raise XiaoxBindingError("goal_verification_budget_exhausted", "独立核验恢复次数已耗尽")
         job = {
             **identity,
+            "phase": phase,
             "output": output,
             "raw_output": raw_output if raw_output is not None else output,
             "state": "running",
@@ -338,13 +422,14 @@ def begin_verification(
             "started_at": time.time(),
             "next_attempt_at": 0,
             "model_requests_before": sorted((metadata.get("model_requests") or {}).keys()),
+            **({"resume_candidate": copy.deepcopy(resume_candidate)} if resume_candidate else {}),
         }
         if same and previous.get("progress", {}).get("state") == "response_received":
             job["progress"] = copy.deepcopy(previous["progress"])
         if same and "review_repair" in previous:
             job["review_repair"] = copy.deepcopy(previous["review_repair"])
         run.metadata[JOB_KEY] = job
-        metadata["active_phase"] = "verification"
+        metadata["active_phase"] = phase
         store._validate_current(run, metadata, generation)
         if run.status == "queued":
             run.status = "running"
@@ -385,7 +470,13 @@ def save_verification_progress(
             raise XiaoxBindingError("goal_verification_changed", "核验执行权或控制状态已变化")
         if (
             progress.get("state") == "requesting"
-            and _identity(run, _current_rows(metadata), job.get("output", ""))["job_id"] != job_id
+            and _identity(
+                run,
+                _current_rows(metadata),
+                job.get("output", ""),
+                phase=job.get("phase", "verification"),
+            )["job_id"]
+            != job_id
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验请求前原目标或证据已变化")
         # This is only an observation. It neither extends a deadline nor
@@ -408,17 +499,21 @@ def finish_verification(
 ) -> dict[str, Any]:
     """Bind the verdict to current evidence, then commit with the worker's CAS."""
     rows = store.receipt_snapshot(run_id)
-    verify_artifact_bytes(rows)
+    phase = (store.get(run_id).run.metadata.get(JOB_KEY) or {}).get("phase", "verification")
+    if phase != "intent":
+        verify_artifact_bytes(rows)
 
     def finish(run: Any, metadata: dict[str, Any]) -> None:
         store._validate_current(run, metadata, generation)
         job = run.metadata.get(JOB_KEY) or {}
+        phase = job.get("phase", "verification")
         if (
             job.get("job_id") != job_id
             or job.get("generation") != generation
             or job.get("state") != "running"
-            or _identity(run, rows, job.get("output", ""))["job_id"] != job_id
-            or _identity(run, _current_rows(metadata), job.get("output", ""))["job_id"] != job_id
+            or _identity(run, rows, job.get("output", ""), phase=phase)["job_id"] != job_id
+            or _identity(run, _current_rows(metadata), job.get("output", ""), phase=phase)["job_id"]
+            != job_id
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验输入或版本已变化")
         if (
@@ -428,6 +523,9 @@ def finish_verification(
                 {key: value for key, value in review.items() if key != "report_digest"}
             )
             or review.get("accepted") is not (review.get("status") == "verified")
+            or (phase == "intent") is not (review.get("review_phase") == "intent")
+            or (phase == "intent" and review.get("status") in {"verified", "needs_work"})
+            or (phase != "intent" and review.get("status") == "intent_ready")
         ):
             raise XiaoxBindingError("goal_verification_report_invalid", "核验报告摘要或状态无效")
         for key in ("goal_digest", "evidence_digest", "response_digest"):
@@ -441,16 +539,29 @@ def finish_verification(
                 job["output"],
                 goal_answers(run),
                 review,
+                obligations=run.metadata.get(ACTION_OBLIGATIONS_KEY),
             )["completed"]
         ):
             raise XiaoxBindingError(
                 "goal_verification_report_invalid", "原始目标尚未得到完整有效的证据证明"
             )
-        run.metadata["runtime_goal_verification"] = copy.deepcopy(review)
+        if phase == "intent" and review.get("status") == "intent_ready":
+            run.metadata[ACTION_OBLIGATIONS_KEY] = build_action_obligations(
+                run.metadata["runtime_goal_contract"],
+                goal_answers(run),
+                review.get("review"),
+                report_digest=review["report_digest"],
+                previous=run.metadata.get(ACTION_OBLIGATIONS_KEY),
+            )
+            job["execution_started"] = False
+        elif phase != "intent":
+            run.metadata["runtime_goal_verification"] = copy.deepcopy(review)
+        if phase == "intent":
+            job["intent_report"] = copy.deepcopy(review)
         code = review.get("error_code") or ""
         state = str(review.get("status") or "unavailable")
         retry = {"state": state, "terminal_code": ""}
-        if state not in {"verified", "needs_work"}:
+        if state not in {"verified", "needs_work", "intent_ready"}:
             retry = _retry_state(job, metadata, recoverable=code in _RECOVERABLE)
         elif (
             state == "needs_work"
@@ -481,8 +592,10 @@ def finish_verification(
         )
         metadata["active_phase"] = "execution"
         run.add_event(
-            "runtime.goal.verified",
-            "已独立核对原始目标与实际结果",
+            "runtime.action.obligations.frozen"
+            if state == "intent_ready"
+            else "runtime.goal.verified",
+            "已冻结原始行动义务" if state == "intent_ready" else "已独立核对原始目标与实际结果",
             {
                 "status": review.get("status"),
                 "attempt": job["attempts"],
@@ -566,7 +679,7 @@ def enqueue_pending_goal_verifications(
         query = db.query(AgentRunRecord).filter(
             AgentRunRecord.intent == "xiaox.runtime",
             AgentRunRecord.status == "blocked",
-            state.in_(("pending", "running", "needs_work")),
+            state.in_(("pending", "running", "needs_work", "intent_ready")),
             func.coalesce(due, 0) <= now,
         )
         if cursor:
@@ -610,9 +723,10 @@ def enqueue_pending_goal_verifications(
                 or resume_error(store, binding, rows)
             ):
                 continue
-            verify_artifact_bytes(rows)
             job = binding.run.metadata[JOB_KEY]
-            key = f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            if job.get("phase") != "intent":
+                verify_artifact_bytes(rows)
+            key = recovery_request_key(job)
             if key in (binding.run.metadata.get("runtime_requests") or {}):
                 continue
 
