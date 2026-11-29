@@ -314,12 +314,18 @@ def verify_runtime_goal(
             )
             return _finish_report(report)
         report["plan_delivery"] = plan_delivery.proof
-    output_limit_retry = (
-        binding.run.metadata.get(JOB_KEY, {}).get("output_limit_retry") or {}
-    )
+    checkpoint = binding.run.metadata.get(JOB_KEY) or {}
+    output_limit_retry = checkpoint.get("output_limit_retry") or {}
+    replay_contract = checkpoint.get("replay_contract_review") is True
+    if replay_contract and replay_response is None:
+        report.update(
+            error_code="goal_verification_evidence_changed",
+            feedback="原核验响应不完整，无法只核对已保存的答案。",
+        )
+        return _finish_report(report)
     file_evidence = runtime_file_evidence(contract, snapshot)
     stale_files: set[str] = set()
-    if not output_limit_retry and file_evidence is not None and (
+    if not (output_limit_retry or replay_contract) and file_evidence is not None and (
         recalled := {
             key
             for key, source in file_evidence.items()
@@ -516,7 +522,7 @@ def verify_runtime_goal(
     repair_review = repair_context["review"] if repair_context else None
     with ExitStack() as clients:
         client = None
-        for attempt in range(1 if repair_context or prior_limit else 2):
+        for attempt in range(1 if repair_context or prior_limit or replay_contract else 2):
             remaining = remaining_invocation_seconds(deadline - time.monotonic())
             if not math.isfinite(remaining) or remaining <= 0:
                 format_failure = False

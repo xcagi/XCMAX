@@ -206,6 +206,30 @@ def review_provenance_defects(raw: Any, sources: dict[str, dict[str, Any]]) -> l
     return errors
 
 
+_AMOUNT_FORMAT = re.compile(
+    r"(?:请给出数值和来源[，,]\s*)?金额(?:统一)?保留\s*(?:两|二|2)\s*位小数[。.]?"
+)
+_MONEY_NUMBER = r"[-−]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+_MONEY_AMOUNT = re.compile(
+    rf"[¥￥]\s*({_MONEY_NUMBER})(?![0-9,.])|(?<![0-9,.])({_MONEY_NUMBER})\s*(?=元)"
+)
+
+
+def is_reply_amount_format(goal: dict[str, Any]) -> bool:
+    origin = goal.get("source_id") or ""
+    return (
+        goal.get("kind") == "constraint"
+        and goal.get("evidence_ids") == ["response"]
+        and (origin == "request" or str(origin).startswith(("answer:", "history:")))
+        and bool(_AMOUNT_FORMAT.fullmatch(str(goal.get("source") or "").strip()))
+    )
+
+
+def reply_has_two_decimal_amounts(output: str) -> bool:
+    amounts = [symbol or unit for symbol, unit in _MONEY_AMOUNT.findall(output)]
+    return bool(amounts) and all(len(amount.partition(".")[2]) == 2 for amount in amounts)
+
+
 def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
     """Normalize current-request aliases only for verbatim frozen request text."""
     if not isinstance(raw, dict) or not isinstance(raw.get("goals"), list):
@@ -221,6 +245,12 @@ def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
             and goal["source"] in request
         ):
             goal["source_id"] = "request"
+        if (
+            isinstance(goal, dict)
+            and is_reply_amount_format(goal)
+            and goal.get("file_basis") in (None, "independent")
+        ):
+            goal.pop("file_citations", None)
     return raw
 
 

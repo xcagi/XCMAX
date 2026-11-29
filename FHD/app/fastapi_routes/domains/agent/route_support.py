@@ -474,7 +474,10 @@ def control_xiaox_run(
 ) -> JSONResponse:
     """Called only after the normal route's authenticated ownership check."""
     from app.application.agent_runtime.gateway import run_runtime_task
-    from app.application.agent_runtime.goal_verification_task import settled_output_limit
+    from app.application.agent_runtime.goal_verification_task import (
+        can_replay_amount_format_review,
+        settled_output_limit,
+    )
     from app.application.agent_runtime.verification_budget import JOB_KEY
     from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
     from app.infrastructure.xiaox.receipt_projection import (
@@ -564,11 +567,17 @@ def control_xiaox_run(
             if action == "retry" and not ({"message", "attachment_upload_ids"} & data.keys())
             else 0
         )
+        replay_review = (
+            action == "retry"
+            and not ({"message", "attachment_upload_ids"} & data.keys())
+            and can_replay_amount_format_review(run, rows)
+        )
         review_job = run.metadata.get(JOB_KEY) or {}
         if action == "retry" and review_job.get("state") == "blocked" and (
             review_job.get("error_code") == "goal_verification_output_incomplete"
             or review_job.get("output_limit_retry")
-        ) and not review_limit:
+            or review_job.get("replay_contract_review")
+        ) and not (review_limit or replay_review):
             return JSONResponse(
                 {
                     "success": False,
@@ -651,6 +660,13 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
+                if replay_review:
+                    if not can_replay_amount_format_review(parent, rows):
+                        raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
+                    parent.metadata[JOB_KEY].update(
+                        state="pending", next_attempt_at=0, replay_contract_review=True
+                    )
+                    parent.add_event("runtime.goal.verification.requeued", "仅重新校验已保存的核验响应")
                 if review_limit:
                     if settled_output_limit(parent, rows) != review_limit:
                         raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")

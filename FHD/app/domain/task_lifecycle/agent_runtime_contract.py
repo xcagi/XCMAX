@@ -32,7 +32,11 @@ from app.domain.task_lifecycle.goal_review_models import (
 from app.domain.task_lifecycle.goal_review_models import (
     goal_source_catalogue as goal_source_catalogue,
 )
-from app.domain.task_lifecycle.goal_review_models import review_provenance_defects
+from app.domain.task_lifecycle.goal_review_models import (
+    is_reply_amount_format,
+    reply_has_two_decimal_amounts,
+    review_provenance_defects,
+)
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
@@ -291,6 +295,16 @@ def review_schema(
             {
                 "if": {"properties": {"kind": {"enum": ["read", "reply"]}}},
                 "then": {"required": ["file_basis"]},
+            }
+        )
+        assessment["allOf"].append(
+            {
+                "if": {
+                    "required": ["file_basis"],
+                    "properties": {"file_basis": {"enum": ["passages", "complete"]}},
+                },
+                "then": {},
+                "else": {"properties": {"file_citations": {"maxItems": 0}}},
             }
         )
         if source_block_ids and response_block_ids:
@@ -702,6 +716,11 @@ def validate_goal_review(
             errors.append(
                 f"goal_history_scope_invalid: 目标 {goal.goal_id} 的历史来源仅能补充本轮回复条件，不能授权业务动作"
             )
+        if is_reply_amount_format(goal.model_dump()):
+            if goal.file_basis in {"passages", "complete"}:
+                errors.append(f"目标 {goal.goal_id} 的金额格式应根据当前回复核对")
+            if goal.status == "satisfied" and not reply_has_two_decimal_amounts(output):
+                errors.append(f"目标 {goal.goal_id} 的回复金额未保留两位小数")
         if file_evidence is not None and goal.kind in {"read", "reply"} and goal.file_basis is None:
             errors.append(f"目标 {goal.goal_id} 未区分附件事实与独立回复")
         if goal.file_basis in {"passages", "complete"}:

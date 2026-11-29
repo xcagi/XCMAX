@@ -267,6 +267,44 @@ def settled_output_limit(run: Any, rows: list[dict]) -> int:
     return limit if type(limit) is int and limit >= 512 else 0
 
 
+def can_replay_amount_format_review(run: Any, rows: list[dict]) -> bool:
+    """Revalidate settled reply-only format citations without another model or file read."""
+    from app.domain.task_lifecycle.goal_review_models import is_reply_amount_format
+
+    job = run.metadata.get(JOB_KEY) or {}
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    report = run.metadata.get("runtime_goal_verification") or {}
+    progress = job.get("progress") or {}
+    response = progress.get("response") or {}
+    if (
+        run.status != "blocked"
+        or job.get("state") != "blocked"
+        or job.get("error_code") != "goal_verification_invalid_gap"
+        or job.get("replay_contract_review")
+        or (job.get("attempts") or 0) >= 3
+        or metadata.get("coordinator_active")
+        or metadata.get("revoked") is not True
+        or model_unsettled(metadata)
+        or progress.get("state") != "response_received"
+        or progress.get("response_digest") != canonical_digest(response)
+        or response.get("status") != "completed"
+        or not _settled_response_available(job, metadata)
+        or job.get("report_digest") != report.get("report_digest")
+        or report.get("report_digest")
+        != canonical_digest({k: v for k, v in report.items() if k != "report_digest"})
+        or job.get("job_id") != _identity(run, rows, job.get("output", ""))["job_id"]
+        or any(receipt_state(row) not in {"completed", "failed"} for row in rows)
+    ):
+        return False
+    goals = (report.get("review") or {}).get("goals") or []
+    return any(
+        is_reply_amount_format(goal)
+        and goal.get("file_citations")
+        and goal.get("file_basis") in (None, "independent")
+        for goal in goals
+    )
+
+
 def resumable_verification(
     run: Any,
     rows: list[dict],
@@ -414,8 +452,9 @@ def begin_verification(
         }
         if same and previous.get("progress", {}).get("state") == "response_received":
             job["progress"] = copy.deepcopy(previous["progress"])
-        if same and "output_limit_retry" in previous:
-            job["output_limit_retry"] = copy.deepcopy(previous["output_limit_retry"])
+        for key in ("output_limit_retry", "replay_contract_review"):
+            if same and key in previous:
+                job[key] = copy.deepcopy(previous[key])
         if same and "review_repair" in previous:
             job["review_repair"] = copy.deepcopy(previous["review_repair"])
         run.metadata[JOB_KEY] = job
@@ -523,7 +562,7 @@ def finish_verification(
         code = review.get("error_code") or ""
         state = str(review.get("status") or "unavailable")
         retry = {"state": state, "terminal_code": ""}
-        if job.get("output_limit_retry") and state != "verified":
+        if (job.get("output_limit_retry") or job.get("replay_contract_review")) and state != "verified":
             retry = {"state": "blocked", "terminal_code": code}
         elif state not in {"verified", "needs_work"}:
             retry = _retry_state(job, metadata, recoverable=code in _RECOVERABLE)

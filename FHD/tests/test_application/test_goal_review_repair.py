@@ -28,6 +28,26 @@ def _complete_review():
     return review(goal(), goal("再查询second", goal_id="second"))
 
 
+@pytest.mark.parametrize(("amount", "valid"), [("￥30,000.00", True), ("￥30,000.0", False)])
+def test_reply_amount_format_uses_rendered_amount_and_preserves_fact_citation(amount, valid):
+    from app.domain.task_lifecycle.goal_review_models import (
+        normalize_review_provenance,
+        reply_has_two_decimal_amounts,
+    )
+
+    citation = {"source_block_id": "s1", "response_block_id": "r1"}
+    format_goal = goal("金额保留两位小数", kind="constraint", evidence_ids=["response"])
+    fact_goal = goal("列出收款金额", kind="reply", evidence_ids=["response"])
+    format_goal.update(file_basis=None, file_citations=[citation.copy()])
+    fact_goal.update(file_basis="passages", file_citations=[citation.copy()])
+    contract = {"request": {"text": "列出收款金额，金额保留两位小数"}}
+    normalized = normalize_review_provenance(review(format_goal, fact_goal), contract)
+
+    assert not normalized["goals"][0].get("file_citations")
+    assert normalized["goals"][1]["file_citations"] == [citation]
+    assert reply_has_two_decimal_amounts(f"本期收款 {amount}。") is valid
+
+
 def test_shape_and_source_defects_are_reported_in_the_same_original_repair(verifier):
     verifier.run.message = "读取附件并概述"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(
