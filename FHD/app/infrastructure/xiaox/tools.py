@@ -684,6 +684,7 @@ class XiaoxToolBridge:
                 try:
                     review_params = copy.deepcopy(params)
                     source = review_params["input"]["template_path"]
+                    recalled_sha = None
                     if source.startswith("conversation-upload:"):
                         from app.application.agent_runtime.conversation_attachments import (
                             bound_conversation_upload,
@@ -693,8 +694,13 @@ class XiaoxToolBridge:
                         # parent's frozen selection; dispatch still uses the original
                         # reference and the SQL child/call authorization checks.
                         upload = bound_conversation_upload(source, binding.run, binding.context)
+                        assert upload is not None
+                        recalled_sha = upload.sha256
                         review_params["input"]["template_path"] = upload.upload_id
+                        context = {**context, "attachment_upload_ids": [upload.upload_id]}
                     reviewed, changes = review_workbook_write(review_params, context)
+                    if recalled_sha is not None and reviewed["template_sha256"] != recalled_sha:
+                        raise WorkbookPlanError("原会话模板内容已变化，请重新上传原件")
                 except WorkbookFormulaSyntaxError as exc:
                     return self._freeze_formula_repair(binding, args, exc, formula_repair_id)
                 except WorkbookPlanError as exc:

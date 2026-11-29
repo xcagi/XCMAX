@@ -212,6 +212,8 @@ def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
         return raw
     request = contract["request"]["text"]
     for goal in raw["goals"]:
+        if isinstance(goal, dict) and goal.get("file_citations") is None:
+            goal.pop("file_citations", None)
         if (
             isinstance(goal, dict)
             and goal.get("source_id") in {"original_request", "input", "user_request"}

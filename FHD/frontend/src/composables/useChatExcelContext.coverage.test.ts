@@ -17,6 +17,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { ref, effectScope } from 'vue'
 import { useChatExcelContext } from './useChatExcelContext'
+import { apiFetch } from '@/utils/apiBase'
 
 // ── mock 外部边界 ──────────────────────────────────────────────────
 const mockReadPersistedExcelAnalysisContext = vi.fn()
@@ -35,6 +36,7 @@ vi.mock('./useChatPersistence', () => ({
   resolveLinkedSheetGridPreview: (...args: unknown[]) => mockResolveLinkedSheetGridPreview(...args),
 }))
 
+vi.mock('@/utils/apiBase', () => ({ apiFetch: vi.fn() }))
 vi.mock('@/utils/multimodalAttachments', () => ({
   filesToMultimodalRows: (...args: unknown[]) => mockFilesToMultimodalRows(...args),
 }))
@@ -630,6 +632,22 @@ describe('attachment ownership during asynchronous file reads', () => {
     expect(ctx.captureChatArtifacts()).toMatchObject({ ids: [], uploadIds: ['word-1'] })
     expect(mockFilesToMultimodalRows).not.toHaveBeenCalled()
     expect(deps.addAndSaveMessage).not.toHaveBeenCalled()
+  })
+
+  it('flags workbooks without an owned receipt even when their artifact was created', async () => {
+    const ctx = useChatExcelContext(makeDeps())
+    vi.mocked(apiFetch).mockResolvedValueOnce(new Response(JSON.stringify({
+      results: [
+        { name: '无凭证.xlsx', status: 'ok', artifact: { id: 'artifact-only' } },
+        { name: '正常.xlsx', status: 'ok', artifact: { id: 'accepted', elt_upload_id: 'owned' } },
+        { name: '损坏.xlsx', status: 'failed' },
+      ],
+    })))
+    const selected = ['无凭证.xlsx', '正常.xlsx', '损坏.xlsx'].map(name => new File(['test'], name))
+    await expect(ctx.stageArtifactFiles(selected)).resolves.toBe(1)
+    expect(ctx.artifactStaging.value).toEqual([{ filename: '正常.xlsx', artifact_id: 'accepted' }])
+    expect(ctx.unsupportedStaging.value).toEqual(['无凭证.xlsx', '损坏.xlsx'])
+    expect(ctx.captureChatArtifacts()).toMatchObject({ ids: ['accepted'], uploadIds: ['owned'] })
   })
 
   it('drops a Word upload response after the composer switches conversations', async () => {

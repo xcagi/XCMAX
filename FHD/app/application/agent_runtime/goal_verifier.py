@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import ValidationError
 
+from app.application.agent_runtime.conversation_attachments import recalled_conversation_uploads
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
@@ -410,6 +411,10 @@ def verify_runtime_goal(
     request_view = {
         key: value for key, value in contract["request"].items() if key != "context_evidence"
     }
+    if recalled := recalled_conversation_uploads(contract["request"]):
+        request_view["recalled_attachments"] = [
+            {"name": item["name"], "upload_id": item["upload_id"]} for item in recalled
+        ]
     action_catalog: dict[str, list[str]] | None = None
     if contract["scope"].get("requested_deliverable") == "action_plan":
         from app.infrastructure.xiaox.tools import XiaoxToolBridge

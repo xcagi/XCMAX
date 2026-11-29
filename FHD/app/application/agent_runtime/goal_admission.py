@@ -214,23 +214,23 @@ def prepare_runtime_goal(
         if isinstance(attached, dict) and "attachment_upload_ids" in attached:
             context["attachment_upload_ids"] = copy.deepcopy(attached["attachment_upload_ids"])
     try:
-        _context, artifacts = resolve_attachment_context(context)
+        _context, artifacts = resolve_attachment_context(context, batch_manifest=True)
     except AttachmentInputError as exc:
         return RuntimeGoal(contract=build_goal_contract(run, history=history), question=str(exc))
     evidence = _context_evidence(run, context)
-    if not artifacts:
-        from app.application.agent_runtime.conversation_attachments import (
-            EVIDENCE_SOURCE,
-            conversation_upload_context,
-            conversation_upload_directory,
-        )
+    from app.application.agent_runtime.conversation_attachments import (
+        EVIDENCE_SOURCE,
+        conversation_upload_context,
+        conversation_upload_directory,
+    )
 
-        if previous := conversation_upload_directory(run, context):
-            directory: dict[str, Any] = {"source": EVIDENCE_SOURCE, "entries": previous}
-            if verified_read := conversation_upload_context(run, context, previous):
-                key = "verified_reads" if isinstance(verified_read, list) else "verified_read"
-                directory[key] = verified_read
-            evidence.append(directory)
+    selected_ids = {item["metadata"]["upload_id"] for item in artifacts}
+    if previous := conversation_upload_directory(run, context, exclude_upload_ids=selected_ids):
+        directory: dict[str, Any] = {"source": EVIDENCE_SOURCE, "entries": previous}
+        if not artifacts and (verified_read := conversation_upload_context(run, context, previous)):
+            key = "verified_reads" if isinstance(verified_read, list) else "verified_read"
+            directory[key] = verified_read
+        evidence.append(directory)
     return RuntimeGoal(
         contract=build_goal_contract(
             run,

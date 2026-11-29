@@ -19,11 +19,15 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
+MAX_CHAT_ATTACHMENTS = 50
+MAX_CHAT_ATTACHMENT_BATCH_BYTES = 48 * 1024 * 1024
 MAX_TEXT = 24_000
 _CONTEXT_FILE_BYTES = 256 * 1024
 _CONTEXT_PACKAGE_BYTES = 2 * 1024 * 1024
 _CONTEXT_TEXT_BYTES = 16 * 1024
 _CONTEXT_SUFFIXES = frozenset({".csv", ".docx"})
+_SPREADSHEET_SUFFIXES = frozenset({".xlsx", ".xlsm", ".csv"})
+_DOCUMENT_SUFFIXES = frozenset({".docx", ".pdf", ".png", ".jpg", ".jpeg"})
 
 
 class AttachmentInputError(ValueError):
@@ -244,23 +248,29 @@ def _decode(
 
 
 def resolve_attachment_inputs(
-    context: dict[str, Any], *, inline_context: bool = False
+    context: dict[str, Any], *, inline_context: bool = False, batch_manifest: bool = False
 ) -> list[dict[str, Any]]:
     ids = context.get("attachment_upload_ids")
     if ids is None:
         return []  # Legacy evidence remains untrusted context, never an ingestible artifact.
     if (
         not isinstance(ids, list)
-        or not 1 <= len(ids) <= 4
+        or not ids
         or any(not isinstance(item, str) or not item or len(item) > 80 for item in ids)
         or len(set(ids)) != len(ids)
     ):
         raise AttachmentInputError("附件引用无效，请重新上传")
+    limit = MAX_CHAT_ATTACHMENTS if batch_manifest and not inline_context else 4
+    if len(ids) > limit:
+        raise AttachmentInputError(f"本次最多接收 {limit} 个附件，请分批选择")
     if validate_actor_context(context) is not None:
         raise AttachmentInputError("附件需要有效登录授权，请重新登录")
     owner, tenant = int(context["user_id"]), int(context["tenant_id"])
     budget = _InlineReadBudget() if inline_context else None
+    large_manifest = batch_manifest and len(ids) > 4
     artifacts = []
+    total_bytes = 0
+    inline_count = 0
     with tenant_scope(tenant), get_db() as db:
         for upload_id in ids:
             row = (
@@ -278,6 +288,10 @@ def resolve_attachment_inputs(
             if expiry is None or expiry.replace(tzinfo=UTC) <= datetime.now(UTC):
                 raise AttachmentInputError("附件已过期，请重新上传")
             max_bytes = budget.file_bytes if budget is not None else MAX_ATTACHMENT_BYTES
+            if large_manifest:
+                total_bytes += row.size_bytes
+                if total_bytes > MAX_CHAT_ATTACHMENT_BATCH_BYTES:
+                    raise AttachmentInputError("本批附件超过 48 MB，请分批选择")
             if budget is not None and (
                 row.suffix not in _CONTEXT_SUFFIXES or row.size_bytes > max_bytes
             ):
@@ -293,12 +307,24 @@ def resolve_attachment_inputs(
                 or hashlib.sha256(raw).hexdigest() != row.sha256
             ):
                 raise AttachmentInputError("附件内容校验失败，请重新上传")
-            try:
-                text, coverage = _decode(raw, row.suffix, budget=budget)
-            except (OSError, ValueError, RuntimeError, ImportError) as exc:
-                raise AttachmentInputError("附件解析失败，请重新上传可读取的文件") from exc
-            if not text.strip():
-                raise AttachmentInputError("附件没有可读取的文字，请重新上传清晰文件")
+            spreadsheet = row.suffix in _SPREADSHEET_SUFFIXES
+            if large_manifest and (spreadsheet or (
+                inline_count >= 4 and row.suffix in _DOCUMENT_SUFFIXES
+            )):
+                reader = "表格读取工具" if spreadsheet else "conversation_history.read_attachment"
+                text, coverage = "", {
+                    "truncated": True,
+                    "method": "deferred",
+                    "notice": f"已核对原文件，尚未读取内容。请按 upload_id 使用 {reader}。",
+                }
+            else:
+                inline_count += 1
+                try:
+                    text, coverage = _decode(raw, row.suffix, budget=budget)
+                except (OSError, ValueError, RuntimeError, ImportError) as exc:
+                    raise AttachmentInputError("附件解析失败，请重新上传可读取的文件") from exc
+                if not text.strip():
+                    raise AttachmentInputError("附件没有可读取的文字，请重新上传清晰文件")
             if budget is not None:
                 budget.file_bytes -= len(raw)
                 budget.text_bytes -= len(text.encode("utf-8"))
@@ -323,9 +349,9 @@ def resolve_attachment_inputs(
     return artifacts
 
 
-def resolve_attachment_context(context: dict[str, Any]):
+def resolve_attachment_context(context: dict[str, Any], *, batch_manifest: bool = False):
     """Shared planning boundary for chat, streaming chat and durable Agent runs."""
-    artifacts = resolve_attachment_inputs(context)
+    artifacts = resolve_attachment_inputs(context, batch_manifest=batch_manifest)
     if not artifacts:
         return dict(context), artifacts
     return {

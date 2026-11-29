@@ -293,22 +293,22 @@ def review_schema(
                 "then": {"required": ["file_basis"]},
             }
         )
-        assessment["allOf"].append(
-            {
-                "if": {
-                    "required": ["file_basis"],
-                    "properties": {
-                        "file_basis": {"enum": ["passages", "complete"]},
-                        "status": {"const": "satisfied"},
-                    },
-                },
-                "then": {
-                    "required": ["file_citations"],
-                    "properties": {"file_citations": {"minItems": 1}},
-                },
-            }
-        )
         if source_block_ids and response_block_ids:
+            assessment["allOf"].append(
+                {
+                    "if": {
+                        "required": ["file_basis"],
+                        "properties": {
+                            "file_basis": {"enum": ["passages", "complete"]},
+                            "status": {"const": "satisfied"},
+                        },
+                    },
+                    "then": {
+                        "required": ["file_citations"],
+                        "properties": {"file_citations": {"minItems": 1}},
+                    },
+                }
+            )
             schema["$defs"]["FileCitation"] = {
                 "type": "object",
                 "additionalProperties": False,
@@ -321,6 +321,12 @@ def review_schema(
         else:
             properties["file_citations"].update(maxItems=0, items=False)
             schema["$defs"].pop("FileCitation")
+            assessment["allOf"].append(
+                {
+                    "if": {"properties": {"status": {"const": "satisfied"}}},
+                    "then": {"properties": {"file_basis": {"const": "independent"}}},
+                }
+            )
     return schema
 
 
@@ -767,7 +773,11 @@ def validate_goal_review(
                         errors.append(f"目标 {goal.goal_id} 重用了 {owners[0]} 的同一写入回执")
             elif any(not verified.get(key, {}).get("read_only", True) for key in selected):
                 errors.append(f"只读目标 {goal.goal_id} 包含额外写入")
-        elif goal.status != "satisfied" or selected - verified.keys():
+        elif (
+            goal.status != "satisfied"
+            or selected - verified.keys() - {"response"}
+            or ("response" in selected and (goal.source_id != "request" or not output.strip()))
+        ):
             errors.append(f"约束 {goal.goal_id} 的核验无效")
     if deferred_preferences and not any(
         goal.kind == "reply"

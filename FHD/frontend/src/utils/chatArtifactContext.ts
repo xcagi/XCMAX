@@ -47,6 +47,7 @@ export async function uploadChatArtifactsDetailed(
   files: File[],
   isCurrent: () => boolean = () => true,
   addArtifacts = addChatArtifacts,
+  requireUploadId = false,
 ): Promise<UploadedChatArtifact[]> {
   if (!files.length) return []
   try {
@@ -65,7 +66,7 @@ export async function uploadChatArtifactsDetailed(
           ...(uploadId ? { uploadId } : {}),
         }
       })
-      .filter((row) => row.id)
+      .filter((row) => row.id && (!requireUploadId || row.uploadId))
     if (!isCurrent()) return []
     if (rows.length) addArtifacts(rows)
     return rows

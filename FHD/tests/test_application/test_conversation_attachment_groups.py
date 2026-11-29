@@ -20,7 +20,9 @@ from app.application.agent_orchestrator.run_sql_repository import (
 )
 from app.application.agent_runtime import goal_admission
 from app.application.agent_runtime.conversation_attachments import (
+    bound_conversation_upload,
     conversation_upload_context,
+    original_conversation_uploads,
     recalled_attachment_view,
 )
 from app.application.agent_runtime.xiaox_runtime import _input_text
@@ -117,6 +119,86 @@ def _sample_document():
     return out.getvalue()
 
 
+def test_large_mixed_selection_remains_readable_by_reference_across_turns(selection):
+    from app.application.tools.workflow_spreadsheet_scope import _resolve_owned_upload
+
+    actor, context, upload, current, freeze, record, next_turn = selection
+    document = _sample_document()
+    ids = [upload(f"statement-{i}.docx", document) for i in range(10)]
+    ids.extend(upload(f"source-{i}.csv", b"name,count\nsample,2\n") for i in range(16))
+    artifacts = inputs.resolve_attachment_inputs(
+        {**context, "attachment_upload_ids": ids}, batch_manifest=True
+    )
+    assert "ALPHA-VERIFIED-BODY" in artifacts[0]["preview"]["text"]
+    assert all(
+        item["preview"]["text"] == "" and item["preview"]["coverage"]["truncated"]
+        for item in artifacts[4:]
+    )
+    run = current("batch")
+    freeze(run, attachments=artifacts)
+    record(run)
+    assert [item.upload_id for item in original_conversation_uploads(run)] == ids
+    assert bound_conversation_upload(ids[-1], run, context, explicit=False).upload_id == ids[-1]
+    with tenant_scope(actor.tenant_id), get_db() as db:
+        resolved = _resolve_owned_upload(
+            db, ids[-1], {**context, "attachment_upload_ids": ids}, actor.user_id
+        )
+        assert resolved.id == ids[-1]
+    followup = next_turn()
+    followup_goal = goal_admission.prepare_runtime_goal(XiaoxBinding(followup)).contract
+    freeze(followup, context_evidence=followup_goal["request"]["context_evidence"])
+    [directory] = followup.metadata["runtime_goal_contract"]["request"]["context_evidence"]
+    assert len(directory["entries"]) == len(ids) and "verified_reads" not in directory
+    for index in (9, len(ids) - 1):
+        entry = directory["entries"][index]
+        binding = bound_conversation_upload(entry["upload_id"], followup, context)
+        assert binding is not None and binding.upload_id == ids[index]
+        [artifact] = inputs.resolve_attachment_inputs({**context, "attachment_upload_ids": [binding.upload_id]})
+        assert artifact["metadata"]["sha256"] == binding.sha256
+        assert artifact["preview"]["coverage"]["truncated"] is False
+    assert "ALPHA-TABLE" not in _input_text(followup.message, [], None, goal=followup_goal)
+
+
+def test_current_upload_keeps_old_batch_references_without_inlining(selection, monkeypatch):
+    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
+
+    _, context, upload, current, freeze, record, next_turn = selection
+    old = upload("旧对账单.docx", _sample_document())
+    old_rows = b"name,count\nsample,1\n"
+    old_sheet = upload("旧出货.csv", old_rows)
+    reused = upload("继续使用.csv", b"name,count\nsample,2\n")
+    new = upload("当期.csv", b"name,count\nsample,3\n")
+    original = current("first-batch")
+    freeze(original, attachments=inputs.resolve_attachment_inputs({
+        **context, "attachment_upload_ids": [old, old_sheet, reused],
+    }))
+    record(original)
+
+    run = next_turn()
+    run.metadata["_xiaox_input_data"] = {"attachment_upload_ids": [new, reused]}
+    goal = goal_admission.prepare_runtime_goal(XiaoxBinding(run)).contract
+    request = goal["request"]
+    freeze(run, attachments=request["attachments"], context_evidence=request["context_evidence"])
+    assert [artifact["metadata"]["upload_id"] for artifact in request["attachments"]] == [new, reused]
+    [directory] = request["context_evidence"]
+    entry, sheet_entry = directory["entries"]
+    assert entry["name"] == "旧对账单.docx"
+    assert set(directory) == {"source", "entries"}
+    assert bound_conversation_upload(entry["upload_id"], run, context).upload_id == old
+    assert bound_conversation_upload("继续使用.csv", run, context, explicit=False).upload_id == reused
+    monkeypatch.setattr(
+        "app.infrastructure.xiaox.receipts.action_parent", lambda _: (None, XiaoxBinding(run), None)
+    )
+    tool_context = {**context, "attachment_upload_ids": [new, reused]}
+    with tenant_scope(int(context["tenant_id"])), workflow_file_snapshot(
+        sheet_entry["upload_id"], tool_context
+    ) as snapshot:
+        assert snapshot.read_bytes() == old_rows
+    model_input = _input_text(run.message, [], None, goal=goal)
+    assert entry["upload_id"] in model_input and "当期.csv" in model_input
+    assert "ALPHA-VERIFIED-BODY" not in model_input
+
+
 @pytest.mark.parametrize("invalidate", ["hash", "expiry"])
 def test_explicit_previous_sql_selection_is_reopened_and_exposed_as_one_group(
     selection, trusted_actor, invalidate
@@ -142,6 +224,11 @@ def test_explicit_previous_sql_selection_is_reopened_and_exposed_as_one_group(
     assert {file["source_run_id"] for file in group} == {original.run_id}
     assert all(file["coverage"]["truncated"] is False for file in group)
     assert recalled_attachment_view(run, run.metadata["runtime_context"]) == group
+    for upload_id, view in zip(ids, group, strict=True):
+        attachment = bound_conversation_upload(
+            view["name"], run, run.metadata["runtime_context"], explicit=False
+        )
+        assert attachment is not None and attachment.upload_id == upload_id
     assert (
         conversation_upload_context(
             run,

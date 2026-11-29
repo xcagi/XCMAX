@@ -12,8 +12,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, v
 
 REFERENCE_PREFIX = "conversation-upload:"
 EVIDENCE_SOURCE = "conversation_uploads"
-_MAX_REFERENCES = 8
 _MAX_GROUP = 4
+_MAX_ORIGINAL_RUNS = 16
 
 AttachmentViews = dict[str, Any] | list[dict[str, Any]]
 
@@ -52,6 +52,8 @@ def conversation_upload_scope(context: dict[str, Any]) -> RunContextScope | None
 
 
 def original_conversation_uploads(run: AgentRun) -> list[ConversationUpload]:
+    from app.application.agent_orchestrator.attachment_inputs import MAX_CHAT_ATTACHMENTS
+
     if run.metadata.get("runtime_type") != "xiaox":
         return []
     try:
@@ -62,7 +64,7 @@ def original_conversation_uploads(run: AgentRun) -> list[ConversationUpload]:
     except (KeyError, TypeError, ValueError):
         return []
     entries = []
-    for item in attachments[:4] if isinstance(attachments, list) else ():
+    for item in attachments[:MAX_CHAT_ATTACHMENTS] if isinstance(attachments, list) else ():
         if not isinstance(item, dict) or item.get("source") != "owned_elt_upload":
             continue
         metadata = item.get("metadata") or {}
@@ -82,8 +84,6 @@ def original_conversation_uploads(run: AgentRun) -> list[ConversationUpload]:
 
 
 def conversation_upload_evidence(request: dict[str, Any]) -> dict[str, Any]:
-    if request.get("attachments"):
-        return {}
     return next(
         (
             item
@@ -105,7 +105,10 @@ def recalled_conversation_uploads(request: dict[str, Any]) -> list[dict[str, str
     return entries
 
 
-def conversation_upload_directory(run: AgentRun, context: dict[str, Any]) -> list[dict[str, str]]:
+def conversation_upload_directory(
+    run: AgentRun, context: dict[str, Any], *, exclude_upload_ids: set[str] | None = None
+) -> list[dict[str, str]]:
+    from app.application.agent_orchestrator.attachment_inputs import MAX_CHAT_ATTACHMENTS
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.db.models.elt import EltUpload
     from app.db.session import get_db
@@ -126,12 +129,13 @@ def conversation_upload_directory(run: AgentRun, context: dict[str, Any]) -> lis
                 .get("attachments")
             )
         ),
-        limit=_MAX_REFERENCES * 2,
+        limit=_MAX_ORIGINAL_RUNS,
     )
     uploads: dict[str, ConversationUpload] = {}
     for earlier in sorted(originals, key=lambda item: (item.created_at, item.run_id), reverse=True):
         for ref in original_conversation_uploads(earlier):
-            uploads.setdefault(ref.upload_id, ref)
+            if not exclude_upload_ids or ref.upload_id not in exclude_upload_ids:
+                uploads.setdefault(ref.upload_id, ref)
     if not uploads:
         return []
     with tenant_scope(int(scope.tenant_id)), get_db() as db:
@@ -147,7 +151,7 @@ def conversation_upload_directory(run: AgentRun, context: dict[str, Any]) -> lis
         )
     available = dict(rows)
     return [ref.descriptor() for key, ref in uploads.items() if available.get(key) == ref.sha256][
-        :_MAX_REFERENCES
+        :MAX_CHAT_ATTACHMENTS
     ]
 
 
@@ -293,25 +297,43 @@ def recalled_attachment_view(run: AgentRun, context: dict[str, Any]) -> Attachme
 
 
 def resolve_conversation_upload(value: str, context: dict[str, Any]) -> ConversationUpload | None:
-    if not value.startswith(REFERENCE_PREFIX):
+    explicit = value.startswith(REFERENCE_PREFIX)
+    if not explicit and not (
+        context.get("source") == "xiaox_runtime"
+        and context.get("run_id") and "/" not in value and "\\" not in value
+    ):
         return None
     from app.infrastructure.xiaox.receipts import action_parent
 
     parent = action_parent(context)
     if parent is None:
+        if not explicit:
+            return None
         raise PermissionError("该附件引用只在原会话中可用")
     _, binding, _ = parent
-    return bound_conversation_upload(value, binding.run, binding.context)
+    return bound_conversation_upload(value, binding.run, binding.context, explicit=explicit)
 
 
 def bound_conversation_upload(
-    value: str, run: AgentRun, context: dict[str, Any]
-) -> ConversationUpload:
+    value: str, run: AgentRun, context: dict[str, Any], *, explicit: bool = True
+) -> ConversationUpload | None:
     """Resolve a frozen parent reference before a child exists, without executing it."""
     if validate_runtime_goal(run) != run.metadata.get("runtime_goal_digest"):
         raise PermissionError("原任务目标绑定已变化")
     request = run.metadata["runtime_goal_contract"]["request"]
-    for item in recalled_conversation_uploads(request):
-        if item["upload_id"] == value:
-            return _scoped_conversation_upload(run, context, item)
-    raise PermissionError("本轮没有该附件引用，请在原会话重新选择附件")
+    entries = recalled_conversation_uploads(request)
+    if explicit:
+        for item in entries:
+            if item["upload_id"] == value:
+                return _scoped_conversation_upload(run, context, item)
+        raise PermissionError("本轮没有该附件引用，请在原会话重新选择附件")
+    current = original_conversation_uploads(run)
+    matches = [upload for upload in current if upload.upload_id == value]
+    if not matches:
+        matches = [upload for upload in current if upload.name == value]
+    recalled = [item for item in entries if item["name"] == value]
+    if len(matches) + len(recalled) > 1:
+        raise PermissionError("当前会话存在多个同名附件，请使用对应的 upload_id")
+    if matches:
+        return matches[0]
+    return _scoped_conversation_upload(run, context, recalled[0]) if recalled else None

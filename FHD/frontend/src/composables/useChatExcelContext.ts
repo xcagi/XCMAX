@@ -138,10 +138,22 @@ export function useChatExcelContext(deps: UseChatExcelContextDeps) {
   async function stageArtifactFiles(list: File[]): Promise<number> {
     if (!list.length) return 0
     const isCurrent = captureAttachmentScope()
-    const workbooks = list.filter(file => !isChatWordAttachment(file.name))
-    const uploaded = await uploadChatArtifactsDetailed(workbooks, isCurrent, artifacts.addChatArtifacts)
+    const slots = Math.max(0, 50 - artifactStaging.value.length)
+    const selected = list.slice(0, slots)
+    noteUnsupportedFiles(list.slice(slots).map((file) => file.name))
+    const workbooks = selected.filter(file => !isChatWordAttachment(file.name))
+    const uploaded = await uploadChatArtifactsDetailed(workbooks, isCurrent, artifacts.addChatArtifacts, true)
+    if (!isCurrent()) return 0
+    const remaining = [...uploaded]
+    const skipped = workbooks.filter((file) => {
+      const index = remaining.findIndex((row) => row.name === file.name.trim())
+      if (index < 0) return true
+      remaining.splice(index, 1)
+      return false
+    })
+    noteUnsupportedFiles(skipped.map((file) => file.name))
     const chips = uploaded.map(row => ({ filename: row.name, artifact_id: row.id }))
-    for (const file of list.filter(file => isChatWordAttachment(file.name))) {
+    for (const file of selected.filter(file => isChatWordAttachment(file.name))) {
       if (!isCurrent()) return 0
       try {
         const receipt = await uploadChatWordAttachment(file)
@@ -153,7 +165,7 @@ export function useChatExcelContext(deps: UseChatExcelContextDeps) {
       }
     }
     if (!isCurrent()) return 0
-    artifactStaging.value = [...artifactStaging.value, ...chips].slice(-50)
+    artifactStaging.value = [...artifactStaging.value, ...chips]
     return chips.length
   }
 

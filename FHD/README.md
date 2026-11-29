@@ -137,7 +137,7 @@ ELT 仍沿原 `EltRun` / `EltRunRow` 与 Codex、LangGraph 的批准任务执行
 | XLSX / XLSM | [openpyxl 3.1.5](https://openpyxl.readthedocs.io/en/3.1.5/)（MIT）及标准库 OOXML ZIP（PSF-2.0） | 实际原生单元格、全部工作表目录、类型、公式/缓存、样式和原生对象；宏和外部链接仅作来源证据，不执行；图表页与未解释对象明确 partial。 |
 | CSV / TSV | Python 标准库 `csv`（PSF-2.0） | 共用流式读取，保留重复/空表头、引号内换行、空白及物理行区间；兼容列名消歧不覆盖原表头。 |
 | JSON / XML | 标准库 `json`（PSF-2.0）、[defusedxml 0.7.1](https://github.com/tiran/defusedxml)（PSF-2.0） | 原生嵌套树、JSON Pointer/XML 节点路径；拒绝重复 JSON 键、非有限数、DTD/外部实体及超预算结构。 |
-| DOCX | [python-docx 1.2.0](https://github.com/python-openxml/python-docx)（MIT） | 段落/表格原顺序、合并、嵌套表格、页眉页脚及 OOXML 来源；绘图与分页渲染不计完整支持。 |
+| DOCX | [python-docx 1.2.0](https://github.com/python-openxml/python-docx)（MIT） | 段落/表格原顺序、合并、嵌套表格、页眉页脚及 OOXML 来源；绘图与分页渲染不计完整支持。混合附件超出内联额度时，由原会话的只读工具按需解析已登记原件。 |
 | PPTX | [python-pptx 1.0.2](https://github.com/scanny/python-pptx)（MIT） | 幻灯片、形状、表格合并、备注及 EMU 坐标；组内坐标保留原坐标系，不声称像素渲染等价。 |
 | 文本 PDF | [pdfplumber 0.11.10](https://github.com/jsvine/pdfplumber)（MIT）、[pypdf 6.21.4](https://github.com/py-pdf/pypdf)（BSD-3-Clause） | 逐页文字/表格几何与原件来源；无文本页要求 OCR，复杂版面识别不以文字提取成功代替。 |
 | HTML | [lxml 6.1.3](https://github.com/lxml/lxml)（BSD-3-Clause） | 静态 DOM、节点路径及 rowspan/colspan；禁网络解析、不执行脚本，动态内容缺失明确 partial。 |

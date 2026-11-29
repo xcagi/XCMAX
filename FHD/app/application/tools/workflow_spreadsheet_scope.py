@@ -25,6 +25,7 @@ from app.application.agent_orchestrator.artifact_files import (
     store_scoped_run_file,
     store_spreadsheet,
 )
+from app.application.agent_orchestrator.attachment_inputs import MAX_CHAT_ATTACHMENTS
 from app.application.elt.service import get_elt_service
 from app.application.office_parse_app_service import EMPLOYEE_BY_SUFFIX
 from app.application.shipment_excel_elt_security import (
@@ -157,7 +158,7 @@ def _resolve_owned_upload(
     if ids is not None:
         if (
             not isinstance(ids, list)
-            or not 1 <= len(ids) <= 4
+            or not 1 <= len(ids) <= MAX_CHAT_ATTACHMENTS
             or any(not isinstance(item, str) or not item or len(item) > 80 for item in ids)
             or len(set(ids)) != len(ids)
         ):
@@ -270,8 +271,9 @@ def workflow_file_snapshot(file_path: str, context: dict[str, Any]) -> Iterator[
         content, suffix = prior
     else:
         with get_db() as db:
+            lookup = {**context, "attachment_upload_ids": [reference.upload_id]} if reference else context
             selected = _resolve_owned_upload(
-                db, reference.upload_id if reference else file_path, context, actor.id
+                db, reference.upload_id if reference else file_path, lookup, actor.id
             )
             if selected is None:
                 raise PermissionError("文件不属于当前账号或当前任务，请明确选择 upload_id")

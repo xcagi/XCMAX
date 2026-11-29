@@ -56,6 +56,42 @@ def _write_goal(goal_id: str, source: str, evidence_id: str) -> dict:
     }
 
 
+def test_file_review_schema_accepts_structured_read_when_no_text_citation_blocks_exist():
+    message = "读取表格"
+    contract = build_goal_contract(AgentRun(user_id="71", message=message))
+    schema = review_schema(
+        contract, receipt_ids=("read-child",), verified_receipt_ids=("read-child",), file_evidence={}
+    )
+    validator = Draft202012Validator(schema)
+    goal = _write_goal("read", message, "read-child")
+    goal.update(kind="read", file_basis="independent")
+    raw = {**_review(goal), "feedback_disposition": "none"}
+    assert validator.is_valid(raw)
+    goal["file_basis"] = "passages"
+    assert not validator.is_valid(raw)
+    goal["status"] = "unmet"
+    assert validator.is_valid(raw)
+
+
+@pytest.mark.parametrize(
+    "output,verified,valid",
+    [("只读结果", True, True), ("", True, False), ("只读结果", False, False)],
+)
+def test_current_constraint_can_cite_both_verified_read_and_response(output, verified, valid):
+    message = "只读附件并说明来源"
+    contract = build_goal_contract(AgentRun(user_id="71", message=message))
+    row = _batch_write_row("read-child", 1)
+    row["read_only"] = True
+    row["receipt"]["verified"] = verified
+    snapshot = goal_evidence_snapshot(contract, [row], output)
+    goal = _write_goal("read-scope", message, "read-child")
+    goal.update(kind="constraint", evidence_ids=["read-child", "response"])
+    _, errors = validate_goal_review(_review(goal), contract, snapshot, output)
+    assert (errors == []) == valid
+    if not valid:
+        assert any("的核验无效" in error for error in errors)
+
+
 def test_batch_write_receipt_backs_as_many_atomic_goals_as_verified_changes():
     message = "写入日期，写入金额，设置金额公式"
     run = AgentRun(user_id="71", message=message, run_id="run-batch")
