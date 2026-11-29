@@ -1,5 +1,6 @@
 """Real SQLite catalog authority survives ordinary saves and lifecycle controls."""
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -16,6 +17,7 @@ from app.application.agent_orchestrator.catalog_product_edit import (
     verify_receipt_authority,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.db.models.agent import AgentRunRecord
 from app.db.models.user import Session as UserSession
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_catalog_product_edits import (
@@ -156,7 +158,20 @@ def test_lifecycle_retention_does_not_release_or_dispatch(catalog, approved, sta
     c = catalog
     run, body = prepare(c) if approved else unapproved(c)
     run.status = status
-    c.runs.save(run)
+    if not approved and status == "failed":
+        before = host_rows(c)
+        with pytest.raises(ValueError, match="waiting_user → failed"):
+            c.runs.save(run)
+        assert host_rows(c) == before
+        # Historical unapproved failures must retain their signed authority.
+        # Seed the old SQL row; ordinary new writes cannot create this edge.
+        with c.runs.transaction() as db:
+            record = db.get(AgentRunRecord, run.run_id)
+            payload = json.loads(record.payload_json)
+            payload["status"] = record.status = status
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
+    else:
+        c.runs.save(run)
     stored, claim, state = original(c.actor.principal, body["operation_id"])
     assert state == "pending"
     with pytest.raises(ValueError, match="not running"):

@@ -278,6 +278,31 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     return state
 
 
+def test_reconciliation_accepts_only_the_exact_frozen_receipt_projection(receipt_task):
+    from app.infrastructure.xiaox.receipt_projection import (
+        project_receipt_state,
+        valid_receipt_projection_update,
+    )
+
+    state = receipt_task
+    state.complete_child()
+    rows = state.store.receipt_snapshot(state.parent_id)
+    previous = state.repository.get(state.parent_id)
+    projected = project_receipt_state(previous, rows)
+    assert projected is not None and projected.status == "running"
+    assert valid_receipt_projection_update(projected, previous)
+    for field, value in (("status", "completed"), ("message", "replacement goal")):
+        forged = copy.deepcopy(projected)
+        setattr(forged, field, value)
+        assert not valid_receipt_projection_update(forged, previous)
+        with state.repository.transaction() as db:
+            assert not state.repository.save_if_unchanged_in_session(
+                db, forged, previous, allow_verified_xiaox_recovery=True
+            )
+        assert state.repository.get(previous.run_id).to_dict() == previous.to_dict()
+    assert state.effect_count() == 1
+
+
 @pytest.mark.parametrize("read_child", [False, True])
 def test_approved_child_continues_original_parent_and_requires_independent_review(
     receipt_task, read_child

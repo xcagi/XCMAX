@@ -71,6 +71,42 @@ def test_dispatcher_rejects_missing_persisted_plan(actor):
     assert executor.contexts == []
 
 
+@pytest.mark.parametrize("status", ["planning", "running", "retrying", "unknown", "paused"])
+def test_dispatch_staging_cannot_requeue_an_existing_attempt(actor, status):
+    repository = InMemoryAgentRunRepository()
+    run = _queued_run(actor, "existing-attempt")
+    run.status = status
+    previous = repository.save(run)
+    service = AgentOrchestrator(repository=repository)
+    assert service.stage_run_for_dispatch(run.run_id).to_dict() == previous.to_dict()
+    assert repository.get(run.run_id).to_dict() == previous.to_dict()
+
+
+def test_dispatch_staging_is_idempotent_and_loses_to_concurrent_cancel(actor, monkeypatch):
+    repository = InMemoryAgentRunRepository()
+    service = AgentOrchestrator(repository=repository)
+    queued = repository.save(_queued_run(actor, "stage-once"))
+    first = service.stage_run_for_dispatch(queued.run_id)
+    assert first.status == "queued"
+    assert service.stage_run_for_dispatch(queued.run_id).to_dict() == first.to_dict()
+    assert sum(event.event_type == "task.queued" for event in first.events) == 1
+
+    other = repository.save(_queued_run(actor, "cancel-before-stage"))
+    save_cas = repository.save_if_unchanged
+
+    def cancel_before_cas(candidate, previous):
+        cancelled = repository.get(previous.run_id)
+        cancelled.status = "cancelled"
+        repository.save(cancelled)
+        return save_cas(candidate, previous)
+
+    monkeypatch.setattr(repository, "save_if_unchanged", cancel_before_cas)
+    stopped = service.stage_run_for_dispatch(other.run_id)
+    assert stopped.status == "cancelled"
+    assert "dispatch" not in stopped.metadata
+    assert not any(event.event_type == "task.queued" for event in stopped.events)
+
+
 class _ConcurrentExecutor:
     def __init__(self) -> None:
         self.release = threading.Event()

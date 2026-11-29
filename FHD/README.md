@@ -516,7 +516,7 @@ MODstore `VIBE_AGENT_V2` 保持默认关闭。脚本循环沿用原 AgentLoop �
 
 正式业务工作流使用 [LangGraph 原生检查点](https://docs.langchain.com/oss/python/langgraph/checkpointers)（核心 1.2.10、checkpoint 4.3.0、SQLite 3.1.2、Postgres 3.1.1+xcagi.1，MIT，源码与许可见 `packages/xcagi_langgraph_*`），在原 run 内恢复参数澄清、审批和安全步骤。通用自然语言任务恢复原 Codex thread，保存的原始目标与补答不变；新动作和已冻结工作流各自沿原权限与审批执行。运行快照 CAS 不代替执行租约，队列继续使用现有条件更新、租约及未决效果核对。DatasetRag 保留答案来源与查询范围；批量导入先读取已执行文件回执，只处理原授权范围中的未完成项。未知写入保留待核对。
 
-统一执行入口与任务状态继续复用上述 LangGraph 和现有 task/run/step、审批、轮次回执组件，新增部分限于本产品的授权范围、原子准入和状态投影；不增加第二套调度服务。复用与对照来源如下，具体缺口和未完成的验收见 [流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
+统一执行入口与任务状态继续复用上述 LangGraph、SQLAlchemy 和现有 task/run/step、审批、轮次回执组件。`domain/task_lifecycle/machine.py` 定义状态类型与合法迁移，AgentRun 和执行队列的内存/SQL 保存入口共用该规则；兼容名称仅在原 adapters 中映射。规划就绪保留 queued，审批与补答先以原快照 CAS 入队，执行前再保存 running；同态队列回执不清租约。安全重启恢复与独立核验结算分别复核原检查点、租约或被冻结的回执，普通保存不能借这些例外重开 unknown。产品适配只约束原授权、身份与业务证据，不新增状态引擎或调度服务。复用与对照来源如下，具体缺口和未完成的验收见 [流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
 
 | 缺口对应能力 | 固定来源与许可 | 本次使用方式 |
 |---|---|---|

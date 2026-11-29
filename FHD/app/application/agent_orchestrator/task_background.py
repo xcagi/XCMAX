@@ -199,15 +199,12 @@ class BackgroundTaskExecutionMixin:
         *,
         requested_by: str = "",
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
-        if run is None or run.status not in {
-            "planning",
-            "running",
-            "queued",
-            "retrying",
-        }:
-            return cast("AgentRun | None", run)
-        run.status = "queued"
+        previous = self._repo.get(run_id)
+        if previous is None or previous.status != "queued":
+            return cast("AgentRun | None", previous)
+        if (previous.metadata.get("dispatch") or {}).get("state") == "queued":
+            return cast("AgentRun", previous)
+        run = copy.deepcopy(previous)
         run.error = ""
         run.metadata["dispatch"] = {
             "state": "queued",
@@ -220,7 +217,8 @@ class BackgroundTaskExecutionMixin:
             "任务已进入后台执行队列",
             {"requested_by": str(requested_by or "")},
         )
-        return cast("AgentRun | None", self._repo.save(run))
+        self._repo.save_if_unchanged(run, previous)
+        return cast("AgentRun | None", self._repo.get(run_id))
 
     def stage_approved_run(
         self,

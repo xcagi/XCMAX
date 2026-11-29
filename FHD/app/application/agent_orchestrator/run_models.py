@@ -15,20 +15,9 @@ from app.application.agent_orchestrator.run_model_support import (
     new_id,
     utc_now_iso,
 )
+from app.domain.task_lifecycle.machine import TaskState
 
-RunStatus = Literal[
-    "queued",
-    "planning",
-    "running",
-    "retrying",
-    "waiting_user",
-    "paused",
-    "blocked",
-    "completed",
-    "failed",
-    "cancelled",
-    "rejected",
-]
+RunStatus = TaskState | Literal["planning", "retrying", "claimed", "waiting_user", "completed"]
 
 AgentStepStatus = Literal[
     "pending",
