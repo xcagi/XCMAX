@@ -1,5 +1,5 @@
 {
-  "lines": 2840203,
+  "lines": 2840483,
   "updated": "2026-11-29",
-  "note": "模型网关保存 Kimi 输入超限的拒绝终态，确认原预授权已释放后可按原请求编号查询。"
+  "note": "PR #3687 self-heal repository transfer verification: adds GitHub stable-ID verification and exact-SHA regression tests (292 insertions) required to stop replaying historical Para tasks; no removable equivalent exists"
 }
