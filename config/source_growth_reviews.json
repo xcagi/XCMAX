@@ -33,7 +33,7 @@
       "after_lines": 1399,
       "reason": "A03 SQL 持久化事实源评审请求：修复跨 run 的快照 CAS、任务投影另写执行事实及旧快照覆盖模型回执。现有写锁和身份校验内增加必要保护，净增 56 行；本登记不是人工架构批准。",
       "boundary": "仅收紧原 SQL run 仓储的 CAS、task 保存和既有证据保留边界；调用既有任务投影与模型计量 helper，不新增执行状态机、数据表或另一套持久化账本，不改变核验恢复的审批规则。",
-      "validation": "合入 main 基线 bd5aa784e 后统一定向回归 565 passed / 29 PostgreSQL 条件用例 skipped，含原 SQL 并发、真实 worker、审批、只读快照、切库缓存、模型账本补全及 API 投影；为满足 G11，将原样的 14 个模型持久化 case 整理到独立测试模块，两个相关模块再次 41 passed，生产代码未变。12 个源码文件 mypy、27 个 Python 文件 Ruff 通过。PostgreSQL 未配置；新快照回归已纳入既有 PostgreSQL CI。实际本地 SQLAlchemy 2.0.52 与锁版 2.0.51 的差异、最终提交 CI 及生产验收分别保留待核。",
+      "validation": "原统一定向回归 565 passed / 29 PostgreSQL 条件用例 skipped。按 G11 原样整理 14 个模型 case 后，两模块再次 41 passed；显式绑定 HTTP 续期和 SSE 授权夹具后，相关模块分别 50 passed/3 既有条件 skipped、10 passed，生产代码未变。12 个源码文件 mypy、修改文件 Ruff 通过。旧提交 0d5731bc 的新快照模块在 CI 实际 12 passed（SQLite/PostgreSQL 各 6）；该回执不替代最终 head 门禁。本地 SQLAlchemy 2.0.52 与锁版 2.0.51 的差异、最终提交完整 CI 及生产验收独立核对。",
       "follow_up": "请原负责人按所列 base/head blob 复核任务投影、并发写入与模型回执职责；保持原事务边界，后续与 A01 收敛沿现有仓储处理，不以本登记替代架构评审、主序列登记或生产验收。",
       "review_owner": "@42433422"
     },
