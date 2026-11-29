@@ -323,6 +323,25 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
             json=body,
             headers={"Accept": "text/event-stream", **route.headers(request_id)},
         ) as upstream:
+            if route.gateway_kind == "market" and upstream.status_code == 409:
+                observation["receipt_pending"] = True
+                raise _QualificationError("runtime_qualification_receipt_pending")
+            if route.gateway_kind == "market" and upstream.status_code == 429:
+                async with asyncio.timeout(3):
+                    raw_error = bytearray()
+                    async for chunk in upstream.aiter_bytes():
+                        raw_error.extend(chunk)
+                        if len(raw_error) > 4096:
+                            break
+                try:
+                    detail = json.loads(raw_error).get("detail")
+                except (ValueError, AttributeError):
+                    detail = None
+                if (
+                    isinstance(detail, dict)
+                    and detail.get("code") == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+                ):
+                    raise _QualificationError("runtime_model_quota_exhausted")
             upstream.raise_for_status()
             names = ("x-litellm-attempted-retries", "x-litellm-attempted-fallbacks")
             if (route.gateway_kind != "market" or route.provider_id == "litellm") and any(
@@ -601,6 +620,10 @@ def qualify_runtime(
         )
     if probe is not None:
         assert route is not None and destination is not None
+        if probe.error_code == "runtime_qualification_receipt_pending":
+            result["pending_request_id"] = next(
+                item["request_id"] for item in reversed(probe.models) if item.get("receipt_pending")
+            )
         evidence = {
             "schema": "xcmax.runtime-qualification-evidence.v1",
             "scenario": "two_step_compaction_restart_continuation",

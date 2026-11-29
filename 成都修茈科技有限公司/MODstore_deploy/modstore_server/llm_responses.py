@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from decimal import Decimal
 from typing import Any
 
+import anyio
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from openai import APIError
+from openai import APIError, APIStatusError
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from sqlalchemy.orm import Session
+from starlette.types import Send
 
 from modstore_server import llm_client_requests as ledger
 from modstore_server.llm_billed_chat import _chat_total_deadline_s
@@ -35,6 +37,7 @@ from modstore_server.llm_gateway_contract import (
     StreamReceiptBudget,
     codex_route_contract,
     gateway_body,
+    gateway_single_attempt,
 )
 from modstore_server.llm_key_resolver import read_chat_route_token
 from modstore_server.llm_model_concurrency import (
@@ -56,6 +59,8 @@ _MAX_RECEIPT_BYTES = 16_777_216
 _CONCURRENCY_WAIT_S = 8.0
 _TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
 _ERRORS: tuple[type[Exception], ...] = (HTTPException, APIError, *RECOVERABLE_ERRORS)
+_QUOTA_REJECTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+_INPUT_LIMIT = "CODEX_UPSTREAM_CONTEXT_LIMIT"
 
 
 def _error(code: str, message: str, *, status: int = 409, **detail: Any) -> HTTPException:
@@ -125,6 +130,22 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
         raise _error(
             "CODEX_REQUEST_INVALID", "Responses 需要完整消息和函数调用上下文。", status=400
         )
+    if isinstance(source, list):
+        for index, item in enumerate(source):
+            if item.get("type") != "function_call":
+                continue
+            arguments = item.get("arguments")
+            try:
+                parsed = json.loads(arguments) if isinstance(arguments, str) else None
+            except (ValueError, RecursionError):
+                parsed = None
+            if not isinstance(parsed, dict):
+                raise _error(
+                    "CODEX_REQUEST_INVALID",
+                    "历史工具调用参数不是完整的 JSON 对象。本请求未进入执行或计费。",
+                    status=400,
+                    item_index=index,
+                )
     return dict(payload)
 
 
@@ -143,8 +164,10 @@ def _identity(response: Any, expected: str, response_id: str | None = None) -> s
 
 
 def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
-    wire = receipt["wire"]
     headers = {**receipt["headers"], "X-XCMax-Request-Replayed": "true"}
+    if receipt.get("rejection"):
+        return _rejection_response(receipt["rejection"]["code"], headers)
+    wire = receipt["wire"]
     if wire.get("events") is not None:
         return StreamingResponse(
             iter(_sse(event) for event in wire["events"]),
@@ -152,6 +175,64 @@ def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
             headers=headers,
         )
     return JSONResponse(wire["response"], headers=headers)
+
+
+def _rejection_response(code: str, headers: dict[str, str] | None = None) -> JSONResponse:
+    if code == _INPUT_LIMIT:
+        return JSONResponse(
+            {"detail": {"code": code, "message": "模型拒绝了超出上下文上限的输入。"}},
+            status_code=400,
+            headers=headers,
+        )
+    return JSONResponse(
+        {
+            "detail": {
+                "code": _QUOTA_REJECTED,
+                "message": "所选模型的供应商用量额度已用尽。",
+            }
+        },
+        status_code=429,
+        headers=headers,
+    )
+
+
+def _confirmed_rejection(error: APIStatusError, upstream_vendor: str) -> str | None:
+    body = error.body if isinstance(error.body, dict) else {}
+    detail = body.get("error", body)
+    message = detail.get("message") if isinstance(detail, dict) else None
+    if not isinstance(message, str):
+        return None
+    vendor = upstream_vendor.casefold()
+    if error.status_code == 400 and vendor == "moonshot":
+        # LiteLLM may forward the Kimi error object or wrap it in its adapter message.
+        prefix = "litellm.BadRequestError: OpenAIException - "
+        if message.startswith(prefix):
+            try:
+                detail = json.loads(message.removeprefix(prefix)).get("error", {})
+            except (AttributeError, ValueError):
+                return None
+            message = detail.get("message") if isinstance(detail, dict) else None
+        if (
+            isinstance(detail, dict)
+            and detail.get("type") == "invalid_request_error"
+            and message == "Your request exceeded k3-256k model token limit: 262144"
+        ):
+            return _INPUT_LIMIT
+    if error.status_code != 429 or not isinstance(message, str):
+        return None
+    if vendor in {"xiaomi", "xiaomi_mimo"}:
+        if message.casefold().strip() in {
+            "quota exhausted",
+            "ratelimiterror: xiaomi_mimoexception - error code: 429 - quota exhausted",
+            "xiaomi_mimoexception - error code: 429 - quota exhausted",
+        }:
+            return _QUOTA_REJECTED
+    if (
+        vendor == "moonshot"
+        and "You've reached your 5-hour usage limit. Your quota will reset" in message
+    ):
+        return _QUOTA_REJECTED
+    return None
 
 
 async def run_billed_responses(
@@ -181,7 +262,7 @@ async def run_billed_responses(
         )
         if isinstance(receipt, dict) and receipt.get("operation") == "responses":
             return _replay(receipt)
-    if state in {"conflict", "completed", "settling", "processing"}:
+    if state in {"conflict", "completed", "settling", "processing", "receipt_missing"}:
         raise _error(
             "CODEX_REQUEST_UNRESOLVED",
             "原请求正在处理或结算待核对，请保留原请求键查询，勿重新付费执行。",
@@ -332,7 +413,10 @@ async def run_billed_responses(
         }
         ledger.prepare_settlement(db, row, receipt)
         if not byok:
-            await wallet.settle(auth, hold, charge, request_id)
+            # The provider deadline governs inference. Keep the original terminal
+            # durable even if the wallet needs a separate reconciliation window.
+            async with asyncio.timeout(min(30.0, timeout)):
+                await wallet.settle(auth, hold, charge, request_id)
         completed = complete_receipt(db, row, receipt)
         concurrency.report_success(db, model_key)
         return completed
@@ -367,13 +451,63 @@ async def run_billed_responses(
             truncation="disabled",
             extra_body=gateway_body(provider),
         )
-        async with asyncio.timeout(timeout):
-            await transport.open(body)
+        if runtime["upstream_vendor"].casefold() == "moonshot":
+            # Kimi's Responses endpoint rejects these OpenAI defaults.
+            # Context is still supplied explicitly and validated by the host.
+            body.pop("truncation", None)
+            body.pop("service_tier", None)
+        try:
+            async with asyncio.timeout(timeout):
+                await transport.open(body)
+        except APIStatusError as exc:
+            rejection_code = _confirmed_rejection(exc, runtime["upstream_vendor"])
+            counters = {
+                name: exc.response.headers[name]
+                for name in (
+                    "x-litellm-attempted-retries",
+                    "x-litellm-attempted-fallbacks",
+                )
+                if name in exc.response.headers
+            }
+            if (
+                transport.attempts != 1
+                or transport.denied
+                or (counters and not gateway_single_attempt(counters))
+                or (not byok and not hold.enabled)
+                or rejection_code is None
+            ):
+                raise
+            receipt = {
+                "operation": "responses",
+                **route.public_metadata(),
+                "client_request_id": key,
+                "request_id": request_id,
+                "hold_no": hold.hold_no,
+                "billed": False,
+                "charge_amount": "0.00",
+                "headers": {},
+                "rejection": {
+                    "code": rejection_code,
+                    "response_model": runtime["response_model"],
+                    "billing_status": "byok" if byok else "released",
+                },
+            }
+            # Persist the refusal before the wallet operation so a later
+            # receipt lookup can reconcile it without another model request.
+            with anyio.CancelScope(shield=True):
+                ledger.prepare_settlement(db, row, receipt)
+                if not byok:
+                    async with asyncio.timeout(
+                        max(0.0, deadline - asyncio.get_running_loop().time())
+                    ):
+                        await wallet.release(auth, hold, rejection_code, request_id)
+                complete_receipt(db, row, receipt)
+            return _rejection_response(rejection_code)
         source = transport.source
         headers = transport.headers
         if body.get("stream"):
 
-            async def generate() -> AsyncIterator[str]:
+            async def produce() -> AsyncGenerator[str, None]:
                 events: list[dict[str, Any]] = []
                 terminal = None
                 response_id = None
@@ -420,8 +554,8 @@ async def run_billed_responses(
                             yield _sse(data)
                     if terminal is None:
                         raise ValueError("Responses stream ended without terminal usage")
-                    await close()
                     await settle(terminal["response"], headers, events)
+                    await close()
                     yield _sse(terminal)
                 except _ERRORS as exc:
                     db.rollback()
@@ -436,19 +570,61 @@ async def run_billed_responses(
                         }
                     )
                 finally:
-                    await close()
-                    release_slot()
+                    try:
+                        await close()
+                    finally:
+                        release_slot()
+
+            producer = produce()
+            started = False
+
+            async def generate() -> AsyncGenerator[str, None]:
+                nonlocal started
+                started = True
+                try:
+                    while True:
+                        # Starlette cancellation must not discard the paid request's
+                        # terminal receipt. Drain this same iterator, bounded above.
+                        with anyio.CancelScope(shield=True):
+                            frame = await anext(producer)
+                        yield frame
+                except StopAsyncIteration:
+                    pass
+                except (asyncio.CancelledError, GeneratorExit):
+                    with anyio.CancelScope(shield=True):
+                        async for _ in producer:
+                            pass
+                    raise
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await producer.aclose()
+
+            events = generate()
+
+            class DurableResponsesStream(StreamingResponse):
+                async def stream_response(self, send: Send) -> None:
+                    try:
+                        await super().stream_response(send)
+                    finally:
+                        # ASGI send may fail outside the generator, including
+                        # before its first read. Drain while the request DB is live.
+                        with anyio.CancelScope(shield=True):
+                            if started:
+                                await events.aclose()
+                            else:
+                                async for _ in events:
+                                    pass
 
             handed_off = True
-            return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
+            return DurableResponsesStream(events, media_type="text/event-stream", headers=headers)
         result = redact_key(
             transport.project(source.model_dump(mode="json", exclude_unset=True)), route.api_key
         )
         if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > _MAX_RECEIPT_BYTES:
             raise ValueError("Responses result exceeds the receipt limit")
-        await close()
-        receipt = await settle(result, headers)
-        return JSONResponse(receipt["wire"]["response"], headers=headers)
+        with anyio.CancelScope(shield=True):
+            settled = await settle(result, headers)
+        return JSONResponse(settled["wire"]["response"], headers=headers)
     except HTTPException:
         if row.state == "failed":
             raise
@@ -461,5 +637,7 @@ async def run_billed_responses(
         raise unresolved() from None
     finally:
         if not handed_off:
-            await close()
-            release_slot()
+            try:
+                await close()
+            finally:
+                release_slot()
