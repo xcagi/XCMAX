@@ -363,6 +363,7 @@ async def run_xiaox_agent(
     allowed_actions: list[str] | None = None,
     answer_to_waiting_input: bool = False,
     tool_bridge: Any | None = None,
+    settled_review_only: bool = False,
 ) -> dict[str, Any]:
     """Run one authenticated turn; no action is executed outside the MCP bridge."""
     from app.infrastructure.xiaox import CODEX_RUNTIME_VERSION, CODEX_SDK_VERSION, XiaoxTransport
@@ -885,6 +886,11 @@ async def run_xiaox_agent(
             ):
                 raise XiaoxBindingError("binding_conflict", "该任务已有活动的 Xiaox 执行者")
             rows = store.receipt_snapshot(run_id)
+            if settled_review_only:
+                from app.application.agent_runtime.goal_verification_task import can_replay_review_locally
+
+                if not can_replay_review_locally(previous.run, rows):
+                    raise XiaoxBindingError("goal_verification_changed", "原核验回执或证据已变化")
             verification_only = resumable_verification(previous.run, rows, respect_backoff=False)
             if error := _resume_error(store, previous, rows):
                 raise XiaoxBindingError("reconciliation_required", error)

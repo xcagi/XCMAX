@@ -339,6 +339,15 @@ def resumable_verification(
         return False
 
 
+def can_replay_review_locally(run: Any, rows: list[dict]) -> bool:
+    job = run.metadata.get(JOB_KEY) or {}
+    return (
+        job.get("replay_contract_review") is True
+        and resumable_verification(run, rows, respect_backoff=False)
+        and _settled_response_available(job, run.metadata.get("xiaox_runtime") or {})
+    )
+
+
 def compensable_verification(run: Any, rows: list[dict]) -> bool:
     """Only the original current gap report may request a budgeted continuation."""
     job = run.metadata.get(JOB_KEY) or {}

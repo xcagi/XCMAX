@@ -27,6 +27,8 @@ from app.application.agent_runtime.configuration import (
     RuntimeSetupError,
     get_account_runtime_settings,
 )
+from app.application.agent_runtime.goal_verification_task import can_replay_review_locally
+from app.application.agent_runtime.verification_budget import JOB_KEY
 from app.application.agent_runtime.instructions import goal_instructions as _goal_instructions
 from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -575,9 +577,19 @@ async def run_runtime_task_async(
                 store._validate_control(parent)
         elif ancestor is not None:
             store._validate_control(ancestor)
-        # Read-only replay and deferred execution never start paid qualification.
+        local_review = bool(
+            is_resume
+            and parent is not None
+            and (parent.metadata.get(JOB_KEY) or {}).get("replay_contract_review") is True
+        )
+        if local_review and not can_replay_review_locally(
+            parent, store.receipt_snapshot(resolved_id)
+        ):
+            raise XiaoxBindingError("goal_verification_changed", "原核验回执或证据已变化")
+        # Local replay needs the original route authorization, not a fresh model probe.
         deferred = (
-            start_paused or start_queued or (parent is not None and parent.status == "blocked")
+            local_review or start_paused or start_queued
+            or (parent is not None and parent.status == "blocked")
         )
         explicit_settings = settings is not None
         settings = settings or runtime_settings()
@@ -824,6 +836,7 @@ async def run_runtime_task_async(
                     "authorized_model_routes": authorized_routes,
                 },
                 answer_to_waiting_input=answer_to_waiting_input,
+                **({"settled_review_only": True} if local_review else {}),
                 tool_bridge=bridge,
                 on_event=(lambda event: on_event(public_runtime_result(event)))
                 if on_event

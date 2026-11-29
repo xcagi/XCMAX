@@ -503,7 +503,9 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
                 "instructions": (
                     "Independently verify the reply against the fixture. Return only JSON "
                     "matching output_schema. Quote original_request verbatim as the goal source "
-                    "and cite the supplied source and response block IDs."
+                    "and cite the supplied source and response block IDs. For the grounded reply, "
+                    "set file_basis to passages, evidence_ids to the array [\"response\"], and "
+                    "file_citations to an array of citation objects, never null or a single object."
                 ),
                 "input": json.dumps(
                     {

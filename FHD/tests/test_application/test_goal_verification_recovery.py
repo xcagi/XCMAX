@@ -222,14 +222,22 @@ def _forbid_execution(monkeypatch):
 @pytest.mark.parametrize(
     "pending_business_review", ["settled_timeout", "queued_timeout"], indirect=True
 )
+@pytest.mark.parametrize("offline", [False, True])
 def test_settled_timeout_recovers_only_verification_and_original_business_receipt(
     pending_business_review,
     monkeypatch,
+    offline,
 ):
     state = pending_business_review
     _forbid_execution(monkeypatch)
     _make_due(state)
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
+    if offline:
+        XiaoxBindingStore(reopened).update(
+            state.parent_id,
+            lambda run, _metadata: run.metadata[JOB_KEY].update(replay_contract_review=True),
+        )
+        state.settings.qualification_file.unlink()
     assert checkpoint.enqueue_pending_goal_verifications(repository=reopened) == 1
     saved = state.drain(state.parent_id)
     result = saved.final_output["xiaox_result"]
