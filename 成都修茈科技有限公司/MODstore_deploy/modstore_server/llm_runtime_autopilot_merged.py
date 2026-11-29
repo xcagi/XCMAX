@@ -34,7 +34,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def autopilot_enabled() -> bool:
-    return _facade()._env_bool("MODSTORE_LLM_AUTOPILOT_ENABLED", False)
+    return _facade()._env_bool("MODSTORE_LLM_AUTOPILOT_ENABLED", True)
 
 
 def _failure_threshold() -> int:
@@ -82,21 +82,23 @@ def _read_audit_events() -> list[dict[str, _facade().Any]]:
             for line in path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-    except (OSError, _facade().json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, _facade().json.JSONDecodeError):
         return []
     return [row for row in rows if isinstance(row, dict)][-_facade()._MAX_LEDGER_LINES :]
 
 
 def _write_audit(event: dict[str, _facade().Any]) -> None:
+    from modstore_server.llm_runtime_route import _process_file_lock
+
     event = _facade()._secret_safe(event)
     path = _facade().autopilot_ledger_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _facade()._LOCK:
+    with _facade()._LOCK, _process_file_lock(exclusive=True):
         lines: list[str] = []
         if path.is_file():
             try:
                 lines = path.read_text(encoding="utf-8").splitlines()
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 lines = []
         lines.append(_facade().json.dumps(event, ensure_ascii=False, sort_keys=True))
         lines = lines[-_facade()._MAX_LEDGER_LINES :]
@@ -143,26 +145,37 @@ def _route_residence_seconds(current: dict[str, _facade().Any] | None) -> float 
 
 def autopilot_status() -> dict[str, _facade().Any]:
     path = _facade().autopilot_ledger_path()
-    if not path.is_file():
-        return {
-            "ok": True,
-            "enabled": _facade().autopilot_enabled(),
-            "last_run": None,
-            "ledger_path": str(path),
-            "policy": {
-                "failure_threshold": _facade()._failure_threshold(),
-                "minimum_residence_seconds": _facade()._minimum_residence_seconds(),
-                "max_candidate_probes": _facade()._max_candidate_probes(),
-            },
-        }
+    rows = _facade()._read_audit_events()
+    last = _facade()._secret_safe(rows[-1]) if rows else None
+    enabled = _facade().autopilot_enabled()
+    interval = max(1, _facade()._env_int("MODSTORE_LLM_AUTOPILOT_INTERVAL_MINUTES", 5))
+    age = None
     try:
-        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
-        last = _facade()._secret_safe(_facade().json.loads(lines[-1])) if lines else None
-    except (OSError, _facade().json.JSONDecodeError):
-        last = None
+        checked = _facade().datetime.fromisoformat(str((last or {}).get("checked_at") or ""))
+        if checked.tzinfo is not None:
+            age = (_facade().datetime.now(_facade().UTC) - checked).total_seconds()
+    except ValueError:
+        pass
+    if not enabled:
+        state = "disabled"
+    elif last is None or age is None or age < 0:
+        state = "unverified"
+    elif age > interval * 180:
+        state = "stale"
+    elif last.get("action") in {"kept", "switched"}:
+        state = "active"
+    else:
+        state = "degraded"
     return {
-        "ok": True,
-        "enabled": _facade().autopilot_enabled(),
+        "ok": state in {"disabled", "active"},
+        "enabled": enabled,
+        "effective_state": state,
+        "configuration_source": (
+            "environment"
+            if "MODSTORE_LLM_AUTOPILOT_ENABLED" in _facade().os.environ
+            else "automatic_default"
+        ),
+        "last_run_age_seconds": round(age, 3) if age is not None else None,
         "last_run": last,
         "ledger_path": str(path),
         "policy": {
@@ -253,6 +266,16 @@ async def reconcile_llm_route_autopilot(
             }
         )
         return _facade()._record(event)
+    blocks = {
+        str(row.get("provider") or ""): row
+        for row in catalog.get("providers") or []
+        if isinstance(row, dict) and row.get("configured")
+    }
+    if not blocks:
+        event.update(
+            {"ok": False, "action": "blocked", "reason": "no_configured_platform_provider"}
+        )
+        return _facade()._record(event)
     quota_map = _facade()._quota_by_provider(quota)
     current_provider, current_model = resolve_platform_bench_llm()
     current = {"provider": current_provider, "model": current_model}
@@ -265,16 +288,20 @@ async def reconcile_llm_route_autopilot(
         }
         for (provider, row) in quota_map.items()
     }
+    event["model_feedback"] = quota.get("model_feedback") or {}
     current_quota = quota_map.get(str(current_provider or "")) or {}
     quota_state = str(current_quota.get("state") or "")
     current_probe = current_quota.get("probe") if isinstance(current_quota, dict) else None
-    if quota_state in {"exhausted", "warning"}:
+    # An incomplete catalog must not invalidate an already configured route.
+    # Probe its actual health; only new candidates require catalog membership.
+    current_available = bool(current_provider in blocks and current_model)
+    if quota_state in {"exhausted", "warning"} and current_quota.get("visibility") == "exact":
         current_probe = {
             "ok": False,
             "status": 429,
             "error": f"exact quota state: {quota_state}",
         }
-    if not isinstance(current_probe, dict) and current_provider and current_model:
+    if not isinstance(current_probe, dict) and current_available:
         current_probe = await probe_runtime_route(current_provider, current_model)
     current_probe = (
         current_probe
@@ -282,21 +309,38 @@ async def reconcile_llm_route_autopilot(
         else {"ok": False, "error": "no effective platform route"}
     )
     current_state = classify_probe_result(current_probe)
-    if quota_state == "exhausted":
+    if not current_available:
+        current_state = "unconfigured"
+    elif quota_state == "exhausted" and current_quota.get("visibility") == "exact":
         current_state = "exhausted"
-    elif quota_state == "warning":
+    elif quota_state == "warning" and current_quota.get("visibility") == "exact":
         current_state = "warning"
     event["current_health"] = {
         "state": current_state,
         "ok": bool(current_probe.get("ok")),
         "status": current_probe.get("status"),
         "error": str(current_probe.get("error") or "")[:300],
+        "evidence_source": (
+            "provider_quota"
+            if current_quota.get("visibility") == "exact"
+            and quota_state in {"exhausted", "warning"}
+            else "configured_catalog" if not current_available else "route_probe"
+        ),
     }
     if current_state == "healthy":
         event.update({"action": "kept", "reason": "current_route_healthy"})
         return _facade()._record(event)
     if current_state == "warning":
-        event.update({"action": "kept_warning", "reason": "transient_rate_limit"})
+        event.update(
+            {
+                "action": "kept_warning",
+                "reason": (
+                    "quota_low"
+                    if event["current_health"]["evidence_source"] == "provider_quota"
+                    else "transient_rate_limit"
+                ),
+            }
+        )
         return _facade()._record(event)
     if current_state == "error":
         consecutive_failures = (
@@ -320,11 +364,6 @@ async def reconcile_llm_route_autopilot(
     ):
         event.update({"action": "observed_unhealthy", "reason": "minimum_residence_not_met"})
         return _facade()._record(event)
-    blocks = {
-        str(row.get("provider") or ""): row
-        for row in catalog.get("providers") or []
-        if isinstance(row, dict) and row.get("configured")
-    }
     provider_order = [*dict.fromkeys([*_facade()._provider_order(), *blocks.keys()])]
     attempts: list[dict[str, _facade().Any]] = []
     selected: _facade().Optional[tuple[str, str]] = None
@@ -345,7 +384,24 @@ async def reconcile_llm_route_autopilot(
                 }
             )
             continue
-        for model in _facade()._ordered_models(provider, list(block.get("runtime_models") or [])):
+        models = _facade()._ordered_models(provider, list(block.get("runtime_models") or []))
+        feedback = (
+            event["model_feedback"].get("models") or []
+            if event["model_feedback"].get("ok") is True
+            else []
+        )
+        reliable = {
+            row.get("model"): row["response_reliability_score"]
+            for row in feedback
+            if row.get("provider") == provider
+            and row.get("settled_calls", 0) >= 5
+            and row.get("unresolved_calls", 0) == 0
+            and row.get("response_reliability_score") is not None
+        }
+        # Observed response reliability only orders already eligible candidates;
+        # it cannot certify semantic quality or bypass the fresh health probe.
+        models.sort(key=lambda model: -reliable.get(model, 50))
+        for model in models:
             if provider == current_provider and model == current_model:
                 continue
             if probe_count >= _facade()._max_candidate_probes():

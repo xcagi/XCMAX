@@ -587,8 +587,28 @@ async def run_runtime_task_async(
                     "runtime_changed", "原任务缺少模型路由绑定，请恢复原部署配置。"
                 )
             options = {"qualify": False} if deferred else {}
+            from app.application.agent_runtime.model_routing import RoutingScope
+            from app.infrastructure.llm.model_router import RoutingRequest
+
+            mod_binding = context.get("_mod_authorization")
+            mod_binding = mod_binding if isinstance(mod_binding, dict) else {}
             settings = await asyncio.to_thread(
-                get_account_runtime_settings, owner, previous=previous, **options
+                get_account_runtime_settings,
+                owner,
+                previous=previous,
+                task_routing=True,
+                routing_request=RoutingRequest(
+                    message=task,
+                    tool_count=len(actions or []),
+                    conversation_history_len=len(history or []),
+                    profile=context.get("llm_profile"),
+                ),
+                routing_scope=RoutingScope(
+                    repository=repository,
+                    tenant_id=str(context.get("tenant_id") or ""),
+                    mod_id=str(mod_binding.get("mod_id") or ""),
+                ),
+                **options,
             )
         surface = "employee" if context.get("employee_id") else "chat"
         if surface not in settings.surfaces:
@@ -618,7 +638,20 @@ async def run_runtime_task_async(
                 runtime_context=context,
                 runtime_route_identity=route.identity,
                 runtime_authorized_model_routes=authorized_routes,
-                runtime_route=route.runtime_identity(),
+                runtime_route={
+                    **route.runtime_identity(),
+                    **(
+                        {
+                            "fallback_routes": [
+                                item.route.runtime_identity()
+                                for item in settings.authorized_fallbacks
+                                if item.route is not None
+                            ]
+                        }
+                        if settings.authorized_fallbacks
+                        else {}
+                    ),
+                },
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
                 runtime_completion_mode=completion_mode,

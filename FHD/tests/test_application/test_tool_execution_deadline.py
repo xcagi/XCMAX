@@ -148,6 +148,44 @@ def test_timely_pending_receipt_keeps_state_without_hiding_unknown_effect(
     assert raw["success"] is True
 
 
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {"execution_state": "queued"},
+        {"execution_accepted": True},
+        {"result": {"status": "blocked"}},
+        {"pending_approval": True},
+        {"requires_token": True},
+        {"needs_user_input": True},
+        {"execution": {"outcome": "unknown"}},
+    ],
+)
+def test_tool_receipt_has_same_outcome_before_and_after_deadline_adapter(monkeypatch, receipt):
+    from app.application.agent_orchestrator.verification_cognition import (
+        normalize_tool_execution_result,
+    )
+    from app.domain.task_lifecycle.results import execution_result_pending_state
+
+    monkeypatch.delenv("XCAGI_AGENT_TOOL_HARD_TIMEOUT_REQUIRED", raising=False)
+    raw = {"success": True, "task_id": "original-task", "request_id": "original-request", **receipt}
+    direct = normalize_tool_execution_result(_step(), raw, {})
+    bounded = execute_with_tool_deadline(
+        SimpleNamespace(execute=lambda *_args, **_kwargs: raw),
+        _step(),
+        runtime_context={},
+        timeout_seconds=30,
+    )
+    for result in (direct, bounded):
+        assert result["success"] is False and result["retryable"] is False
+        assert result["task_id"] == raw["task_id"]
+        assert result["request_id"] == raw["request_id"]
+    assert execution_result_pending_state(direct) == execution_result_pending_state(bounded)
+    assert bool(direct.get("reconciliation_required")) == bool(
+        bounded.get("reconciliation_required")
+    )
+    assert raw["success"] is True
+
+
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
 def test_invalid_timeout_never_dispatches(timeout):
     result = execute_with_tool_deadline(

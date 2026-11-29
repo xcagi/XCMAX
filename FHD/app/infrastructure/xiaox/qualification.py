@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import FastAPI, Request
@@ -42,6 +42,9 @@ from app.infrastructure.xiaox.transport import (
     _write_private,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS
+
+if TYPE_CHECKING:
+    from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 
 _MAX_PROBE_CALLS = 64
 
@@ -230,7 +233,9 @@ class _ProbeMcpResponse(Response):
             await manager.handle_request(scope, receive, send)
 
 
-def _market_receipt(response: dict, route: ModelRoute, request_id: str) -> dict:
+def _market_receipt(
+    response: dict, route: ModelRoute | PlatformModelReceiptScope, request_id: str
+) -> dict:
     proof = response.get("xcagi")
     if not isinstance(proof, dict) or any(
         proof.get(key) != value

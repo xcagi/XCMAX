@@ -8,15 +8,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from filelock import FileLock, Timeout
+
+if TYPE_CHECKING:
+    from app.application.agent_runtime.model_routing import RoutingScope
 
 from app.application.agent_runtime.runtime_error_surface import (
     public_runtime_failure as public_runtime_failure,
@@ -25,6 +29,7 @@ from app.application.market_llm.authentication import validate_demo_destination
 from app.application.market_llm.protocols import Connection, PreparedChatRoute
 from app.application.market_llm.routing import resolve_account_route
 from app.application.tenant_workspace_prefs import enterprise_model_for_actor
+from app.infrastructure.llm.model_router import RoutingRequest
 from app.infrastructure.modstore_transport import MarketModelError, httpx_sync_client
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
@@ -110,7 +115,9 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
         or not re.fullmatch(r"[a-f0-9]{32}", key)
     ):
         return previous
-    url = httpx.URL(route.base_url).copy_with(path=f"/api/llm/chat/requests/{key}")
+    url = httpx.URL(route.base_url)
+    prefix = url.raw_path.rstrip(b"/").removesuffix(b"/v1")
+    url = url.copy_with(raw_path=prefix + f"/api/llm/chat/requests/{key}".encode())
     pending = (
         {**previous, "error_code": "runtime_qualification_receipt_unknown"}
         if time.time() >= previous.get("pending_receipt_until", float("inf"))
@@ -125,22 +132,43 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
         return pending
     if not isinstance(payload, dict) or payload.get("client_request_id") != key:
         return pending
-    # Legacy gateways can derive "failed" from the age of a processing row.
-    # Only an authoritative terminal or missing-receipt verdict clears the guard.
-    if payload.get("state") not in {"completed", "receipt_missing"}:
+    # A status label alone (including a legacy age-derived failure) is not a receipt.
+    if payload.get("state") != "completed":
         return pending
     rejection = payload.get("rejection")
-    quota = (
-        isinstance(rejection, dict)
-        and rejection.get("code") == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
-        and rejection.get("provider") == route.provider_id
-        and rejection.get("model") == route.model.removeprefix(route.provider_id + "/")
-        and rejection.get("response_model") == route.response_model
-        and rejection.get("config_revision") == route.config_revision
-        and rejection.get("key_source") == route.key_source
-        and rejection.get("billing_status")
-        == ("byok" if route.key_source == "user_override" else "released")
-    )
+    if isinstance(rejection, dict):
+        if rejection.get("code") not in (
+            "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "CODEX_UPSTREAM_CONTEXT_LIMIT",
+        ) or any(
+            rejection.get(field) != value
+            for field, value in {
+                "provider": route.provider_id,
+                "model": route.model.removeprefix(route.provider_id + "/"),
+                "response_model": route.response_model,
+                "config_revision": route.config_revision,
+                "key_source": route.key_source,
+                "billing_status": "byok" if route.key_source == "user_override" else "released",
+            }.items()
+        ):
+            return pending
+    else:
+        from app.infrastructure.xiaox.model_gateway import response_usage
+        from app.infrastructure.xiaox.qualification import _market_receipt, _QualificationError
+
+        terminal = payload.get("response")
+        if (
+            not isinstance(terminal, dict)
+            or terminal.get("status") not in ("completed", "failed", "incomplete")
+            or terminal.get("model") != route.response_model
+            or response_usage(terminal) is None
+        ):
+            return pending
+        try:
+            _market_receipt(terminal, route, key)
+        except _QualificationError:
+            return pending
+    quota = isinstance(rejection, dict) and rejection["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
     return {
         **previous,
         "pending_request_id": None,
@@ -268,6 +296,7 @@ def _qualified_settings(
     evidence: dict,
     retry: bool = False,
     retry_hint: str | None = None,
+    refresh_stale: bool = True,
 ) -> tuple[RuntimeSettings, bool]:
     """One bounded attempt per exact owner/route, serialized with existing filelock."""
     from app.infrastructure.xiaox.qualification import qualify_runtime
@@ -286,6 +315,12 @@ def _qualified_settings(
             upgrade = False
             try:
                 settings.require_qualified()
+                if (
+                    refresh_stale
+                    and attempt.exists()
+                    and _qualification_refresh_due(_read_setup_attempt(attempt, qualification))
+                ):
+                    raise QualificationUpgradeRequired("Qualification freshness expired")
                 return settings, False
             except QualificationUpgradeRequired:
                 upgrade = True
@@ -344,6 +379,7 @@ def _qualified_settings(
                         "model_attempted": result.get("model_attempted") is not False,
                         "pending_request_id": result.get("pending_request_id"),
                         "pending_receipt_until": time.time() + settings.turn_timeout_seconds,
+                        "qualified_at": time.time() if result.get("ok") is True else None,
                     }
                 ),
             )
@@ -495,13 +531,16 @@ def _turn_timeout_seconds() -> int:
 
 
 def _account_runtime_inputs(
-    owner: str, previous: dict[str, Any] | None = None
+    owner: str,
+    previous: dict[str, Any] | None = None,
+    *,
+    selected_candidate: tuple[str, str] | None = None,
 ) -> tuple[RuntimeSettings, str, PreparedChatRoute]:
     """Resolve the authoritative account route without writing local state."""
     connection = _account_connection(owner)
     validate_demo_destination(connection)
-    preference = None if previous else enterprise_model_for_actor(owner)
-    selected = None
+    preference = None if previous or selected_candidate else enterprise_model_for_actor(owner)
+    selected = selected_candidate
     if previous:
         provider, model = previous.get("provider_id"), previous.get("model")
         if (
@@ -571,9 +610,33 @@ def get_account_runtime_settings(
     previous: dict[str, Any] | None = None,
     retry: bool = False,
     qualify: bool = True,
+    task_routing: bool = False,
+    routing_request: RoutingRequest | None = None,
+    routing_scope: RoutingScope | None = None,
 ) -> RuntimeSettings:
     """Called only after the gateway verifies the actor and any existing task owner."""
     settings, scope, prepared = _account_runtime_inputs(owner, previous)
+    if task_routing:
+        from app.application.agent_runtime.model_routing import account_task_routes
+
+        selected = account_task_routes(
+            owner, settings, prepared, previous, routing_request, routing_scope
+        )
+        if selected.route != settings.route:
+            assert selected.route is not None
+            selected_route = selected.route
+            choice = (
+                selected_route.provider_id,
+                selected_route.model.removeprefix(selected_route.provider_id + "/"),
+            )
+            prepared = _prepared_route(prepared.connection, choice)
+            refreshed = _model_route(prepared)
+            if refreshed.identity != selected_route.identity:
+                raise RuntimeSetupError(
+                    "runtime_changed", "备用模型签名已变化，请重新读取模型设置。"
+                )
+            selected = replace(selected, route=refreshed)
+        settings = selected
     root, destination, route = settings.runtime_root, settings.qualification_file, settings.route
     assert root is not None and destination is not None and route is not None
     _private_directory(root.parent)
@@ -581,7 +644,11 @@ def get_account_runtime_settings(
     if not qualify:
         return settings  # Staging freezes the route without paid model calls.
     settings, fresh = _qualified_settings(
-        settings, owner_scope=scope, evidence=prepared.snapshot["runtime"], retry=retry
+        settings,
+        owner_scope=scope,
+        evidence=prepared.snapshot["runtime"],
+        retry=retry,
+        refresh_stale=previous is None,
     )
     if fresh:
         # Qualification can consume most of the short-lived route-token TTL.
@@ -594,6 +661,25 @@ def get_account_runtime_settings(
             )
         settings = replace(settings, route=refreshed)
     return settings
+
+
+def _qualification_refresh_due(attempt: dict) -> bool:
+    """Expire successful admission evidence without replaying failed/unknown probes."""
+    try:
+        seconds = int(os.environ.get("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", "86400"))
+    except ValueError:
+        seconds = 86400
+    if seconds == 0:
+        return False
+    seconds = max(600, min(seconds, 604800))
+    verified = attempt.get("qualified_at")
+    if isinstance(verified, bool) or not isinstance(verified, (int, float)):
+        return True
+    return (
+        attempt.get("state") != "passed"
+        or not math.isfinite(verified)
+        or not -300 <= time.time() - verified < seconds
+    )
 
 
 def _read_setup_attempt(path: Path, qualification: Path) -> dict:
@@ -699,6 +785,16 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
     def read() -> dict[str, Any]:
         try:
             settings.require_qualified()
+            journal = _read_setup_attempt(attempt, qualification)
+            if not attempt.exists():
+                status["freshness"] = "unknown"
+            elif _qualification_refresh_due(journal):
+                status.update(
+                    refresh_due=True,
+                    automatic_refresh=journal.get("state") == "passed",
+                    message="运行验收需要更新；下个已授权新任务会自动复验，原任务保持原路由。",
+                )
+                raise QualificationUpgradeRequired("Qualification freshness expired")
         except RuntimePolicyError as exc:
             previous = _read_setup_attempt(attempt, qualification)
             if _attempt_binding_changed(previous, settings) or (

@@ -34,6 +34,7 @@ from app.application.agent_runtime.verification_budget import (
     phase_deadline,
     verification_reserve,
 )
+from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 from app.infrastructure.llm.retry_policy import retry_after_seconds, retry_delay
 from app.infrastructure.xiaox.policy import ModelRoute
 
@@ -453,6 +454,20 @@ def _claim(
                 "started_at": time.time(),
                 "trace_id": ensure_run_trace(run, live=False)["trace_id"],
                 "route_identity": route.identity,
+                "receipt_scope": {
+                    name: getattr(route, name)
+                    for name in PlatformModelReceiptScope.__dataclass_fields__
+                },
+                "receipt_endpoint": str(
+                    httpx.URL(route.base_url).copy_with(
+                        raw_path=httpx.URL(route.base_url)
+                        .raw_path.rstrip(b"/")
+                        .removesuffix(b"/v1")
+                        + b"/api/llm/chat/requests/"
+                    )
+                )
+                if route.gateway_kind == "market"
+                else "",
                 **({"observation": observation} if observation else {}),
                 "purpose": "verification" if verification_job else "execution",
                 **(
@@ -504,14 +519,41 @@ def _finish(
     usage: dict[str, int] | None,
     usage_key: str,
     state: str = "completed",
-    market_route: ModelRoute | None = None,
+    market_route: ModelRoute | PlatformModelReceiptScope | None = None,
     platform_receipt: Any = None,
     observation: dict[str, Any] | None = None,
     verification_response: dict[str, Any] | None = None,
+    reconciled_response: dict[str, Any] | None = None,
+    reconciled_rejection: dict[str, Any] | None = None,
+    expected_request: dict[str, Any] | None = None,
 ) -> None:
     from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.run_models import LLMCall
     from app.infrastructure.billing.model_reservation import settle_model_usage
+
+    def validate_original(metadata: dict[str, Any]) -> None:
+        if expected_request is None:
+            return
+        current = (metadata.get("model_requests") or {}).get(request_id)
+        if (
+            not isinstance(current, dict)
+            or metadata.get("coordinator_active")
+            or any(
+                current.get(field) != expected_request.get(field)
+                for field in (
+                    "state",
+                    "receipt_scope",
+                    "receipt_endpoint",
+                    "route_identity",
+                    "usage_key",
+                    "reserved_units",
+                    "reconciliation_after",
+                )
+            )
+        ):
+            raise ModelGatewayContractError(
+                "model_receipt_conflict", "Original request changed during reconciliation"
+            )
 
     settled: dict[str, Any] | None
     if market_route is not None and usage is not None:
@@ -519,6 +561,7 @@ def _finish(
 
         with _settlement_storage("binding_read"):
             binding = store.get(run_id)
+            validate_original(binding.metadata)
         with _settlement_storage("usage_ledger"):
             settled = record_platform_model_usage(
                 usage_key=usage_key,
@@ -534,6 +577,7 @@ def _finish(
             settled = settle_model_usage(usage_key, usage) if usage is not None else None
 
     def finish(run: Any, metadata: dict[str, Any]) -> None:
+        validate_original(metadata)
         call = metadata["model_requests"][request_id]
         if observation:
             call["observation"] = observation
@@ -554,6 +598,55 @@ def _finish(
             item.get("state") in {"reserved", "unknown"}
             for item in metadata["model_requests"].values()
         )
+        if reconciled_response is not None or reconciled_rejection is not None:
+            from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+            field = (
+                "reconciled_response" if reconciled_response is not None else "reconciled_rejection"
+            )
+            original = (
+                reconciled_response if reconciled_response is not None else reconciled_rejection
+            )
+            if field in call and canonical_digest(call[field]) != canonical_digest(original):
+                raise ModelGatewayContractError(
+                    "model_receipt_conflict", "Original terminal receipt cannot change"
+                )
+            call.setdefault(field, original)
+            if reconciled_response is not None:
+                call.update(
+                    observed_model=reconciled_response["model"],
+                    model_identity_verified=True,
+                    gateway_attempts_verified=True,
+                )
+            if reconciled_rejection is not None:
+                from app.infrastructure.llm.retry_policy import (
+                    MODEL_CONTEXT_LIMIT,
+                    MODEL_QUOTA_EXHAUSTED,
+                )
+
+                kind, reason = {
+                    MODEL_CONTEXT_LIMIT: (
+                        "model_input_over_budget",
+                        "模型拒绝了超出上下文上限的输入。",
+                    ),
+                    MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
+                }.get(
+                    reconciled_rejection["code"],
+                    ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
+                )
+                call["diagnostic"] = {
+                    **(call.get("diagnostic") or {}),
+                    "failure_kind": kind,
+                    "failure_reason": reason,
+                    "outcome": "not_started",
+                    "retryable": False,
+                }
+            if not terminal:
+                run.add_event(
+                    "runtime.model.reconciled",
+                    "已核对原模型终态与计量，未重放调用",
+                    {"model_request_id": request_id},
+                )
         if (
             verification_response is not None
             and call.get("purpose") == "verification"
@@ -905,6 +998,9 @@ async def forward_responses(request: Request):
         # its observation, without admitting a model call or resetting budget.
         inference_deadline = deadline = model_request_deadline(binding)
         from app.infrastructure.llm.retry_policy import (
+            MODEL_CONTEXT_LIMIT,
+            MODEL_QUOTA_EXHAUSTED,
+            MODEL_SCHEMA_REJECTED,
             is_safe_transport_retry,
             model_failure_details,
         )
@@ -914,6 +1010,7 @@ async def forward_responses(request: Request):
             *,
             output_started: bool = False,
             upstream_error: str = "",
+            rejection_code: str | None = None,
             stream_phase: str | None = None,
             stream_frame: int | None = None,
         ) -> None:
@@ -945,6 +1042,16 @@ async def forward_responses(request: Request):
                 details["upstream_error"] = upstream_error[:500]
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
                 details.update(outcome="not_started", retryable=True)
+            if rejection_code:
+                details.update(
+                    failure_kind={
+                        MODEL_CONTEXT_LIMIT: "model_input_over_budget",
+                        MODEL_QUOTA_EXHAUSTED: "model_quota_exhausted",
+                        MODEL_SCHEMA_REJECTED: "model_schema_rejected",
+                    }[rejection_code],
+                    outcome="not_started",
+                    retryable=False,
+                )
             if isinstance(error, ModelGatewayContractError):
                 details.update(failure_kind=error.code, failure_reason=str(error), retryable=False)
             if isinstance(error, _ModelSettlementStorageError):
@@ -965,12 +1072,25 @@ async def forward_responses(request: Request):
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
                 if call is not None:
+                    if (
+                        call.get("state") in {"completed", "failed"}
+                        and call.get("usage") is not None
+                    ):
+                        details.update(outcome="settled", retryable=False)
                     call["diagnostic"] = details
                     call["duration_ms"] = details["elapsed_ms"]
                 run.metadata["runtime_failure_kind"] = details["failure_kind"]
                 run.metadata["runtime_failure_reason"] = details["failure_reason"]
                 run.metadata["runtime_failure_stage"] = "model"
-                run.add_event("runtime.model.failure", details["failure_reason"], details)
+                run.add_event(
+                    "runtime.model.failure",
+                    details["failure_reason"],
+                    {
+                        **details,
+                        "model_request_id": request_id,
+                        "purpose": (call or {}).get("purpose"),
+                    },
+                )
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
 
@@ -1210,7 +1330,19 @@ async def forward_responses(request: Request):
                 raise
             except (httpx.HTTPError, UnicodeDecodeError, OSError):
                 upstream_error = ""
-            await record_failure(slot_failure, upstream_error=upstream_error)
+            rejection_code = None
+            if route.gateway_kind == "market" and upstream.status_code in {422, 429}:
+                try:
+                    envelope = upstream.json()
+                except (ValueError, UnicodeDecodeError):
+                    envelope = None
+                detail = envelope.get("detail") if isinstance(envelope, dict) else None
+                code = detail.get("code") if isinstance(detail, dict) else None
+                if code in (MODEL_CONTEXT_LIMIT, MODEL_QUOTA_EXHAUSTED, MODEL_SCHEMA_REJECTED):
+                    rejection_code = code
+            await record_failure(
+                slot_failure, upstream_error=upstream_error, rejection_code=rejection_code
+            )
             # Explicit rejection has no generated completion. A 5xx/408 can
             # hide a started model request and remains unresolved, without replay.
             definite = (
@@ -1232,7 +1364,15 @@ async def forward_responses(request: Request):
             retry_after = (
                 _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
             )
-            if upstream.status_code == 429 and attempt < 3:
+            quota_exhausted = rejection_code == MODEL_QUOTA_EXHAUSTED
+            can_change_route = route_index + 1 < len(routes) and _portable_fallback_body(
+                requested_body
+            )
+            if (
+                upstream.status_code == 429
+                and attempt < 3
+                and (not quota_exhausted or can_change_route)
+            ):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
@@ -1250,6 +1390,7 @@ async def forward_responses(request: Request):
                     "error": {
                         "message": "Qualified model gateway request failed",
                         "type": "upstream_error",
+                        **({"code": rejection_code} if rejection_code else {}),
                     }
                 },
                 status_code=upstream.status_code if definite else 502,

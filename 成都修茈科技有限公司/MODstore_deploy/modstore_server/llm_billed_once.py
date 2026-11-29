@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -31,6 +33,7 @@ from modstore_server.llm_chat_proxy import chat_dispatch
 from modstore_server.llm_key_resolver import (
     OAI_COMPAT_OPENAI_STYLE_PROVIDERS,
     ChatRouteSnapshot,
+    is_minimax_token_plan_key,
     resolve_chat_route_snapshot,
 )
 from modstore_server.llm_model_gates import assert_llm_chat_allowed
@@ -45,6 +48,36 @@ from modstore_server.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def validate_response_format(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate the explicit OpenAI format without rewriting its schema or mode."""
+    if value is None:
+        return None
+    from jsonschema import SchemaError
+    from jsonschema.validators import validator_for
+
+    try:
+        json.dumps(value, allow_nan=False)
+        if value == {"type": "json_object"}:
+            return value
+        if set(value) != {"type", "json_schema"} or value["type"] != "json_schema":
+            raise ValueError
+        definition = value["json_schema"]
+        if (
+            not isinstance(definition, dict)
+            or set(definition) - {"name", "schema", "strict", "description"}
+            or not isinstance(definition.get("name"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", definition["name"])
+            or not isinstance(definition.get("schema"), dict)
+            or ("strict" in definition and not isinstance(definition["strict"], bool))
+            or ("description" in definition and not isinstance(definition["description"], str))
+        ):
+            raise ValueError
+        validator_for(definition["schema"]).check_schema(definition["schema"])
+    except (TypeError, ValueError, SchemaError) as exc:
+        raise ValueError("response_format 必须是有效的 json_object 或 json_schema") from exc
+    return value
+
+
 async def run_billed_llm_chat_once(
     request: Request,
     db: Session,
@@ -54,6 +87,7 @@ async def run_billed_llm_chat_once(
     model: str,
     messages: list[dict[str, Any]],
     max_tokens: Optional[int] = None,
+    response_format: dict[str, Any] | None = None,
     conversation_id: Optional[int] = None,
     route_snapshot: ChatRouteSnapshot | None = None,
     upstream_timeout_s: Optional[float] = None,
@@ -74,6 +108,7 @@ async def run_billed_llm_chat_once(
             upstream_timeout_s,
             billing_row,
             attempt_index,
+            response_format,
         )
     except HTTPException as exc:
         raise HTTPException(
@@ -114,11 +149,17 @@ async def _execute_billed_chat(
     upstream_timeout_s: Optional[float] = None,
     billing_row: LlmClientRequest | None = None,
     attempt_index: int = 0,
+    response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     provider, model = route.provider, route.model
     api_key, key_source = route.api_key, route.key_source
     is_byok = key_source == "user_override"
     base = route.base_url if provider in OAI_COMPAT_OPENAI_STYLE_PROVIDERS else None
+    if response_format is not None and (
+        provider not in OAI_COMPAT_OPENAI_STYLE_PROVIDERS
+        or (provider == "minimax" and is_minimax_token_plan_key(api_key))
+    ):
+        raise HTTPException(422, "当前供应商协议不支持原生 response_format，未发起模型调用")
     if not messages:
         raise HTTPException(400, "messages 不能为空")
     size_error = validate_multimodal_payload_size(messages)
@@ -219,6 +260,7 @@ async def _execute_billed_chat(
                 route, messages, max_tokens, hold, remaining_percent=remaining_percent
             ),
             max_tokens=max_tokens,
+            response_format=response_format,
             forbid_reasoning_fallback=True,
             total_timeout_s=upstream_timeout_s,
         )

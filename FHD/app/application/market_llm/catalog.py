@@ -32,6 +32,22 @@ def public_model_capabilities(value: object) -> Payload:
         for key in ("context_window", "max_input_tokens", "max_output_tokens")
         if type(value.get(key)) is int and value[key] > 0
     }
+    for key in (
+        "supports_function_calling",
+        "supports_response_schema",
+        "supports_vision",
+        "supports_streaming",
+        "supports_system_messages",
+    ):
+        if type(value.get(key)) is bool:
+            limits[key] = value[key]
+    if value.get("structured_output") in ("json_schema", "json_object"):
+        limits["structured_output"] = value["structured_output"]
+    tokenizer = value.get("tokenizer")
+    if isinstance(tokenizer, str) and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,254}", tokenizer
+    ):
+        limits["tokenizer"] = tokenizer
     resolved = value.get("resolved_model")
     if (
         isinstance(resolved, str)

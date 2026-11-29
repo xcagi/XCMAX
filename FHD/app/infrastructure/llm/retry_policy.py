@@ -16,6 +16,10 @@ from app.infrastructure.chat_stream_lifetime import StreamStopped
 
 _SAFE_TRANSPORT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _BACKOFF = wait_exponential(multiplier=0.25, max=5.0) + wait_random(0.0, 0.25)
+MODEL_SCHEMA_REJECTED = "CODEX_RESPONSE_SCHEMA_REJECTED"
+MODEL_QUOTA_EXHAUSTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+MODEL_CONTEXT_LIMIT = "CODEX_UPSTREAM_CONTEXT_LIMIT"
+MODEL_UPSTREAM_RATE_LIMITED = "CODEX_UPSTREAM_RATE_LIMITED_UNSETTLED"
 
 
 def retry_after_seconds(value: str | None, *, now: float | None = None) -> float | None:
@@ -113,17 +117,17 @@ def model_failure_details(
         kind, reason = "cancelled", "Task or response consumer cancelled the model call"
     elif safe:
         kind, reason = "transport_unavailable", "Connection failed before model request dispatch"
+    elif status == 409 and _upstream_settlement_unresolved(error):
+        kind, reason = (
+            "usage_unsettled",
+            "Upstream is still settling the original request; replay is forbidden",
+        )
     elif status == 429:
         kind, reason = "rate_limited", "Provider rejected the model call with HTTP 429"
     elif status in {401, 402, 403}:
         kind, reason = "model_admission_denied", f"Provider rejected admission with HTTP {status}"
     elif type(status) is int and status >= 500:
         kind, reason = "provider_unavailable", f"Provider returned HTTP {status}"
-    elif status == 409 and _upstream_settlement_unresolved(error):
-        kind, reason = (
-            "usage_unsettled",
-            "Upstream is still settling the original request; replay is forbidden",
-        )
     elif isinstance(error, (httpx.TransportError, TimeoutError, OSError)) or (
         type(error).__module__.split(".")[0] in {"httpx2", "openai"}
         and type(error).__name__ in {"APIConnectionError", "APITimeoutError", "ReadTimeout"}

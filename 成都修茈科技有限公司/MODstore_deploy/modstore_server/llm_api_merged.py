@@ -8,7 +8,7 @@ from __future__ import annotations
 import importlib
 
 from fastapi import HTTPException, Response
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
@@ -1248,6 +1248,7 @@ class LlmChatDTO(_facade().BaseModel):
     key_source: str | None = None
     messages: _facade().List[ChatMessageDTO]
     max_tokens: _facade().Optional[int] = _facade().Field(None, ge=1, le=32000)
+    response_format: dict[str, _facade().Any] | None = None
     conversation_id: _facade().Optional[int] = _facade().Field(None, ge=1)
     allow_failover: bool = True
     tools: _facade().Optional[_facade().List[_facade().Any]] = _facade().Field(
@@ -1262,6 +1263,13 @@ class LlmChatDTO(_facade().BaseModel):
         pattern=r"^[A-Za-z0-9_.:-]{8,128}$",
         description="客户端幂等键：同键只执行一次，完成后重放回执",
     )
+
+    @field_validator("response_format")
+    @classmethod
+    def valid_response_format(cls, value):
+        from modstore_server.llm_billed_once import validate_response_format
+
+        return validate_response_format(value)
 
 
 class LlmImageDTO(_facade().BaseModel):
@@ -1340,7 +1348,12 @@ async def llm_chat(
     if body.model.strip() == "auto" and body.client_request_id:
         from modstore_server.llm_billing_recovery import existing_chat_receipt
 
-        original = {"operation": "native_auto_chat", "request": body.model_dump()}
+        original = {
+            "operation": "native_auto_chat",
+            "request": body.model_dump(exclude={"response_format"}),
+        }
+        if body.response_format is not None:
+            original["response_format"] = body.response_format
         out = await existing_chat_receipt(
             db, int(user.id), body.client_request_id, original, request
         )
@@ -1355,6 +1368,7 @@ async def llm_chat(
             model=snapshot.model if snapshot else body.model.strip(),
             messages=msgs,
             max_tokens=body.max_tokens,
+            response_format=body.response_format,
             conversation_id=body.conversation_id,
             allow_failover=bool(body.allow_failover),
             route_snapshot=snapshot,
@@ -1397,13 +1411,18 @@ async def llm_chat_stream(
         _chat_endpoint_facade._get_current_user
     ),
 ):
+    if body.response_format is not None:
+        raise HTTPException(422, "当前流式聊天入口不支持原生 response_format，请使用非流式入口")
     msgs = [m.model_dump(exclude_none=True) for m in body.messages]
     options = {}
     if body.model.strip() == "auto" and body.client_request_id:
         from modstore_server.llm_billed_chat import _replay, _stream_response
         from modstore_server.llm_billing_recovery import existing_chat_receipt
 
-        original = {"operation": "native_auto_chat_stream", "request": body.model_dump()}
+        original = {
+            "operation": "native_auto_chat_stream",
+            "request": body.model_dump(exclude={"response_format"}),
+        }
         receipt = await existing_chat_receipt(
             db, int(user.id), body.client_request_id, original, request
         )

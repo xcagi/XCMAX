@@ -74,9 +74,9 @@ def extract_json(content: str) -> dict[str, Any] | None:
         lines = [line for line in lines if not line.strip().startswith("```")]
         text = "\n".join(lines).strip()
     try:
-        parsed = json.loads(text)
+        parsed = _strict_json(text)
         return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+    except ValueError:
         pass
     start = text.find("{")
     if start < 0:
@@ -103,17 +103,29 @@ def extract_json(content: str) -> dict[str, Any] | None:
             depth -= 1
             if depth == 0:
                 try:
-                    parsed = json.loads(text[start : index + 1])
+                    parsed = _strict_json(text[start : index + 1])
                     return parsed if isinstance(parsed, dict) else None
-                except json.JSONDecodeError:
+                except ValueError:
                     return None
     if in_string or escape or not 0 < depth <= 2:
         return None
     try:
-        parsed = json.loads(text[start:] + ("}" * depth))
-    except json.JSONDecodeError:
+        parsed = _strict_json(text[start:] + ("}" * depth))
+    except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _strict_json(text: str) -> Any:
+    def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate JSON object key")
+        return result
+
+    parsed = json.loads(text, object_pairs_hook=object_pairs)
+    json.dumps(parsed, allow_nan=False)
+    return parsed
 
 
 def validate_payload(schema: dict[str, Any], payload: dict[str, Any]) -> tuple[bool, str]:
@@ -148,6 +160,14 @@ async def _complete_structured(
 ) -> StructuredResult:
     """调用 LLM 并保证返回通过 schema 校验的 dict；失败带反馈重试。"""
     validator_for(schema).check_schema(schema)  # Configuration errors must fail before paid I/O.
+    messages = [
+        {
+            "role": "system",
+            "content": "仅返回符合以下 JSON Schema 的完整 JSON 对象：\n"
+            + json.dumps(schema, ensure_ascii=False, allow_nan=False),
+        },
+        *messages,
+    ]
     repairs = (
         _max_repairs_default() if max_repairs is None else min(_MAX_REPAIRS, max(0, max_repairs))
     )
@@ -173,6 +193,7 @@ async def _complete_structured(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 profile=profile,
+                output_schema=schema,
                 **routing,
             )
         except _PROVIDER_ERRORS as exc:

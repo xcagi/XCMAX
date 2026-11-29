@@ -6,14 +6,16 @@ from typing import Any, Literal, cast
 from app.application.agent_orchestrator.business_harness import harness_event_context
 from app.application.agent_orchestrator.run_events import RunEvent, run_event_from_dict
 from app.application.agent_orchestrator.run_model_support import (
+    CallStatus,
+    new_id,
+    normalize_call_status,
+    utc_now_iso,
+)
+from app.application.agent_orchestrator.run_model_support import (
     coerce_float as _coerce_float,
 )
 from app.application.agent_orchestrator.run_model_support import (
     coerce_int as _coerce_int,
-)
-from app.application.agent_orchestrator.run_model_support import (
-    new_id,
-    utc_now_iso,
 )
 
 RunStatus = Literal[
@@ -40,8 +42,8 @@ AgentStepStatus = Literal[
     "skipped",
 ]
 
-ToolCallStatus = Literal["running", "completed", "failed"]
-LLMCallStatus = Literal["completed", "failed"]
+ToolCallStatus = CallStatus
+LLMCallStatus = CallStatus
 RetrievalCallStatus = Literal["completed", "failed"]
 MemoryReferenceStatus = Literal["completed", "failed"]
 
@@ -184,7 +186,7 @@ def tool_call_from_dict(data: dict[str, Any]) -> ToolCall:
         tool_id=str(data.get("tool_id") or ""),
         action=str(data.get("action") or ""),
         params=dict(data.get("params") or {}),
-        status=data.get("status") or "running",
+        status=normalize_call_status(data.get("status", "running")),
         output=dict(data.get("output") or {}),
         error=str(data.get("error") or ""),
         cost_units=int(data.get("cost_units") or 0),
@@ -236,7 +238,6 @@ class LLMCall:
 
 
 def llm_call_from_dict(data: dict[str, Any]) -> LLMCall:
-    status = str(data.get("status") or "completed")
     return LLMCall(
         provider_id=str(data.get("provider_id") or ""),
         provider=str(data.get("provider") or ""),
@@ -248,7 +249,7 @@ def llm_call_from_dict(data: dict[str, Any]) -> LLMCall:
         cost_units=_coerce_int(data.get("cost_units")),
         billing_status=str(data.get("billing_status") or ""),
         billing_source=str(data.get("billing_source") or ""),
-        status=cast("LLMCallStatus", status if status in {"completed", "failed"} else "completed"),
+        status=normalize_call_status(data.get("status", "completed")),
         error=str(data.get("error") or ""),
         call_id=str(data.get("call_id") or "") or new_id("llm"),
         created_at=str(data.get("created_at") or "") or utc_now_iso(),

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _redis_client: Any | None = None
 _redis_init_attempted = False
+_redis_last_attempt = 0.0
 
 
 class RateLimitBackendError(RuntimeError):
@@ -58,17 +59,25 @@ class ToolCircuitOpenError(RuntimeError):
 
 
 def _get_redis_client():
-    global _redis_client, _redis_init_attempted
-    if _redis_init_attempted:
+    global _redis_client, _redis_init_attempted, _redis_last_attempt
+    now = time.monotonic()
+    if _redis_init_attempted and (_redis_client is not None or now - _redis_last_attempt < 5.0):
         return _redis_client
     _redis_init_attempted = True
+    _redis_last_attempt = now
     url = redis_url_from_env()
     if not url:
         return None
     try:
         import redis
 
-        _redis_client = redis.from_url(url, decode_responses=True)
+        _redis_client = redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=1,
+            socket_timeout=1,
+            retry_on_timeout=False,
+        )
         _redis_client.ping()
         logger.info("Rate limiter using Redis backend")
     except RECOVERABLE_ERRORS as exc:

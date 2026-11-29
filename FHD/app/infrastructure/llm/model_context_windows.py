@@ -46,6 +46,7 @@ class ModelLimits:
     resolved_model: str | None = None
     safety_margin_tokens: int = _DEFAULT_MARGIN
     input_ceiling: int | None = None
+    structured_output: str | None = None
     request_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     request_options: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
@@ -152,6 +153,9 @@ def _metadata_limits(model: str | None, info: Mapping[str, Any], source: str) ->
     values = {key: info.get(key) for key in _LIMIT_FIELDS}
     resolved = _name(info.get("resolved_model"))
     source = _name(info.get("source")) or source
+    output_format = info.get("structured_output")
+    if not isinstance(output_format, str) or output_format not in {"json_schema", "json_object"}:
+        output_format = "json_schema" if info.get("supports_response_schema") is True else None
     if values["context_window"] is None and values["max_input_tokens"] is None:
         fallback = _catalog_limits(resolved or model, data)
         return replace(
@@ -164,6 +168,7 @@ def _metadata_limits(model: str | None, info: Mapping[str, Any], source: str) ->
                 else fallback.max_output_tokens
             ),
             source=f"{source}+{fallback.source}" if info else fallback.source,
+            structured_output=output_format,
         )
     return ModelLimits(
         model=model,
@@ -172,6 +177,7 @@ def _metadata_limits(model: str | None, info: Mapping[str, Any], source: str) ->
         max_output_tokens=values["max_output_tokens"],
         source=source,
         resolved_model=resolved,
+        structured_output=output_format,
         **_policy(data),
     )
 

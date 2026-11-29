@@ -37,6 +37,8 @@ def _business_misfire_grace_time() -> int:
 
 
 def required_scheduler_job_ids() -> tuple[str, ...]:
+    from modstore_server.llm_runtime_autopilot import autopilot_enabled
+
     required = set(_facade()._REQUIRED_CORE_JOB_IDS) | set(
         _facade().autonomy_scheduler.REQUIRED_JOB_IDS
     )
@@ -46,7 +48,7 @@ def required_scheduler_job_ids() -> tuple[str, ...]:
         required.add("cs_webhook_outbox_retry")
     if _facade()._env_bool("MODSTORE_BOSS_IM_REPORT_ENABLED", True):
         required.add("boss_daily_im_report")
-    if _facade()._env_bool("MODSTORE_LLM_AUTOPILOT_ENABLED", False):
+    if autopilot_enabled():
         required.add("llm_route_autopilot")
     if _facade()._env_bool("MODSTORE_POST_DEPLOY_SMOKE_CRON_ENABLED", False):
         required.add("post_deploy_smoke_interval")

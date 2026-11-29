@@ -38,7 +38,6 @@ from app.application.agent_orchestrator.verification_cognition import (
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_requires_reconciliation,
-    normalize_execution_result,
 )
 from app.infrastructure.observability.genai_spans import (
     record_tool_exception,
@@ -317,7 +316,9 @@ class StepExecution:
             if success or pending
             else redact_log_text(str(step.output.get("error_type") or error_code))[:128]
         )
-        if success:
+        if execution_result_outcome_unknown(step.output, include_execution=True):
+            execution_status = "unknown"
+        elif success:
             execution_status = "succeeded"
         elif pending:
             execution_status = "accepted"
@@ -539,19 +540,10 @@ class StepExecution:
                         "error_type": type(exc).__name__,
                         "message": "工具执行失败",
                     }
-            admitted = normalize_tool_execution_result(
+            step.output = normalize_tool_execution_result(
                 step,
                 _confirm_customer_create(step, dict(output or {}), runtime_context),
                 ctx,
-            )
-            # Verified child admission is already a completed host receipt.
-            # Generic unfinished-result normalization must not rewrite it.
-            step.output = (
-                admitted
-                if verified_plan_admission(step, admitted, ctx)
-                else {**admitted, "success": False, "retryable": False}
-                if pending_execution_receipt(admitted)
-                else normalize_execution_result(admitted)
             )
             if step.output.get("success") is not True:
                 step.output["success"] = False

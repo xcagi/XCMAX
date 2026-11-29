@@ -238,7 +238,12 @@ async def chat_dispatch(
     from modstore_server.strategic_portfolio_usage import scope_active
 
     budgeted = scope_active()
-    if budgeted:
+    if response_format is not None and (
+        provider not in OAI_COMPAT_OPENAI_STYLE_PROVIDERS
+        or (provider == "minimax" and is_minimax_token_plan_key(api_key))
+    ):
+        return {"ok": False, "status": 422, "error": "当前供应商协议不支持原生 response_format"}
+    if budgeted or response_format is not None:
         # A retry is another paid attempt and needs its own durable reservation.
         timeout_fallback_s, fallbacks = None, []
     if isinstance(api_key, PlatformApiKey) and api_key.configuration["provider"] != provider:
@@ -333,7 +338,7 @@ async def chat_dispatch(
         import asyncio as _asyncio
 
         last: Dict[str, Any] = {"ok": False, "error": "no primary attempt"}
-        attempts = 1 if budgeted else _primary_max_attempts()
+        attempts = 1 if budgeted or response_format is not None else _primary_max_attempts()
         for attempt in range(attempts):
             transient_exc = False
             try:

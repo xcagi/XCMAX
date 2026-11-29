@@ -233,6 +233,10 @@ class ModelRoute:
             raise RuntimePolicyError("Output capacity must leave room for model input")
 
     @property
+    def input_token_budget(self) -> int:
+        return self.context_window - self.max_output_tokens
+
+    @property
     def identity(self) -> str:
         values = {
             key: getattr(self, key)
@@ -323,14 +327,26 @@ class RuntimeSettings:
                 or candidate.codex_bin != self.codex_bin
             ):
                 raise RuntimePolicyError("Fallback routes must share one runtime without nesting")
-            if "market" in (self.route.gateway_kind, candidate.route.gateway_kind):
-                raise RuntimePolicyError("Account routes do not yet authorize model fallback")
+            if "market" in (self.route.gateway_kind, candidate.route.gateway_kind) and not (
+                self.route.gateway_kind == candidate.route.gateway_kind == "market"
+                and self.route.key_source == candidate.route.key_source == "platform"
+                and self.route.base_url == candidate.route.base_url
+                and self.route.credential == candidate.route.credential
+            ):
+                raise RuntimePolicyError(
+                    "Account fallback requires one authorized platform account"
+                )
             if candidate.route.identity in identities:
                 raise RuntimePolicyError("Authorized fallback routes must be distinct")
             identities.add(candidate.route.identity)
             if any(
                 getattr(candidate.route, name) < getattr(self.route, name)
-                for name in ("context_window", "max_output_tokens", "max_request_bytes")
+                for name in (
+                    "input_token_budget",
+                    "max_output_tokens",
+                    "max_request_bytes",
+                    "max_model_calls",
+                )
             ):
                 raise RuntimePolicyError("Fallback capacity cannot shrink the original task")
 
