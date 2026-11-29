@@ -233,6 +233,10 @@ def _task_envelope(
             if tenant_id_of_run(run) == task.tenant_id
         ]
         active = next((run for run in runs if run.run_id == task.active_run_id), None)
+        if active is None and task.active_run_id:
+            # Older saved task keys may predate the history index. Resolve only
+            # the linked ID; the same identity / attempt / viewer guard follows.
+            active = orchestrator.get_run(task.active_run_id)
     else:
         active = orchestrator.get_run(task.active_run_id) if task.active_run_id else None
         runs = []

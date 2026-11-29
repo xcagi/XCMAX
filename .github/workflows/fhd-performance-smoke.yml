@@ -68,6 +68,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       XCAGI_TEST_AGENT_POSTGRES_URL: postgresql+psycopg://agent_test:agent-test-only@127.0.0.1:5432/agent_test
+      PERFORMANCE_RESULTS_DIR: ${{ runner.temp }}/FHD/performance-results
     steps:
       - uses: actions/checkout@v4
 
@@ -79,9 +80,9 @@ jobs:
           curl --fail --location --retry 3 --max-time 120 https://github.com/Shopify/toxiproxy/releases/download/v2.12.0/toxiproxy-server-linux-amd64 -o "$RUNNER_TEMP/toxiproxy-server"
           printf '%s  %s\n' 556d891134a3c582dc1e1a3f7335fd55142e5965769855a00b944e13e48302fc "$RUNNER_TEMP/toxiproxy-server" | sha256sum --check -
           sudo install -m 755 "$RUNNER_TEMP/k6-v0.54.0-linux-amd64/k6" "$RUNNER_TEMP/toxiproxy-server" /usr/local/bin/
-          mkdir -p performance-results
-          k6 version > performance-results/k6-version.txt
-          toxiproxy-server -version > performance-results/toxiproxy-version.txt
+          mkdir -p "$PERFORMANCE_RESULTS_DIR"
+          k6 version > "$PERFORMANCE_RESULTS_DIR/k6-version.txt"
+          toxiproxy-server -version > "$PERFORMANCE_RESULTS_DIR/toxiproxy-version.txt"
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -101,14 +102,14 @@ jobs:
           XCAGI_SKIP_INTENT_LLM: "1"
         run: |
           python scripts/dev/run_agent_fault_regression.py --faults-only \
-            --output performance-results/agent-faults
+            --output "$PERFORMANCE_RESULTS_DIR/agent-faults"
           python -m pytest tests/stability \
             --ignore=tests/stability/test_model_transport_faults.py \
             --ignore=tests/stability/test_continuity_fault_injection.py \
             tests/test_application/test_chat_stream_replay.py \
             tests/test_application/test_task_conversation_store.py::test_task_conversation_survives_store_recreation_and_lists_metadata \
             tests/test_desktop/test_startup_schema_migration_real_db.py \
-            -q --junitxml=performance-results/resilience.xml
+            -q --junitxml="$PERFORMANCE_RESULTS_DIR/resilience.xml"
 
       - name: Start API
         run: |
@@ -116,10 +117,10 @@ jobs:
           export XCAGI_UVICORN_RELOAD=0
           export XCAGI_SKIP_LEGACY_COMPAT_ROUTES=1
           export SECRET_KEY=test-secret-key-for-perf-smoke-at-least-32-chars
-          export DATABASE_URL=sqlite:///./perf_smoke.db
+          export DATABASE_URL="sqlite:///$PERFORMANCE_RESULTS_DIR/perf_smoke.db"
           export FASTAPI_PORT=5000
-          python run.py > performance-results/api.log 2>&1 &
-          echo $! > performance-results/api.pid
+          python run.py > "$PERFORMANCE_RESULTS_DIR/api.log" 2>&1 &
+          echo $! > "$PERFORMANCE_RESULTS_DIR/api.pid"
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:5000/api/health >/dev/null 2>&1; then
               echo "API ready"
@@ -131,12 +132,13 @@ jobs:
           exit 1
 
       - name: Check synthetic business work and memory bounds
-        run: python scripts/loadtest/business_regression.py
+        run: python scripts/loadtest/business_regression.py --output "$PERFORMANCE_RESULTS_DIR/business.json"
 
       - name: Measure real HTTP samples with strict budgets
+        working-directory: ${{ runner.temp }}/FHD
         env:
           BASE_URL: http://127.0.0.1:5000
-        run: k6 run --out json=performance-results/k6-samples.jsonl scripts/loadtest/smoke.js
+        run: k6 run --out "json=$PERFORMANCE_RESULTS_DIR/k6-samples.jsonl" "$GITHUB_WORKSPACE/FHD/scripts/loadtest/smoke.js"
 
       - name: Measure regular pages P95 <= 500ms budget
         env:
@@ -149,7 +151,7 @@ jobs:
             --total 50 \
             --max-p95-ms 500 \
             --max-error-rate 0.0 \
-            --json-out performance-results/regular-pages-p95.json
+            --json-out "$PERFORMANCE_RESULTS_DIR/regular-pages-p95.json"
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -203,9 +205,9 @@ jobs:
       - name: Start production UI preview
         working-directory: FHD/frontend
         run: |
-          node --version > ../performance-results/node-version.txt
-          npm run preview -- --host 127.0.0.1 --port 5001 > ../performance-results/preview.log 2>&1 &
-          echo $! > ../performance-results/preview.pid
+          node --version > "$PERFORMANCE_RESULTS_DIR/node-version.txt"
+          npm run preview -- --host 127.0.0.1 --port 5001 > "$PERFORMANCE_RESULTS_DIR/preview.log" 2>&1 &
+          echo $! > "$PERFORMANCE_RESULTS_DIR/preview.pid"
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:5001/ >/dev/null 2>&1; then exit 0; fi
             sleep 1
@@ -220,11 +222,11 @@ jobs:
           E2E_FULL_STACK: "0"
           XCAGI_SLA_READY_MS: "3000"
           XCAGI_SLA_HEALTH_MS: "500"
-        run: npx playwright test e2e/sla-perf.spec.ts --reporter=json > ../performance-results/frontend.json
+        run: npx playwright test e2e/sla-perf.spec.ts --output "$PERFORMANCE_RESULTS_DIR/../frontend/test-results" --reporter=json > "$PERFORMANCE_RESULTS_DIR/frontend.json"
 
       - name: Reject missing or failed evidence
         if: always()
-        run: python scripts/loadtest/validate_evidence.py performance-results --source-sha "$GITHUB_SHA"
+        run: python scripts/loadtest/validate_evidence.py "$PERFORMANCE_RESULTS_DIR" --source-sha "$GITHUB_SHA"
 
       - name: Upload results
         if: always()
@@ -232,13 +234,13 @@ jobs:
         with:
           name: performance-${{ github.sha }}
           path: |
-            FHD/performance-results/
-            FHD/frontend/test-results/
+            ${{ runner.temp }}/FHD/performance-results/
+            ${{ runner.temp }}/FHD/frontend/test-results/
           if-no-files-found: error
 
       - name: Teardown
         if: always()
         run: |
-          for pidfile in performance-results/api.pid performance-results/preview.pid; do
+          for pidfile in "$PERFORMANCE_RESULTS_DIR/api.pid" "$PERFORMANCE_RESULTS_DIR/preview.pid"; do
             if [ -f "$pidfile" ]; then kill "$(cat "$pidfile")" 2>/dev/null || true; fi
           done

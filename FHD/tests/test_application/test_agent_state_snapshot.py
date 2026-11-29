@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
@@ -18,7 +19,12 @@ from app.application.agent_orchestrator.worker_repository import (
     TaskStorageMismatch,
     task_state_snapshot,
 )
-from app.db.models.agent import AgentTaskCommandRecord, AgentTaskExecutionRecord
+from app.db.models.agent import (
+    AgentRunRecord,
+    AgentTaskCommandRecord,
+    AgentTaskExecutionRecord,
+    AgentTaskRecord,
+)
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
@@ -174,3 +180,226 @@ def test_snapshot_leaves_a_caller_connection_reusable(state_book):
             with task_state_snapshot(reader, queue) as (view, _):
                 assert view.get(run.run_id).status == "running"
             assert not connection.in_transaction()
+
+
+async def _public_task_views(runs, queue, monkeypatch, task_id):
+    from app.fastapi_routes.domains.agent import task_routes
+    from app.infrastructure.auth.agent_principal import AgentPrincipal
+
+    monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: runs)
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(task_routes, "_BACKFILL_DONE", task_routes._TaskViewCache(60))
+    monkeypatch.setattr(task_routes, "_SNAPSHOTS", task_routes._TaskViewCache(1))
+    principal = AgentPrincipal(user_id="owner", tenant_id="tenant")
+    listing = task_routes.list_agent_tasks(limit=20, include_archived=True, principal=principal)
+    assert listing["success"] is True
+    # Use the real detail default, including history lookup. A list-only view
+    # would hide legacy task keys absent from the historical run index.
+    detail = task_routes._read_task_envelope(runs, task_id, principal)
+    assert detail["success"] is True
+
+    async def authorize():
+        return True
+
+    stream = await task_routes.stream_agent_tasks(
+        once=True, principal=principal, authorize=authorize
+    )
+    chunks = [chunk async for chunk in stream.body_iterator]
+    encoded = "".join(chunk.decode() if isinstance(chunk, bytes) else chunk for chunk in chunks)
+    event = next(block for block in encoded.split("\n\n") if "event: task.snapshot\n" in block)
+    snapshot = json.loads(event.split("data: ", 1)[1])
+    return (
+        {item["task_id"]: item for item in listing["data"]},
+        detail["data"],
+        {item["task_id"]: item for item in snapshot},
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_task_dimensions_preserve_approval_across_task_views(
+    admission_sessions, monkeypatch
+):
+    factory = admission_sessions
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    pending = AgentRun(
+        user_id="owner",
+        message="Original approval",
+        status="waiting_user",
+        steps=[
+            AgentStep(
+                node_id="approval",
+                tool_id="customers",
+                action="create",
+                risk="high",
+                status="waiting_user",
+            )
+        ],
+    )
+    completed = AgentRun(user_id="owner", message="Already read", status="completed")
+    archived = AgentRun(user_id="owner", message="Already archived", status="completed")
+    for run, task_id in (
+        (pending, "legacy-approval"),
+        (completed, "legacy-read"),
+        (archived, "legacy-archived"),
+    ):
+        run.metadata = {
+            "runtime_context": {"tenant_id": "tenant"},
+            "task_context": {"task_id": task_id},
+        }
+        runs.save(run)
+    queue.enqueue_waiting_approval(pending)
+    read_at = "2026-11-29T12:00:00+00:00"
+    archived_at = "2026-11-29T13:00:00+00:00"
+    with factory.begin() as db:
+        for row in db.query(AgentTaskRecord).all():
+            metadata = json.loads(row.metadata_json)
+            metadata.pop("state_dimensions")
+            if row.task_id != "legacy-approval":
+                metadata["read_at"] = read_at
+                row.attention_state = ""
+            if row.task_id == "legacy-archived":
+                row.archived_at = archived_at
+            row.metadata_json = json.dumps(metadata)
+
+    def stored_facts():
+        with factory() as db:
+            return {
+                model.__tablename__: [
+                    tuple(getattr(row, column.name) for column in model.__table__.columns)
+                    for row in db.query(model).order_by(*model.__table__.primary_key).all()
+                ]
+                for model in (AgentTaskRecord, AgentRunRecord, AgentTaskExecutionRecord)
+            }
+
+    original = stored_facts()
+    listed, detail, streamed = await _public_task_views(runs, queue, monkeypatch, "legacy-approval")
+    assert "legacy-archived" not in streamed
+    assert listed["legacy-archived"]["archived_at"] == archived_at
+    for view in (listed["legacy-read"], streamed["legacy-read"], listed["legacy-archived"]):
+        assert (view["attention_state"], view["unread_count"], view["metadata"]["read_at"]) == (
+            "",
+            0,
+            read_at,
+        )
+    # Reading the upgrade projection must not migrate rows, touch timestamps,
+    # acknowledge results, or alter the original run / parked queue evidence.
+    assert stored_facts() == original
+    approval_views = (listed["legacy-approval"], detail, streamed["legacy-approval"])
+    assert [
+        (view["approval_status"], view["approval_required"], view["attention_state"])
+        for view in approval_views
+    ] == [("pending", True, "approval_required")] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mismatch", ["tenant", "owner", "task"])
+async def test_legacy_task_projection_does_not_borrow_foreign_approval(
+    admission_sessions, mismatch, monkeypatch
+):
+    factory = admission_sessions
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    original = AgentRun(user_id="owner", message="Original task")
+    original.metadata = {
+        "runtime_context": {"tenant_id": "tenant"},
+        "task_context": {"task_id": "legacy"},
+    }
+    foreign = AgentRun(
+        user_id="other" if mismatch == "owner" else "owner",
+        message="Unrelated approval",
+        status="waiting_user",
+        steps=[AgentStep("approval", "customers", "create", risk="high", status="waiting_user")],
+    )
+    foreign.metadata = {
+        "runtime_context": {"tenant_id": "other" if mismatch == "tenant" else "tenant"},
+        "task_context": {"task_id": "other" if mismatch == "task" else "legacy"},
+    }
+    runs.save(original)
+    runs.save(foreign)
+    queue.enqueue_waiting_approval(foreign)
+    with factory.begin() as db:
+        row = (
+            db.query(AgentTaskRecord)
+            .filter_by(task_id="legacy", user_id="owner", tenant_id="tenant")
+            .one()
+        )
+        metadata = json.loads(row.metadata_json)
+        metadata.pop("state_dimensions")
+        row.metadata_json = json.dumps(metadata)
+        row.active_run_id = foreign.run_id
+        before = (row.metadata_json, row.updated_at)
+    listed, detail, streamed = await _public_task_views(runs, queue, monkeypatch, "legacy")
+    for view in (listed["legacy"], detail, streamed["legacy"]):
+        assert view["approval_status"] == "unknown"
+        assert view["approval_required"] is False
+        assert view["metadata"]["state_dimensions"] == {}
+        assert view["active_run"] is None
+        assert view["capabilities"] == {}
+    with factory() as db:
+        row = (
+            db.query(AgentTaskRecord)
+            .filter_by(task_id="legacy", user_id="owner", tenant_id="tenant")
+            .one()
+        )
+        assert (row.metadata_json, row.updated_at) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity_layout", ["runtime_context", "run_id"])
+async def test_legacy_task_projection_uses_the_original_saved_identity_rules(
+    admission_sessions, identity_layout, monkeypatch
+):
+    factory = admission_sessions
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    run = AgentRun(
+        user_id="owner",
+        message="Older saved task identity",
+        status="waiting_user",
+        steps=[AgentStep("approval", "customers", "create", risk="high", status="waiting_user")],
+    )
+    run.metadata = {"runtime_context": {"tenant_id": "tenant"}}
+    if identity_layout == "runtime_context":
+        run.metadata["runtime_context"]["task_id"] = "older-runtime-task"
+    runs.save(run)
+    with factory.begin() as db:
+        row = db.query(AgentTaskRecord).one()
+        task_id = row.task_id
+        metadata = json.loads(row.metadata_json)
+        metadata["state_dimensions"] = {"execution_status": "waiting_user"}
+        row.metadata_json = json.dumps(metadata)
+    queue.enqueue_waiting_approval(run)
+    listed, detail, streamed = await _public_task_views(runs, queue, monkeypatch, task_id)
+    for view in (listed[task_id], detail, streamed[task_id]):
+        assert view["approval_status"] == "pending"
+        assert view["approval_required"] is True
+    assert detail["active_run"]["run_id"] == listed[task_id]["active_run"]["run_id"] == run.run_id
+    assert runs.get(run.run_id).metadata.get("task_context") is None
+    with factory() as db:
+        assert json.loads(db.query(AgentTaskRecord).one().metadata_json) == metadata
+
+
+def test_complete_task_dimensions_do_not_add_run_reads(admission_sessions):
+    factory = admission_sessions
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    run = AgentRun(user_id="owner", message="Current projection")
+    run.metadata = {
+        "runtime_context": {"tenant_id": "tenant"},
+        "task_context": {"task_id": "current"},
+    }
+    runs.save(run)
+    statements = []
+
+    def record_query(connection, cursor, statement, parameters, context, many):
+        statements.append(statement.lower())
+
+    engine = factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", record_query)
+    try:
+        task = runs.get_task(user_id="owner", tenant_id="tenant", task_id="current")
+        listed = runs.list_tasks(user_id="owner", tenant_id="tenant")
+    finally:
+        event.remove(engine, "before_cursor_execute", record_query)
+    assert task.metadata["state_dimensions"] == listed[0].metadata["state_dimensions"]
+    assert not any("from agent_runs" in statement for statement in statements)

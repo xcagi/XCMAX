@@ -184,14 +184,16 @@ class SuperEmployeeService:
         ),
         (
             "application/super_employee_service.py",
-            """
-import asyncio
-class SuperEmployeeService:
-    async def invoke_stream(self):
-        from .super_employee.canonical import submit
-        while True:
-            await asyncio.to_thread(submit, self)
-""",
+            # Source data written to tmp_path for static AST inspection, never executed.
+            (
+                "\n"
+                "import asyncio\n"
+                "class SuperEmployeeService:\n"
+                "    async def invoke_stream(self):\n"
+                "        from .super_employee.canonical import submit\n"
+                "        while True:\n"
+                "            await asyncio.to_thread(submit, self)\n"
+            ),
             True,
         ),
         (
