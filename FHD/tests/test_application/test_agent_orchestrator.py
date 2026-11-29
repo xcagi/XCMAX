@@ -314,6 +314,8 @@ def test_agent_tool_executor_preserves_opaque_dataset_tenant_key():
 def test_agent_orchestrator_waits_for_user_on_medium_risk_step():
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.task_models import task_from_run
+    from app.application.agent_orchestrator.unified_task import task_capabilities
 
     repo = InMemoryAgentRunRepository()
     with (
@@ -334,6 +336,9 @@ def test_agent_orchestrator_waits_for_user_on_medium_risk_step():
     assert run.steps[0].risk == "medium"
     assert mock_execute.call_count == 0
     assert "step.waiting_user" in [event.event_type for event in run.events]
+    assert run.to_dict()["approval_status"] == "pending"
+    assert task_from_run(run).to_dict()["attention_state"] == "approval_required"
+    assert task_capabilities(run)["approve"] is True
 
 
 def test_approved_write_without_source_evidence_stays_blocked():

@@ -6,6 +6,8 @@ from collections.abc import Iterator
 from typing import Any
 
 from app.domain.task_lifecycle.results import (
+    STATE_DIMENSION_FIELDS,
+    STATE_DIMENSION_PROTOCOL,
     execution_result_envelopes,
     execution_result_error,
     execution_result_states,
@@ -13,7 +15,7 @@ from app.domain.task_lifecycle.results import (
 )
 from app.utils import scalars as _scalars
 
-from .run_models import RunStatus
+from .run_models import AgentRun, RunStatus
 
 _MAX_TRACE_STRING_CHARS = 4000
 _MAX_TRACE_LIST_ITEMS = 20
@@ -146,13 +148,15 @@ _coerce_trace_float = _scalars.coerce_float
 def agent_node_output(run: Any, node_id: str, *, include_run_error: bool = True) -> dict[str, Any]:
     from copy import deepcopy
 
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
     final_output = getattr(run, "final_output", None)
     node_outputs = dict((final_output or {}).get("node_outputs") or {})
     output = deepcopy(node_outputs.get(node_id) or {})
     for step in getattr(run, "steps", []) or []:
         if str(getattr(step, "node_id", "")) == node_id:
             from app.application.agent_orchestrator.result_verification import verified_step_output
-            from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+            from app.application.agent_orchestrator.run_models import AgentStep
 
             if isinstance(run, AgentRun) and isinstance(step, AgentStep):
                 output = verified_step_output(run, step)
@@ -201,6 +205,14 @@ def agent_node_output(run: Any, node_id: str, *, include_run_error: bool = True)
         output["run_id"] = run_id
         output["agent_run_id"] = run_id
     output["agent_status"] = str(getattr(run, "status", "") or "")
+    output["state_dimensions"] = (
+        run_state_dimensions(run)
+        if isinstance(run, AgentRun)
+        else {
+            "state_protocol": STATE_DIMENSION_PROTOCOL,
+            **dict.fromkeys(STATE_DIMENSION_FIELDS, "unknown"),
+        }
+    )
     metadata = getattr(run, "metadata", {})
     metadata = metadata if isinstance(metadata, dict) else {}
     context = metadata.get("task_context") or {}

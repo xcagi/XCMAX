@@ -111,6 +111,7 @@ def scoped_tasks(
 
 def task_capabilities(run: AgentRun) -> dict[str, bool]:
     from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 
     status = str(run.status or "")
     if run.metadata.get("runtime_type") == "xiaox":
@@ -138,7 +139,8 @@ def task_capabilities(run: AgentRun) -> dict[str, bool]:
         "cancel": status
         in {"queued", "planning", "running", "retrying", "waiting_user", "paused", "blocked"},
         "retry": retryable,
-        "approve": status == "waiting_user",
+        "approve": status == "waiting_user"
+        and run_state_dimensions(run)["approval_status"] == "pending",
         "resume": status == "paused" and not xiaox_child,
         "evidence": True,
     }

@@ -5,6 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
+STATE_DIMENSION_PROTOCOL = "xcmax.task-state-dimensions.v1"
+STATE_DIMENSION_FIELDS = (
+    "execution_status",
+    "approval_status",
+    "verification_status",
+    "delivery_status",
+)
+
 _STATE_ALIASES = {
     "success": "completed",
     "succeeded": "completed",

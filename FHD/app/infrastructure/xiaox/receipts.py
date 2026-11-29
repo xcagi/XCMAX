@@ -438,7 +438,10 @@ def read_call_receipt(
     message = str(child.error or ("业务回执已核验" if verified else "业务任务尚未完成"))
     if execution is not None:
         message = _failed_step_detail(child) or message
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
     return {
+        "state_dimensions": run_state_dimensions(child),
         "success": verified,
         "verified": verified,
         "status": status,

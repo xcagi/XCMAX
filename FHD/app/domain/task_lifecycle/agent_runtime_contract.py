@@ -306,6 +306,9 @@ def goal_evidence_snapshot(
         fingerprint = canonical_digest(operation)
         raw_receipt = row.get("receipt")
         receipt = copy.deepcopy(raw_receipt) if isinstance(raw_receipt, dict) else {}
+        # Public phase views are derived observations. Delivery progress must not
+        # invalidate the immutable execution/readback evidence being reviewed.
+        receipt.pop("state_dimensions", None)
         item = {
             "evidence_id": child,
             "task_id": task,

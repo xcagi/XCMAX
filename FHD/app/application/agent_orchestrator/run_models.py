@@ -494,6 +494,7 @@ class AgentRun:
         return event
 
     def to_dict(self) -> dict[str, Any]:
+        from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
         from app.application.agent_orchestrator.task_context import ensure_run_trace
 
         correlation = ensure_run_trace(self, live=False)
@@ -507,6 +508,7 @@ class AgentRun:
             "user_id": self.user_id,
             "message": self.message,
             "status": self.status,
+            **run_state_dimensions(self),
             "plan_id": self.plan_id,
             "intent": self.intent,
             "steps": [step.to_dict() for step in self.steps],
@@ -525,6 +527,8 @@ class AgentRun:
 
 
 def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
+    # Public dimension fields are evidence projections, never writable authority.
+    # Restore their source receipts below and derive them again when serializing.
     return AgentRun(
         user_id=str(data.get("user_id") or ""),
         message=str(data.get("message") or ""),

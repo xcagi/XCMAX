@@ -2,15 +2,257 @@
 
 from __future__ import annotations
 
+import copy
+import json
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_orchestrator.run_repository import AgentRunRepository
+
+logger = logging.getLogger(__name__)
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _delivery_scope(run: AgentRun) -> dict[str, Any] | None:
+    context = _mapping(run.metadata.get("runtime_context"))
+    session = str(context.get("session_id") or context.get("conversation_id") or "")
+    revision = context.get("_conversation_revision")
+    if (
+        not run.user_id
+        or not session
+        or type(revision) is not int
+        or context.get("session_id")
+        and context.get("conversation_id")
+        and str(context["session_id"]) != str(context["conversation_id"])
+    ):
+        return None
+    return {
+        "user_id": run.user_id,
+        "tenant_id": str(context.get("tenant_id") or ""),
+        "mod_id": str(context.get("mod_id") or context.get("active_mod_id") or ""),
+        "session_id": session,
+        "conversation_revision": revision,
+    }
+
+
+def queued_delivery_result(run: AgentRun, turn_id: str) -> tuple[dict[str, Any] | None, bool]:
+    """Read the original returned result or its proven same-input repair."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    requests = _mapping(run.metadata.get("runtime_requests"))
+    key = canonical_digest({"turn_id": turn_id, "owner": run.user_id})
+    receipt = _mapping(requests.get(key))
+    result = receipt.get("result")
+    pending = _mapping(run.metadata.get("_xiaox_queued_request"))
+    if (
+        not turn_id
+        or turn_id == pending.get("worker_turn_id")
+        or receipt.get("turn_id") != turn_id
+        or receipt.get("state") != "returned"
+        or not isinstance(result, dict)
+        or result.get("run_id") != run.run_id
+    ):
+        return None, False
+    latest = _mapping(requests.get(str(pending.get("request_key") or "")))
+    repaired = bool(
+        run.status == "completed"
+        and result.get("ok") is False
+        and pending.get("request_key") != key
+        and pending.get("task") == run.message
+        and pending.get("input_data") == run.metadata.get("_xiaox_input_data")
+        and pending.get("answer_to_waiting_input") is False
+        and latest.get("state") == "returned"
+        and isinstance(latest.get("turn_id"), str)
+        and pending.get("request_key")
+        == canonical_digest({"turn_id": latest["turn_id"], "owner": run.user_id})
+        and isinstance(latest.get("result"), dict)
+        and latest["result"].get("run_id") == run.run_id
+        and latest["result"].get("ok") is True
+        and latest["result"].get("execution_state") == "completed"
+        and latest["result"].get("output")
+        == (run.final_output.get("xiaox_result") or {}).get("output")
+    )
+    if repaired:
+        result = latest["result"]
+    if (
+        run.status in {"paused", "cancelled", "rejected"}
+        and result.get("execution_state") != run.status
+    ):
+        return None, False
+    return result, repaired
+
+
+def _delivery_receipt_matches(
+    receipt: dict[str, Any], run: AgentRun, turn_id: str, result_digest: str
+) -> bool:
+    return bool(
+        receipt.get("run_id") == run.run_id
+        and receipt.get("turn_id") == turn_id
+        and receipt.get("scope") == _delivery_scope(run)
+        and receipt.get("result_digest") == result_digest
+    )
+
+
+def _delivered_receipt(receipt: dict[str, Any]) -> bool:
+    ids = receipt.get("message_ids")
+    return bool(
+        receipt.get("state") == "delivered"
+        and isinstance(ids, list)
+        and ids
+        and all(type(item) is int and item > 0 for item in ids)
+    )
+
+
+def queued_delivery_status(run: AgentRun) -> str | None:
+    """Project only an exact result's persisted chat delivery, never user read/acceptance."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    if run.metadata.get("runtime_type") != "xiaox" or _delivery_scope(run) is None:
+        return None
+    context = _mapping(run.metadata.get("runtime_context"))
+    turn = str(context.get("turn_id") or "")
+    original_result, repaired = queued_delivery_result(run, turn)
+    pending = _mapping(run.metadata.get("_xiaox_queued_request"))
+    current = _mapping(
+        _mapping(run.metadata.get("runtime_requests")).get(str(pending.get("request_key") or ""))
+    )
+    current_turn = str(current.get("turn_id") or "") if pending else turn
+    result, _ = queued_delivery_result(run, current_turn)
+    if result is None or (
+        pending
+        and pending.get("request_key")
+        != canonical_digest({"turn_id": current_turn, "owner": run.user_id})
+    ):
+        return None
+    digest = canonical_digest(result)
+    receipts = _mapping(run.metadata.get("delivery_receipts"))
+    states = []
+    for candidate, candidate_result in ((turn, original_result), (current_turn, result)):
+        if (
+            candidate != current_turn
+            and not repaired
+            or candidate_result is None
+            or canonical_digest(candidate_result) != digest
+        ):
+            continue
+        key = canonical_digest({"turn_id": candidate, "owner": run.user_id})
+        receipt = _mapping(receipts.get(key))
+        if not _delivery_receipt_matches(receipt, run, candidate, digest):
+            continue
+        if _delivered_receipt(receipt):
+            return "delivered"
+        if receipt.get("state") in {"failed", "pending"}:
+            states.append(receipt["state"])
+    return "failed" if "failed" in states else "pending"
+
+
+def record_queued_chat_delivery(
+    repository: AgentRunRepository,
+    observed: AgentRun,
+    turn_id: str,
+    result: dict[str, Any],
+    *,
+    message_ids: list[int],
+) -> None:
+    """Record only this delivery after the conversation transaction has closed."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    scope = _delivery_scope(observed)
+    if scope is None:
+        return
+    key = canonical_digest({"turn_id": turn_id, "owner": observed.user_id})
+    digest = canonical_digest(result)
+    ids = [item for item in message_ids if type(item) is int and item > 0]
+    delivery = {
+        "state": "delivered" if ids else "failed",
+        "turn_id": turn_id,
+        "run_id": observed.run_id,
+        "scope": scope,
+        "result_digest": digest,
+        **({"message_ids": ids} if ids else {}),
+    }
+    try:
+        for _ in range(2):
+            current = repository.get(observed.run_id)
+            if current is None or _delivery_scope(current) != scope:
+                return
+            current_result, _ = queued_delivery_result(current, turn_id)
+            if current_result is None or canonical_digest(current_result) != digest:
+                return
+            receipts = _mapping(current.metadata.get("delivery_receipts"))
+            prior = _mapping(receipts.get(key))
+            if prior == delivery or (
+                _delivery_receipt_matches(prior, current, turn_id, digest)
+                and _delivered_receipt(prior)
+            ):
+                return
+            updated = copy.deepcopy(current)
+            updated.metadata["delivery_receipts"] = {**receipts, key: delivery}
+            if repository.save_if_unchanged(updated, current):
+                return
+    except RECOVERABLE_ERRORS:
+        # The original conversation receipt remains independently recoverable.
+        logger.warning("queued chat delivery receipt could not be recorded", exc_info=True)
+
+
+def committed_queued_chat_message_ids(run: AgentRun, turn_id: str, result_digest: str) -> list[int]:
+    """Recover a lost delivery-ledger ACK from the exact committed message digest."""
+    from app.application.ai_chat.dialogue_memory import conversation_key
+    from app.application.task_conversation_store import durable_user_id
+    from app.db.models import AIConversation
+    from app.db.session import get_db
+    from app.domain.conversation.message_visibility import public_messages
+    from app.domain.shared_services.conversation_service import (
+        lock_conversation_session,
+        queued_chat_binding,
+    )
+
+    scope = _delivery_scope(run)
+    if scope is None or (owner := durable_user_id(run.user_id)) is None:
+        return []
+    context = run.metadata.get("runtime_context") or {}
+    binding = (turn_id, run.run_id, conversation_key(context))
+    marker = json.dumps({"turn_id": turn_id}, ensure_ascii=False)[1:-1]
+    with get_db() as db, _queued_chat_source_guard(db, run) as current:
+        if not current:
+            return []
+        lock_conversation_session(
+            db,
+            session_id=scope["session_id"],
+            user_id=owner,
+            expected_revision=scope["conversation_revision"],
+        )
+        rows = db.query(AIConversation).filter(
+            AIConversation.session_id == scope["session_id"],
+            AIConversation.user_id == str(owner),
+            AIConversation.role == "assistant",
+            AIConversation.conversation_metadata.contains(marker, autoescape=True),
+            public_messages(db),
+        )
+        for row in rows:
+            try:
+                metadata = json.loads(row.conversation_metadata or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if (
+                isinstance(metadata, dict)
+                and queued_chat_binding(metadata) == binding
+                and (metadata.get("business_harness") or {}).get("delivery_result_digest")
+                == result_digest
+            ):
+                return [int(row.id)]
+    return []
 
 
 @contextmanager

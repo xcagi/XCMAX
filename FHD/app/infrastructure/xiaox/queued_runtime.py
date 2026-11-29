@@ -66,6 +66,9 @@ def stage_queued_request(
         "generation": run.metadata["xiaox_runtime"].get("generation", 0),
         "state": "queued",
     }
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+    result["state_dimensions"] = run_state_dimensions(run)
     run.metadata["runtime_requests"][request_key].update(
         state="queued", result=copy.deepcopy(result)
     )

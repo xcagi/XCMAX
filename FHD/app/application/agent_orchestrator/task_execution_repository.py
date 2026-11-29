@@ -9,7 +9,7 @@ import random
 import threading
 import weakref
 from datetime import datetime
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
@@ -26,8 +26,13 @@ from app.application.agent_orchestrator.task_execution_models import (
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
+    _approval_timeout_run,
+    _same_execution_run,
 )
 from app.domain.task_lifecycle.adapters import APPROVAL_STATES, LEASED_STATES
+
+if TYPE_CHECKING:
+    from app.application.agent_orchestrator.run_repository import AgentRunRepository
 
 
 class InMemoryTaskExecutionRepository:
@@ -37,12 +42,14 @@ class InMemoryTaskExecutionRepository:
         jitter_ratio: float = 0.2,
         approval_timeout_seconds: float = 86400.0,
         rng: random.Random | None = None,
+        run_repository: AgentRunRepository | None = None,
     ) -> None:
         self._rows: dict[str, AgentTaskExecution] = {}
         self._lock = threading.RLock()
         self._jitter_ratio = jitter_ratio
         self._approval_timeout_seconds = approval_timeout_seconds
         self._rng = rng or random.Random()
+        self._run_repository = run_repository
         from app.domain.task_lifecycle.control import MemoryBook
 
         self._book = MemoryBook()
@@ -473,6 +480,17 @@ class InMemoryTaskExecutionRepository:
             age = (moment - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
             if age < self._approval_timeout_seconds:
                 continue
+            run = self._run_repository.get(row.run_id) if self._run_repository is not None else None
+            if (
+                _same_execution_run(run, row)
+                and run is not None
+                and run.metadata.get("runtime_type") == "xiaox"
+            ):
+                continue
+            updated = _approval_timeout_run(run, row, current=current, requested_at=started)
+            if updated is not None and run is not None and self._run_repository is not None:
+                if not self._run_repository.save_if_unchanged(updated, run):
+                    continue
             previous = row.state
             row.state = "rejected"
             row.last_error_code = "approval_timeout"
@@ -528,12 +546,17 @@ def locate_task_execution(run_id: str, *, fallback_id: str = ""):
 
 
 def get_task_execution_repository() -> TaskExecutionRepository:
-    from app.application.agent_orchestrator.run_repository import agent_memory_mode_enabled
+    from app.application.agent_orchestrator.run_repository import (
+        agent_memory_mode_enabled,
+        get_agent_run_repository,
+    )
 
     global _task_execution_repository
     if _task_execution_repository is None:
         if agent_memory_mode_enabled():
-            _task_execution_repository = InMemoryTaskExecutionRepository()
+            _task_execution_repository = InMemoryTaskExecutionRepository(
+                run_repository=get_agent_run_repository()
+            )
         else:
             try:
                 repository = SQLAlchemyTaskExecutionRepository()

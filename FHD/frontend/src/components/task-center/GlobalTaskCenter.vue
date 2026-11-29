@@ -8,7 +8,7 @@ import { useAccountProfileStore } from '@/stores/accountProfile'
 import { useModsStore } from '@/stores/mods'
 import { useTutorialV2Store } from '@/stores/tutorialV2'
 import NotificationInbox from './NotificationInbox.vue'
-import { taskNeedsApproval, taskProgressPercent, taskStatusLabel, taskUnreadCount } from '@/utils/taskWorkspacePresentation'
+import { taskNeedsApproval, taskProgressPercent, taskStateLabels, taskStatusLabel, taskStatusOf, taskUnreadCount } from '@/utils/taskWorkspacePresentation'
 
 const store = useAgentTaskCenterStore()
 const tutorialStore = useTutorialV2Store()
@@ -205,7 +205,7 @@ watch(tutorialScopeKey, (next, previous) => {
             >
               <span class="task-center-item__top">
                 <strong>{{ task.title }}</strong>
-                <em :data-status="task.status">{{ taskStatusLabel(task.status) }}</em>
+                <em :data-status="taskStatusOf(task)">{{ taskStatusLabel(taskStatusOf(task)) }}</em>
               </span>
 
               <span class="task-center-item__signals">
@@ -216,10 +216,16 @@ watch(tutorialScopeKey, (next, previous) => {
                 <span v-else-if="['blocked', 'failed'].includes(task.status)" class="workspace-blocked-state">需处理</span>
               </span>
 
+              <span class="task-center-item__signals task-center-item__phases" aria-label="任务各环节状态">
+                <span v-for="phase in taskStateLabels(task)" :key="phase.key" class="workspace-read-state" :data-dimension="phase.key">
+                  {{ phase.title }}：{{ phase.value }}
+                </span>
+              </span>
+
               <span class="task-center-progress">
                 <span class="task-center-progress__head">
                   <span
-                    >{{ task.progress?.stage || taskStatusLabel(task.status)
+                    >{{ task.progress?.stage || taskStatusLabel(taskStatusOf(task))
                     }}<template v-if="task.progress?.detail"> · {{ task.progress.detail }}</template></span
                   >
                   <strong>{{ taskProgressPercent(task) }}%</strong>

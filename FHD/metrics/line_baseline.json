@@ -1,5 +1,5 @@
 {
-  "lines": 2841439,
+  "lines": 2843483,
   "updated": "2026-11-30",
-  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
+  "note": "按用户 A02 分离执行、审批、核验、交付状态的要求，复用原运行时与 CAS：后端证据投影/交付回执/队列过期事实净增848行，前端并列状态净增95行，针对性故障与恢复回归净增1087行，现有说明和生成页净增14行，共2044行；无等价旧实现可删，不删除无关功能凑数。"
 }

@@ -13,6 +13,8 @@ from app.application.agent_orchestrator import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.task_background import apply_approved_step
+from app.application.agent_orchestrator.task_models import task_from_run
+from app.application.agent_orchestrator.unified_task import task_capabilities
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
@@ -261,6 +263,17 @@ def test_preview_blocker_pauses_run_instead_of_failing(preview_evidence):
     assert waiting and waiting[-1].data["reason"] == "requires_user_decision"
     assert "第18行" in waiting[-1].message
     assert run.final_output["clarification"]["requires_confirmation"] is True
+    assert run.to_dict()["approval_status"] == "pending"
+    assert task_from_run(run).to_dict()["attention_state"] == "approval_required"
+    assert task_capabilities(run)["approve"] is True
+    for changed in ("proposal", "readback"):
+        unbound = copy.deepcopy(run)
+        if changed == "proposal":
+            unbound.steps[0].params["file_path"] = "another-upload"
+        else:
+            unbound.tool_calls[0].metadata["verification"]["accepted"] = False
+        assert unbound.to_dict()["approval_status"] != "pending"
+        assert task_capabilities(unbound)["approve"] is False
 
 
 @pytest.mark.parametrize("storage", ["memory", "sqlite"])

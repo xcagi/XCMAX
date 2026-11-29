@@ -44,6 +44,8 @@ def base_runtime_result(run_id: str) -> dict[str, Any]:
 
 def withhold_runtime_output(result: dict[str, Any], *, status: str, error: str) -> None:
     """Keep reviewed evidence, but retract an apparent success rejected by the host."""
+    if isinstance(result.get("state_dimensions"), dict):
+        result["state_dimensions"]["delivery_status"] = "withheld"
     result.pop("file_sources", None)
     if files := result.pop("output_artifacts", None):
         result["artifacts"] = [item for item in result.get("artifacts", []) if item not in files]

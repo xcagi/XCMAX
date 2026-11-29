@@ -873,6 +873,12 @@ async def run_xiaox_agent(
                     result["file_sources"] = sources
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 metadata["runtime_status"] = runtime_status
+                from app.application.agent_orchestrator.run_state_dimensions import (
+                    run_state_dimensions,
+                )
+
+                result["state_dimensions"] = run_state_dimensions(run)
+                run.final_output["xiaox_result"] = copy.deepcopy(result)
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True
                     run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
@@ -904,6 +910,9 @@ async def run_xiaox_agent(
             # Repository-level Business Harness may further reject a purported success.
             if result["ok"] and saved.run.status != "completed":
                 withhold_runtime_output(result, status=saved.run.status, error="业务结果未通过核验")
+            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+            result["state_dimensions"] = run_state_dimensions(saved.run)
         except asyncio.CancelledError as exc:
             # A disconnect can arrive during browser disposal after the business
             # receipt is already durable. Preserve it across a failed lease write.

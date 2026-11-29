@@ -443,8 +443,9 @@ def test_task_read_acknowledgement_cannot_replace_a_new_attempt(tmp_path, durabl
         assert (returned.active_run_id, returned.status, returned.attention_state) == (
             newer.run_id,
             "waiting_user",
-            "approval_required",
+            "",
         )
+        assert returned.to_dict()["approval_status"] == "not_required"
         assert "read_at" not in returned.metadata
     finally:
         engine.dispose()

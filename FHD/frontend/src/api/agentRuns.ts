@@ -74,7 +74,15 @@ export interface AgentArtifact {
   metadata?: Record<string, unknown>
 }
 
-export interface AgentRun {
+/** Independent observations from the original task ledger; never authorization. */
+export interface AgentStateDimensions {
+  execution_status?: string
+  approval_status?: string
+  verification_status?: string
+  delivery_status?: string
+}
+
+export interface AgentRun extends AgentStateDimensions {
   run_id: string
   user_id: string
   message: string
@@ -227,7 +235,7 @@ export interface AgentTaskProgressOverview {
   overall_percent: number
 }
 
-export interface AgentTaskSummary {
+export interface AgentTaskSummary extends AgentStateDimensions {
   task_id: string
   user_id: string
   tenant_id?: string

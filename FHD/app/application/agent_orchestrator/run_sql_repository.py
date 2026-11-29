@@ -250,6 +250,11 @@ def preserve_run_evidence(
         mod_id_of_run(previous),
     ):
         raise ValueError("run identity cannot change")
+    from app.application.agent_orchestrator.run_state_dimensions import preserve_phase_evidence
+
+    preserve_phase_evidence(
+        run, previous, cas=allow_planning_replacement or allow_verified_xiaox_recovery
+    )
     generation, prior_generation = _planning_generation(run), _planning_generation(previous)
     if generation or prior_generation:
         if generation != prior_generation:
@@ -434,9 +439,19 @@ def preserve_run_evidence(
         project_verification(run)
 
 
+def _run_evidence_snapshot(run: AgentRun) -> dict:
+    """Specialized CAS validates source facts, excluding their derived views."""
+    from app.application.agent_orchestrator.run_state_dimensions import STATE_DIMENSION_FIELDS
+
+    snapshot = copy.deepcopy(run.to_dict())
+    for key in STATE_DIMENSION_FIELDS:
+        snapshot.pop(key)
+    return snapshot
+
+
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
     """The CAS seam may add an observation marker, never rewrite execution facts."""
-    before, after = previous.to_dict(), run.to_dict()
+    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
     if previous.status not in {
         "queued",
         "planning",
@@ -515,7 +530,7 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
         expected.metadata["control"]["resume_status"] = (
             "waiting_user" if previous.status == "waiting_user" else "running"
         )
-    before, after = expected.to_dict(), run.to_dict()
+    before, after = _run_evidence_snapshot(expected), _run_evidence_snapshot(run)
     events = after.pop("events")
     before.pop("events")
     original = [event.to_dict() for event in previous.events]
@@ -530,7 +545,7 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
 
 
 def valid_stream_tool_audit_update(run: AgentRun, previous: AgentRun) -> bool:
-    before, after = copy.deepcopy(previous.to_dict()), copy.deepcopy(run.to_dict())
+    before, after = _run_evidence_snapshot(previous), _run_evidence_snapshot(run)
     old = before["metadata"].pop("stream_tool_audit", [])
     new = after["metadata"].pop("stream_tool_audit", [])
     if len(new) != len(old) + 1 or new[:-1] != old:

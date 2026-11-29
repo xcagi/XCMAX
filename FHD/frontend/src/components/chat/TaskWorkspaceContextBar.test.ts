@@ -65,4 +65,32 @@ describe('TaskWorkspaceContextBar', () => {
     expect(wrapper.find('.chat-workspace-context__signals .is-approval').exists()).toBe(false)
     expect(wrapper.find('.chat-workspace-context__signals .is-unread').exists()).toBe(false)
   })
+
+  it.each(['waiting_user', 'waiting_input'])('does not infer approval from %s without an approval signal', (status) => {
+    const wrapper = mount(TaskWorkspaceContextBar, { props: { title: '补充订单信息', status } })
+    const actions = wrapper.findAll('.chat-workspace-context__actions button').map(button => button.text())
+    expect(actions).toEqual(['暂停', '取消'])
+    expect(wrapper.text()).not.toContain('审批并执行')
+  })
+
+  it('renders completed execution, failed verification and withheld delivery together', () => {
+    const wrapper = mount(TaskWorkspaceContextBar, { props: {
+      title: '原文件核验', status: 'blocked', capabilities: { approve: false, retry: false },
+      stateDimensions: { execution_status: 'completed', approval_status: 'approved', verification_status: 'failed', delivery_status: 'withheld' },
+    } })
+    expect(wrapper.findAll('[data-dimension]').map(item => item.text())).toEqual([
+      '执行：已完成', '审批：已批准', '核验：未通过', '交付：暂缓',
+    ])
+    expect(wrapper.text()).not.toContain('审批并执行')
+  })
+
+  it('keeps legacy dimensions unknown and does not authorize actions from badges', async () => {
+    const wrapper = mount(TaskWorkspaceContextBar, { props: { title: '历史结果', status: 'completed' } })
+    expect(wrapper.findAll('[data-dimension]').map(item => item.text())).toEqual([
+      '执行：未确定', '审批：未确定', '核验：未确定', '交付：未确定',
+    ])
+    await wrapper.setProps({ status: 'waiting_user', stateDimensions: { approval_status: 'pending' } })
+    expect(wrapper.get('[data-dimension="approval_status"]').text()).toBe('审批：待审批')
+    expect(wrapper.text()).not.toContain('审批并执行')
+  })
 })

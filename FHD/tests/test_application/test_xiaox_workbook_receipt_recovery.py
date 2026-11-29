@@ -76,6 +76,7 @@ def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     prior.update(state="running")
     prior["receipt"].update(status="running", success=False, verified=False)
     parent = state.repository.get(state.parent.run_id)
+    original_parent = copy.deepcopy(parent)
     parent.metadata["xiaox_runtime"]["runtime_status"] = "completed"
     parent.metadata.update(
         runtime_completion_mode="auto",
@@ -89,7 +90,9 @@ def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     if interrupted_parent:
         parent.status = "unknown"
         parent.error = "启动清扫误判等待中的父任务"
-    state.repository.save(parent)
+    # Model the host writer's snapshot CAS; ordinary saves cannot replace
+    # another phase's already committed runtime evidence.
+    assert state.repository.save_if_unchanged(parent, original_parent)
     if replaced_attempt:
         with state.actor.factory.begin() as db:
             task = db.query(AgentTaskRecord).filter_by(task_id=rows[0]["child_task_id"]).one()
@@ -184,6 +187,7 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     from app.application.agent_runtime.chat import runtime_chat_payload
     from app.application.ai_chat.conversation_history import persist_chat_turn
     from app.application.task_conversation_store import TaskConversationStore
+    from app.db.models.agent import AgentRunRecord
     from app.domain.shared_services.conversation_service import ConversationService
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.fastapi_routes.domains.agent.artifact_routes import router as artifacts
@@ -211,6 +215,7 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     request_key = canonical_digest({"turn_id": turn, "owner": parent.user_id})
     worker_turn = "queue_" + canonical_digest([parent.run_id, request_key])
     parent = state.repository.get(parent.run_id)
+    before_queue_commit = copy.deepcopy(parent)
     parent.metadata["runtime_requests"] = {
         request_key: {"turn_id": turn, "state": "admitted"},
         canonical_digest({"turn_id": worker_turn, "owner": parent.user_id}): {
@@ -224,7 +229,7 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     ledger.update(coordinator_active=False, revoked=True)
     parent.status = "failed"
     parent.metadata.update(non_retryable=True, recovery={"state": "manual_reconciliation_required"})
-    state.repository.save(parent)
+    assert state.repository.save_if_unchanged(parent, before_queue_commit)
     state.queue.enqueue(parent, requested_by=parent.user_id)
     assert (claim := state.queue.claim("stopped-worker", lease_seconds=60)).run_id == parent.run_id
     conversations = TaskConversationStore()
@@ -296,9 +301,17 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     forged = copy.deepcopy(parent_before)
     call = next(iter(forged.metadata["xiaox_runtime"]["calls"].values()))
     call["child_task_id"] += "-forged"
-    state.repository.save(forged)
+    state.repository.save(copy.deepcopy(forged))
+    assert assistant() == restored
+    # The stale save is rejected by evidence preservation. Exercise the reader
+    # against actual storage corruption without weakening that write guard.
+    with state.actor.factory.begin() as db:
+        db.get(AgentRunRecord, forged.run_id).payload_json = json.dumps(forged.to_dict())
     assert assistant() == stale
-    state.repository.save(parent_before)
+    with state.actor.factory.begin() as db:
+        db.get(AgentRunRecord, parent_before.run_id).payload_json = json.dumps(
+            parent_before.to_dict()
+        )
     assert assistant() == restored
 
     app = FastAPI()
