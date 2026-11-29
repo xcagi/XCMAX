@@ -30,9 +30,11 @@ def raw_goal(monkeypatch):
 
     monkeypatch.setattr(openai, "OpenAI", no_effect)
     monkeypatch.setattr(AgentToolExecutor, "execute", no_effect)
-    monkeypatch.setattr(
-        attachment_inputs, "resolve_attachment_context", lambda context: (context, [])
-    )
+    def resolve_no_uploads(context, *, batch_manifest):
+        assert batch_manifest is True
+        return context, []
+
+    monkeypatch.setattr(attachment_inputs, "resolve_attachment_context", resolve_no_uploads)
     run = AgentRun(user_id="71", message="先查看订单，再按原订单处理；不要新增订单。")
     run.metadata.update(
         runtime_context={"user_id": "71", "tenant_id": "7", "mod_id": "sales"},
@@ -293,7 +295,8 @@ def test_only_host_upload_resolver_can_add_attachment_evidence(raw_goal, monkeyp
     }
     seen = []
 
-    def resolve(context):
+    def resolve(context, *, batch_manifest):
+        assert batch_manifest is True
         seen.append(copy.deepcopy(context))
         return context, verified
 
@@ -311,7 +314,8 @@ def test_invalid_attachment_waits_then_uses_host_persisted_reupload(raw_goal, mo
 
     raw_goal.metadata["_xiaox_input_data"] = {"attachment_upload_ids": ["wrong-owner"]}
 
-    def resolve(context):
+    def resolve(context, *, batch_manifest):
+        assert batch_manifest is True
         if context.get("attachment_upload_ids") != ["owned"]:
             raise attachment_inputs.AttachmentInputError("附件不属于当前账户")
         return context, []
