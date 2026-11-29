@@ -145,6 +145,22 @@ def _validate_payload(payload: Any) -> dict[str, Any]:
         raise _error(
             "CODEX_REQUEST_INVALID", "Responses 需要完整消息和函数调用上下文。", status=400
         )
+    if isinstance(source, list):
+        for index, item in enumerate(source):
+            if item.get("type") != "function_call":
+                continue
+            arguments = item.get("arguments")
+            try:
+                parsed = json.loads(arguments) if isinstance(arguments, str) else None
+            except (ValueError, RecursionError):
+                parsed = None
+            if not isinstance(parsed, dict):
+                raise _error(
+                    "CODEX_REQUEST_INVALID",
+                    "历史工具调用参数不是完整的 JSON 对象。本请求未进入执行或计费。",
+                    status=400,
+                    item_index=index,
+                )
     return dict(payload)
 
 

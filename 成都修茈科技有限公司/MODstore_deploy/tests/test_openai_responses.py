@@ -797,3 +797,25 @@ async def test_expired_or_invalid_deadline_never_reserves_or_dispatches(billed, 
     assert error.value.status_code in {400, 408}
     assert db.query(LlmClientRequest).count() == 0 and not billed["requests"]
     billed["wallet"].preauthorize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("arguments", ['{"name":', "[]", None])
+async def test_malformed_tool_history_does_not_dispatch_or_hold(billed, db, arguments):
+    body = _payload(
+        input=[
+            {
+                "type": "function_call",
+                "call_id": "original-call",
+                "name": "read_orders",
+                "arguments": arguments,
+            }
+        ],
+    )
+    with pytest.raises(HTTPException) as error:
+        await billed["call"](body=body)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "CODEX_REQUEST_INVALID"
+    assert error.value.detail["item_index"] == 0
+    billed["wallet"].preauthorize.assert_not_awaited()
+    assert not billed["requests"]
+    assert ledger.lookup(db, 7, KEY, 90) == "not_found"
