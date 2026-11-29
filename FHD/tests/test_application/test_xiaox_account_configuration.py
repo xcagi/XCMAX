@@ -6,6 +6,7 @@ import copy
 import json
 import stat
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -27,6 +28,7 @@ from tests.fixtures.xiaox_qualification import synthetic_qualification
 @pytest.fixture
 def account(monkeypatch, tmp_path):
     state = SimpleNamespace(
+        platform_url="https://market.test",
         calls=[],
         attempts=[],
         succeeds=True,
@@ -54,11 +56,13 @@ def account(monkeypatch, tmp_path):
 
     def response(request):
         state.calls.append(request)
-        if request.url.path.startswith("/api/llm/chat/requests/"):
+        prefix = httpx.URL(state.platform_url).path.rstrip("/")
+        if request.url.path.startswith(prefix + "/api/llm/chat/requests/"):
             assert request.method == "GET"
-            assert request.headers["Authorization"] == "Bearer private-account-41"
+            if request.headers["Authorization"] != "Bearer private-account-41":
+                return httpx.Response(404, json={"detail": "not found"})
             return httpx.Response(200, json=state.receipt)
-        assert request.url.path == "/api/llm/resolve-chat-default"
+        assert request.url.path == prefix + "/api/llm/resolve-chat-default"
         assert request.url.params["runtime"] == "codex"
         data = copy.deepcopy(state.snapshot)
         data["route_token"] = (
@@ -92,7 +96,9 @@ def account(monkeypatch, tmp_path):
     monkeypatch.setattr(
         configuration,
         "_account_connection",
-        lambda owner: Connection("https://market.test", f"private-account-{owner}", None, 5),
+        lambda owner: Connection(
+            state.platform_url.rstrip("/"), f"private-account-{owner}", None, 5
+        ),
     )
     monkeypatch.setattr(configuration, "enterprise_model_for_actor", lambda _owner: None)
     monkeypatch.setattr(configuration, "get_desktop_state_dir", lambda **_kwargs: str(tmp_path))
@@ -144,7 +150,13 @@ def test_failed_setup_is_not_rebilled_on_each_chat_and_explicit_retry_is_bounded
     assert len(account.attempts) == 2
 
 
-def test_qualification_conflict_reads_only_original_receipt(account):
+@pytest.mark.parametrize(
+    "prefix", ["", "/", "/platform", "/platform/", "/tenant/v1", "/tenant%2Fname"]
+)
+@pytest.mark.parametrize("key_source", ["platform", "user_override"])
+def test_qualification_conflict_reads_only_original_receipt(account, prefix, key_source):
+    account.platform_url += prefix
+    account.snapshot["key_source"] = key_source
     key = "a" * 32
     account.pending_request_id = key
     account.succeeds = False
@@ -153,15 +165,62 @@ def test_qualification_conflict_reads_only_original_receipt(account):
     with pytest.raises(configuration.RuntimeSetupError) as initial:
         configuration.get_account_runtime_settings("41")
     assert initial.value.code == account.error_code
-    status = configuration.get_account_runtime_status("41")
-    assert status["qualification"] == "in_progress" and status["retry_required"] is False
+    settings = account.attempts[0][0]
+    attempt = settings.qualification_file.with_name("setup-attempt.json")
+    original = json.loads(attempt.read_text())
+    for _ in range(2):
+        status = configuration.get_account_runtime_status("41")
+        assert status["qualification"] == "in_progress" and status["retry_required"] is False
+        assert json.loads(attempt.read_text()) == original
     account.receipt["state"] = "failed"  # Legacy lookup may infer this from age alone.
     with pytest.raises(configuration.RuntimeSetupError) as retry:
         configuration.get_account_runtime_settings("41", retry=True)
     assert retry.value.code == account.error_code
+    attempt.write_text(json.dumps({**original, "pending_receipt_until": 0}))
+    status = configuration.get_account_runtime_status("41")
+    assert status["qualification"] == "blocked" and status["retry_required"] is False
+    assert status["error_code"] == "runtime_qualification_receipt_unknown"
+    assert json.loads(attempt.read_text())["pending_request_id"] == key
     account.receipt.update(
         state="completed",
         rejection={
+            "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "provider": "litellm",
+            "model": "team-model",
+            "response_model": "claude-fixture",
+            "key_source": key_source,
+            "config_revision": "7",
+            "billing_status": "byok" if key_source == "user_override" else "released",
+        },
+    )
+    status = configuration.get_account_runtime_status("41")
+    assert status["error_code"] == "runtime_model_quota_exhausted"
+    assert status["qualification"] == "failed" and status["retry_required"] is True
+    receipt_queries = len(account.calls)
+    assert configuration.get_account_runtime_status("41") == status
+    assert len(account.calls) == receipt_queries + 1  # Only the route is refreshed.
+    saved = json.loads(attempt.read_text())
+    assert saved["pending_request_id"] is None
+    assert saved["route_identity"] == original["route_identity"]
+    assert len(account.attempts) == 1
+    assert {
+        request.url.raw_path for request in account.calls if "/requests/" in request.url.path
+    } == {f"{prefix.rstrip('/')}/api/llm/chat/requests/{key}".encode()}
+
+
+@pytest.fixture
+def unresolved_receipt(account):
+    key = "a" * 32
+    account.pending_request_id = key
+    account.succeeds = False
+    account.error_code = "runtime_qualification_receipt_pending"
+    with pytest.raises(configuration.RuntimeSetupError):
+        configuration.get_account_runtime_settings("41")
+    settings = account.attempts[0][0]
+    account.receipt = {
+        "client_request_id": key,
+        "state": "completed",
+        "rejection": {
             "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
             "provider": "litellm",
             "model": "team-model",
@@ -170,13 +229,111 @@ def test_qualification_conflict_reads_only_original_receipt(account):
             "config_revision": "7",
             "billing_status": "released",
         },
-    )
-    status = configuration.get_account_runtime_status("41")
-    assert status["error_code"] == "runtime_model_quota_exhausted"
-    assert len(account.attempts) == 1
-    assert {request.url.path for request in account.calls if "/requests/" in request.url.path} == {
-        f"/api/llm/chat/requests/{key}"
     }
+    return settings, settings.qualification_file.with_name("setup-attempt.json")
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        (None, "client_request_id", "b" * 32),
+        (None, "state", "receipt_missing"),
+        (None, "state", "failed"),
+        (None, "rejection", None),
+        ("rejection", "code", "unknown"),
+        ("rejection", "code", []),
+        ("rejection", "provider", "other-provider"),
+        ("rejection", "model", "other-model"),
+        ("rejection", "response_model", "other-response"),
+        ("rejection", "config_revision", "8"),
+        ("rejection", "key_source", "user_override"),
+        ("rejection", "billing_status", "pending"),
+    ],
+)
+def test_unbound_or_incomplete_receipt_keeps_original_pending_request(
+    account, unresolved_receipt, section, field, value
+):
+    _, attempt = unresolved_receipt
+    original = attempt.read_bytes()
+    (account.receipt[section] if section else account.receipt)[field] = value
+    for _ in range(2):
+        status = configuration.get_account_runtime_status("41")
+        assert status["qualification"] == "in_progress" and status["retry_required"] is False
+        with pytest.raises(configuration.RuntimeSetupError) as retry:
+            configuration.get_account_runtime_settings("41", retry=True)
+        assert retry.value.code == "runtime_qualification_receipt_pending"
+        assert attempt.read_bytes() == original
+    assert len(account.attempts) == 1
+
+
+def test_receipt_query_cannot_release_another_accounts_attempt(account, unresolved_receipt):
+    settings, attempt = unresolved_receipt
+    original = attempt.read_bytes()
+    calls = len(account.calls)
+    assert configuration.get_account_runtime_status("42")["qualification"] == "required"
+    assert len(account.calls) == calls + 1  # Other account only resolves its own route.
+    previous = json.loads(original)
+    assert (
+        configuration._check_qualification_receipt(
+            replace(settings.route, credential="private-account-42"), previous
+        )
+        == previous
+    )
+    assert account.calls[-1].headers["Authorization"] == "Bearer private-account-42"
+    assert account.calls[-1].url.path.endswith("/" + account.pending_request_id)
+    assert attempt.read_bytes() == original and len(account.attempts) == 1
+
+
+def test_confirmed_context_limit_preserves_independent_qualification(account, unresolved_receipt):
+    _, attempt = unresolved_receipt
+    account.receipt["rejection"]["code"] = "CODEX_UPSTREAM_CONTEXT_LIMIT"
+    status = configuration.get_account_runtime_status("41")
+    assert status["qualification"] == "failed" and status["retry_required"] is True
+    assert status["error_code"] == "runtime_qualification_receipt_unavailable"
+    assert json.loads(attempt.read_text())["pending_request_id"] is None
+    assert len(account.attempts) == 1
+
+
+@pytest.mark.parametrize(
+    "defect", [None, "client_request_id", "provider", "billing_status", "usage", "terminal_status"]
+)
+def test_generated_terminal_requires_original_settled_proof(account, unresolved_receipt, defect):
+    _, attempt = unresolved_receipt
+    original = attempt.read_bytes()
+    account.receipt.pop("rejection")
+    usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+    proof = {
+        "schema": "xcmax.responses-billing.v1",
+        "provider": "litellm",
+        "model": "team-model",
+        "key_source": "platform",
+        "config_revision": "7",
+        "client_request_id": account.pending_request_id,
+        "usage": usage,
+        "billing_status": "settled",
+        "billed": True,
+        "request_id": "original-wallet-request",
+        "hold_no": "original-wallet-hold",
+        "charge_amount": "0.01",
+    }
+    if defect and defect != "terminal_status":
+        proof[defect] = "mismatched"
+    account.receipt["response"] = {
+        "id": "original-response",
+        "status": [] if defect == "terminal_status" else "completed",
+        "model": "claude-fixture",
+        "usage": usage,
+        "xcagi": proof,
+    }
+    status = configuration.get_account_runtime_status("41")
+    if defect:
+        assert status["qualification"] == "in_progress" and status["retry_required"] is False
+        assert attempt.read_bytes() == original
+    else:
+        assert status["error_code"] == "runtime_qualification_receipt_unavailable"
+        assert status["qualification"] == "failed" and status["retry_required"] is True
+        assert json.loads(attempt.read_text())["pending_request_id"] is None
+    assert len(account.attempts) == 1  # A terminal receipt never substitutes for qualification.
 
 
 @pytest.mark.parametrize("succeeds", [True, False])

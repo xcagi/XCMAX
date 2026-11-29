@@ -1,5 +1,5 @@
 {
-  "lines": 2841323,
-  "updated": "2026-11-29",
-  "note": "PR #3687 self-heal repository transfer verification: +280 lines of GitHub stable-ID verification and exact-SHA regressions after #3683 landed; no removable equivalent"
+  "lines": 2841576,
+  "updated": "2026-11-30",
+  "note": "本轮用户要求修复 #3786 原回执遗留问题：两处生产代码净增23行、定向回归净增229行、CHANGELOG增1行，共253行；保留单次尝试证据、账号及原请求绑定和独立核验，未删无关代码凑数。"
 }
