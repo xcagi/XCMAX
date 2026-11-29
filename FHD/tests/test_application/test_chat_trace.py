@@ -5,7 +5,14 @@ from unittest.mock import Mock, patch
 import pytest
 
 from app.application.agent_orchestrator.chat_trace import attach_chat_trace_run
+from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+from app.application.agent_orchestrator.trace_model_usage import (
+    ModelUsageRecorder,
+    _extract_llm_calls,
+    _llm_call_from_trace,
+    _record_llm_usage_entry,
+)
 from app.infrastructure.billing import model_usage
 
 
@@ -711,3 +718,102 @@ def test_attach_chat_trace_run_skips_existing_run_id() -> None:
 
     assert result["run_id"] == "run_existing"
     assert repo.list_recent() == []
+
+
+@pytest.mark.parametrize("identified", [True, False])
+def test_distinct_model_attempts_with_equal_usage_are_not_deduplicated(identified) -> None:
+    trace = {"model": "provider-model", "prompt_tokens": 2, "completion_tokens": 3}
+    first, second = dict(trace), dict(trace)
+    if identified:
+        first["request_id"], second["request_id"] = "request-1", "request-2"
+    calls = _extract_llm_calls({"_xcagi_trace": first, "data": {"_xcagi_trace": second}})
+    assert len(calls) == 2
+    assert calls[0].call_id != calls[1].call_id
+    recorder = ModelUsageRecorder(_record_llm_usage_entry, lambda run: None)
+    run = AgentRun(user_id="u1", message="two attempts")
+    recorder.append(run, calls)
+    assert len(run.llm_calls) == 2
+    assert model_usage._load_usage_state()["summary"]["entry_count"] == 2
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["pending", "running", "unknown", "cancelled", "waiting_user", "blocked", "invalid", "", None],
+)
+def test_usage_envelope_preserves_original_request_and_non_success_state(state) -> None:
+    calls = _extract_llm_calls(
+        {
+            "model": "provider-model",
+            "request_id": "original-request",
+            "attempt": 2,
+            "status": state,
+            "trace_id": "original-trace",
+            "span_id": "attempt-span",
+            "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5},
+        }
+    )
+    assert len(calls) == 1
+    call = calls[0]
+    assert call.call_id == "original-request"
+    assert call.metadata["request_id"] == "original-request"
+    assert call.metadata["attempt"] == 2 and call.metadata["trace_id"] == "original-trace"
+    assert call.status == ("unknown" if state in {"invalid", "", None} else state)
+    record_usage = Mock()
+    run = AgentRun(user_id="u1", message="still unresolved")
+    ModelUsageRecorder(record_usage, lambda run: None).append(run, calls)
+    record_usage.assert_not_called()
+    assert run.events[-1].event_type == f"llm.{call.status}"
+
+
+def test_trace_alias_and_usage_view_do_not_create_additional_model_call() -> None:
+    trace = {"model": "provider-model", "prompt_tokens": 2, "completion_tokens": 3}
+    calls = _extract_llm_calls(
+        {
+            "_xcagi_trace": trace,
+            "data": {"llm_trace": trace},
+            "model": "provider-model",
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        }
+    )
+    assert len(calls) == 1
+
+
+def test_original_model_receipt_settles_once_and_late_uncertainty_cannot_erase_it() -> None:
+    run = AgentRun(user_id="u1", message="reconcile original request")
+    recorder = ModelUsageRecorder(_record_llm_usage_entry, lambda run: None)
+    trace = {"model": "provider-model", "call_id": "original-model-call", "status": "unknown"}
+    unknown = _llm_call_from_trace(trace)
+    recorder.append(run, [unknown])
+    assert "model_usage_entry_count" not in run.metadata
+    terminal = {
+        **trace,
+        "status": "completed",
+        "prompt_tokens": 2,
+        "completion_tokens": 3,
+        "total_tokens": 5,
+    }
+    recorder.append(run, [_llm_call_from_trace(terminal)])
+    settled = run.llm_calls[0]
+    ledger_receipt = dict(settled.metadata["usage_ledger"])
+    recorder.append(run, [_llm_call_from_trace(terminal), unknown])
+    assert run.llm_calls == [settled] and run.llm_calls[0] is settled
+    assert settled.status == "completed" and settled.metadata["usage_ledger"] == ledger_receipt
+    assert run.metadata["model_usage_entry_count"] == 1
+    assert run.metadata["llm_token_total"] == 5
+    assert model_usage._load_usage_state()["summary"]["entry_count"] == 1
+    assert [event.event_type for event in run.events].count("llm.completed") == 1
+
+
+def test_explicit_zero_model_cost_is_not_replaced_by_an_estimate() -> None:
+    with patch("app.infrastructure.billing.model_usage.estimate_llm_cost_units") as estimate:
+        call = _llm_call_from_trace(
+            {"model": "provider-model", "total_tokens": 100, "cost_units": 0}
+        )
+    assert call.cost_units == 0
+    estimate.assert_not_called()
+
+
+def test_unresolved_original_request_without_usage_or_model_is_retained() -> None:
+    call = _llm_call_from_trace({"requestId": "unresolved-original", "status": "unknown"})
+    assert call is not None and call.status == "unknown"
+    assert call.call_id == call.metadata["request_id"] == "unresolved-original"

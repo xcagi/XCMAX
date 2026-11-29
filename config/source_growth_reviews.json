@@ -27,14 +27,14 @@
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
-      "base_blob": "0ded2ed2e0133c366cb71093e5d3eff48b40ef2d",
-      "head_blob": "1f4b6a75beff509fc9c6de06147502acc3c3040b",
-      "before_lines": 1318,
-      "after_lines": 1343,
-      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；合并串行Schema初始化、保存时状态审计及终止控制回执保留，维持同一事务和CAS。 本登记不是人工架构批准。",
-      "boundary": "仅修改原任务仓储的schema初始化，锁与事务统一委托现有orm_tables辅助函数；运行状态、事件及审批账本仍是原唯一来源。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
-      "validation": "真实PostgreSQL运行test_task_execution_repository与test_agent_schema_concurrency，共74通过、零跳过；test_stale_handoff_recovery原PG用例另1通过。保留SQLite组合回归与原任务事务，最终集成HEAD完整CI仍须核对。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "base_blob": "1f4b6a75beff509fc9c6de06147502acc3c3040b",
+      "head_blob": "f8c70f6c190a50f7656183a2cfdb2b783840d1f3",
+      "before_lines": 1343,
+      "after_lines": 1390,
+      "reason": "按用户2026-11-30统一模型及工具调用回执要求，在原SQL保存边界补模型回执保留，修复旧快照清空、并发覆盖、未知请求丢失与已消费预算回退；不增加存储系统。",
+      "boundary": "仅扩展现有AgentRun保存与完整快照CAS，模型请求规则复用run_model_support；原工具原件、独立核验、租约、授权和任务状态机保持各自现有权威边界。",
+      "validation": "新增30项真实SQLite独立连接、并发、重启与迟到回执回归；原网关结算及核验正文回读范围通过；按本候选最终提交继续组合验证和必需CI，不将模拟测试当真实模型验收。",
+      "follow_up": "在既有SQL事实源治理中继续收敛保存接口；此条为精确源码增长评审请求，不能作为人工审批或生产部署通过证明。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.application.agent_orchestrator import run_terminal_metrics
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
+    LLMCall,
     RunContextScope,
     RunEvent,
     utc_now_iso,
@@ -224,6 +225,46 @@ def _valid_planning_replacement(run: AgentRun, previous: AgentRun) -> bool:
     )
 
 
+def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
+    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
+    from app.application.agent_orchestrator.run_model_support import (
+        merge_llm_call,
+        refresh_llm_totals,
+    )
+
+    snapshots = [run, *([previous] if previous else [])]
+    total_floor = max(
+        int(snapshot.metadata.get("ai_cost_units_total") or 0) for snapshot in snapshots
+    )
+    non_model_cost = max(
+        int(snapshot.metadata.get("ai_cost_units_total") or 0)
+        - sum(
+            int(call.cost_units or 0)
+            for call in {call.call_id: call for call in snapshot.llm_calls}.values()
+        )
+        for snapshot in snapshots
+    )
+    calls: dict[str, LLMCall] = {}
+    for call in [*(previous.llm_calls if previous else []), *run.llm_calls]:
+        prior = calls.get(call.call_id)
+        calls[call.call_id] = merge_llm_call(prior, call) if prior else copy.deepcopy(call)
+    run.llm_calls = list(calls.values())
+    if run.llm_calls:
+        # Child accounting can precede display projections of its tool calls.
+        # Retain that original amount while adding newly observed model costs.
+        run.metadata["cost_units_total"] = max(
+            sum(int(call.cost_units or 0) for call in run.tool_calls),
+            *(int(snapshot.metadata.get("cost_units_total") or 0) for snapshot in snapshots),
+        )
+        refresh_llm_totals(run)
+        run.metadata["ai_cost_units_total"] = max(
+            total_floor,
+            run.metadata["ai_cost_units_total"],
+            non_model_cost + run.metadata["llm_cost_units_total"],
+        )
+        refresh_ai_budget_metadata(run)
+
+
 def preserve_run_evidence(
     run: AgentRun,
     previous: AgentRun | None,
@@ -234,6 +275,7 @@ def preserve_run_evidence(
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     if previous is None:
+        _preserve_llm_receipts(run, None)
         return
     from app.application.agent_orchestrator.verification_integrity import (
         preserve_verification_receipts,
@@ -250,6 +292,9 @@ def preserve_run_evidence(
         mod_id_of_run(previous),
     ):
         raise ValueError("run identity cannot change")
+    from app.application.agent_orchestrator.run_model_support import preserve_model_requests
+
+    preserve_model_requests(run, previous, compare_and_swap=allow_planning_replacement)
     generation, prior_generation = _planning_generation(run), _planning_generation(previous)
     if generation or prior_generation:
         if generation != prior_generation:
@@ -257,6 +302,7 @@ def preserve_run_evidence(
                 raise ValueError(
                     "planning generation replacement requires the original snapshot CAS"
                 )
+            _preserve_llm_receipts(run, previous)
             return
     old = previous.metadata
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
@@ -395,6 +441,7 @@ def preserve_run_evidence(
             combined[key] = replacement
         combined.update(incoming)
         setattr(run, field, list(combined.values()))
+    _preserve_llm_receipts(run, previous)
     events = {event.event_id: copy.deepcopy(event) for event in previous.events}
     for event in run.events:
         events.setdefault(event.event_id, event)

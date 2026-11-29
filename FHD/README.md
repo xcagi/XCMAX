@@ -36,6 +36,8 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
+模型和工具统一回读 `xcagi.call-receipt.v1`：已授权任务 API 与 Xiaox 原业务回执的 `call_receipts` 从上述 SQL 原记录派生，包含 task/run/step/call/request、租户、尝试、执行、独立核验、用量、时序及原记录摘要。预留或未决模型请求也可读；缺少计量为 `null`，不假设零消耗。执行完成不替代业务核验，未知结果不重放；投影视图不授予重试权限、不写第二份账本，也不进入原快照 CAS。相同原调用按身份去重并保留终态，不按用量相似性合并。此适配只表达宿主授权和证据语义，继续复用既有 SQLAlchemy 事务与结果核验器，版本和许可不变。
+
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。
 
 独立目标核验沿用固定 Codex SDK `0.171.0`、仓库内 LangGraph 检查点及现有 SQLAlchemy 任务、租约、请求和计费账本。产品适配只保存原目标、完整回执、候选回复、模型路由和核验器版本的摘要，以及已结算模型响应与未完成目标；通用编排组件不掌握这些宿主授权与业务证据，因此在原运行时增加适配，不另建 Agent Runtime。执行阶段从原调用、费用和活跃时长预算中预留核验资源；调用和费用通常保留四分之一、至少一次完整核验，核验总调用上限至多三次。补偿前仍须留出下一次核验资源，所有请求消耗原账本，不补充原总预算；同一核验检查点最多尝试三次（含首次）。未决副作用或模型费用继续等待原账本对账；核验恢复不启动 SDK 执行，缺口补偿仍经过原工具权限、审批与幂等入口。

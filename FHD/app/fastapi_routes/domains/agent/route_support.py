@@ -237,8 +237,11 @@ def redact_internal_errors(value: Any) -> Any:
 
 
 def public_run_dict(run: Any, *, read_run: Callable[[str], Any] | None = None) -> dict[str, Any]:
+    from app.application.agent_orchestrator.call_receipts import project_call_receipts
+
     # to_dict shares metadata with the stored run: redact only the recursive copy.
     data = cast("dict[str, Any]", redact_internal_errors(run.to_dict()))
+    data["call_receipts"] = project_call_receipts(run)
     metadata = data.get("metadata") or {}
     if (
         metadata.get("runtime_type") == "xiaox"

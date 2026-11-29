@@ -314,6 +314,7 @@ def read_call_receipt(
         sum(int(record.cost_units or 0) for record in child.tool_calls)
         + sum(int(record.cost_units or 0) for record in child.llm_calls),
     )
+    from app.application.agent_orchestrator.call_receipts import project_call_receipts
     from app.application.agent_orchestrator.result_verification import summarize_verification
 
     verification = summarize_verification(child)
@@ -362,6 +363,7 @@ def read_call_receipt(
             "ai_cost_units_total": total_cost,
             "verification": _safe_output(verification),
             "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
+            "call_receipts": project_call_receipts(child),
         }
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
     if len(nodes) != 1 or len(child.steps) != 1:
@@ -456,6 +458,7 @@ def read_call_receipt(
         **({"execution": execution} if execution is not None else {}),
         "message": message,
         "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],
+        "call_receipts": project_call_receipts(child),
         "artifacts": [_safe_output(artifact.to_dict()) for artifact in child.artifacts],
     }
 

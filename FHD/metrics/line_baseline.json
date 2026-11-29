@@ -1,5 +1,5 @@
 {
-  "lines": 2841439,
+  "lines": 2843019,
   "updated": "2026-11-30",
-  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
+  "note": "基于已合入PR #3714的2841439行基线；用户2026-11-30要求统一模型及工具调用回执。本次复用原SQL账本与核验器，撤回无现役消费者的旧聊天增量并修复测试仓储污染后，生产净增649行、回归净增927行、现有文档净增4行，合计1580行。明确登记必要增量，未删除无关代码凑数；源码增长按精确blob登记评审请求，不作为人工批准或生产验收。"
 }

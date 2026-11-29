@@ -22,8 +22,6 @@ from app.application.agent_orchestrator.tool_spec import (
 )
 from app.application.agent_orchestrator.verification_cognition import (
     normalize_tool_execution_result,
-    plan_admission_receipt,
-    verified_plan_admission,
 )
 from app.application.tool_execution_deadline import (
     invocation_deadline,
@@ -33,7 +31,6 @@ from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_requires_reconciliation,
     execution_result_wait_reason,
-    normalize_execution_result,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -902,13 +899,20 @@ class AgentToolExecutor:
         # pre-dispatch validation/authorization refusals returned before claim.
         from app.application.agent_orchestrator.result_verification import pending_execution_receipt
 
-        admitted_child = verified_plan_admission(step, result, dict(runtime_context or {}))
+        result = normalize_tool_execution_result(step, result, dict(runtime_context or {}))
+        # The common normalizer preserves a successful plan only after reading
+        # its original host admission; do not repeat that authority query here.
+        admitted_child = (step.tool_id, step.action) == (
+            "enterprise_cognition",
+            "plan",
+        ) and result.get("success") is True
         result_unknown = (
             execution_result_outcome_unknown(result, include_execution=True)
             or "unknown" in str(result.get("error_code") or "").lower()
         )
         acknowledged_pending = not result_unknown and (
-            pending_execution_receipt(result) or bool(execution_result_wait_reason(result))
+            pending_execution_receipt(result, include_blocked=True)
+            or bool(execution_result_wait_reason(result))
         )
         if (
             invocation_requires_reconciliation()
@@ -929,12 +933,6 @@ class AgentToolExecutor:
                 "retryable": False,
                 "reconciliation_required": True,
             }
-        if acknowledged_pending and not admitted_child:
-            result = {**result, "success": False, "retryable": False}
-        else:
-            result = normalize_tool_execution_result(step, result, dict(runtime_context or {}))
-            if not verified_plan_admission(step, result, dict(runtime_context or {})):
-                result = normalize_execution_result(result)
         if idem_key:
             finish_idempotent_replay(idem_key, result)
         return cast("dict[str, Any]", result)
@@ -943,19 +941,7 @@ class AgentToolExecutor:
 def _normalize_timely_tool_receipt(
     step: AgentStep, result: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
-    from app.application.agent_orchestrator.result_verification import pending_execution_receipt
-
-    if (
-        (step.tool_id, step.action) != ("enterprise_cognition", "plan")
-        and not plan_admission_receipt(result)
-        and (
-            pending_execution_receipt(result, include_blocked=True)
-            or execution_result_wait_reason(result)
-        )
-    ):
-        normalized_result = {**result, "success": False, "retryable": False}
-    else:
-        normalized_result = normalize_tool_execution_result(step, result, context)
+    normalized_result = normalize_tool_execution_result(step, result, context)
     if (
         step.tool_id == "business_db"
         and step.action == "write"
