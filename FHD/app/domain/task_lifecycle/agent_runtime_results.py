@@ -265,7 +265,7 @@ def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
-def _pending_verification_reply(
+def pending_verification_reply(
     output: str,
     rows: list[dict[str, Any]],
     metadata: dict[str, Any],
@@ -274,6 +274,7 @@ def _pending_verification_reply(
     """Allow text from a settled read-only round with a broken verifier."""
     if (
         not output.strip()
+        or model_unsettled(metadata)
         or report.get("status") != "unavailable"
         or any(row.get("read_only") is not True or not receipt_verified(row) for row in rows)
     ):
@@ -295,6 +296,11 @@ def _pending_verification_reply(
         for attempt in report.get("attempts") or ()
     ):
         reason = "独立核验的引用与原始证据不一致，尚无有效核验结论。"
+        if any(
+            isinstance(attempt, dict) and attempt.get("state") == "repair_changed_judgment"
+            for attempt in report.get("attempts") or ()
+        ):
+            reason = "核验引用未匹配原题，修正时改变了原判定，尚无有效核验结论。"
     if not reason:
         return None
     contract = metadata.get("goal_contract")
@@ -474,7 +480,7 @@ def classify_runtime_result(
         )
         return "failed"
     if not coverage["completed"]:
-        if candidate := _pending_verification_reply(reviewed_output, rows, metadata, report):
+        if candidate := pending_verification_reply(reviewed_output, rows, metadata, report):
             result["pending_verification_reply"] = candidate
         feedback = str(report.get("feedback") or "原始目标仍需逐项核对。")
         failure_output = {

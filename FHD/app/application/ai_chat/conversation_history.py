@@ -196,12 +196,14 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
     """Project scoped inputs, completed replies and stopped-turn files into the history response."""
     from app.application.agent_orchestrator.run_models import RunContextScope
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
-    from app.application.agent_runtime.chat import runtime_chat_files
+    from app.application.agent_runtime.chat import runtime_chat_files, runtime_chat_payload
     from app.application.agent_runtime.chat_file_sources import released_chat_file_sources
     from app.application.agent_runtime.conversation_attachments import original_conversation_uploads
+    from app.application.agent_runtime.gateway import public_runtime_result
     from app.application.ai_chat.dialogue_memory import conversation_key
     from app.domain.shared_services.conversation_service import queued_chat_binding
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
+    from app.domain.task_lifecycle.agent_runtime_results import pending_verification_reply
 
     revision = context.get("_conversation_revision")
     if type(revision) is not int or not context["tenant_id"]:
@@ -243,7 +245,7 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
         if row["role"] == "assistant" and (
             (summary.get("status") == "queued" and ui.get("outputArtifacts"))
             or summary.get("action") != "runtime_reply"
-            or summary.get("status") not in {"completed", "queued"}
+            or summary.get("status") not in {"completed", "queued", "blocked", "unknown"}
         ):
             continue
         if run_id not in runs:
@@ -291,8 +293,6 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
                     ensure_ascii=False,
                 )
             continue
-        if run.status != "completed":
-            continue
         request = (run.metadata.get("runtime_requests") or {}).get(key) or {}
         result = request.get("result")
         if (
@@ -301,6 +301,44 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             and isinstance(result, dict)
             and result.get("run_id") == run_id
         ):
+            final = run.final_output.get("xiaox_result") or {}
+            if (
+                run.status == "blocked"
+                and summary.get("status") in {"blocked", "unknown"}
+                and queued_chat_binding(metadata) == (turn_id, run_id, conversation_key(context))
+                and result.get("execution_state") == "blocked"
+                and result.get("exit_status")
+                in {"goal_verification_invalid_gap", "goal_verification_required"}
+                and row.get("content") == result.get("output")
+                and (run.metadata.get("_xiaox_queued_request") or {}).get("request_key") == key
+                and all(
+                    result.get(field) == final.get(field)
+                    for field in ("run_id", "execution_state", "exit_status", "output")
+                )
+            ):
+                reply = pending_verification_reply(
+                    str(final.get("goal_response") or ""),
+                    final.get("business_receipts") or [],
+                    {
+                        **(run.metadata.get("xiaox_runtime") or {}),
+                        "goal_contract": run.metadata.get("runtime_goal_contract"),
+                        "goal_answers": goal_answers(run),
+                    },
+                    run.metadata.get("runtime_goal_verification") or {},
+                )
+                if reply:
+                    payload = runtime_chat_payload(
+                        public_runtime_result({**result, "pending_verification_reply": reply}),
+                        conversation_id=scope.session_id,
+                    )
+                    if payload.get("verification_pending") is True:
+                        row["content"] = _SECRET_TEXT.sub(
+                            lambda match: f"{match.group(1) or match.group(3)}[已隐藏]",
+                            payload["response"],
+                        )
+                continue
+            if run.status != "completed" or summary.get("status") != "completed":
+                continue
             projected: dict[str, Any] = {}
             if not ui.get("outputArtifacts") and (files := runtime_chat_files(result)):
                 projected["outputArtifacts"] = files

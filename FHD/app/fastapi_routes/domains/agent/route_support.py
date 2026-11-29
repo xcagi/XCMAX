@@ -574,15 +574,28 @@ def control_xiaox_run(
         )
         review_job = run.metadata.get(JOB_KEY) or {}
         if action == "retry" and review_job.get("state") == "blocked" and (
-            review_job.get("error_code") == "goal_verification_output_incomplete"
+            review_job.get("error_code") in {
+                "goal_verification_output_incomplete",
+                "goal_verification_invalid_gap",
+            }
             or review_job.get("output_limit_retry")
             or review_job.get("replay_contract_review")
         ) and not (review_limit or replay_review):
+            from app.application.agent_runtime.verification_budget import verification_reserve
+
+            exhausted = (
+                review_job.get("error_code") == "goal_verification_invalid_gap"
+                and verification_reserve(binding.metadata)[0] <= 0
+            )
             return JSONResponse(
                 {
                     "success": False,
                     "error_code": "goal_verification_not_resumable",
-                    "message": "原核验未满足只续跑核验的条件，原任务与回执已保留。",
+                    "message": (
+                        "原核验报告无效，本轮核验额度已用完。完整答复和原回执已保留。"
+                        if exhausted
+                        else "原核验未满足只续跑核验的条件，原任务与回执已保留。"
+                    ),
                 },
                 status_code=409,
             )
