@@ -291,10 +291,20 @@ def _append_approved_preview(run):
     return new
 
 
+def _queue_approved_preview(repository, run):
+    from app.application.agent_orchestrator.task_background import apply_approved_step
+
+    apply_approved_step(run, run.steps[0], approved_by=run.user_id)
+    queued = repository.save(run)
+    assert queued.status == "queued"
+    return queued
+
+
 def test_approved_preview_adds_a_fresh_call_and_retains_the_original_receipt(
     parallel_repository, monkeypatch
 ):
     run = _saved_preview(parallel_repository, monkeypatch)
+    run = _queue_approved_preview(parallel_repository, run)
     original = copy.deepcopy(run.tool_calls[0].to_dict())
     new = _append_approved_preview(run)
     stored = parallel_repository.save(run)
@@ -327,6 +337,7 @@ def test_preview_continuation_cannot_replace_receipts_or_invent_an_attempt(
     parallel_repository, monkeypatch, change
 ):
     run = _saved_preview(parallel_repository, monkeypatch)
+    run = _queue_approved_preview(parallel_repository, run)
     original = copy.deepcopy(run.to_dict())
     new = _append_approved_preview(run)
     if change == "missing_link":
@@ -360,6 +371,7 @@ def test_continuation_must_link_the_latest_saved_preview_and_cannot_change_old_l
     parallel_repository, monkeypatch
 ):
     run = _saved_preview(parallel_repository, monkeypatch)
+    run = _queue_approved_preview(parallel_repository, run)
     second = _append_approved_preview(run)
     parallel_repository.save(run)
     step = run.steps[0]
@@ -371,6 +383,7 @@ def test_continuation_must_link_the_latest_saved_preview_and_cannot_change_old_l
     assert verify_step_result(run=run, step=step, call=second, context={})["accepted"]
     _prepare_bound_preview(run)
     parallel_repository.save(run)
+    run = _queue_approved_preview(parallel_repository, run)
     original = copy.deepcopy(run.to_dict())
     third = _append_approved_preview(run)
     third.metadata["continued_from_call_id"] = run.tool_calls[0].call_id
@@ -404,7 +417,11 @@ def test_stale_preview_snapshot_cannot_bypass_a_persisted_hold(
     parallel_repository, monkeypatch, hold
 ):
     stale = _saved_preview(parallel_repository, monkeypatch)
+    stale = _queue_approved_preview(parallel_repository, stale)
     held = parallel_repository.get(stale.run_id)
+    if hold in {"unknown", "failed", "completed"}:
+        held.status = "running"
+        parallel_repository.save(held)
     if hold == "non_retryable":
         held.metadata[hold] = True
     elif hold == "manual_reconciliation_required":
