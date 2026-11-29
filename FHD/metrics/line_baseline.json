@@ -1,5 +1,5 @@
 {
-  "lines": 2840141,
+  "lines": 2840144,
   "updated": "2026-11-29",
-  "note": "补齐 Moonshot Responses 参数兼容及两条回归，避免合法 Kimi 请求因网关附加参数被拒绝。"
+  "note": "按真实 Kimi Responses 拒绝修复两个上游参数，合计净增 19 行并覆盖 Moonshot 与 OpenAI 的协议回归。"
 }
