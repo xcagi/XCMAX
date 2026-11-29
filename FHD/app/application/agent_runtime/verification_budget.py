@@ -18,7 +18,7 @@ def review_output_floor(vendor: str, model: str) -> int:
     """Reserve room for reasoning when the selected route meters it as output."""
     return (
         8192
-        if vendor.strip().casefold() in {"moonshot", "kimi"}
+        if vendor.strip().casefold() in {"moonshot", "kimi", "minimax"}
         or (vendor.strip().casefold() == "xiaomi" and model.casefold().startswith("mimo-"))
         else 2048
     )

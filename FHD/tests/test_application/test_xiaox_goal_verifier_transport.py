@@ -212,3 +212,27 @@ def test_verifier_waits_for_gateway_receipt_within_original_deadline(verifier):
     verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
     assert verifier.verify()["accepted"]
     assert 120 < verifier.requests[0].extensions["timeout"]["read"] <= 135
+
+
+def test_minimax_alias_reserves_output_for_reasoning(verifier):
+    verifier.run.metadata["xiaox_runtime"].setdefault("runtime_config", {})["upstream_vendor"] = (
+        "minimax"
+    )
+    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
+    assert verifier.verify()["accepted"]
+    body = json.loads(verifier.requests[0].content)
+    assert body["max_output_tokens"] == 8000
+
+
+def test_output_limit_checkpoint_gets_one_larger_review_request(verifier):
+    from app.application.agent_runtime.verification_budget import JOB_KEY
+
+    verifier.run.metadata[JOB_KEY] = {"output_limit_retry": {"previous_limit": 3459}}
+    incomplete = response({})
+    incomplete.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+    verifier.replies = [incomplete]
+    report = verifier.verify()
+    assert not report["accepted"]
+    assert report["attempts"][0]["incomplete_reason"] == "max_output_tokens"
+    assert len(verifier.requests) == 1
+    assert json.loads(verifier.requests[0].content)["max_output_tokens"] >= 6918

@@ -223,6 +223,50 @@ def verify_artifact_bytes(rows: list[dict[str, Any]]) -> None:
                 ) from exc
 
 
+def settled_output_limit(run: Any, rows: list[dict]) -> int:
+    """Allow one verification-only continuation of an exact, settled token-limit result."""
+    job = run.metadata.get(JOB_KEY) or {}
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    report = run.metadata.get("runtime_goal_verification") or {}
+    progress = job.get("progress") or {}
+    response = progress.get("response") or {}
+    attempts = report.get("attempts") or []
+    if (
+        run.status != "blocked"
+        or job.get("state") != "blocked"
+        or job.get("error_code") != "goal_verification_output_incomplete"
+        or job.get("output_limit_retry")
+        or (job.get("attempts") or 0) >= 3
+        or metadata.get("coordinator_active")
+        or metadata.get("revoked") is not True
+        or model_unsettled(metadata)
+        or verification_reserve(metadata)[0] < 1
+        or progress.get("state") != "response_received"
+        or progress.get("response_digest") != canonical_digest(response)
+        or not _settled_response_available(job, metadata)
+        or response.get("status") != "incomplete"
+        or (response.get("incomplete_details") or {}).get("reason") != "max_output_tokens"
+        or job.get("report_digest") != report.get("report_digest")
+        or report.get("report_digest")
+        != canonical_digest({k: v for k, v in report.items() if k != "report_digest"})
+        or job.get("job_id") != _identity(run, rows, job.get("output", ""))["job_id"]
+        or not attempts
+        or any(receipt_state(row) not in {"completed", "failed"} for row in rows)
+    ):
+        return 0
+    requests = (metadata.get("model_requests") or {}).values()
+    if not any(
+        call.get("verification_job_id") == job["job_id"]
+        and call.get("verification_input_digest") == job["input_digest"]
+        and call.get("state") == "failed"
+        and (call.get("diagnostic") or {}).get("outcome") == "settled"
+        for call in requests
+    ):
+        return 0
+    limit = attempts[-1].get("max_output_tokens")
+    return limit if type(limit) is int and limit >= 512 else 0
+
+
 def resumable_verification(
     run: Any,
     rows: list[dict],
@@ -370,6 +414,8 @@ def begin_verification(
         }
         if same and previous.get("progress", {}).get("state") == "response_received":
             job["progress"] = copy.deepcopy(previous["progress"])
+        if same and "output_limit_retry" in previous:
+            job["output_limit_retry"] = copy.deepcopy(previous["output_limit_retry"])
         if same and "review_repair" in previous:
             job["review_repair"] = copy.deepcopy(previous["review_repair"])
         run.metadata[JOB_KEY] = job
@@ -477,7 +523,9 @@ def finish_verification(
         code = review.get("error_code") or ""
         state = str(review.get("status") or "unavailable")
         retry = {"state": state, "terminal_code": ""}
-        if state not in {"verified", "needs_work"}:
+        if job.get("output_limit_retry") and state != "verified":
+            retry = {"state": "blocked", "terminal_code": code}
+        elif state not in {"verified", "needs_work"}:
             retry = _retry_state(job, metadata, recoverable=code in _RECOVERABLE)
         elif (
             state == "needs_work"

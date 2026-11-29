@@ -473,6 +473,8 @@ def control_xiaox_run(
 ) -> JSONResponse:
     """Called only after the normal route's authenticated ownership check."""
     from app.application.agent_runtime.gateway import run_runtime_task
+    from app.application.agent_runtime.goal_verification_task import settled_output_limit
+    from app.application.agent_runtime.verification_budget import JOB_KEY
     from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
     from app.infrastructure.xiaox.receipt_projection import (
         missing_model_read_evidence,
@@ -556,6 +558,24 @@ def control_xiaox_run(
         rows = store.receipt_snapshot(run.run_id)
         if any(row.get("state") in {"unknown", "claimed"} for row in rows):
             raise XiaoxBindingError("reconciliation_required", "原调用结果尚未确定，不能重放")
+        review_limit = (
+            settled_output_limit(run, rows)
+            if action == "retry" and not ({"message", "attachment_upload_ids"} & data.keys())
+            else 0
+        )
+        review_job = run.metadata.get(JOB_KEY) or {}
+        if action == "retry" and review_job.get("state") == "blocked" and (
+            review_job.get("error_code") == "goal_verification_output_incomplete"
+            or review_job.get("output_limit_retry")
+        ) and not review_limit:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error_code": "goal_verification_not_resumable",
+                    "message": "原核验未满足只续跑核验的条件，原任务与回执已保留。",
+                },
+                status_code=409,
+            )
         prompt = run.metadata.get("_xiaox_system_prompt")
         if not isinstance(prompt, str):
             raise XiaoxBindingError(
@@ -630,6 +650,16 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
+                if review_limit:
+                    if settled_output_limit(parent, rows) != review_limit:
+                        raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
+                    job = parent.metadata[JOB_KEY]
+                    job["output_limit_retry"] = {
+                        "previous_limit": review_limit,
+                        "original_progress": job.pop("progress"),
+                    }
+                    job.update(state="pending", next_attempt_at=0)
+                    parent.add_event("runtime.goal.verification.requeued", "仅续跑原候选答案的独立核验")
                 if analysis:
                     if missing_model_read_evidence(parent) != analysis:
                         raise XiaoxBindingError("evidence_mismatch", "原回执已变化，不能恢复")

@@ -219,6 +219,7 @@ def verify_runtime_goal(
 
     from app.application.agent_runtime.verification_budget import (
         JOB_HEADER,
+        JOB_KEY,
         VERIFIER_VERSION,
         active_verification_job_id,
         phase_deadline,
@@ -313,9 +314,12 @@ def verify_runtime_goal(
             )
             return _finish_report(report)
         report["plan_delivery"] = plan_delivery.proof
+    output_limit_retry = (
+        binding.run.metadata.get(JOB_KEY, {}).get("output_limit_retry") or {}
+    )
     file_evidence = runtime_file_evidence(contract, snapshot)
     stale_files: set[str] = set()
-    if file_evidence is not None and (
+    if not output_limit_retry and file_evidence is not None and (
         recalled := {
             key
             for key, source in file_evidence.items()
@@ -498,7 +502,10 @@ def verify_runtime_goal(
         1024 + len(contract["request"]["text"]) + 384 * len(snapshot["evidence"]),
         min(32768, math.ceil(payload_size / 8)),
     )
-    if capacity < 512:
+    prior_limit = output_limit_retry.get("previous_limit", 0)
+    if prior_limit:
+        output_estimate = max(output_estimate, prior_limit * 2)
+    if capacity < 512 or capacity <= prior_limit:
         report.update(
             error_code="goal_verification_budget_exhausted",
             feedback="模型路由可用输出容量不足以提交核验报告，原任务保持未完成。",
@@ -509,7 +516,7 @@ def verify_runtime_goal(
     repair_review = repair_context["review"] if repair_context else None
     with ExitStack() as clients:
         client = None
-        for attempt in range(1 if repair_context else 2):
+        for attempt in range(1 if repair_context or prior_limit else 2):
             remaining = remaining_invocation_seconds(deadline - time.monotonic())
             if not math.isfinite(remaining) or remaining <= 0:
                 format_failure = False
@@ -527,7 +534,11 @@ def verify_runtime_goal(
                 )
                 return _finish_report(report)
             messages = [
-                {"role": "system", "content": "独立核对原始目标及宿主证据；只读，不执行、不授权。"},
+                {
+                    "role": "system",
+                    "content": "独立核对原始目标及宿主证据；只读，不执行、不授权。"
+                    + ("仅返回紧凑的核验 JSON，引用最短的原文证据。" if prior_limit else ""),
+                },
                 {
                     "role": "user",
                     "content": json.dumps(payload, ensure_ascii=False, allow_nan=False),
@@ -659,6 +670,7 @@ def verify_runtime_goal(
                 break
             if raw.get("status") == "incomplete":
                 diagnostic["state"] = "incomplete"
+                diagnostic["incomplete_reason"] = (raw.get("incomplete_details") or {}).get("reason")
                 format_failure = False
                 report.update(
                     error_code=(
