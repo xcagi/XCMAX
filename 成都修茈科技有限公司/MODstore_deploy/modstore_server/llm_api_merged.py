@@ -1438,16 +1438,15 @@ async def llm_chat_request_state(
         _chat_endpoint_facade._get_current_user
     ),
 ):
-    """What this user's idempotency key reached; never the answer itself."""
+    """Read the authenticated account's original Responses receipt if completed."""
     from modstore_server import llm_client_requests as ledger
     from modstore_server.llm_billed_chat import _chat_total_deadline_s
+    from modstore_server.llm_billing_recovery import recover_receipt, response_receipt
 
     if not ledger.KEY_PATTERN.fullmatch(client_request_id):
         raise _chat_endpoint_facade.HTTPException(400, "请求键无效")
     state = ledger.lookup(db, int(user.id), client_request_id, _chat_total_deadline_s())
     if state == "settling":
-        from modstore_server.llm_billing_recovery import recover_receipt
-
         recovered = await recover_receipt(
             db,
             int(user.id),
@@ -1457,7 +1456,8 @@ async def llm_chat_request_state(
         )
         if recovered is not None:
             state = "completed"
-    return {"client_request_id": client_request_id, "state": state}
+    terminal = response_receipt(db, int(user.id), client_request_id) if state == "completed" else None
+    return {"client_request_id": client_request_id, "state": state, **(terminal or {})}
 
 
 @_facade().router.post("/image")

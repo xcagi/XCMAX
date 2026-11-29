@@ -664,3 +664,46 @@ async def test_malformed_tool_history_does_not_dispatch_or_hold(billed, db, argu
     billed["wallet"].preauthorize.assert_not_awaited()
     assert not billed["requests"]
     assert ledger.lookup(db, 7, KEY, 90) == "not_found"
+
+
+async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispatch(billed, db):
+    response = await billed["call"](body=_payload(stream=True))
+    frames = response.body_iterator
+    await anext(frames)
+    await frames.aclose()
+    saved = recovery.response_receipt(db, 7, KEY)
+    assert saved["response"]["status"] == "completed"
+    assert saved["headers"]["X-XCMax-Upstream-Attempts"] == "1"
+    assert recovery.response_receipt(db, 8, KEY) is None
+    assert len(billed["requests"]) == billed["wallet"].settle.await_count == 1
+    assert db.query(LlmCallLog).count() == 1
+    assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
+
+
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+async def test_asgi_disconnect_persists_original_terminal(billed, db, disconnect_at):
+    from starlette.requests import ClientDisconnect
+
+    billed["pause"] = asyncio.Event()
+    body = _payload(stream=True)
+    request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
+    response = await responses.run_billed_responses(request, db, SimpleNamespace(id=7), body)
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            raise BrokenPipeError
+
+    async def receive():
+        pytest.fail("ASGI 2.4 uses send failures to report disconnection")
+
+    running = asyncio.create_task(
+        response({**request.scope, "asgi": {"spec_version": "2.4"}}, receive, send)
+    )
+    billed["pause"].set()
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(running, timeout=5)
+    saved = recovery.response_receipt(db, 7, KEY)
+    assert saved["response"]["status"] == "completed"
+    assert len(billed["requests"]) == db.query(LlmCallLog).count() == 1
+    billed["wallet"].settle.assert_awaited_once()
+    assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
