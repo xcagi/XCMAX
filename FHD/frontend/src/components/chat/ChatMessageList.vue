@@ -168,11 +168,9 @@
           <AgentArtifactDownloadList :files="msg.outputArtifacts" :scope="presentation(msg).key" />
         </template>
         <TraceCollapsible v-if="msg.role === 'ai' && !msg.streamingShell && msg.fileSources?.length" class="message-file-sources">
-          <TraceCollapsibleTrigger class="message-receipt__summary">
-            <TraceLine>
-              <TraceIcon><i class="fa fa-file-text-o" aria-hidden="true"></i></TraceIcon>
-              <TraceTitle>来源（{{ msg.fileSources.length }}）</TraceTitle>
-            </TraceLine>
+          <TraceCollapsibleTrigger class="message-inline-action">
+            <i class="fa fa-file-text-o" aria-hidden="true"></i>
+            <span>来源（{{ msg.fileSources.length }}）</span>
           </TraceCollapsibleTrigger>
           <TraceCollapsibleContent class="message-receipt__body">
             <ul class="message-file-sources__list">
@@ -239,7 +237,7 @@
             <i class="fa fa-check-circle-o" aria-hidden="true"></i>
           </button>
           <button v-if="!msg.streamingShell && msg.content" type="button" class="message-copy-btn" :title="copyLabels.get(msg) || '复制正文'" :aria-label="copyLabels.get(msg) || '复制正文'" @click.stop="copyMessage(msg, $event)">
-            <i class="fa fa-copy" aria-hidden="true"></i>
+            <i class="fa" :class="copyLabels.get(msg) === '已复制' ? 'fa-check' : 'fa-copy'" aria-hidden="true"></i>
           </button>
           <span v-if="copyLabels.get(msg)" class="message-copy-status" role="status">{{ copyLabels.get(msg) }}</span>
           <button

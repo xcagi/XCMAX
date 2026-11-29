@@ -121,6 +121,10 @@
   color: #fff;
 }
 
+.msg-body :deep(.md-code > pre) {
+  margin: 0;
+}
+
 .msg-body :deep(.md-code__body) {
   display: block;
   padding: 0.7rem 0.95rem;
