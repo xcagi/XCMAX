@@ -155,6 +155,7 @@ def test_qualification_conflict_reads_only_original_receipt(account):
     assert initial.value.code == account.error_code
     status = configuration.get_account_runtime_status("41")
     assert status["qualification"] == "in_progress" and status["retry_required"] is False
+    account.receipt["state"] = "failed"  # Legacy lookup may infer this from age alone.
     with pytest.raises(configuration.RuntimeSetupError) as retry:
         configuration.get_account_runtime_settings("41", retry=True)
     assert retry.value.code == account.error_code

@@ -125,7 +125,9 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
         return pending
     if not isinstance(payload, dict) or payload.get("client_request_id") != key:
         return pending
-    if payload.get("state") not in {"completed", "failed", "receipt_missing"}:
+    # Legacy gateways can derive "failed" from the age of a processing row.
+    # Only an authoritative terminal or missing-receipt verdict clears the guard.
+    if payload.get("state") not in {"completed", "receipt_missing"}:
         return pending
     rejection = payload.get("rejection")
     quota = (
