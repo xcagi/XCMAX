@@ -1,5 +1,5 @@
 {
-  "lines": 2840203,
+  "lines": 2840315,
   "updated": "2026-11-29",
-  "note": "模型网关保存 Kimi 输入超限的拒绝终态，确认原预授权已释放后可按原请求编号查询。"
+  "note": "PR #3714 MOD initialization route isolation regressions: adds store route/network-failure regression coverage (+116 lines); guards session leak on account switch, no removable equivalent"
 }
