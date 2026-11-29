@@ -1,5 +1,5 @@
 {
-  "lines": 2841323,
-  "updated": "2026-11-29",
-  "note": "PR #3687 self-heal repository transfer verification: +280 lines of GitHub stable-ID verification and exact-SHA regressions after #3683 landed; no removable equivalent"
+  "lines": 2841439,
+  "updated": "2026-11-30",
+  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
 }
