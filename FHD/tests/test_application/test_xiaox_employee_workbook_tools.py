@@ -58,6 +58,53 @@ def test_aggregate_and_structure_return_observed_workbook_data(owned_workbooks):
     assert opened == ["left.xlsx", "left.xlsx"]
 
 
+def test_model_uses_physical_layout_and_revises_only_filter(owned_workbooks, tmp_path, monkeypatch):
+    from app.application.agent_orchestrator.tool_spec import (
+        validate_tool_call,
+        validate_tool_result,
+    )
+
+    pd.DataFrame([[-8, -224], [3, 84], [1, 28], [0, 5000]]).to_excel(
+        tmp_path / "left.xlsx", index=False, header=False
+    )
+    _, context = owned_workbooks
+    context = {**context, "source": "xiaox_runtime"}
+    monkeypatch.setattr(
+        "app.application.tools.workflow_tools.excel_analysis.auto_header_row",
+        Mock(side_effect=AssertionError("automatic header inference reached the AI-first route")),
+    )
+
+    def run(action, **params):
+        return _registered_router_excel_analysis(
+            action, {"file_path": "left.xlsx", **params}, context, "shared", ""
+        )
+
+    blocked = run("structure", sheet_name="Sheet1")
+    assert blocked["error_code"] == "excel_layout_required"
+    assert blocked["next_action"]["params"]["file_path"] == "left.xlsx"
+    assert validate_tool_result("excel_analysis", "structure", blocked).ok
+
+    raw = run("read", view="cells", sheet_name="Sheet1", cell_range="A1:B4")
+    assert raw["success"] and raw["data"]["cells"][0]["address"] == "A1"
+    scope = {"sheet_name": "Sheet1", "header_row": 0, "cell_range": "A1:B3",
+             "expected_sha256": raw["data"]["source"]["sha256"]}
+    metrics = [{"column": "B", "op": "sum"}]
+    net = run("query", **scope, query_plan={"metrics": metrics})
+    assert net["data"]["records"] == [{"B_sum": -112}]
+    assert net["data"]["source"]["row_ranges"] == [[1, 3]]
+    positive = run("query", **scope, query_plan={"query_expression": "c0 > 0", "metrics": metrics})
+    assert positive["data"]["records"] == [{"B_sum": 112}]
+    assert positive["data"]["source"]["row_ranges"] == [[2, 3]]
+    assert positive["data"]["source"]["cell_range"] == "A1:B3"
+    assert validate_tool_call("excel_analysis", "query", {"file_path": "left.xlsx", **scope,
+                                                           "query_plan": {"metrics": metrics}}).ok
+    assert not validate_tool_call(
+        "excel_analysis", "query", {"file_path": "left.xlsx", "query_plan": {"metrics": metrics}}
+    ).ok
+    changed = run("query", **{**scope, "expected_sha256": "0" * 64}, query_plan={"metrics": metrics})
+    assert changed["error"] == "excel_plan_source_changed"
+
+
 def test_join_and_diff_open_both_inputs_and_use_the_registered_operation(owned_workbooks):
     opened, context = owned_workbooks
     joined = _registered_router_excel_join_compare(

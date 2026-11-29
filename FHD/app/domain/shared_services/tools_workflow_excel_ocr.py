@@ -90,7 +90,7 @@ def _registered_router_excel_analysis(
         payload["file_path"] = str(excel_ctx.get("file_path") or "").strip()
     if not str(payload.get("file_path") or "").strip():
         return {"success": False, "message": "excel_analysis 缺少 file_path 参数"}
-    if action == "query" and not payload.get("query_expression"):
+    if action == "query" and "query_plan" not in payload and not payload.get("query_expression"):
         payload["question"] = str(payload.get("question") or user_message).strip()
     try:
         from app.application.tools.workflow import handle_excel_analysis
@@ -111,13 +111,18 @@ def _registered_router_excel_analysis(
             with workflow_file_snapshot(original, runtime_context) as snapshot:
                 if snapshot.suffix not in {".xlsx", ".xls", ".xlsm", ".csv"}:
                     raise PermissionError("文件类型不支持表格分析")
-                result = handle_excel_analysis({**payload, "file_path": str(snapshot)})
+                result = handle_excel_analysis(
+                    {**payload, "file_path": str(snapshot)},
+                    model_layout=runtime_context.get("source") == "xiaox_runtime",
+                )
                 if result.get("success") is True:
                     with snapshot.open("rb") as source:
                         result["source_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
             if isinstance(result, dict):
                 result["file_path"] = original
                 result.pop("resolved_path", None)
+                if result.get("error_code") == "excel_layout_required":
+                    result["next_action"]["params"]["file_path"] = original
         else:
             result = handle_excel_analysis(
                 payload, workspace_root=runtime_context.get("workspace_root")
@@ -184,6 +189,8 @@ def _registered_router_excel_analysis(
             "sha256": result["source_sha256"],
             "sheet": result.get("sheet_name"),
             "header_row": result.get("header_row"),
+            "cell_range": result.get("cell_range"),
+            **{key: result[key] for key in ("formula_value_basis",) if key in result},
             **(result.get("source_rows") or {}),
         }
     return result

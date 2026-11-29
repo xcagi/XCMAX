@@ -21,7 +21,9 @@ def excel_tool_specs() -> list[Payload]:
     return [
         tool_spec(
             "excel_analysis",
-            "分析 Excel 文件内容，支持读取、结构识别、查询、聚合等操作。在需要处理 Excel 数据时必须先调用此工具获取文件内容。如果用户选中了特定工作表，请使用 sheet_name 参数指定工作表名称。不确定表头或列名时先用 action=structure 获取列名/类型/样例/日期列，再用 action=query 提自然语言问题。read/query/aggregate 单次默认返回 1000 行；当结果 has_more=true 时，用 next_offset 作为 offset 继续分页读取，直到 has_more=false。需要原生坐标、公式或隐藏表时，用 read 的 view=sheets 列举，再用 view=cells 和 sheet_name 读取稀疏原始单元格；分页必须绑定上页 source_sha256。",
+            "先用 read(view=sheets) 列举工作表，再用 read(view=cells) 查看目标区域的原始行列和公式。"
+            "从源数据判断表头，表头从 1 开始，无表头传 header_row=0。分析、筛选和汇总使用明确范围与源摘要。"
+            "原生分页用 next_offset 和 source_sha256，直到 has_more=false。",
             {
                 "file_path": {
                     "type": "string",
@@ -62,7 +64,7 @@ def excel_tool_specs() -> list[Payload]:
                 "question": {
                     "type": "string",
                     "description": "当 action=query 时用自然语言描述要查什么（如「2026/9/30 之前购货金额合计」）。"
-                    "服务端会自动探测表头、解析中文日期与金额，无需写 pandas 语法。",
+                    "传统入口可把自然语言转换为查询。对话 Agent 使用登记的结构化 query_plan。",
                 },
                 "query_expression": {
                     "type": "string",

@@ -11,6 +11,7 @@ from app.domain.browser_contract import BROWSER_INPUT_SCHEMAS
 from app.domain.enterprise_cognition.contracts import ENTERPRISE_INPUT_SCHEMAS
 from app.domain.excel import EXCEL_HEADER_ROW
 from app.domain.shared_services.kellai_tool_contract import KELLAI_INPUT_SCHEMAS
+from app.infrastructure.excel.schema_service import QUERY_PLAN_SCHEMA
 
 from .report_input_schemas import REPORT_INPUT_SCHEMAS
 
@@ -757,6 +758,12 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
                 },
                 "sheet_name": {"type": "string"},
                 "header_row": EXCEL_HEADER_ROW,
+                "cell_range": {"type": "string", "maxLength": 23, "description": "query_plan 的明细 A1 范围，不含表头、合计或其他业务区块。"},
+                "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "query_plan": {
+                    **QUERY_PLAN_SCHEMA,
+                    "description": "根据实际原件设计筛选、转换及聚合。筛选使用范围内按列顺序从 c0 开始的列别名，聚合与转换使用真实列名。",
+                },
                 "offset": {"type": "integer"},
                 "max_rows": {"type": "integer"},
             },
@@ -764,7 +771,11 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
         "oneOf": [
             {"required": ["question"]},
             {"required": ["query_expression"]},
+            {"required": ["query_plan"]},
         ],
+        "dependentRequired": {
+            "query_plan": ["header_row", "sheet_name", "cell_range", "expected_sha256"],
+        },
     },
     ("elt_import", "preview"): _object_schema(
         [],

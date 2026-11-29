@@ -76,13 +76,15 @@ def _excel_io() -> ExcelIO:
     return ExcelIO(resolve_safe_excel_path, _read_excel_dataframe, _parse_excel_header_row_1based)
 
 
-def handle_excel_analysis(args: Payload, workspace_root: str | None = None) -> Payload:
+def handle_excel_analysis(
+    args: Payload, workspace_root: str | None = None, *, model_layout: bool = False
+) -> Payload:
     return ExcelAnalysis(
         _excel_io(),
         safe_filter_dataframe,
         adapters.customer_hint,
         logger,
-    ).analyze(args, workspace_root)
+    ).analyze(args, workspace_root, model_layout=model_layout)
 
 
 def _execute_registered_handoff(call: ToolCall) -> Payload:

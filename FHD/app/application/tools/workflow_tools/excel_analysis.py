@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
@@ -551,7 +552,9 @@ class ExcelAnalysis:
     customer_hint: Callable[[str, str | None], str]
     logger: logging.Logger
 
-    def analyze(self, args: Payload, workspace_root: str | None = None) -> Payload:
+    def analyze(
+        self, args: Payload, workspace_root: str | None = None, *, model_layout: bool = False
+    ) -> Payload:
         from app.infrastructure.excel.header_detection import (
             HeaderConfirmationRequired,
             HeaderDetectionFailed,
@@ -570,22 +573,26 @@ class ExcelAnalysis:
             return {"success": False, "error": "file_path is required"}
         expression = args.get("query_expression")
         question = args.get("question")
-        if action == "query" and "query_expression" in args and "question" in args:
+        plan = args.get("query_plan")
+        if "query_plan" in args and (action != "query" or not isinstance(plan, dict)):
+            return {"success": False, "error": "invalid_excel_query_plan"}
+        if action == "query" and sum(
+            key in args for key in ("query_expression", "question", "query_plan")
+        ) > 1:
             return {
                 "success": False,
                 "error_code": "ambiguous_query_input",
-                "message": "查询问题与筛选表达式只能选择一种",
+                "message": "查询问题、筛选表达式和结构化计划只能选择一种",
             }
         if action == "query" and not (
-            isinstance(expression, str)
-            and expression.strip()
-            or isinstance(question, str)
-            and question.strip()
+            ("query_plan" in args and isinstance(plan, dict))
+            or isinstance(expression, str) and expression.strip()
+            or isinstance(question, str) and question.strip()
         ):
             return {
                 "success": False,
                 "error_code": "missing_query_expression",
-                "message": "查询需要非空的问题或受限筛选表达式",
+                "message": "查询需要结构化计划、非空问题或受限筛选表达式",
             }
         root = workspace_root or str(Path.cwd())
         if action == "export":
@@ -614,6 +621,45 @@ class ExcelAnalysis:
                 return _native_workbook_page(path, args)
             except (ValueError, OSError, zipfile.BadZipFile) as exc:
                 return {"success": False, "error": "native_facts_read_failed", "message": str(exc)}
+        model_layout = model_layout and path.suffix.lower() in {".xlsx", ".xlsm"}
+        if model_layout and raw_header is None:
+            return {
+                "success": False,
+                "error_code": "excel_layout_required",
+                "message": "请先读取原工作表单元格确认表头和明细范围，随后显式传 header_row。无表头传 0。",
+                "next_action": {
+                    "tool_id": "excel_analysis",
+                    "action": "read",
+                    "params": {"file_path": args["file_path"], **(
+                        {"view": "cells", "sheet_name": sheet, "cell_range": "A1:Z12"}
+                        if sheet else {"view": "sheets"}
+                    )},
+                },
+            }
+        if model_layout and action == "query" and isinstance(question, str) and question.strip():
+            return {
+                "success": False, "error_code": "excel_query_plan_required",
+                "message": "请根据原始单元格提交 query_plan，绑定工作表、明细范围、表头和源摘要。",
+            }
+        if plan is not None:
+            from openpyxl.utils.cell import range_boundaries
+
+            cell_range, digest = args.get("cell_range"), args.get("expected_sha256")
+            try:
+                left, start, right, stop = range_boundaries(cell_range if isinstance(cell_range, str) else "")
+            except (TypeError, ValueError):
+                left = start = right = stop = None
+            if (
+                not isinstance(sheet, str) or not sheet.strip() or raw_header is None
+                or None in (left, start, right, stop)
+                or header is None or header != raw_header
+                or not 1 <= left <= right <= 16384 or not header < start <= stop <= 1048576
+                or not isinstance(digest, str) or len(digest) != 64
+            ):
+                return {"success": False, "error": "invalid_excel_plan_source"}
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    return {"success": False, "error": "excel_plan_source_changed"}
         try:
             _guard_dense_workbook_read(path, sheet)
             infer_header = action in _AUTO_HEADER_ACTIONS or (
@@ -654,6 +700,10 @@ class ExcelAnalysis:
                 "sheet_name": sheet,
                 "header_row": header,
             }
+        if plan is not None:
+            if stop - header > len(df) or right > len(df.columns):
+                return {"success": False, "error": "excel_plan_range_outside_data"}
+            df = df.iloc[start - header - 1 : stop - header, left - 1 : right]
         offset, max_rows = page_budget(args)
         sheets = workbook_sheet_names(path) if action == "structure" or not sheet else []
         source_sheet = str(sheet).strip() if sheet else next(iter(sheets), None)
@@ -698,6 +748,17 @@ class ExcelAnalysis:
                     self.logger.debug("suppressed exception", exc_info=True)
             return out
         if action == "query":
+            if plan is not None:
+                try:
+                    result = execute_query_plan(json.dumps(plan, ensure_ascii=False, allow_nan=False), df)
+                except (ValueError, TypeError) as exc:
+                    return {"success": False, "error": "invalid_excel_query_plan", "message": str(exc)}
+                return {
+                    **base,
+                    "cell_range": cell_range,
+                    "formula_value_basis": "stored_cache",
+                    **table_result(result, offset=offset, max_rows=max_rows),
+                }
             if isinstance(question, str) and question.strip():
                 from app.infrastructure.excel.pandas_translator import LLMPandasTranslator
 

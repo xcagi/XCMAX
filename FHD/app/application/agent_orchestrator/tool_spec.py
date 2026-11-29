@@ -469,8 +469,11 @@ def build_tool_specs_v2() -> dict[tuple[str, str], ToolActionSpecV2]:
                     " file_path 可直接使用当前账号的上传 ID/文件名或同原任务已核验产物 URI；"
                     "宿主按账号、租户和原文件哈希读取。read 返回 has_more 时用 next_offset 继续读取。"
                 )
-            if (str(tool_id), normalized_action) == ("excel_analysis", "structure"):
-                description += " 返回 sheet_names 工作表名列表及当前表的结构。按各表名传 sheet_name 获取完整工作簿结构。"
+            if str(tool_id) == "excel_analysis":
+                description += (
+                    " 先通过 read(view=sheets/cells) 查看原件，再按实际结构传 header_row；无表头传 0。"
+                    " 多区块按实物坐标区分，筛选汇总用 query_plan。公式缓存有效性未知时须披露或另行核实。"
+                )
             if (str(tool_id), normalized_action) == ("employee", "execute"):
                 from app.domain.workbook_write_contract import WORKBOOK_WRITER
 

@@ -525,6 +525,7 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     else:
         runtime = state.crash_run.metadata["xiaox_runtime"]
+        runtime["task_time_unbounded"] = False
         runtime["active_seconds"] = runtime["runtime_config"]["max_active_seconds"]
     _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)

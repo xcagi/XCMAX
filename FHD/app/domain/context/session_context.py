@@ -64,7 +64,10 @@ def enrich_excel_tool_arguments(
             sheet_for_hdr = str(sel2.get("sheet_name") or "").strip() or None
         if not sheet_for_hdr:
             sheet_for_hdr = str(runtime_context.get("preferred_sheet_name") or "").strip() or None
-    hdr = detected_excel_header_row_1based(ea, preferred_sheet_name=sheet_for_hdr)
+    hdr = (
+        None if runtime_context.get("source") == "xiaox_runtime"
+        else detected_excel_header_row_1based(ea, preferred_sheet_name=sheet_for_hdr)
+    )
     if (
         hdr is not None
         and out.get("header_row") in (None, "")
@@ -213,11 +216,9 @@ def format_runtime_context_for_llm(runtime_context: Mapping[str, Any] | None) ->
         sn_for_hdr = str(sheet_name).strip() if sheet_name else None
         ea_hdr = detected_excel_header_row_1based(ea0, preferred_sheet_name=sn_for_hdr)
         if ea_hdr is not None:
-            lines.append(f"- extract-grid 检测到的表头行（Excel 行号，从 1 开始）: {ea_hdr}")
             lines.append(
-                "- 读取表格使用 execute_erp_capability，tool_id=excel_analysis、action=read；"
-                f"params 应沿用 file_path={fp_single!r}、header_row={ea_hdr}"
-                + (f"、sheet_name={sheet_name!r}。" if sheet_name else "。")
+                f"- 预览表头行候选为第 {ea_hdr} 行。用 excel_analysis.read(view=cells) 核对原始行列后，"
+                "再明确指定 header_row；无表头传 0。"
             )
         lines.append(
             "- 导入业务数据使用 execute_erp_capability：先调用 tool_id=elt_import、action=preview，"
@@ -390,7 +391,7 @@ def format_excel_analysis_for_llm(runtime_context: Mapping[str, Any] | None) -> 
         pref_sn = str(runtime_context.get("preferred_sheet_name")).strip()
     hdr = detected_excel_header_row_1based(data, preferred_sheet_name=pref_sn)
     if hdr is not None:
-        lines.append(f"- 检测到的表头行 header_row（1-based，须传给 excel_analysis）: {hdr}")
+        lines.append(f"- 预览表头候选 header_row: 第 {hdr} 行，请核对原件后再选择")
     if runtime_context.get("excel_analysis_select_all_sheets"):
         sel_sheets = runtime_context.get("excel_analysis_selected_sheets")
         if isinstance(sel_sheets, list) and sel_sheets:
