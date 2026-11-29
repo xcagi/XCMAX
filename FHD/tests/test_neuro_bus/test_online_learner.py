@@ -42,7 +42,7 @@ def test_should_update_threshold():
 
 
 def test_reward_calculation():
-    """reward = sla_hit*0.6 + success*0.4。"""
+    """reward = success*0.9 + sla_hit*0.1。"""
     learner = OnlineLearner()
     # sla_hit=True, success=True → reward=1.0
     learner.record_decision(
@@ -54,7 +54,7 @@ def test_reward_calculation():
     sample = list(learner._window)[-1]
     assert sample[2] == 1.0  # reward
 
-    # sla_hit=True, success=False → reward=0.6
+    # sla_hit=True, success=False → reward=0.1
     learner.record_decision(
         features=[0.2] * 16,
         action=1,
@@ -62,9 +62,9 @@ def test_reward_calculation():
         success=False,
     )
     sample = list(learner._window)[-1]
-    assert sample[2] == 0.6
+    assert sample[2] == 0.1
 
-    # sla_hit=False, success=True → reward=0.4
+    # sla_hit=False, success=True → reward=0.9
     learner.record_decision(
         features=[0.3] * 16,
         action=2,
@@ -72,7 +72,7 @@ def test_reward_calculation():
         success=True,
     )
     sample = list(learner._window)[-1]
-    assert sample[2] == 0.4
+    assert sample[2] == 0.9
 
     # sla_hit=False, success=False → reward=0.0
     learner.record_decision(
@@ -114,13 +114,13 @@ def test_get_stats():
     )
     # 添加 3 条样本
     learner.record_decision([0.1] * 16, action=0, sla_hit=True, success=True)  # reward=1.0
-    learner.record_decision([0.2] * 16, action=1, sla_hit=False, success=True)  # reward=0.4
-    learner.record_decision([0.3] * 16, action=2, sla_hit=True, success=False)  # reward=0.6
+    learner.record_decision([0.2] * 16, action=1, sla_hit=False, success=True)  # reward=0.9
+    learner.record_decision([0.3] * 16, action=2, sla_hit=True, success=False)  # reward=0.1
 
     stats = learner.get_stats()
     assert stats["window_size"] == 3
     assert stats["max_window_size"] == 100
-    assert stats["avg_reward"] == (1.0 + 0.4 + 0.6) / 3
+    assert stats["avg_reward"] == (1.0 + 0.9 + 0.1) / 3
     assert stats["sla_hit_count"] == 2
     assert stats["success_count"] == 2
     assert stats["epsilon"] == 0.2

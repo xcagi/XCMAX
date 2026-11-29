@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class NeuroBusSubscriptionsMixin:
+    _system_log_subscription: HandlerSubscription | None
     _handlers: dict[str, list[HandlerSubscription]]
     _domain_handlers: dict[str, dict[str, list[HandlerSubscription]]]
     _global_handlers: list[HandlerSubscription]
@@ -143,6 +144,10 @@ class NeuroBusSubscriptionsMixin:
                 self._handlers[subscription.event_type].remove(subscription)
                 return True
         return False
+
+    def has_subscription(self, subscription: HandlerSubscription) -> bool:
+        """Check the actual consumer, including removal during a runtime refresh."""
+        return subscription in self._handlers.get(subscription.event_type, ())
 
     def get_stats(self) -> dict[str, Any]:
         """获取总线统计信息"""

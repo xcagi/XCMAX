@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+from collections import OrderedDict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from app.neuro_bus.routing.policy_paths import resolve_policy_file
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -34,6 +36,7 @@ else:
 class RoutingMLP(_NNModule):
     def __init__(self, in_dim: int = FEATURE_DIM, hidden: int = 32, out_dim: int = NUM_ACTIONS):
         super().__init__()
+        self.policy_identity: dict[str, str] = {}
         self.net = nn.Sequential(
             nn.Linear(in_dim, hidden),
             nn.ReLU(),
@@ -46,6 +49,7 @@ class RoutingMLP(_NNModule):
 
 _policy: RoutingMLP | None = None
 _policy_device: str = "cpu"
+_learned_policies: OrderedDict[tuple[str, str, str], RoutingMLP] = OrderedDict()
 
 
 def _manifest_path() -> Path:
@@ -87,6 +91,10 @@ def load_active_policy() -> RoutingMLP | None:
         _policy = model
         _policy_device = "cuda" if torch.cuda.is_available() else "cpu"
         _policy.to(_policy_device)
+        model.policy_identity = {
+            "policy_version": str(ver),
+            "weights_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
+        }
         logger.info("loaded routing policy v%s from %s", ver, weights)
         return _policy
     except RECOVERABLE_ERRORS as e:
@@ -94,8 +102,47 @@ def load_active_policy() -> RoutingMLP | None:
         return None
 
 
-def get_policy() -> RoutingMLP | None:
+def load_learned_policy(scope: str, candidate: dict[str, Any]) -> RoutingMLP | None:
+    """Load only the exact scope and bytes named by the SQL evaluation record."""
+    if torch is None or nn is None:
+        return None
+    version, expected = str(candidate.get("version") or ""), str(candidate.get("sha256") or "")
+    if candidate.get("scope") != scope or any(
+        len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+        for value in (scope, version, expected)
+    ):
+        raise ValueError("learned policy identity is invalid")
+    from app.neuro_bus.routing.policy_paths import writable_policies_dir
+
+    path = writable_policies_dir() / "learned" / scope / f"{expected}.pt"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        raise ValueError("learned policy bytes do not match evaluation evidence")
+    key = (scope, version, expected)
+    if key in _learned_policies:
+        _learned_policies.move_to_end(key)
+        return _learned_policies[key]
+    model = RoutingMLP()
+    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    model.eval()
+    model.policy_identity = {"policy_version": version, "weights_sha256": expected}
+    _learned_policies[key] = model
+    while len(_learned_policies) > 32:
+        _learned_policies.popitem(last=False)
+    return model
+
+
+def get_policy(
+    *, scope: str | None = None, release: dict[str, Any] | None = None
+) -> RoutingMLP | None:
     global _policy
+    if scope:
+        from app.infrastructure.neuro_learning import get_learning_store
+
+        active = (get_learning_store().state(scope) if release is None else release).get(
+            "active_policy"
+        )
+        if active:
+            return load_learned_policy(scope, active)
     if _policy is None:
         _policy = load_active_policy()
     return _policy
@@ -117,7 +164,7 @@ def predict_action_index(features: list[float], mask: list[bool] | None = None) 
 
 
 def predict_with_confidence(
-    features: list[float], mask: list[bool] | None = None
+    features: list[float], mask: list[bool] | None = None, *, scope: str | None = None
 ) -> tuple[int, float]:
     """返回 (action_index, confidence)。
 
@@ -125,10 +172,23 @@ def predict_with_confidence(
     - 无策略加载时返回 (-1, 0.0)
     - 全 mask 屏蔽时返回 (-1, 0.0)
     """
-    pol = get_policy()
+    index, confidence, _ = predict_with_receipt(features, mask, scope=scope)
+    return index, confidence
+
+
+def predict_with_receipt(
+    features: list[float],
+    mask: list[bool] | None = None,
+    *,
+    scope: str | None = None,
+    release: dict[str, Any] | None = None,
+) -> tuple[int, float, dict[str, Any]]:
+    """Bind the actual loaded model and deterministic behavior to its decision."""
+    pol = get_policy(scope=scope, release=release)
     if pol is None or torch is None:
-        return -1, 0.0
-    x = torch.tensor([features], dtype=torch.float32, device=_policy_device)
+        return -1, 0.0, {}
+    device = next(pol.parameters()).device
+    x = torch.tensor([features], dtype=torch.float32, device=device)
     with torch.no_grad():
         logits = pol(x)[0]
         if mask is not None and len(mask) == NUM_ACTIONS:
@@ -137,11 +197,19 @@ def predict_with_confidence(
                 if not m:
                     logits[i] = float("-inf")
         if bool(torch.isinf(logits).all().item()):
-            return -1, 0.0
+            return -1, 0.0, {}
         probs = torch.softmax(logits, dim=0)
         idx = int(torch.argmax(probs).item())
         confidence = float(probs[idx].item())
-        return idx, confidence
+        identity = dict(pol.policy_identity)
+        return (
+            idx,
+            confidence,
+            {
+                **identity,
+                "behavior_probabilities": [float(action == idx) for action in range(NUM_ACTIONS)],
+            },
+        )
 
 
 def save_policy_state_dict(path: Path, model: RoutingMLP) -> None:

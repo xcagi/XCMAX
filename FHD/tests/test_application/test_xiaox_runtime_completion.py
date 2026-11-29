@@ -317,7 +317,17 @@ def test_waiting_input_requires_explicit_new_user_answer(setup_runtime):
     )
     assert result["ok"] is True
     assert "waiting_input" not in store.run.metadata["xiaox_runtime"]
-    assert any(e.event_type == "runtime.input_answered" for e in store.run.events)
+    answer = next(e for e in store.run.events if e.event_type == "runtime.input_answered")
+    observations = [e.data for e in store.run.events if e.event_type == "observation.recorded"]
+    user_feedback = [item for item in observations if item["source"] == "user"]
+    assert len(user_feedback) == 1
+    observation = user_feedback[0]
+    assert observation["run_id"] == store.run.run_id
+    assert observation["owner_id"] == store.run.user_id
+    assert observation["source_id"] == answer.event_id
+    assert observation["knowledge_kind"] == "fact"
+    assert observation["payload"]["business_effect_verified"] is False
+    assert "answer" not in observation["payload"] and "input_data" not in observation["payload"]
 
 
 def test_resume_waits_for_authoritative_child_approval_without_starting_model(setup_runtime):

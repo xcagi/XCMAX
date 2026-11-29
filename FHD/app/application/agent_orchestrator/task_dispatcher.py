@@ -122,6 +122,9 @@ class AgentTaskDispatcher:
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
         self._goal_verification_cursor: dict[str, str] = {}
+        self._feedback_status: dict[str, object] = {}
+        self._feedback_started_at = 0.0
+        self._feedback_completed_at = 0.0
 
     @property
     def instance_id(self) -> str:
@@ -176,6 +179,12 @@ class AgentTaskDispatcher:
             "active_count": len(active),
             "active": active,
             "running": bool(self._coordinator and self._coordinator.is_alive()),
+            "feedback": {
+                **self._feedback_status,
+                "started_at": self._feedback_started_at,
+                "completed_at": self._feedback_completed_at,
+                "worker_running": bool(self._outcome_worker and self._outcome_worker.is_alive()),
+            },
         }
 
     def _run_loop(self) -> None:
@@ -290,6 +299,7 @@ class AgentTaskDispatcher:
             from app.application.enterprise_cognition.outcomes import reconcile_pending_outcomes
             from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
+            self._recover_feedback()
             try:
                 enqueue_pending_goal_verifications(
                     repository=self._run_repo,
@@ -330,6 +340,134 @@ class AgentTaskDispatcher:
             target=recover, name=f"{self._instance_id}-outcomes", daemon=True
         )
         self._outcome_worker.start()
+
+    def _recover_feedback(self) -> None:
+        """Use the existing observer cadence for durable feedback and discovery."""
+        if self._stop.is_set():
+            return
+        self._feedback_started_at = time.time()
+        status: dict[str, object] = {}
+        try:
+            from app.application.agent_orchestrator.observation_recovery import (
+                reconcile_pending_observations,
+            )
+
+            status["observations"] = reconcile_pending_observations(
+                repository=self._run_repo, stopped=self._stop.is_set
+            )
+        except RECOVERABLE_ERRORS as exc:
+            status["observations"] = {"status": "error", "error": type(exc).__name__}
+            logger.warning("observation feedback remains pending (%s)", type(exc).__name__)
+        if self._stop.is_set():
+            self._feedback_status = status
+            return
+        try:
+            from app.domain.neuro.evolution.learning_feedback import maybe_trigger_online_learner
+
+            learning = maybe_trigger_online_learner()
+            learning_status: dict[str, object] = {
+                name: learning[name]
+                for name in (
+                    "status",
+                    "reason",
+                    "updated",
+                    "backlog",
+                    "window_size",
+                    "error",
+                    "verified_samples",
+                    "blocked_missing_routing_decision",
+                    "blocked_independent_result_unavailable",
+                    "unverified_observations",
+                )
+                if name in learning
+            }
+            scope_issues = sorted(
+                {
+                    str(scope.get("reason") or "consumer_error")
+                    for scope in learning.get("scopes", [])
+                    if isinstance(scope, dict)
+                    and (
+                        scope.get("error")
+                        or scope.get("reason")
+                        in {
+                            "torch_unavailable",
+                            "baseline_policy_unavailable",
+                            "missing_policy_scope",
+                            "candidate_update_failed",
+                            "consumer_error",
+                            "empty_window",
+                        }
+                    )
+                }
+            )
+            if scope_issues:
+                learning_status["scope_issues"] = scope_issues
+            status["learning"] = learning_status
+        except RECOVERABLE_ERRORS as exc:
+            status["learning"] = {"status": "error", "error": type(exc).__name__}
+            logger.warning("learning feedback remains pending (%s)", type(exc).__name__)
+        try:
+            from app.application.local_file_access.indexer import schedule_local_file_observations
+
+            status["files"] = schedule_local_file_observations()
+        except RECOVERABLE_ERRORS as exc:
+            status["files"] = {"status": "error", "error": type(exc).__name__}
+            logger.warning("file observation discovery pending (%s)", type(exc).__name__)
+        if self._stop.is_set():
+            self._feedback_status = status
+            return
+        try:
+            from app.application.dataset_rag.auto_sync_scheduler import ensure_source_observer
+
+            status["external"] = ensure_source_observer()
+        except RECOVERABLE_ERRORS as exc:
+            status["external"] = {"status": "error", "error": type(exc).__name__}
+            logger.warning("external observation discovery pending (%s)", type(exc).__name__)
+        try:
+            from app.application.enterprise_cognition.projection import (
+                register_enterprise_subscriptions,
+            )
+            from app.neuro_bus.bus import get_neuro_bus
+
+            bus = get_neuro_bus()
+            if bus.is_running:
+                status["sources"] = register_enterprise_subscriptions(bus)
+                from app.application.local_file_access.observation import (
+                    register_file_observation_consumer,
+                )
+
+                register_file_observation_consumer(bus)
+        except RECOVERABLE_ERRORS as exc:
+            status["source_error"] = type(exc).__name__
+            logger.warning("observation source discovery pending (%s)", type(exc).__name__)
+        self._feedback_status = status
+        self._feedback_completed_at = time.time()
+        try:
+            from app.infrastructure.observability.genai_spans import get_tracer
+
+            tracer = get_tracer()
+            if tracer is not None:
+                with tracer.start_as_current_span("agent.observation_feedback") as span:
+                    span.set_attribute("xcagi.feedback.completed_at", self._feedback_completed_at)
+                    for name in ("observations", "learning", "files", "external"):
+                        component = status.get(name)
+                        if isinstance(component, dict):
+                            for metric in (
+                                "pending",
+                                "recovered",
+                                "errors",
+                                "backlog",
+                                "processed",
+                                "failed",
+                                "blocked",
+                                "deferred",
+                                "queued",
+                            ):
+                                value = component.get(metric)
+                                if isinstance(value, int) and not isinstance(value, bool):
+                                    span.set_attribute(f"xcagi.feedback.{name}.{metric}", value)
+        except BOUNDARY_ERRORS:
+            logger.warning("feedback telemetry unavailable")
 
     def _active_count(self) -> int:
         with self._active_lock:
@@ -552,6 +690,13 @@ def stop_agent_task_dispatcher(*, timeout: float = 5.0) -> None:
 
 def notify_agent_task_dispatcher() -> None:
     get_agent_task_dispatcher().notify()
+
+
+def agent_feedback_status() -> dict[str, object]:
+    """Read health without starting a dispatcher, database, or consumer."""
+    with _dispatcher_lock:
+        dispatcher = _dispatcher
+    return dispatcher.snapshot() if dispatcher is not None else {"running": False, "feedback": {}}
 
 
 def set_agent_task_dispatcher_for_tests(dispatcher: AgentTaskDispatcher | None) -> None:

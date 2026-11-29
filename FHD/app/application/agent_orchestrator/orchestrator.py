@@ -1750,30 +1750,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         tool_call: ToolCall,
         success: bool,
     ) -> dict[str, Any]:
-        output_message = str(step.output.get("message") or "")
-        output_error = str(
-            step.output.get("message")
-            or step.output.get("error")
-            or step.output.get("error_code")
-            or ""
-        )
-        observation = {
-            "observation_id": f"obs_{tool_call.call_id}",
-            "step_id": step.step_id,
-            "node_id": step.node_id,
-            "tool_id": step.tool_id,
-            "action": step.action,
-            "call_id": tool_call.call_id,
-            "attempt_count": step.attempt_count,
-            "success": success,
-            "message": output_message,
-            "error": "" if success else output_error,
-            "status": "completed" if success else "failed",
-        }
-        step.observations.append(observation)
-        run.metadata["observation_count"] = sum(len(item.observations) for item in run.steps)
-        run.add_event("observation.recorded", f"记录 {step.node_id} 执行观察", observation)
-        return observation
+        from app.application.agent_orchestrator.observation_contract import record_tool_observation
+
+        return record_tool_observation(run, step, tool_call=tool_call, success=success)
 
     def _remember_run_outcome_for(self, run: AgentRun) -> None:
         return self._knowledge.remember_run_outcome_for(run)

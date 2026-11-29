@@ -14,8 +14,11 @@ from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant
 from app.application.agent_orchestrator.tool_permission import redact
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES,
+    WAITING_STATES,
     model_unsettled,
+    receipt_settled_failure,
     receipt_state,
+    receipt_verified,
 )
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
@@ -457,6 +460,55 @@ def read_call_receipt(
         "message": message,
         "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],
         "artifacts": [_safe_output(artifact.to_dict()) for artifact in child.artifacts],
+    }
+
+
+def call_feedback(binding: XiaoxBinding, call_id: str) -> dict[str, Any]:
+    """Give the existing SDK loop recovery choices from its original host receipt.
+
+    This view grants no authority. Discovery and every proposed replacement
+    still pass the ordinary live capability, budget and approval checks.
+    """
+    call = binding.metadata["calls"][call_id]
+    receipt = call.get("receipt") or {}
+    state = receipt_state(call)
+    actions = ["task_evidence"]
+    disposition = "reconcile_original"
+    if receipt_verified(call):
+        disposition = "continue_remaining_plan"
+        actions.extend(("capability_search", "capability_describe", "execute_action"))
+    elif state in WAITING_STATES:
+        disposition = (
+            "renew_authorization"
+            if state == "waiting_auth"
+            else "await_user_input"
+            if receipt.get("needs_user_input")
+            else "await_approval"
+        )
+    elif state in ACTIVE_STATES or receipt.get("status") == "claimed":
+        disposition = "await_original_result"
+    elif receipt_settled_failure(call):
+        disposition = "replan_remaining"
+        actions.extend(("capability_search", "capability_describe", "execute_action"))
+    records = receipt.get("tool_calls") or []
+    latest = records[-1] if records and isinstance(records[-1], dict) else {}
+    details = latest.get("metadata") or {}
+    task = binding.run.metadata.get("task_context") or {}
+    return {
+        "parent_run_id": binding.run_id,
+        "task_id": str(task.get("task_id") or binding.run_id),
+        "turn_id": str(task.get("turn_id") or binding.context.get("turn_id") or ""),
+        "call_id": call_id,
+        "child_run_id": str(call.get("child_run_id") or ""),
+        "result_state": state,
+        "disposition": disposition,
+        "reason": str(receipt.get("message") or latest.get("error") or "")[:1000],
+        "error_code": str(details.get("error_code") or receipt.get("error_code") or "")[:128],
+        "error_type": str(details.get("error_type") or "")[:128],
+        "allowed_actions": actions,
+        "replay_original_call": False,
+        "preserve_completed_steps": True,
+        "authority_recheck_required": True,
     }
 
 

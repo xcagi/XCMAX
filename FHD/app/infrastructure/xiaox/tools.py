@@ -412,7 +412,12 @@ class XiaoxToolBridge:
         saved = self.store.record_call(
             binding.run_id, call_id, child_run_id=receipt.get("run_id", ""), receipt=receipt
         )
-        return dict(saved.metadata["calls"][call_id]["receipt"])
+        from app.infrastructure.xiaox.receipts import call_feedback
+
+        return {
+            **saved.metadata["calls"][call_id]["receipt"],
+            "feedback": call_feedback(saved, call_id),
+        }
 
     @staticmethod
     def action_parameters(args: dict[str, Any]) -> dict[str, Any]:

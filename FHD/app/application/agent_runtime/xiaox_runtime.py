@@ -1015,6 +1015,11 @@ async def run_xiaox_agent(
                             "input_data": copy.deepcopy(input_data),
                         },
                     )
+                    from app.application.agent_orchestrator.observation_contract import (
+                        record_user_feedback,
+                    )
+
+                    record_user_feedback(run, run.events[-1])
 
             mutate(answer)
 
