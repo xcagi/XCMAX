@@ -394,7 +394,7 @@ async def test_same_repository_stream_separates_switched_database_snapshots(
 async def test_database_switch_during_stream_build_cannot_poison_cache(
     monkeypatch, switching_store, switch_before_bind
 ):
-    from app.application.agent_orchestrator import state_snapshot
+    from app.application.agent_orchestrator import worker_repository
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
@@ -428,14 +428,14 @@ async def test_database_switch_during_stream_build_cannot_poison_cache(
             with pytest.raises(TaskStorageMismatch, match="缓存键"):
                 await snapshot()
         else:
-            check = state_snapshot.assert_shared_task_storage
+            check = worker_repository.assert_shared_task_storage
 
             def switch_after_bind(runs, executions):
                 bind = check(runs, executions)
                 factory.configure(bind=engines[1])
                 return bind
 
-            race.setattr(state_snapshot, "assert_shared_task_storage", switch_after_bind)
+            race.setattr(worker_repository, "assert_shared_task_storage", switch_after_bind)
             body = await snapshot()
             assert "database-0-task" in body
             assert "database-1-task" not in body

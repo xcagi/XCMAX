@@ -5,7 +5,6 @@ import json
 
 import pytest
 
-from app.application.agent_orchestrator.call_receipts import project_call_receipts
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     AgentStep,
@@ -14,6 +13,7 @@ from app.application.agent_orchestrator.run_models import (
     llm_call_from_dict,
     tool_call_from_dict,
 )
+from app.application.agent_orchestrator.trace_payloads import project_call_receipts
 
 
 def _run():

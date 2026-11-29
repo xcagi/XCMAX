@@ -54,6 +54,8 @@ Codex、Claude、Cursor、Trae 的外部执行原语通过同一 `super_employee
 
 任务复用现有 `AgentTask → AgentRun → AgentStep`、LangGraph 检查点、SQLAlchemy 仓储、审批工作台和聊天轮次回执。`create_unified_task` 与注册能力共用 `publish_task_run`；旧 `start_run_from_plan` 也先原子登记原 run，再由唯一创建者执行。相同键和内容读取原回执，参数、动作或授权范围改变则拒绝复用。显式续接仍可生成下一 attempt，子任务不能抢占父任务的活动 run。具体开源版本、许可和参考协议见 [README](../../README.md#许可证与安全)。
 
+聊天兼容入口在现有 `planner_compat.runtime` 完成同一轮执行和跟踪；共享 SQL 快照归 `worker_repository`，审批到期事务归 SQL 队列仓储，内存与 SQL 共用队列模型投影，调用回执归 `trace_payloads`。归并后删除原五个模块，不保留同名兼容层；事务顺序、原调用身份与超时后已准入任务的读回语义保持。
+
 状态类型与迁移规则归 `domain/task_lifecycle/machine.py`，AgentRun 与执行队列的内存/SQL 仓储都在持久化前校验。兼容词 `planning/retrying` 映射为当前 running 阶段，`waiting_user/completed` 映射为 `waiting_approval/succeeded`；业务子步骤与核验状态保持各自含义。已规划但未执行的任务保持 queued，审批、澄清和暂停恢复以原快照 CAS 保存合法等待或 queued，再由原执行入口保存 running。`waiting_approval/waiting_input/waiting_auth/paused/blocked` 保留等待原因；`unknown` 无须附带额外 metadata 也禁止普通保存重开。`succeeded/completed/failed/timed_out/cancelled/rejected` 的迟到写入不能改写已确认状态；安全失败续跑、过期执行检查点恢复及独立业务回执结算分别使用原验证事务，不是普通保存的放行开关。
 
 任务详情和摘要以 `run_state_dimensions` 从同一 SQL 账本证据投影四类独立状态；生命周期 `status` 保留调度和控制语义。Run JSON 保存四维读模型，Task 的 `metadata.state_dimensions` 支持列表/SSE；反序列化始终按原证据重建，不接受外部自报状态。对话和工具结果信封将四维放入独立 `state_dimensions` 对象，避免混入原业务结果分类；子任务的此派生视图不参与原执行证据摘要。

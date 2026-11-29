@@ -226,11 +226,9 @@ class RunUsageLedger:
         run.metadata["model_usage_ledger_status"] = "recorded"
 
     def refresh_llm_metadata(self, run: AgentRun) -> None:
-        from app.application.agent_orchestrator.trace_model_usage import (
-            refresh_llm_receipt_metadata,
-        )
+        from app.application.agent_orchestrator.run_model_support import refresh_llm_totals
 
-        refresh_llm_receipt_metadata(run)
+        refresh_llm_totals(run)
         self.refresh_run_cost_metadata(run)
 
     @staticmethod

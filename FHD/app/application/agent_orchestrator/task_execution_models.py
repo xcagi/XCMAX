@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.machine import TaskState
 
 ExecutionState = TaskState | Literal["claimed", "completed"]
@@ -85,6 +87,53 @@ def _task_id_of(run: AgentRun) -> str:
     if isinstance(context, dict):
         return str(context.get("task_id") or run.run_id)
     return run.run_id
+
+
+def _same_execution_run(run: AgentRun | None, execution: Any) -> bool:
+    return run is not None and (
+        run.run_id,
+        run.user_id,
+        tenant_id_of_run(run),
+        _task_id_of(run),
+    ) == (
+        execution.run_id,
+        execution.user_id,
+        str(execution.tenant_id or ""),
+        execution.task_id,
+    )
+
+
+def _approval_timeout_run(
+    run: AgentRun | None, execution: Any, *, current: str, requested_at: str
+) -> AgentRun | None:
+    """Bind the queue's actual timeout to its original run without changing execution."""
+    if (
+        not _same_execution_run(run, execution)
+        or run is None
+        or run.status != "waiting_user"
+        or run.metadata.get("runtime_type") == "xiaox"
+    ):
+        return None
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+    if run_state_dimensions(run)["approval_status"] != "pending":
+        return None
+    updated = copy.deepcopy(run)
+    updated.metadata["approval_timeout"] = {
+        "auto_approved": False,
+        "at": current,
+        "requested_at": requested_at,
+        "task_id": execution.task_id,
+        "run_id": execution.run_id,
+        "execution_count": int(execution.execution_count or 0),
+        "step_ids": [step.step_id for step in run.steps if step.status == "waiting_user"],
+    }
+    updated.add_event(
+        "approval.timed_out",
+        "审批已超时，原步骤未自动执行",
+        dict(updated.metadata["approval_timeout"]),
+    )
+    return updated
 
 
 def _deadline(now: str, seconds: float) -> str:

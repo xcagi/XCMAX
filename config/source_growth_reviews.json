@@ -39,14 +39,14 @@
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
-      "base_blob": "9cf91f28d1d2c76047e9212f57c34d242ea1d2b2",
-      "head_blob": "d33d7642a3b2ffe4de5c37323a4d117c0490d0ca",
-      "before_lines": 825,
-      "after_lines": 835,
-      "reason": "同态或别名重复队列回执提前幂等返回，避免清空原执行租约、重复安排重试或重写审批截止时间。既有owner和代际检查保留；此登记不是评审批准。",
-      "boundary": "仅修改原队列settle/transition的同态分支，所有实际迁移继续使用原UPDATE条件与SQLAlchemy事务，不增加任务队列或许可入口。",
-      "validation": "原test_task_execution_repository.py增加28参数场景，检验租约、owner/attempt、截止时间、历史和效果账本不变；分批队列专项127 passed/3 PostgreSQL条件skip。最终整组与CI按当前提交另行核对。",
-      "follow_up": "请原负责人按精确base/head blob复核本次状态、授权和证据边界并完成原人工架构评审。此记录仅是评审请求，不能替代人工批准、最终CI或主线交付。",
+      "base_blob": "d33d7642a3b2ffe4de5c37323a4d117c0490d0ca",
+      "head_blob": "ff891d63a7754f049f67b6ec7008f498bc1e9f03",
+      "before_lines": 835,
+      "after_lines": 861,
+      "reason": "审批到期的原SQL事务归回现有队列仓储，共享run身份及timeout投影进入原队列模型；删除独立task_approval_expiry模块，无兼容shim。相对当前main增长26行，此登记仅申请精确源码增长评审。",
+      "boundary": "保持原run-before-queue锁顺序、条件UPDATE、SAVEPOINT、原run CAS与rollback；所有执行语句AST不变，仅调整依赖归属，不新增队列、执行器或domain占位文件。",
+      "validation": "三个模块归并后原快照、审批到期、调用回执与授权负控105 passed/7原条件skip，切库竞争2 passed；14迁移函数AST及两种新进程导入顺序通过。合入后原结构门738/369、errors=0/warns=0；当前head远端CI另核。",
+      "follow_up": "请原负责人核对本条base/head blob及事务归属完成架构和增长评审；登记与本地测试不构成批准，主序列仍需精确head和原required checks。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_executor.py": {

@@ -314,8 +314,8 @@ def read_call_receipt(
         sum(int(record.cost_units or 0) for record in child.tool_calls)
         + sum(int(record.cost_units or 0) for record in child.llm_calls),
     )
-    from app.application.agent_orchestrator.call_receipts import project_call_receipts
     from app.application.agent_orchestrator.result_verification import summarize_verification
+    from app.application.agent_orchestrator.trace_payloads import project_call_receipts
 
     verification = summarize_verification(child)
     execution = (

@@ -13,9 +13,8 @@ from starlette.requests import Request
 from app.application.planner_compat.admission import ChatAdmission
 from app.application.planner_compat.application import CompatChatApplication, FastPaths
 from app.application.planner_compat.protocols import ChatBackends, ChatResponses, ChatTrace
-from app.application.planner_compat.runtime import await_with_timeout
+from app.application.planner_compat.runtime import ChatTurnExecutor, await_with_timeout
 from app.application.planner_compat.streaming import CompatStream
-from app.application.planner_compat_execute import ChatTurnExecutor
 from app.fastapi_routes.xcagi_compat_chat_models import XcagiCompatChatBody
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 

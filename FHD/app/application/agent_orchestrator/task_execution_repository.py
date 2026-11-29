@@ -15,15 +15,13 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
-from app.application.agent_orchestrator.task_approval_expiry import (
-    _approval_timeout_run,
-    _same_execution_run,
-)
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
     ExecutionState,
     TaskExecutionRepository,
+    _approval_timeout_run,
     _deadline,
+    _same_execution_run,
     _task_id_of,
 )
 from app.application.agent_orchestrator.task_execution_sql_repository import (

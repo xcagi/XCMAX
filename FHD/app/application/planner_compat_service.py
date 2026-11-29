@@ -39,13 +39,12 @@ from app.application.planner_compat.protocols import (
     Context,
     Payload,
 )
+from app.application.planner_compat.runtime import ChatTurnExecutor, execute_mainline
 from app.application.planner_compat.runtime import await_with_timeout as _await_with_timeout
-from app.application.planner_compat.runtime import execute_mainline
 from app.application.planner_compat.runtime import (
     merge_kitten_attachments as _merge_kitten_attachments,
 )
 from app.application.planner_compat.streaming import CompatStream
-from app.application.planner_compat_execute import ChatTurnExecutor
 from app.domain.ai.tier import (
     assert_p2_elevated_claim_or_raise,
     resolve_ai_tier,

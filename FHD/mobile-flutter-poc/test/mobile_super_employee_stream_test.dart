@@ -47,7 +47,7 @@ void main() {
       if (request.method == 'POST') {
         final body = jsonDecode(await utf8.decodeStream(request)) as Map;
         expect((body['context'] as Map)['turn_id'], 'original-turn');
-        response.headers.contentType = ContentType('text', 'event-stream');
+        response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
         response.write('data: ${jsonEncode({'type': 'status',
           'run_id': 'run-original', 'text': 'waiting_approval'})}\n\n');
         response.write('data: ${jsonEncode({'type': 'done', 'result': {
@@ -93,7 +93,7 @@ void main() {
           response.headers.contentType = ContentType.json;
           response.write('{}');
         } else {
-          response.headers.contentType = ContentType('text', 'event-stream');
+          response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
           if (scenario == 'foreign_event') {
             event(response, 'e1', 'tool.external.token', 'foreign', runId: 'run-foreign');
           } else if (scenario == 'false_terminal') {

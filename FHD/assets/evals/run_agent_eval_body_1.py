@@ -592,7 +592,22 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
                 "MODEL_USAGE_WALLET_BACKEND": wallet_backend,
                 "MODEL_USAGE_WALLET_REQUIRED": "1" if task.get("wallet_required") else "",
             }
-            if manifest := task.get("employee_pack"):
+            if "employee_pack" in task:
+                if task["employee_pack"] != "approval_clerk":
+                    raise ValueError("unknown employee pack fixture")
+                # The task selects synthetic fixture data; arbitrary employee
+                # configuration must never be copied into the fixture store.
+                manifest = {
+                    "artifact": "employee_pack",
+                    "id": "clerk",
+                    "scope": "global",
+                    "name": "Fixture quotation clerk",
+                    "version": "1.0.0",
+                    "employee_config_v2": {
+                        "tools": ["sales.quote"],
+                        "actions": {"handlers": ["agent"]},
+                    },
+                }
                 mods = Path(tmp_dir) / "mods"
                 pack = mods / "_employees" / manifest["id"]
                 pack.mkdir(parents=True)

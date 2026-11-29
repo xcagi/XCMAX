@@ -10,7 +10,6 @@ from typing import Protocol
 
 from fastapi import HTTPException, Request
 
-from app.application.planner_compat_execute import ChatTurnExecutor
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_error,
@@ -27,6 +26,7 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 from .admission import ChatAdmission
 from .offline import is_offline, offline_turn
 from .protocols import ChatTurn, Context, Payload
+from .runtime import ChatTurnExecutor
 
 
 class BusinessAction(Protocol):

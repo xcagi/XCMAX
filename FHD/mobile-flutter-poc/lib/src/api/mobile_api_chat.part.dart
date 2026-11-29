@@ -652,7 +652,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       final steps = run['steps'];
       if (run['run_id'] != runId || steps is! List || steps.length != 1 ||
           (turnId.isNotEmpty && context['turn_id'] != turnId) ||
-          (conversationId.isNotEmpty && context['conversation_id'] != conversationId)) throw pending();
+          (conversationId.isNotEmpty && context['conversation_id'] != conversationId)) {
+        throw pending();
+      }
       final step = _asObjectMap(steps.single);
       final params = _asObjectMap(step['params']);
       final nextStepId = step['step_id']?.toString() ?? '';
@@ -660,7 +662,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       if (step['tool_id'] != 'super_employee' || step['action'] != 'execute' ||
           params['tool'] != expectedTool || nextStepId.isEmpty || nextRequestId.isEmpty ||
           (stepId.isNotEmpty && nextStepId != stepId) ||
-          (requestId.isNotEmpty && nextRequestId != requestId)) throw pending();
+          (requestId.isNotEmpty && nextRequestId != requestId)) {
+        throw pending();
+      }
       stepId = nextStepId;
       requestId = nextRequestId;
       return run;
@@ -672,7 +676,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       final receipt = _asObjectMap(_asObjectMap(step['output'])['external_receipt']);
       final dispatch = _asObjectMap(receipt['dispatch']);
       if ((receipt.isNotEmpty && dispatch['request_id'] != requestId) ||
-          (state == 'completed' && (step['status'] != 'completed' || dispatch['status'] != 'completed'))) throw pending();
+          (state == 'completed' && (step['status'] != 'completed' || dispatch['status'] != 'completed'))) {
+        throw pending();
+      }
       if (receipt['stream_events_complete'] == false) onStatus?.call('部分实时输出未保存，已读取原任务的最终回执');
       return chatReceiptText({...receipt, 'run_id': runId,
         'execution_state': state == 'timed_out' ? 'failed' : state,
@@ -725,7 +731,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
                 return call['call_id'] == data['call_id'] && call['step_id'] == stepId &&
                     call['tool_id'] == 'super_employee' && call['action'] == 'execute' &&
                     _asObjectMap(call['params'])['request_id'] == requestId;
-              })) throw pending();
+              })) {
+                throw pending();
+              }
               callId = data['call_id']?.toString() ?? '';
             }
             if (callId.isEmpty || data['call_id'] != callId) throw pending();

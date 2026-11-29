@@ -24,7 +24,6 @@ from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.runtime_context import RuntimeContextOwnershipError
-from app.application.agent_orchestrator.state_snapshot import task_state_snapshot
 from app.application.agent_orchestrator.task_dispatcher import notify_agent_task_dispatcher
 from app.application.agent_orchestrator.task_execution_repository import (
     get_task_execution_repository,
@@ -32,6 +31,7 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
+from app.application.agent_orchestrator.worker_repository import task_state_snapshot
 from app.domain.shared_services.conversation_service import ConversationRevisionError
 from app.fastapi_routes.domains.agent.artifact_routes import (
     download_agent_artifact as download_agent_artifact,

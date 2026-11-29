@@ -5,11 +5,22 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
-from app.utils.operational_errors import BOUNDARY_ERRORS
+from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
-from .protocols import ChatBody, Context, Payload, ReplyFormatter
+from .protocols import (
+    AwaitTimeout,
+    ChatBackends,
+    ChatBody,
+    ChatResponses,
+    ChatTrace,
+    ChatTurn,
+    Context,
+    Payload,
+    ReplyFormatter,
+)
 
 T = TypeVar("T")
 
@@ -48,6 +59,41 @@ async def await_with_timeout(awaitable: Awaitable[T], *, timeout: float) -> T:
         except BOUNDARY_ERRORS + (asyncio.CancelledError,):
             pass
         raise
+
+
+@dataclass(frozen=True)
+class ChatTurnExecutor:
+    """Observe one mainline turn without creating a compatibility execution ledger."""
+
+    backends: ChatBackends
+    responses: ChatResponses
+    trace: ChatTrace
+    await_timeout: AwaitTimeout
+
+    async def execute(self, turn: ChatTurn, *, timeout: float) -> Payload:
+        context = turn.planner_context()
+        receipt: dict[str, str] = {}
+        if turn_id := context.get("turn_id"):
+            receipt["turn_id"] = str(turn_id)
+        token = observed_chat_run.set(receipt)
+        try:
+            call = self.backends.mainline(turn.body, context, kitten_extra=turn.kitten_extra)
+            payload = await self.await_timeout(call, timeout=timeout)
+            if payload.get("run_id") or payload.get("agent_run_id"):
+                return payload
+            return self.trace.attach(
+                payload,
+                turn.body,
+                message=turn.message,
+                runtime_context=context,
+                channel=turn.channel + "_mainline",
+            )
+        except TimeoutError:
+            return {**self.responses.timeout(timeout), **receipt, "observation_timeout": True}
+        except RECOVERABLE_ERRORS as exc:
+            raise self.responses.http_error(exc) from exc
+        finally:
+            observed_chat_run.reset(token)
 
 
 def merge_kitten_attachments(payload: Payload, kitten_extra: Payload | None) -> Payload:

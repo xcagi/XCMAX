@@ -143,6 +143,17 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
     assert observed["child_id"]
 
 
+@pytest.mark.parametrize("pack", [{}, {"id": "clerk", "private": "not-a-fixture"}])
+def test_employee_eval_rejects_arbitrary_pack_data(monkeypatch, pack):
+    task = next(
+        row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
+    )
+    task["employee_pack"] = pack
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
+    with pytest.raises(ValueError, match="unknown employee pack fixture"):
+        run_eval()
+
+
 def test_employee_eval_rejects_unbound_or_uncertain_sql_admission(monkeypatch):
     import copy
 

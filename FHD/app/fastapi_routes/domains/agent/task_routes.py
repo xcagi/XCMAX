@@ -25,7 +25,6 @@ from app.application.agent_orchestrator.cross_module_chain import (
 from app.application.agent_orchestrator.run_control import run_operation_lock
 from app.application.agent_orchestrator.run_models import utc_now_iso
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
-from app.application.agent_orchestrator.state_snapshot import task_state_snapshot
 from app.application.agent_orchestrator.task_dispatcher import get_agent_task_dispatcher
 from app.application.agent_orchestrator.task_execution_models import TaskExecutionRepository
 from app.application.agent_orchestrator.task_execution_repository import (
@@ -42,6 +41,7 @@ from app.application.agent_orchestrator.unified_task import (
     UnifiedTaskError,
     task_capabilities,
 )
+from app.application.agent_orchestrator.worker_repository import task_state_snapshot
 from app.application.enterprise_cognition.service import (
     cognition_result_verified,
     get_cognition_service,

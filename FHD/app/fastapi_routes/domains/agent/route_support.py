@@ -18,7 +18,6 @@ from app.application.agent_orchestrator.run_lifecycle import requires_retry_reco
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.agent_orchestrator.state_snapshot import task_state_snapshot
 from app.application.agent_orchestrator.task_dispatcher import notify_agent_task_dispatcher
 from app.application.agent_orchestrator.task_execution_models import AgentTaskExecution
 from app.application.agent_orchestrator.task_execution_repository import (
@@ -41,6 +40,7 @@ from app.application.agent_orchestrator.unified_task import task_capabilities
 from app.application.agent_orchestrator.unified_task import (
     task_scope_matches as task_scope_matches,
 )
+from app.application.agent_orchestrator.worker_repository import task_state_snapshot
 from app.domain.task_lifecycle.adapters import canonical_execution_state
 from app.infrastructure.auth.agent_principal import AgentPrincipal
 from app.infrastructure.xiaox.binding import (
@@ -241,7 +241,7 @@ def redact_internal_errors(value: Any) -> Any:
 
 
 def public_run_dict(run: Any, *, read_run: Callable[[str], Any] | None = None) -> dict[str, Any]:
-    from app.application.agent_orchestrator.call_receipts import project_call_receipts
+    from app.application.agent_orchestrator.trace_payloads import project_call_receipts
 
     # to_dict shares metadata with the stored run: redact only the recursive copy.
     data = cast("dict[str, Any]", redact_internal_errors(run.to_dict()))
