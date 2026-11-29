@@ -52,13 +52,14 @@ def _disconnect():
 
 def _customer_identity(state):
     with tenant_scope(state.actor.tenant_id), state.actor.factory() as db:
-        return list(
-            db.execute(
+        return [
+            tuple(row)
+            for row in db.execute(
                 select(PurchaseUnit.id, PurchaseUnit.tenant_id, PurchaseUnit.unit_name)
                 .where(PurchaseUnit.tenant_id == state.actor.tenant_id)
                 .order_by(PurchaseUnit.id)
-            ).tuples()
-        )
+            )
+        ]
 
 
 @pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
