@@ -13,6 +13,7 @@ from typing import Any
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     VERIFIER_VERSION,
+    verification_call_capacity,
     verification_reserve,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -306,6 +307,62 @@ def can_replay_amount_format_review(run: Any, rows: list[dict]) -> bool:
     )
 
 
+def restart_invalid_provenance_review(run: Any, rows: list[dict]) -> bool:
+    """Allow one new verdict on the same frozen candidate after an invalid correction."""
+    job = run.metadata.get(JOB_KEY) or {}
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    report = run.metadata.get("runtime_goal_verification") or {}
+    progress = job.get("progress") or {}
+    response = progress.get("response") or {}
+    if (
+        run.status != "blocked"
+        or job.get("state") != "blocked"
+        or job.get("error_code") != "goal_verification_invalid_gap"
+        or job.get("provenance_review_restart")
+        or job.get("version") != VERIFIER_VERSION
+        or int(job.get("attempts") or 0) >= 3
+        or run.metadata.get("non_retryable")
+        or metadata.get("revoked") is not True
+        or metadata.get("coordinator_active")
+        or model_unsettled(metadata)
+        or not verification_call_capacity(metadata)
+        or any(row.get("read_only") is not True or not receipt_verified(row) for row in rows)
+        or report.get("status") != "unavailable"
+        or report.get("accepted") is not False
+        or [item.get("state") for item in report.get("attempts") or ()][-2:]
+        != ["invalid_provenance", "repair_changed_judgment"]
+        or response.get("status") != "completed"
+        or progress.get("response_digest") != canonical_digest(response)
+        or job.get("report_digest") != report.get("report_digest")
+        or report.get("report_digest")
+        != canonical_digest({key: value for key, value in report.items() if key != "report_digest"})
+    ):
+        return False
+    try:
+        identity = _identity(run, rows, job["output"])
+        return (
+            all(job.get(key) == value for key, value in identity.items())
+            and job.get("output") == job.get("raw_output")
+            and progress.get("input")
+            == {key: job[key] for key in ("goal_digest", "evidence_digest", "response_digest")}
+            and bool(restore_review_repair(run, progress, progress["input"]))
+            and any(
+                call.get("state") == "completed"
+                and call.get("purpose") == "verification"
+                and call.get("verification_job_id") == job["job_id"]
+                and call.get("verification_input_digest") == job["input_digest"]
+                and isinstance(saved := call.get("verification_response"), dict)
+                and bool(response.get("id"))
+                and saved.get("id") == response["id"]
+                and saved.get("status") == "completed"
+                and call.get("verification_response_digest") == canonical_digest(saved)
+                for call in (metadata.get("model_requests") or {}).values()
+            )
+        )
+    except (KeyError, TypeError, ValueError, XiaoxBindingError):
+        return False
+
+
 def resumable_verification(
     run: Any,
     rows: list[dict],
@@ -515,7 +572,7 @@ def begin_verification(
         }
         if same and previous.get("progress", {}).get("state") == "response_received":
             job["progress"] = copy.deepcopy(previous["progress"])
-        for key in ("output_limit_retry", "replay_contract_review"):
+        for key in ("output_limit_retry", "replay_contract_review", "provenance_review_restart"):
             if same and key in previous:
                 job[key] = copy.deepcopy(previous[key])
         if same and "review_repair" in previous:
@@ -632,7 +689,10 @@ def finish_verification(
             for call in (metadata.get("model_requests") or {}).values()
         )
         if state != "verified" and (
-            job.get("output_limit_retry") or job.get("replay_contract_review") or input_limit_recovery
+            job.get("output_limit_retry")
+            or job.get("replay_contract_review")
+            or job.get("provenance_review_restart")
+            or input_limit_recovery
         ):
             retry = {"state": "blocked", "terminal_code": code}
         elif state not in {"verified", "needs_work"}:

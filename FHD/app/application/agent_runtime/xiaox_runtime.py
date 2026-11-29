@@ -438,7 +438,12 @@ async def run_xiaox_agent(
             replay = None
             # The gateway retains an original settled response even if the
             # coordinator lost it. Parsing it again is not another billed call.
-            for call in reversed(list((binding.metadata.get("model_requests") or {}).values())):
+            prior_requests = set(
+                (job.get("provenance_review_restart") or {}).get("prior_requests") or ()
+            )
+            for key, call in reversed(list((binding.metadata.get("model_requests") or {}).items())):
+                if key in prior_requests:
+                    continue
                 raw = call.get("verification_response")
                 if (
                     call.get("state") == "completed"
@@ -1539,7 +1544,9 @@ async def run_xiaox_agent(
                             binding.metadata.get("calls") or {}
                         ):
                             texts.clear()
-                            goal_feedback = await recover_without_review(output, rows, "rejected_action")
+                            goal_feedback = await recover_without_review(
+                                output, rows, "rejected_action"
+                            )
                             continue
                         plan_delivery = None
                         if structured_plan:

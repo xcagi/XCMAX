@@ -47,7 +47,7 @@ def test_l1_retry_reads_owned_workbook_without_write_approval(workbook_runtime):
     )
     # The synthetic sheet may need header confirmation, but policy must not
     # misclassify this registered read as a write during a model-only retry.
-    assert structure.get("message") == "header_confirmation_required", structure
+    assert structure["tool_calls"][0]["output"]["error_code"] == "excel_layout_required", structure
     reader = state.invoke(
         "reader",
         {
@@ -260,7 +260,10 @@ def test_chat_upload_id_flows_through_reader_writer_and_independent_qc(workbook_
     assert "observed-name" not in json.dumps(changes)
     assert quality["sections"]["conformance"] == quality["sections"]["protection"] == "pass"
     next_action = state.invoke(
-        "read-written", {"file_path": artifact["uri"]}, "excel_analysis", "read"
+        "read-written",
+        {"file_path": artifact["uri"], "view": "cells", "sheet_name": "Data", "cell_range": "A1:D2"},
+        "excel_analysis",
+        "read",
     )
     assert next_action["verified"] is True, next_action
     assert "observed-name" in str(next_action["tool_calls"][0]["output"])

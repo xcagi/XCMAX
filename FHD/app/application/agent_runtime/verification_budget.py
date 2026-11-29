@@ -85,6 +85,18 @@ def initialize_verification_budget(
     return dict(budget)
 
 
+def verification_call_capacity(metadata: dict[str, Any]) -> int:
+    """Remaining physical review requests, including settled format repairs."""
+    budget = metadata.get("verification_budget") or {}
+    if not budget:
+        return 0
+    used = sum(
+        row.get("purpose") == "verification"
+        for row in (metadata.get("model_requests") or {}).values()
+    )
+    return max(0, int(budget.get("max_model_calls", budget["model_calls"])) - used)
+
+
 def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
     """Protect minimum review slots within the frozen lifetime request ceiling."""
     budget = metadata.get("verification_budget") or {}

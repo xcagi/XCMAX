@@ -32,6 +32,7 @@ from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     active_verification_job_id,
     phase_deadline,
+    verification_call_capacity,
     verification_reserve,
 )
 from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
@@ -458,6 +459,16 @@ def _claim(
                     )
             reserved_calls, reserved_cost = verification_reserve(metadata)
             if verification_job:
+                restart = (run.metadata.get(JOB_KEY) or {}).get("provenance_review_restart")
+                if restart and (
+                    verification_call_capacity(metadata) <= 0
+                    or any(
+                        key not in restart["prior_requests"]
+                        and row.get("verification_job_id") == verification_job
+                        for key, row in calls.items()
+                    )
+                ):
+                    raise HTTPException(429, "The original verification recovery slot is exhausted")
                 if metadata.get("verification_budget") and reserved_calls <= 0:
                     raise HTTPException(429, "Independent verification call budget is exhausted")
             elif len(calls) + reserved_calls >= maximum_calls:

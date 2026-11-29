@@ -323,6 +323,7 @@ def verify_runtime_goal(
     checkpoint = binding.run.metadata.get(JOB_KEY) or {}
     output_limit_retry = checkpoint.get("output_limit_retry") or {}
     replay_contract = checkpoint.get("replay_contract_review") is True
+    restart_provenance = bool(checkpoint.get("provenance_review_restart"))
     if replay_contract and replay_response is None:
         report.update(
             error_code="goal_verification_evidence_changed",
@@ -332,7 +333,7 @@ def verify_runtime_goal(
     file_evidence = runtime_file_evidence(contract, snapshot)
     stale_files: set[str] = set()
     if (
-        not (output_limit_retry or replay_contract)
+        not (output_limit_retry or replay_contract or restart_provenance)
         and file_evidence is not None
         and (
             recalled := {
@@ -532,7 +533,9 @@ def verify_runtime_goal(
     repair_review = repair_context["review"] if repair_context else None
     with ExitStack() as clients:
         client = None
-        for attempt in range(1 if repair_context or prior_limit or replay_contract else 2):
+        for attempt in range(
+            1 if repair_context or prior_limit or replay_contract or restart_provenance else 2
+        ):
             remaining = remaining_invocation_seconds(deadline - time.monotonic())
             if not math.isfinite(remaining) or remaining <= 0:
                 format_failure = False
@@ -545,7 +548,13 @@ def verify_runtime_goal(
                 {
                     "role": "system",
                     "content": "独立核对原始目标及宿主证据；只读，不执行、不授权。"
-                    + ("仅返回紧凑的核验 JSON，引用最短的原文证据。" if prior_limit else ""),
+                    + ("仅返回紧凑的核验 JSON，引用最短的原文证据。" if prior_limit else "")
+                    + (
+                        "从当前任务的 original_request 和 source_catalogue 独立推导全部核验项。"
+                        "每项 source 必须逐字引用对应的用户原文，再核对答案与所给证据。"
+                        if restart_provenance
+                        else ""
+                    ),
                 },
                 {
                     "role": "user",

@@ -12,6 +12,7 @@ from app.application.agent_runtime.verification_budget import (
     VERIFIER_VERSION,
     initialize_verification_budget,
     phase_deadline,
+    verification_call_capacity,
     verification_reserve,
 )
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -178,6 +179,30 @@ def test_execution_cannot_consume_final_review_call_allowance(gateway):
     reviewing(store.run, store.binding.metadata)
     assert post_review(client).status_code == 200
     assert len(calls) == 1 and verification_reserve(store.binding.metadata) == (2, 64)
+
+
+def test_invalid_provenance_restart_uses_only_the_last_physical_slot(gateway):
+    client, store, calls, _, _ = gateway
+    metadata = store.binding.metadata
+    reserve(store.run, metadata)
+    reviewing(store.run, metadata)
+    metadata["model_requests"] = {
+        attempt: {
+            "state": "completed",
+            "purpose": "verification",
+            "verification_job_id": "verify-original",
+        }
+        for attempt in ("original", "format-correction")
+    }
+    assert verification_reserve(metadata)[0] == 2
+    assert verification_call_capacity(metadata) == 1
+    store.run.metadata[JOB_KEY]["provenance_review_restart"] = {
+        "prior_requests": list(metadata["model_requests"]),
+    }
+    assert post_review(client).status_code == 200
+    assert verification_call_capacity(metadata) == 0
+    assert post_review(client).status_code == 429
+    assert len(calls) == 1
 
 
 def test_execution_cannot_consume_final_review_cost_allowance(gateway):

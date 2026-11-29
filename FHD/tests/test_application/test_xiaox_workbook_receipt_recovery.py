@@ -119,7 +119,7 @@ def test_reverify_original_child_releases_scoped_file_without_dispatch(
 
     state = workbook_runtime
     parent = state.repository.get(state.parent.run_id)
-    parent.metadata["runtime_context"]["chat_approval_mode"] = "auto"
+    parent.metadata["runtime_context"]["chat_approval_mode"] = "manual"
     state.repository.save(parent)
     params = copy.deepcopy(state.params)
     params["input"]["plan"]["phases"] = [
@@ -136,9 +136,9 @@ def test_reverify_original_child_releases_scoped_file_without_dispatch(
     with monkeypatch.context() as old_qc:
         old_qc.setattr(verification_workbook, "verify_workbook", reject_first_qc)
         receipt = state.invoke("write-once", params)
-        if receipt.get("pending_approval"):
-            state.approve(receipt)
-            receipt = state.store.receipt_snapshot(state.parent.run_id)[0]["receipt"]
+        assert receipt.get("pending_approval") is True
+        state.approve(receipt)
+        receipt = state.store.receipt_snapshot(state.parent.run_id)[0]["receipt"]
     child = state.repository.get(receipt["run_id"])
     assert child.status == "blocked" and not child.artifacts
     [call] = child.tool_calls

@@ -476,6 +476,7 @@ def control_xiaox_run(
     from app.application.agent_runtime.gateway import run_runtime_task
     from app.application.agent_runtime.goal_verification_task import (
         can_replay_amount_format_review,
+        restart_invalid_provenance_review,
         settled_output_limit,
     )
     from app.application.agent_runtime.verification_budget import JOB_KEY
@@ -572,6 +573,12 @@ def control_xiaox_run(
             and not ({"message", "attachment_upload_ids"} & data.keys())
             and can_replay_amount_format_review(run, rows)
         )
+        restart_review = (
+            action == "retry"
+            and not ({"message", "attachment_upload_ids"} & data.keys())
+            and not replay_review
+            and restart_invalid_provenance_review(run, rows)
+        )
         review_job = run.metadata.get(JOB_KEY) or {}
         if (
             action == "retry"
@@ -585,13 +592,13 @@ def control_xiaox_run(
                 or review_job.get("output_limit_retry")
                 or review_job.get("replay_contract_review")
             )
-            and not (review_limit or replay_review)
+            and not (review_limit or replay_review or restart_review)
         ):
-            from app.application.agent_runtime.verification_budget import verification_reserve
+            from app.application.agent_runtime.verification_budget import verification_call_capacity
 
             exhausted = (
                 review_job.get("error_code") == "goal_verification_invalid_gap"
-                and verification_reserve(binding.metadata)[0] <= 0
+                and verification_call_capacity(binding.metadata) <= 0
             )
             return JSONResponse(
                 {
@@ -686,6 +693,20 @@ def control_xiaox_run(
                         state="pending", next_attempt_at=0, replay_contract_review=True
                     )
                     parent.add_event("runtime.goal.verification.requeued", "仅重新校验已保存的核验响应")
+                if restart_review:
+                    if not restart_invalid_provenance_review(parent, rows):
+                        raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
+                    job = parent.metadata[JOB_KEY]
+                    job["provenance_review_restart"] = {
+                        "report": copy.deepcopy(parent.metadata["runtime_goal_verification"]),
+                        "progress": job.pop("progress"),
+                        "review_repair": job.pop("review_repair", None),
+                        "prior_requests": list(metadata.get("model_requests") or {}),
+                    }
+                    job.update(state="pending", next_attempt_at=0)
+                    parent.add_event(
+                        "runtime.goal.verification.requeued", "沿用原候选和回执重新独立核验"
+                    )
                 if review_limit:
                     if settled_output_limit(parent, rows) != review_limit:
                         raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
