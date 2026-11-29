@@ -1,5 +1,5 @@
 {
-  "lines": 2841439,
+  "lines": 2836989,
   "updated": "2026-11-30",
-  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
+  "note": "Retire unused legacy chat, super-employee and planner execution responsibilities; preserve current runtime boundaries and scoped regressions."
 }

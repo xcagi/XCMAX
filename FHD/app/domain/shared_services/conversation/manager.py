@@ -156,7 +156,7 @@ class AIConversationService(ContextMixin, PromptsMixin):
 
         # 内存历史滚动上限可配置（默认 50，原硬编码 20）
         # 全量历史仍可保留在 DB（AIConversation 表），内存只保留近期窗口
-        # 实际 token 预算裁剪由 ContextWindowManager 在 call_llm_api 内统一处理
+        # 模型侧上下文预算由 agent_runtime 入口统一约束
         history_max = _resolve_history_max()
         if len(context.conversation_history) > history_max:
             removed = len(context.conversation_history) - history_max

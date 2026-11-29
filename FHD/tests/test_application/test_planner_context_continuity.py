@@ -1,53 +1,12 @@
 """Owned conversation history and summary persistence outside retired planning."""
 
-import copy
 import json
-import re
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from app.application.agent_orchestrator import context_window_manager as windows
 from app.application.ai_chat import dialogue_memory as memory
-
-
-class RecordingProvider:
-    provider_id = "test"
-    model_name = "test"
-
-    def __init__(self):
-        self.summaries, self.requests = [], []
-
-    async def chat_completion(self, **request):
-        text = json.dumps(request["messages"], ensure_ascii=False)
-        if "<message type=" in text:
-            self.summaries.append(copy.deepcopy(request))
-            facts = sorted(set(re.findall(r"FACT_\d+", text)))
-            content = "已确认事实：" + " ".join(facts)
-        else:
-            self.requests.append(copy.deepcopy(request))
-            content = json.dumps({"mode": "reply", "reply": "收到"}, ensure_ascii=False)
-        return {
-            "choices": [{"finish_reason": "stop", "message": {"content": content}}],
-            "model": "test",
-        }
-
-    async def stream_chat_completion(self, **request):
-        self.requests.append(copy.deepcopy(request))
-        yield '{"mode":"reply","reply":"收到"}'
-
-
-@pytest.fixture
-def model_boundary(monkeypatch):
-    provider = RecordingProvider()
-    manager = windows.ContextWindowManager(token_budget=18_000, recent_keep=6)
-    monkeypatch.setattr(windows, "get_context_window_manager", lambda: manager)
-    monkeypatch.setattr(windows.ContextWindowManager, "_record_summary_usage", lambda *_: None)
-    monkeypatch.setattr(
-        "app.infrastructure.llm.providers.registry.get_active_provider", lambda **_: provider
-    )
-    return provider, manager
 
 
 def long_history(count=180):
@@ -62,19 +21,19 @@ def long_history(count=180):
     ]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("turn_count", [100, 220])
-async def test_conversation_provider_uses_full_owned_history_once(
-    monkeypatch, model_boundary, turn_count
-):
-    from app.domain.shared_services.conversation.api import ApiMixin
-    from app.domain.shared_services.conversation.context import ConversationContext
-
-    provider, _ = model_boundary
+def test_conversation_history_preserves_full_owned_transcript_once(monkeypatch, turn_count):
     rows = long_history(turn_count * 2)
     for index, row in enumerate(rows):
         row["content"] = f"EXACT_MESSAGE_{index:04d}"
-    monkeypatch.setattr(memory, "_read", lambda *_: {"turns": rows[-400:], "summary": None})
+    monkeypatch.setattr(
+        memory,
+        "_read",
+        lambda *_: {
+            "turns": [{"role": "assistant", "content": "STALE_LOCAL_ONLY"}],
+            "summary": None,
+        },
+    )
     request_context = {
         "local_user_id": 1,
         "tenant_id": "tenant",
@@ -82,22 +41,11 @@ async def test_conversation_provider_uses_full_owned_history_once(
         "_chat_evidence_authorized": True,
         "_chat_history_messages": rows,
     }
-    context = ConversationContext(
-        user_id="scoped-user",
-        conversation_history=[{"role": "assistant", "content": "STALE_LOCAL_ONLY"}],
-        metadata={"request_context": request_context},
-    )
-    service = ApiMixin()
-    service.model = "test"
-    service._metadata_cache_hash = lambda _: ""
-    service._build_context_prompt = lambda _: ""
-    service.add_to_history = lambda *_: None
-
-    assert (await service._call_ai("根据原文继续", context, {}))["action"] == "ai_response"
-    wire = json.dumps(provider.requests[-1]["messages"], ensure_ascii=False)
+    history = memory.conversation_history_messages(request_context)
+    assert history == [{"role": row["role"], "content": row["content"]} for row in rows]
+    wire = json.dumps(history, ensure_ascii=False)
     assert "STALE_LOCAL_ONLY" not in wire
     assert all(wire.count(row["content"]) == 1 for row in rows)
-    assert not provider.summaries
 
 
 def test_conversation_enrichment_does_not_accept_unowned_history(monkeypatch):
@@ -140,34 +88,20 @@ def test_enrichment_excludes_current_turn_by_identity_not_equal_text(
     ]
 
 
-@pytest.mark.asyncio
-async def test_conversation_rejects_stale_history_before_cached_reply(monkeypatch, model_boundary):
-    from app.domain.shared_services.conversation import api
-    from app.domain.shared_services.conversation.context import ConversationContext
+def test_conversation_history_rejects_stale_sql_snapshot_before_projection(monkeypatch):
     from app.domain.shared_services.conversation_service import ConversationRevisionError
 
-    provider, _ = model_boundary
     monkeypatch.setattr(memory, "_read", lambda *_: {"turns": [], "revision": 4})
-    context = ConversationContext(
-        user_id="owner",
-        metadata={
-            "request_context": {
-                "local_user_id": 1,
-                "session_id": "recalled",
-                "_chat_evidence_authorized": True,
-                "_chat_history_source": "sql",
-                "_chat_history_revision": 3,
-                "_chat_history_messages": [{"role": "user", "content": "RECALLED_FACT"}],
-            }
-        },
-    )
-    service = api.ApiMixin()
-    service.model = "test"
-    service._metadata_cache_hash = lambda _: "cached-key"
-    monkeypatch.setattr(api, "_ai_response_cache", SimpleNamespace(get=lambda _: "RECALLED_FACT"))
+    context = {
+        "local_user_id": 1,
+        "session_id": "recalled",
+        "_chat_evidence_authorized": True,
+        "_chat_history_source": "sql",
+        "_chat_history_revision": 3,
+        "_chat_history_messages": [{"role": "user", "content": "RECALLED_FACT"}],
+    }
     with pytest.raises(ConversationRevisionError):
-        await service._call_ai("继续", context, {})
-    assert not provider.requests
+        memory.conversation_history_messages(context)
 
 
 @pytest.mark.parametrize("count", [60, 120, 121, 240])

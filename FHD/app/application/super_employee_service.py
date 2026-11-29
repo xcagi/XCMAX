@@ -143,8 +143,6 @@ class SuperEmployeeService:
             ConversationPorts(
                 data_dir=lambda: Path(get_app_data_dir()),
                 workspace=lambda ctx: self._cli_workspace(ctx),
-                git=lambda cwd, *args, **kwargs: self._git(cwd, *args, **kwargs),
-                is_git_repo=lambda cwd: self._is_git_repo(cwd),
                 get_session=lambda key: self._session_get(key),
                 set_session=lambda key, value: self._session_set(key, value),
                 run_idle=lambda cmd, cwd, idle, cap: self._run_cli_idle(cmd, cwd, idle, cap),
@@ -205,8 +203,6 @@ class SuperEmployeeService:
                 task_reply=lambda task: self._para_task_status_reply(task),
                 fetch_task=lambda task: self._fetch_para_task(task),
                 direct_reply=lambda text: self._direct_reply_body(text),
-                should_reply=lambda text, ctx: self._should_reply_with_cli(text, ctx),
-                compose_reply=lambda text, ctx: self._compose_direct_chat_reply(text, ctx),
                 refresh=lambda row, task: self._refresh_dispatcher_row(row, task),
                 upsert_result=lambda **kwargs: self._upsert_result_messages(**kwargs),
                 write_rows=lambda rows: self._write_all_message_rows(rows),
@@ -762,9 +758,6 @@ class SuperEmployeeService:
 
     def _session_set(self, key: str, value: dict[str, Any]) -> None:
         return self._sessions.session_set(key, value)
-
-    def _ensure_session_workspace(self, key: str) -> tuple[str | None, str | None]:
-        return self._sessions.ensure_session_workspace(key)
 
     def _run_conversation_turn(self, cli_path: str, text: str, context: dict[str, Any]) -> str:
         return self._sessions.run_conversation_turn(cli_path, text, context)

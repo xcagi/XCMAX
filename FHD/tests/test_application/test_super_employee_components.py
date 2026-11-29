@@ -226,8 +226,6 @@ def test_result_projection_uses_repository_without_fetching_or_running_cli(tmp_p
             task_reply=_unexpected,
             fetch_task=_unexpected,
             direct_reply=_unexpected,
-            should_reply=_unexpected,
-            compose_reply=_unexpected,
             refresh=_unexpected,
             upsert_result=_unexpected,
             write_rows=_unexpected,

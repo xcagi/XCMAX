@@ -9,6 +9,21 @@ from evals import run_agent_eval as eval_module
 from evals.run_agent_eval import DEFAULT_TASKS_PATH, run_eval
 
 
+def test_llm_usage_eval_reads_back_the_current_runtime_meter(monkeypatch):
+    task = next(row for row in eval_module.load_tasks() if row["kind"] == "llm_trace")
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
+    result = run_eval()
+    assert result["execution_mode"] == "fixture_local"
+    assert result["passed"] == result["total"] == 1
+    case = result["results"][0]
+    assert case["failed_checks"] == []
+    trace = case["details"]["trace"]
+    assert trace == case["details"]["entries"][0]
+    assert trace["source"] == "agent_eval"
+    assert trace["run_id"] == task["id"]
+    assert trace["billing_source"] == "model_usage_ledger"
+
+
 def test_agent_eval_harness_baseline_passes(monkeypatch) -> None:
     from app.application.agent_orchestrator import orchestrator
 

@@ -73,7 +73,6 @@ from app.fastapi_routes.xcagi_compat_chat_helpers import (
     _xcagi_planner_stream_bytes_async,
 )
 from app.infrastructure.llm.client import llm_client_factory_scope, request_llm_mode
-from app.infrastructure.llm.client import set_mode as set_llm_mode
 from app.utils.operational_errors import BOUNDARY_ERRORS as BOUNDARY_ERRORS
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -250,7 +249,6 @@ def _application() -> CompatChatApplication:
         _admission(),
         executor,
         _fast_paths(),
-        set_llm_mode,
         assert_p2_elevated_claim_or_raise,
         resolve_ai_tier,
         _xcagi_chat_timeout_seconds,

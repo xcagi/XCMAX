@@ -146,24 +146,19 @@ async def test_provider_oversized_summary_cannot_escape_postcondition():
 
 
 @pytest.mark.asyncio
-async def test_api_rejects_schema_plus_output_over_budget_before_main_provider(monkeypatch):
-    from app.domain.shared_services.conversation.api_llm import ConversationLlmMixin
+async def test_shared_budget_rejects_schema_plus_output_before_provider_io():
+    from app.domain.neuro.cognition.token_estimator import estimate_tokens
 
     model = provider()
-    monkeypatch.setattr(
-        "app.infrastructure.llm.providers.registry.get_active_provider", lambda **_: model
-    )
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.context_window_manager.get_context_window_manager",
-        lambda: ContextWindowManager(token_budget=200),
-    )
-    service = ConversationLlmMixin()
-    result = await service.call_llm_api(
-        [{"role": "user", "content": "请求"}],
-        max_tokens=100,
-        tools=[{"function": {"name": "read", "description": "1" * 1000}}],
-    )
-    assert result["error"]["code"] == "context_window_exceeded"
+    schemas = json.dumps({"tools": [{"function": {"name": "read", "description": "1" * 1000}}]})
+    external_tokens = max(estimate_tokens(schemas), (len(schemas.encode()) + 3) // 4)
+    with pytest.raises(ContextWindowExceeded):
+        await ContextWindowManager(token_budget=200).compress(
+            [{"role": "user", "content": "请求"}],
+            provider=model,
+            output_tokens=100,
+            external_tokens=external_tokens,
+        )
     model.chat_completion.assert_not_awaited()
 
 

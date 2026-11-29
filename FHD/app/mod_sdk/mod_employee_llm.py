@@ -5,7 +5,7 @@ Mod 员工脚本用的窄 LLM 入口（经 ``app.mod_sdk`` 暴露）。
 避免 Mod 代码直接依赖 ``app.services.*`` 或 ``modstore_server``。
 
 支持 OpenAI 兼容 Chat Completions：
-- 默认委托 ``AIConversationService.call_deepseek_api`` 兼容别名（实际走宿主统一 LLM Provider）。
+- 宿主通道通过 ``chat_completion_openai_format`` 调用统一 LLM Provider。
 - 可选：设置 ``XCAGI_LLM_PROVIDER`` + ``{PROVIDER}_API_KEY`` + ``{PROVIDER}_BASE_URL``（或内置默认 URL）
   时，对该 URL 直接发起 ``httpx`` 请求（真正切换供应商，而非仅改文案）。
 """
@@ -146,7 +146,7 @@ def _meter_direct_completion(raw: dict[str, Any], *, cand: dict[str, Any]) -> No
     """统一 Agent Runtime 计量接缝：mod 直连通道 LLM 用量入账（best-effort）。
 
     直连 httpx 请求绕过宿主 ``chat_completion``，必须在此显式计量；
-    宿主通道（``call_llm_api`` 别名）内部已计量，无需重复。
+    宿主通道 ``chat_completion_openai_format`` 内部已计量，无需重复。
     """
     try:
         from app.application.agent_runtime.pipeline import completion_usage, meter_llm_call

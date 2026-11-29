@@ -1,8 +1,8 @@
-"""Isolation regressions for cached follow-ups and nested model calls."""
+"""Isolation regressions for conversation scope and nested model calls."""
 
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -10,9 +10,6 @@ from app.application.agent_task_context import (
     scoped_conversation_user_id,
     scoped_personal_memory_id,
 )
-from app.domain.shared_services.conversation.api import ApiMixin
-from app.domain.shared_services.conversation.context import ConversationContext
-from app.domain.shared_services.conversation.prompts import PromptsMixin
 
 
 @pytest.mark.parametrize("action", ["新增", "修改", "更新", "删除"])
@@ -86,40 +83,6 @@ def test_nested_non_agent_calls_keep_each_threads_model_without_environment_key(
         list(workers.map(run, ["owner-a/model", "owner-b/model"]))
     with pytest.raises(RuntimeError):
         routing.require_api_key()
-
-
-@pytest.mark.asyncio
-async def test_follow_up_cache_separates_owners_history_and_models(monkeypatch):
-    from app.domain.shared_services.conversation import api
-    from app.infrastructure.llm.client import llm_client_scope
-
-    cache = {}
-    monkeypatch.setattr(
-        api, "_ai_response_cache", SimpleNamespace(get=cache.get, set=cache.__setitem__)
-    )
-
-    class Conversation(ApiMixin, PromptsMixin):
-        model = "test"
-        modstore_adapter = llm_adapter = persona_service = None
-        add_to_history = MagicMock()
-        _build_context_prompt = MagicMock(return_value="")
-
-    service = Conversation()
-    service.call_llm_api = AsyncMock(
-        side_effect=[
-            {"choices": [{"message": {"content": answer}}]}
-            for answer in ["a", "b", "updated", "new-model"]
-        ]
-    )
-    first = ConversationContext(user_id="a")
-    second = ConversationContext(user_id="b")
-    assert (await service._call_ai("刚才的客户呢", first, {}))["text"] == "a"
-    assert (await service._call_ai("刚才的客户呢", second, {}))["text"] == "b"
-    first.conversation_history.append({"role": "user", "content": "修改客户"})
-    assert (await service._call_ai("刚才的客户呢", first, {}))["text"] == "updated"
-    with llm_client_scope(object(), "different-model"):
-        assert (await service._call_ai("刚才的客户呢", first, {}))["text"] == "new-model"
-    assert service.call_llm_api.await_count == 4
 
 
 @pytest.mark.asyncio

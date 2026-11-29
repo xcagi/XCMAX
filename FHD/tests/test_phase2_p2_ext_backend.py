@@ -1,4 +1,4 @@
-"""COVERAGE_RAMP Phase 2 (p2-p2-ext): conversation context/intent, chart_data,
+"""COVERAGE_RAMP Phase 2 (p2-p2-ext): conversation context, chart_data,
 deepseek/rasa, product_repository, semantic_chunker semantic path."""
 
 from __future__ import annotations
@@ -17,24 +17,19 @@ from app.domain.context.session_context import (
     format_runtime_context_for_llm,
 )
 from app.domain.shared_services.conversation.context import ContextMixin, ConversationContext
-from app.domain.shared_services.conversation.intent import IntentMixin
 from app.domain.shared_services.kitten_report.chart_data_service import ChartDataService
 from app.domain.shared_services.kitten_report.save_service import AnalysisSaveService
 from app.infrastructure.rag.semantic_chunker import SemanticChunker
 from app.infrastructure.repositories.product_repository_impl import SQLAlchemyProductRepository
 
 # ---------------------------------------------------------------------------
-# conversation context + intent mixin helpers
+# conversation context helpers
 # ---------------------------------------------------------------------------
 
 
 class _ContextService(ContextMixin):
     def __init__(self) -> None:
         self.contexts: dict[str, ConversationContext] = {}
-
-
-class _IntentStub(IntentMixin):
-    pass
 
 
 def test_conversation_context_defaults() -> None:
@@ -50,19 +45,6 @@ def test_context_mixin_create_and_update() -> None:
     updated = svc.update_context("u1", current_intent="shipment")
     assert updated is not None
     assert updated.current_intent == "shipment"
-
-
-def test_intent_mixin_normalize_ai_mode() -> None:
-    assert _IntentStub._normalize_ai_mode("offline") == "offline"
-    assert _IntentStub._normalize_ai_mode("PRO") == "online"
-
-
-def test_intent_rule_only_fast_greeting() -> None:
-    stub = _IntentStub()
-    stub.intent_service = lambda _m: {"is_greeting": True, "primary_intent": "greet"}
-    out = stub._intent_rule_only_fast("你好")
-    assert out.get("is_greeting") is True
-    assert out["intent_source"] == "rule_only_fast"
 
 
 # ---------------------------------------------------------------------------

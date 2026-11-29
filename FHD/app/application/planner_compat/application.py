@@ -26,7 +26,7 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 from .admission import ChatAdmission
 from .offline import is_offline, offline_turn
-from .protocols import ChatBody, ChatTurn, Context, Payload
+from .protocols import ChatTurn, Context, Payload
 
 
 class BusinessAction(Protocol):
@@ -51,16 +51,10 @@ class CompatChatApplication:
     admission: ChatAdmission
     execution: ChatTurnExecutor
     fast_paths: FastPaths
-    set_mode: Callable[[str], None]
     assert_access: Callable[[Request], None]
     resolve_tier: Callable[[Request], str]
     timeout_seconds: Callable[[], float]
     single_turn: Callable[[Request, XcagiCompatChatBody], Awaitable[Payload]]
-
-    def _mode(self, body: ChatBody) -> None:
-        mode = (body.mode or "").strip().lower()
-        if mode in ("online", "offline"):
-            self.set_mode(mode)
 
     def _attach(self, payload: Payload, turn: ChatTurn) -> Payload:
         return self.execution.trace.attach(

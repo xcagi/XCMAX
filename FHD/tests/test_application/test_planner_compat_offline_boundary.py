@@ -63,7 +63,6 @@ async def test_offline_stream_and_json_match_without_calling_online_paths(
         executor,
         paths,
         Mock(),
-        Mock(),
         lambda _r: "standard",
         lambda: 5,
         AsyncMock(),
@@ -190,7 +189,7 @@ async def test_json_timeout_returns_only_original_admitted_run(admitted):
         await_with_timeout,
     )
     app = CompatChatApplication(
-        admission, executor, paths, Mock(), Mock(), lambda _r: "standard", lambda: 5, AsyncMock()
+        admission, executor, paths, Mock(), lambda _r: "standard", lambda: 5, AsyncMock()
     )
     body = XcagiCompatChatBody(
         message="需要核对的原操作", mode="online", context={"turn_id": "test-turn"}
@@ -221,7 +220,7 @@ async def test_online_json_and_stream_share_the_langgraph_mainline():
         await_with_timeout,
     )
     app = CompatChatApplication(
-        admission, executor, paths, Mock(), Mock(), lambda _r: "standard", lambda: 5, AsyncMock()
+        admission, executor, paths, Mock(), lambda _r: "standard", lambda: 5, AsyncMock()
     )
 
     async def backend(_request, body, *, ai_tier):
@@ -259,7 +258,6 @@ async def test_offline_batch_never_invokes_legacy_mutation_handlers():
         admission,
         executor,
         paths,
-        Mock(),
         Mock(),
         lambda _request: "standard",
         lambda: 5,
@@ -333,7 +331,6 @@ async def test_offline_saved_replay_requires_current_read_authorization(monkeypa
         admission,
         executor,
         paths,
-        Mock(),
         Mock(),
         lambda _r: "standard",
         lambda: 5,

@@ -837,45 +837,38 @@ def _resolve_active_provider_id() -> str:
 
 
 def _run_llm_trace_task(task: dict[str, Any]) -> dict[str, Any]:
-    from app.domain.shared_services.conversation.api import ApiMixin
+    from app.application.agent_runtime.pipeline import completion_usage, meter_llm_call
+    from app.infrastructure.billing.model_usage import list_model_usage_entries
 
-    class EvalApi(ApiMixin):
-        def __init__(self) -> None:
-            self._deepseek_async_client = None
-            self._deepseek_async_loop = None
-            self.model = "xcauto-account"
-
-    provider = SimpleNamespace(
-        provider_id="openai_compatible",
-        _adapter=SimpleNamespace(provider_name="xcauto", model_name="xcauto-account"),
-        chat_completion=AsyncMock(
-            return_value={
-                "choices": [{"message": {"content": "ok"}}],
-                "model": "xcauto-account",
-                "usage": {
-                    "prompt_tokens": 2,
-                    "completion_tokens": 3,
-                    "total_tokens": 5,
-                },
-            }
-        ),
-    )
-    service = EvalApi()
-    with (
-        patch(
-            "app.infrastructure.llm.providers.registry.get_active_provider",
-            return_value=provider,
-        ),
-        patch("app.neuro_bus.application_neuro_bridge.neuro_notify_ai_model_roundtrip"),
+    # This fixture exercises the live runtime metering seam and its durable
+    # readback. It never constructs the retired conversation model executor.
+    with tempfile.TemporaryDirectory() as root, patch.dict(
+        os.environ,
+        {
+            "MODEL_USAGE_LEDGER_PATH": str(Path(root) / "model-usage.json"),
+            "MODEL_USAGE_WALLET_BACKEND": "audit",
+            "MODEL_USAGE_WALLET_REQUIRED": "",
+        },
     ):
-        result = asyncio.run(service.call_llm_api([{"role": "user", "content": "hi"}]))
-
-    trace = dict((result or {}).get("_xcagi_trace") or {})
+        trace = meter_llm_call(
+            source="agent_eval",
+            run_id=str(task["id"]),
+            user_id="eval-user",
+            provider_id="openai_compatible",
+            provider="xcauto",
+            model="xcauto-account",
+            usage=completion_usage(
+                {"usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}}
+            ),
+        ) or {}
+        entries = list_model_usage_entries(run_id=str(task["id"]), limit=10)
     checks: list[dict[str, Any]] = []
     for key, expected_value in dict(task.get("expected") or {}).items():
         _check_equal(checks, key, trace.get(key), expected_value)
-    _check_equal(checks, "last_trace", getattr(service, "_last_llm_trace", {}), trace)
-    return _result(task, checks, {"trace": trace})
+    _check_equal(checks, "persisted_count", len(entries), 1)
+    _check_equal(checks, "persisted_trace", entries[0] if entries else None, trace)
+    _check_equal(checks, "run_id", trace.get("run_id"), task["id"])
+    return _result(task, checks, {"trace": trace, "entries": entries})
 
 
 class _EvalMarketWalletResponse:

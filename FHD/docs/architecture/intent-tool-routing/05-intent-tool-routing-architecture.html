@@ -146,6 +146,7 @@ footer{border-top:1px solid var(--rule);background:var(--bg2)}
   <div class="top-inner">
     <div class="eyebrow">XCMAX · DOMAIN 05 · ARCHITECTURE</div>
     <h1>AI 意图与工具路由 · 细粒度架构</h1>
+    <p class="lede">历史架构证据视图：下文保留 2026-11-15 的源码基线。旧 conversation/api_llm.py 等聊天执行实现已清退；现行入口及迁移边界见 <a href="../../MIGRATION_REGISTRY.md">迁移登记册</a>，本页不作为当前执行能力的验收证明。</p>
     <p class="lede">从 HTTP 入口到工具执行回执的完整链路，包含 9 个分层、52 个节点、14 步同步调用、12 条失败回退路径与三层记忆状态，每个节点都标注真实代码位置与关键参数。</p>
     <div class="meta">
       <span class="tag ok">证据级别 E2</span>
