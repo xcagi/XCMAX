@@ -573,14 +573,20 @@ def control_xiaox_run(
             and can_replay_amount_format_review(run, rows)
         )
         review_job = run.metadata.get(JOB_KEY) or {}
-        if action == "retry" and review_job.get("state") == "blocked" and (
-            review_job.get("error_code") in {
-                "goal_verification_output_incomplete",
-                "goal_verification_invalid_gap",
-            }
-            or review_job.get("output_limit_retry")
-            or review_job.get("replay_contract_review")
-        ) and not (review_limit or replay_review):
+        if (
+            action == "retry"
+            and review_job.get("state") == "blocked"
+            and (
+                review_job.get("error_code")
+                in {
+                    "goal_verification_output_incomplete",
+                    "goal_verification_invalid_gap",
+                }
+                or review_job.get("output_limit_retry")
+                or review_job.get("replay_contract_review")
+            )
+            and not (review_limit or replay_review)
+        ):
             from app.application.agent_runtime.verification_budget import verification_reserve
 
             exhausted = (
