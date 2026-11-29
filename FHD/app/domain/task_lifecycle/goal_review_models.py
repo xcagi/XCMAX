@@ -259,7 +259,7 @@ def normalize_review_provenance(
     if not isinstance(raw, dict) or not isinstance(raw.get("goals"), list):
         return raw
     request = contract["request"]["text"]
-    sources = goal_source_catalogue(contract, answers)
+    sources = None
     for goal in raw["goals"]:
         if isinstance(goal, dict) and goal.get("file_citations") is None:
             goal.pop("file_citations", None)
@@ -270,9 +270,17 @@ def normalize_review_provenance(
             and goal["source"] in request
         ):
             goal["source_id"] = "request"
-        if isinstance(goal, dict) and isinstance(source := goal.get("source"), str):
-            entry = sources.get(goal.get("source_id"), {})
-            if entry.get("role") == "user" and goal.get("kind") in {"reply", "constraint"}:
+        if (
+            isinstance(goal, dict)
+            and isinstance(source := goal.get("source"), str)
+            and ("…" in source or "..." in source)
+            and isinstance(source_id := goal.get("source_id"), str)
+            and goal.get("kind") in ("reply", "constraint")
+        ):
+            if sources is None:
+                sources = goal_source_catalogue(contract, answers)
+            entry = sources.get(source_id, {})
+            if entry.get("role") == "user":
                 goal["source"] = resolve_shortened_source_quote(source, entry["text"])
         if (
             isinstance(goal, dict)

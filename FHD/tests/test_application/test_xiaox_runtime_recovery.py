@@ -117,8 +117,9 @@ class ShutdownTransport(Transport):
         self.store.log.append("interrupt")
 
 
+@pytest.mark.parametrize("chat_delivery", [False, True])
 def test_owned_deadline_interrupts_verification_without_cancelling_worker(
-    setup_runtime, monkeypatch
+    setup_runtime, monkeypatch, chat_delivery
 ):
     import time
 
@@ -126,6 +127,7 @@ def test_owned_deadline_interrupts_verification_without_cancelling_worker(
 
     invoke, _ = setup_runtime
     store = Store()
+    store.run.metadata["runtime_direct_chat_delivery"] = chat_delivery
     release_verifier = threading.Event()
 
     def verify_goal(*_args, **_kwargs):
@@ -139,11 +141,19 @@ def test_owned_deadline_interrupts_verification_without_cancelling_worker(
     async def scenario():
         try:
             with invocation_deadline(time.monotonic() + 0.5):
-                return await invoke(store, ShutdownTransport(store))
+                return await invoke(
+                    store, ShutdownTransport(store),
+                    completion_mode="auto" if chat_delivery else "business",
+                )
         finally:
             release_verifier.set()
 
     result = asyncio.run(scenario())
+    reply = result.get("pending_verification_reply")
+    if chat_delivery:
+        assert reply["text"] == store.run.metadata["runtime_goal_verification_task"]["output"]
+    else:
+        assert reply is None
     assert not result["ok"]
     assert result["error_code"] == "goal_verification_interrupted"
     assert result["execution_state"] == "blocked" and result["retryable"] is True

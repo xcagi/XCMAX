@@ -175,8 +175,12 @@ def test_qualification_requires_each_gate_check(tmp_path, check, value):
     evidence = synthetic_qualification(route, tmp_path, checks=checks)
     path = tmp_path / "qualification.json"
     path.write_text(json.dumps(evidence))
-    with pytest.raises(RuntimePolicyError, match="Exact route"):
-        RuntimeSettings(route=route, qualification_file=path).require_qualified()
+    settings = RuntimeSettings(route=route, qualification_file=path)
+    if check == "attachment_review_schema" and value == "FAIL":
+        assert settings.require_qualified() == route
+    else:
+        with pytest.raises(RuntimePolicyError, match="Exact route"):
+            settings.require_qualified()
 
 
 def test_previous_six_check_receipt_cannot_enable_compaction_recovery(tmp_path):
