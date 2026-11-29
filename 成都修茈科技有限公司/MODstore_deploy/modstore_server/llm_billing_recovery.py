@@ -192,3 +192,8 @@ def response_receipt(db: Session, user_id: int, key: str) -> dict[str, Any] | No
     }:
         return None
     return {"response": response, "headers": saved.get("headers") or {}}
+
+
+def response_request_state(db: Session, user_id: int, key: str, state: str) -> dict[str, Any]:
+    terminal = response_receipt(db, user_id, key) if state == "completed" else None
+    return {"client_request_id": key, "state": state, **(terminal or {})}

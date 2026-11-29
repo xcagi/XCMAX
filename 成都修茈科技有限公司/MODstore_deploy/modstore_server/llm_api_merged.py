@@ -1441,7 +1441,7 @@ async def llm_chat_request_state(
     """Read the authenticated account's original Responses receipt if completed."""
     from modstore_server import llm_client_requests as ledger
     from modstore_server.llm_billed_chat import _chat_total_deadline_s
-    from modstore_server.llm_billing_recovery import recover_receipt, response_receipt
+    from modstore_server.llm_billing_recovery import recover_receipt, response_request_state
 
     if not ledger.KEY_PATTERN.fullmatch(client_request_id):
         raise _chat_endpoint_facade.HTTPException(400, "请求键无效")
@@ -1456,10 +1456,7 @@ async def llm_chat_request_state(
         )
         if recovered is not None:
             state = "completed"
-    terminal = (
-        response_receipt(db, int(user.id), client_request_id) if state == "completed" else None
-    )
-    return {"client_request_id": client_request_id, "state": state, **(terminal or {})}
+    return response_request_state(db, int(user.id), client_request_id, state)
 
 
 @_facade().router.post("/image")
