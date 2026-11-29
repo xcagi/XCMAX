@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from decimal import Decimal
 from typing import Any
 
+import anyio
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import APIError
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from sqlalchemy.orm import Session
+from starlette.types import Send
 
 from modstore_server import llm_client_requests as ledger
 from modstore_server.llm_billed_chat import _chat_total_deadline_s
@@ -197,7 +199,7 @@ async def run_billed_responses(
         )
         if isinstance(receipt, dict) and receipt.get("operation") == "responses":
             return _replay(receipt)
-    if state in {"conflict", "completed", "settling", "processing"}:
+    if state in {"conflict", "completed", "settling", "processing", "receipt_missing"}:
         raise _error(
             "CODEX_REQUEST_UNRESOLVED",
             "原请求正在处理或结算待核对，请保留原请求键查询，勿重新付费执行。",
@@ -348,7 +350,10 @@ async def run_billed_responses(
         }
         ledger.prepare_settlement(db, row, receipt)
         if not byok:
-            await wallet.settle(auth, hold, charge, request_id)
+            # The provider deadline governs inference. Keep the original terminal
+            # durable even if the wallet needs a separate reconciliation window.
+            async with asyncio.timeout(min(30.0, timeout)):
+                await wallet.settle(auth, hold, charge, request_id)
         completed = complete_receipt(db, row, receipt)
         concurrency.report_success(db, model_key)
         return completed
@@ -389,7 +394,7 @@ async def run_billed_responses(
         headers = transport.headers
         if body.get("stream"):
 
-            async def generate() -> AsyncIterator[str]:
+            async def produce() -> AsyncGenerator[str, None]:
                 events: list[dict[str, Any]] = []
                 terminal = None
                 response_id = None
@@ -436,8 +441,8 @@ async def run_billed_responses(
                             yield _sse(data)
                     if terminal is None:
                         raise ValueError("Responses stream ended without terminal usage")
-                    await close()
                     await settle(terminal["response"], headers, events)
+                    await close()
                     yield _sse(terminal)
                 except _ERRORS as exc:
                     db.rollback()
@@ -452,19 +457,61 @@ async def run_billed_responses(
                         }
                     )
                 finally:
-                    await close()
-                    release_slot()
+                    try:
+                        await close()
+                    finally:
+                        release_slot()
+
+            producer = produce()
+            started = False
+
+            async def generate() -> AsyncGenerator[str, None]:
+                nonlocal started
+                started = True
+                try:
+                    while True:
+                        # Starlette cancellation must not discard the paid request's
+                        # terminal receipt. Drain this same iterator, bounded above.
+                        with anyio.CancelScope(shield=True):
+                            frame = await anext(producer)
+                        yield frame
+                except StopAsyncIteration:
+                    pass
+                except (asyncio.CancelledError, GeneratorExit):
+                    with anyio.CancelScope(shield=True):
+                        async for _ in producer:
+                            pass
+                    raise
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await producer.aclose()
+
+            events = generate()
+
+            class DurableResponsesStream(StreamingResponse):
+                async def stream_response(self, send: Send) -> None:
+                    try:
+                        await super().stream_response(send)
+                    finally:
+                        # ASGI send may fail outside the generator, including
+                        # before its first read. Drain while the request DB is live.
+                        with anyio.CancelScope(shield=True):
+                            if started:
+                                await events.aclose()
+                            else:
+                                async for _ in events:
+                                    pass
 
             handed_off = True
-            return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
+            return DurableResponsesStream(events, media_type="text/event-stream", headers=headers)
         result = redact_key(
             transport.project(source.model_dump(mode="json", exclude_unset=True)), route.api_key
         )
         if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > _MAX_RECEIPT_BYTES:
             raise ValueError("Responses result exceeds the receipt limit")
-        await close()
-        receipt = await settle(result, headers)
-        return JSONResponse(receipt["wire"]["response"], headers=headers)
+        with anyio.CancelScope(shield=True):
+            settled = await settle(result, headers)
+        return JSONResponse(settled["wire"]["response"], headers=headers)
     except HTTPException:
         if row.state == "failed":
             raise
@@ -477,5 +524,7 @@ async def run_billed_responses(
         raise unresolved() from None
     finally:
         if not handed_off:
-            await close()
-            release_slot()
+            try:
+                await close()
+            finally:
+                release_slot()
