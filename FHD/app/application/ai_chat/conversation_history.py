@@ -301,7 +301,7 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
             and isinstance(result, dict)
             and result.get("run_id") == run_id
         ):
-            final = run.final_output.get("xiaox_result") or {}
+            final = (run.final_output.get("xiaox_result") or {}) if run.status == "blocked" else {}
             if (
                 run.status == "blocked"
                 and summary.get("status") in {"blocked", "unknown"}
