@@ -60,7 +60,7 @@
 | run/task 与 queue 分属不同数据库仍认领任务 | A03 候选代码：复用现有 HOST SQL 绑定，在 dispatcher 初始化与认领前核对运行、任务投影和队列同源；拒绝异库及 SQL/内存混接 | 本地 scoped SQLite：`test_worker_repository.py`；PostgreSQL/正式 CI 待核 |
 | 跨 run 的快照 CAS 或 task 保存另写执行事实 | A03 候选代码：CAS 的原、新 run_id 必须相同；task 执行字段从持久 run 派生，核对任务身份与版本，已读操作仅修改受控展示字段 | 本地 scoped SQLite：`test_agent_task_admission.py`；PostgreSQL/正式 CI 待核 |
 | 列表、详情与状态流拼接不同提交版本 | A03 候选代码：task/run/queue/控制命令使用同一独立只读 SQL 快照；SQLite 显式事务并启用 query_only，PostgreSQL 使用 REPEATABLE READ READ ONLY；既有回执补写先完成，读取失败或快照失效拒绝发布结果；SSE 缓存键与实际快照使用同一固定数据库绑定，切库不能污染另一数据库的缓存 | 本地 scoped SQLite：`test_agent_state_snapshot.py`、`test_agent_task_scope_queries.py`、任务路由回归；PostgreSQL/正式 CI 待核 |
-| 旧 run 快照覆盖已落库的模型调用回执与费用摘要 | A03 候选代码：在原 run 写锁及身份边界内合并同一调用的回执，拒绝冲突，重复观测不重复计量；调用量、已记账量与已有输出摘要从保存的回执派生，累计费用保留已计子任务成本 | 本地 scoped SQLite：`test_agent_run_repository.py`，两个独立 engine 读写同一文件；模型与子任务预算回归；正式 CI 待核 |
+| 旧 run 快照覆盖已落库的模型调用回执与费用摘要 | A03 候选代码：在原 run 写锁及身份边界内合并同一调用的回执，拒绝冲突，重复观测不重复计量；调用量、已记账量与已有输出摘要从保存的回执派生，累计费用保留已计子任务成本 | 本地 scoped SQLite：`test_agent_model_receipt_persistence.py`，两个独立 engine 读写同一文件；模型与子任务预算回归；正式 CI 待核 |
 | 同一 task 的并发创建和旧 plan 先查后写导致重复执行 | 现有 SQL 事务原子登记 task/run；败选者只读；失败整体回滚 | `test_agent_task_admission.py`：独立 session、真实副作用计数、普通/续接/子任务 |
 | 迟到保存抢占 active_run 或复活终态 | task 投影检查 attempt/run/version；持久补答与原任务续接须通过原快照 CAS，普通迟到保存不能替换新代或终态 | 同上及 `test_codex_goal_lifecycle.py`，内存与独立 SQLite 仓储 |
 | 失效 worker 写入副作用账本、过期租约把未知写入重试 | 认领、状态及副作用登记使用同一 owner/版本条件；未知写结果保留 `unknown` | `test_task_execution_repository.py`、`test_native_task_recovery.py` |
