@@ -4,8 +4,9 @@ import copy
 from typing import TYPE_CHECKING, Any, cast
 
 from app.application.agent_orchestrator.execution_lease import DurableExecutionLeaseMixin
-from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_orchestrator.run_models import AgentRun, RunStatus, utc_now_iso
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, legacy_transition_allowed
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_requires_reconciliation,
@@ -283,13 +284,18 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
                 return None
             if not same_run_generation(previous, expected):
                 return cast("AgentRun", previous)
-            if previous.status in {"completed", "failed", "cancelled", "rejected"}:
+            if previous.status in AGENT_TERMINAL_STATES or not legacy_transition_allowed(
+                "agent", previous.status, "paused" if control == "pause" else "cancelled"
+            ):
                 return cast("AgentRun", previous)
             run = copy.deepcopy(previous)
             self._mark_controlled(run, control, requested_by=requested_by, command_id=command_id)
             if control == "pause":
                 run.metadata["control"]["resume_status"] = (
-                    "waiting_user" if previous.status == "waiting_user" else "running"
+                    previous.status
+                    if previous.status
+                    in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
+                    else "running"
                 )
             if self._repo.save_control_if_unchanged(run, previous):
                 stored = cast("AgentRun", self._repo.get(run.run_id))
@@ -301,7 +307,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         run = self._repo.get(run_id)
         if run is None:
             return None
-        if run.status in {"completed", "failed", "cancelled"}:
+        if run.status == "paused" or not legacy_transition_allowed("agent", run.status, "paused"):
             return cast("AgentRun | None", run)
         command = self._repo.request_task_control(run_id, "pause", requested_by=requested_by)
         execution = run.metadata.get("execution")
@@ -331,7 +337,9 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
         run = self._repo.get(run_id)
         if run is None:
             return None
-        if run.status in {"completed", "failed", "cancelled", "rejected"}:
+        if run.status in AGENT_TERMINAL_STATES or not legacy_transition_allowed(
+            "agent", run.status, "cancelled"
+        ):
             return cast("AgentRun | None", run)
         command = self._repo.request_task_control(run_id, "cancel", requested_by=requested_by)
         execution = run.metadata.get("execution")
@@ -373,6 +381,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             return cast("AgentRun | None", run)
         if requires_retry_reconciliation(run):
             raise ValueError("任务执行结果尚需人工核对，不能恢复执行")
+        previous = copy.deepcopy(run)
         control = run.metadata.get("control")
         resume_status = str(control.get("resume_status") or "") if isinstance(control, dict) else ""
         context = merge_runtime_context(run, runtime_context)
@@ -383,16 +392,24 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             "requested_by": requested_by,
             "command_id": command.command_id,
         }
-        run.status = "waiting_user" if resume_status == "waiting_user" else "running"
+        run.status = cast(
+            "RunStatus",
+            resume_status
+            if resume_status
+            in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
+            else "queued",
+        )
         run.add_event(
             "run.resumed",
             "Agent run 已恢复",
             {"requested_by": requested_by, "command_id": command.command_id},
         )
-        self._repo.save(run)
+        if not self._repo.save_if_unchanged(run, previous):
+            self._repo.mark_task_control(command.command_id, "rejected", applied_at=utc_now_iso())
+            return cast("AgentRun | None", self._repo.get(run_id))
         self._repo.mark_task_control(command.command_id, "applied", applied_at=utc_now_iso())
-        if run.status == "waiting_user":
-            return cast("AgentRun | None", self._repo.save(run))
+        if run.status != "queued":
+            return cast("AgentRun | None", self._repo.get(run_id))
         self._execute_with_durable_lease(run, runtime_context=context)
         return cast("AgentRun | None", self._repo.save(run))
 
@@ -455,7 +472,7 @@ class RunLifecycleMixin(DurableExecutionLeaseMixin):
             or command.action not in {"pause", "cancel"}
         ):
             return False
-        if run.status not in {"completed", "failed", "cancelled"}:
+        if run.status not in AGENT_TERMINAL_STATES:
             # Preserve execution facts held only by this worker before rebasing
             # the control delta on the current same-generation snapshot.
             self._repo.save(run)

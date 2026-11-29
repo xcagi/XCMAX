@@ -166,6 +166,39 @@ def project_receipt_state(
     return projected
 
 
+def valid_receipt_projection_update(
+    run: AgentRun, previous: AgentRun, *, verified_child_recovery: bool = False
+) -> bool:
+    """Match the exact projection of frozen receipts, never a requested status.
+
+    The caller must also lock and re-read the original child and queue rows in
+    its SQL transaction. Ordinary saves cannot enable this reconciliation seam.
+    """
+    calls = (previous.metadata.get("xiaox_runtime") or {}).get("calls")
+    if not isinstance(calls, dict) or any(not isinstance(call, dict) for call in calls.values()):
+        return False
+    expected = project_receipt_state(
+        copy.deepcopy(previous),
+        [{"call_id": call_id, **call} for call_id, call in calls.items()],
+        verified_child_recovery=verified_child_recovery,
+    )
+    if expected is None:
+        return False
+
+    def evidence(value: AgentRun) -> dict[str, Any]:
+        snapshot = value.to_dict()
+        snapshot.pop("updated_at")
+        snapshot["events"] = [
+            event
+            if index < len(previous.events)
+            else {key: item for key, item in event.items() if key not in {"event_id", "created_at"}}
+            for index, event in enumerate(snapshot["events"])
+        ]
+        return snapshot
+
+    return evidence(run) == evidence(expected)
+
+
 def refresh_xiaox_receipts(
     run: AgentRun, *, repository: SQLAlchemyAgentRunRepository | None = None
 ) -> AgentRun:

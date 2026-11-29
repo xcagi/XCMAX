@@ -288,13 +288,17 @@ def test_nonterminal_pause_allows_fresh_control_generation(tmp_path, next_contro
                 original.run_id, "resume", requested_by="owner"
             )
             resumed = copy.deepcopy(paused)
-            resumed.status = "running"
+            resumed.status = "queued"
             resumed.metadata["control"] = {
                 "state": "running",
                 "requested_by": "owner",
                 "command_id": command.command_id,
             }
             assert repository.save_if_unchanged(resumed, paused)
+            queued = repository.get(original.run_id)
+            resumed = copy.deepcopy(queued)
+            resumed.status = "running"
+            assert repository.save_if_unchanged(resumed, queued)
             latest = repository.get(original.run_id)
         assert command.command_id != pause_command.command_id
         assert latest.metadata["control"]["command_id"] == command.command_id

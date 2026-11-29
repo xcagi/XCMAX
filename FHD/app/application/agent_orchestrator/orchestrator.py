@@ -52,6 +52,7 @@ from app.application.workflow.workflow_types import (
     plan_to_dict,
 )
 from app.di.registry import get_service_registry
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -435,7 +436,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any] | None = None,
     ) -> AgentRun | None:
         run: AgentRun | None = self._repo.get(run_id)
-        if run is None or run.status == "cancelled":
+        if run is None or run.status in AGENT_TERMINAL_STATES | {"unknown", "paused"}:
             return run
         waiting_step = self._find_waiting_step(run, approved_step_id=approved_step_id)
         if waiting_step is None:
@@ -539,7 +540,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             )
             return cast("AgentRun | None", self._repo.save(run))
         waiting_step.status = "pending"
-        run.status = "running"
+        run.status = "queued"
         run.error = ""
         from app.application.agent_orchestrator.approval_grant import (
             approval_receipt_claims,
@@ -711,7 +712,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         )
         run.metadata["runtime_context"] = context
         apply_ai_budget_metadata(run, context)
-        run.status = "running"
+        run.status = "queued"
         run.error = ""
         run.add_event(
             "run.clarification_resumed",
@@ -769,9 +770,10 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         step = self._find_waiting_step(run)
         if step is None:
             return cast("AgentRun | None", run)
+        previous = copy.deepcopy(run)
         step.status = "failed"
         step.error = reason or "approval_rejected"
-        run.status = "failed"
+        run.status = "rejected"
         run.error = step.error
         run.metadata["approval_decision"] = {
             "decision": "rejected",
@@ -787,7 +789,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             "审批已拒绝，未执行工具",
             dict(run.metadata["approval_decision"]),
         )
-        stored = cast("AgentRun", self._repo.save(run))
+        if not self._repo.save_if_unchanged(run, previous):
+            return cast("AgentRun | None", self._repo.get(run_id))
+        stored = cast("AgentRun", self._repo.get(run_id))
         self._release_browser_run_resources(stored)
         return stored
 
@@ -925,7 +929,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         self._apply_repair_policy(run, plan_metadata)
         self._attach_artifacts_from_payload(run, plan_metadata, source="plan.metadata")
         self._refresh_artifact_metadata(run)
-        run.status = "running" if run.steps else "blocked"
+        run.status = "queued" if run.steps else "blocked"
         if not run.steps:
             from app.application.workflow.sql_execution_policy import (
                 REFUSAL_CODE,

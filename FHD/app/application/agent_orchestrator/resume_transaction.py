@@ -264,7 +264,7 @@ def reconcile_xiaox_receipts(
             db,
             projected,
             previous,
-            allow_verified_xiaox_recovery=verified_child_recovery,
+            allow_verified_xiaox_recovery=True,
         ):
             return None
         if projected.status != result["execution_state"] and not (

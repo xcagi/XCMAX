@@ -137,7 +137,7 @@ class UnifiedTaskPlanMixin:
             auto_execute=False,
             persist=persist,
         )
-        if run.status != "running":
+        if run.status != "queued":
             return cast("AgentRun", run)
         step = next((item for item in run.steps if item.status == "pending"), None)
         if step is None:

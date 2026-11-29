@@ -297,10 +297,12 @@ class InMemoryTaskExecutionRepository:
         )
         from app.domain.task_lifecycle.control import jittered_delay, remember, settle_target
 
-        body = self._book.get("agent", row.tenant_id, row.run_id)
         requested = canonical_execution_state(state)
         if not execution_transition_allowed(row.state, requested):
             return None
+        if canonical_execution_state(row.state) == requested:
+            return copy.deepcopy(row)
+        body = self._book.get("agent", row.tenant_id, row.run_id)
         visible, error_code = settle_target(
             state,
             error_code,
@@ -392,6 +394,8 @@ class InMemoryTaskExecutionRepository:
             row = self._rows.get(str(run_id or ""))
             if row is None or not execution_transition_allowed(row.state, "waiting_approval"):
                 return None
+            if row.state in APPROVAL_STATES:
+                return copy.deepcopy(row)
             body = self._book.get("agent", row.tenant_id, row.run_id)
             body["approver"] = str(approver or "")
             self._book.put("agent", row.tenant_id, row.run_id, body)

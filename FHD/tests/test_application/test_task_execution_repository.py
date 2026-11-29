@@ -31,6 +31,101 @@ def lifecycle_queue(request, tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "state,repeated",
+    [
+        ("running", "running"),
+        ("running", "claimed"),
+        ("waiting_approval", "waiting_approval"),
+        ("waiting_input", "waiting_input"),
+        ("waiting_auth", "waiting_auth"),
+        ("paused", "paused"),
+        ("blocked", "blocked"),
+        ("unknown", "outcome_unknown"),
+        ("succeeded", "completed"),
+        ("failed", "failed"),
+        ("timed_out", "timed_out"),
+        ("cancelled", "cancelled"),
+    ],
+)
+def test_repeated_queue_state_preserves_lease_receipts_and_history(
+    lifecycle_queue, state, repeated
+):
+    queue = lifecycle_queue
+    run = AgentRun(user_id="owner", message="repeat the original observation", status="queued")
+    queue.enqueue(run)
+    claimed = queue.claim("worker", lease_seconds=30)
+    assert claimed is not None
+    if state in {"running", "unknown"}:
+        assert queue.mark_open_effect(
+            run.run_id,
+            "original-effect",
+            owner_id="worker",
+            execution_count=claimed.execution_count,
+        )
+    if state != "running":
+        assert (
+            queue.finish(
+                run.run_id,
+                "worker",
+                state,
+                execution_count=claimed.execution_count,
+                error_code="permission_denied",
+            )
+            is not None
+        )
+    before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
+    repeated_row = queue.transition(run.run_id, repeated, error_code="timeout")
+    assert repeated_row is not None and repeated_row.to_dict() == before
+    assert queue.lifecycle(run.run_id) == history
+    if state == "running":
+        assert queue.heartbeat(
+            run.run_id, "worker", execution_count=claimed.execution_count, lease_seconds=30
+        )
+
+
+def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queue, monkeypatch):
+    from app.application.agent_orchestrator import task_execution_repository as memory
+    from app.application.agent_orchestrator import task_execution_sql_repository as sql
+
+    queue = lifecycle_queue
+    run = AgentRun(user_id="owner", message="no-op cannot bypass worker authority", status="queued")
+    queue.enqueue(run)
+    claimed = queue.claim("worker", lease_seconds=30)
+    assert claimed is not None
+    before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
+    for owner, generation in [("stale-worker", claimed.execution_count), ("worker", 99)]:
+        assert queue.finish(run.run_id, owner, "claimed", execution_count=generation) is None
+    unchanged = queue.finish(
+        run.run_id,
+        "worker",
+        "claimed",
+        execution_count=claimed.execution_count,
+        error_code="timeout",
+    )
+    assert unchanged is not None and unchanged.to_dict() == before
+    expired = (datetime.fromisoformat(claimed.lease_expires_at) + timedelta(seconds=1)).isoformat()
+    monkeypatch.setattr(memory, "utc_now_iso", lambda: expired)
+    monkeypatch.setattr(sql, "utc_now_iso", lambda: expired)
+    assert (
+        queue.finish(run.run_id, "worker", "running", execution_count=claimed.execution_count)
+        is None
+    )
+    assert queue.get(run.run_id).to_dict() == before
+    assert queue.lifecycle(run.run_id) == history
+
+
+def test_repeated_approval_request_keeps_original_approver_and_deadline(lifecycle_queue):
+    queue = lifecycle_queue
+    run = AgentRun(user_id="owner", message="one approval request", status="queued")
+    queue.enqueue(run)
+    assert queue.request_approval(run.run_id, "original-approver") is not None
+    before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
+    repeated = queue.request_approval(run.run_id, "replacement-approver")
+    assert repeated is not None and repeated.to_dict() == before
+    assert queue.lifecycle(run.run_id) == history
+
+
 @pytest.mark.parametrize("state", ["paused", "blocked", "waiting_input", "waiting_auth"])
 def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(lifecycle_queue, state):
     repo = lifecycle_queue

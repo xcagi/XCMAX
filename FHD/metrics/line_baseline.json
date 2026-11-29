@@ -1,5 +1,5 @@
 {
-  "lines": 2841439,
+  "lines": 2843176,
   "updated": "2026-11-30",
-  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
+  "note": "2026-11-30统一任务状态机：复用原LangGraph、SQLAlchemy与共享状态图，补齐双仓储迁移/原task身份/业务投影终态保护、幂等队列租约、父子回执证明的安全续跑及真实回归反例。明确承担本次必要测试与验证胶水净增，不删除无关代码抵数；超800行文件另按精确blob登记人工架构评审请求，不以本基线调整代替批准。"
 }
