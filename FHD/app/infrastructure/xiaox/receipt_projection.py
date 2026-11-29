@@ -475,7 +475,8 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
         type(spent) not in {int, float}
         or not math.isfinite(spent)
         or spent < 0
-        or type(limit) not in {int, float}
+        or not isinstance(limit, (int, float))
+        or isinstance(limit, bool)
         or not math.isfinite(limit)
         or not 0 < limit <= 3570
         or spent >= limit
