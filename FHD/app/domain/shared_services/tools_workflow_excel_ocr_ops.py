@@ -337,8 +337,10 @@ def _registered_router_excel_import(
         except RECOVERABLE_ERRORS as err:
             return {"success": False, "message": str(err)}
     if action == "execute_import":
+        from app.application.agent_orchestrator.tool_spec import execution_tool_identity
+
         run_id = str(params.get("run_id") or "").strip()
-        if run_id:
+        if execution_tool_identity("excel_import", action, params) == ("elt_import", "execute"):
             # 预演编号来自 elt_import.preview；直接走 ELT 的核对执行链路，
             # 不再依赖从未被生产的进程内待导入缓存。
             from app.domain.shared_services.tools_workflow_elt import (
