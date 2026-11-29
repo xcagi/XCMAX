@@ -758,7 +758,11 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
                 },
                 "sheet_name": {"type": "string"},
                 "header_row": EXCEL_HEADER_ROW,
-                "cell_range": {"type": "string", "maxLength": 23, "description": "query_plan 的明细 A1 范围，不含表头、合计或其他业务区块。"},
+                "cell_range": {
+                    "type": "string",
+                    "maxLength": 23,
+                    "description": "query_plan 的明细 A1 范围，不含表头、合计或其他业务区块。",
+                },
                 "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 "query_plan": {
                     **QUERY_PLAN_SCHEMA,

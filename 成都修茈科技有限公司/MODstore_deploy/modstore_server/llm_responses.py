@@ -195,7 +195,12 @@ def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
 def _rejection_response(code: str, headers: dict[str, str] | None = None) -> JSONResponse:
     quota = code == _QUOTA_REJECTED
     return JSONResponse(
-        {"detail": {"code": code, "message": _QUOTA_MESSAGE if quota else _SCHEMA_REJECTED_MESSAGE}},
+        {
+            "detail": {
+                "code": code,
+                "message": _QUOTA_MESSAGE if quota else _SCHEMA_REJECTED_MESSAGE,
+            }
+        },
         status_code=429 if quota else 422,
         headers=headers,
     )
@@ -216,7 +221,10 @@ def _confirmed_rejection(
     if error.status_code == 429 and isinstance(message, str):
         if "You've reached your 5-hour usage limit. Your quota will reset" in message:
             return _QUOTA_REJECTED
-        if upstream_vendor.casefold() in {"xiaomi", "xiaomi_mimo"} and message.casefold().strip() in {
+        if upstream_vendor.casefold() in {
+            "xiaomi",
+            "xiaomi_mimo",
+        } and message.casefold().strip() in {
             "quota exhausted",
             "ratelimiterror: xiaomi_mimoexception - error code: 429 - quota exhausted",
             "xiaomi_mimoexception - error code: 429 - quota exhausted",

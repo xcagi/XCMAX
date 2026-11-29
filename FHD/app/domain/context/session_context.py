@@ -65,7 +65,8 @@ def enrich_excel_tool_arguments(
         if not sheet_for_hdr:
             sheet_for_hdr = str(runtime_context.get("preferred_sheet_name") or "").strip() or None
     hdr = (
-        None if runtime_context.get("source") == "xiaox_runtime"
+        None
+        if runtime_context.get("source") == "xiaox_runtime"
         else detected_excel_header_row_1based(ea, preferred_sheet_name=sheet_for_hdr)
     )
     if (

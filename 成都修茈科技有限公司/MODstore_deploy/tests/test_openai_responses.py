@@ -580,12 +580,17 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
 @pytest.mark.parametrize(
     ("vendor", "message"),
     [
-        ("moonshot", "RateLimitError: OpenAIException - You've reached your 5-hour usage limit. "
-         "Your quota will reset when the current 5-hour window ends."),
+        (
+            "moonshot",
+            "RateLimitError: OpenAIException - You've reached your 5-hour usage limit. "
+            "Your quota will reset when the current 5-hour window ends.",
+        ),
         ("xiaomi_mimo", "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted"),
     ],
 )
-async def test_quota_rejection_releases_once_and_replays_without_inference(billed, db, vendor, message):
+async def test_quota_rejection_releases_once_and_replays_without_inference(
+    billed, db, vendor, message
+):
     capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
     billed["contract"] = {
         "runtime": codex_route_contract("litellm", "account-model", capabilities),
@@ -788,12 +793,16 @@ async def test_asgi_disconnect_settles_after_consumer_deadline(billed, db, disco
 
 @pytest.mark.parametrize("deadline", ["0", "-1", "nan", "9" * 100])
 @pytest.mark.parametrize("consumer", [False, True])
-async def test_expired_or_invalid_deadline_never_reserves_or_dispatches(billed, db, deadline, consumer):
+async def test_expired_or_invalid_deadline_never_reserves_or_dispatches(
+    billed, db, deadline, consumer
+):
     request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
     header = b"x-xcmax-consumer-deadline-ms" if consumer else b"x-xcmax-request-deadline-ms"
     request.scope["headers"].append((header, deadline.encode()))
     with pytest.raises(HTTPException) as error:
-        await responses.run_billed_responses(request, db, SimpleNamespace(id=7), _payload(stream=consumer))
+        await responses.run_billed_responses(
+            request, db, SimpleNamespace(id=7), _payload(stream=consumer)
+        )
     assert error.value.status_code in {400, 408}
     assert db.query(LlmClientRequest).count() == 0 and not billed["requests"]
     billed["wallet"].preauthorize.assert_not_awaited()

@@ -86,8 +86,12 @@ def test_model_uses_physical_layout_and_revises_only_filter(owned_workbooks, tmp
 
     raw = run("read", view="cells", sheet_name="Sheet1", cell_range="A1:B4")
     assert raw["success"] and raw["data"]["cells"][0]["address"] == "A1"
-    scope = {"sheet_name": "Sheet1", "header_row": 0, "cell_range": "A1:B3",
-             "expected_sha256": raw["data"]["source"]["sha256"]}
+    scope = {
+        "sheet_name": "Sheet1",
+        "header_row": 0,
+        "cell_range": "A1:B3",
+        "expected_sha256": raw["data"]["source"]["sha256"],
+    }
     metrics = [{"column": "B", "op": "sum"}]
     net = run("query", **scope, query_plan={"metrics": metrics})
     assert net["data"]["records"] == [{"B_sum": -112}]
@@ -96,12 +100,17 @@ def test_model_uses_physical_layout_and_revises_only_filter(owned_workbooks, tmp
     assert positive["data"]["records"] == [{"B_sum": 112}]
     assert positive["data"]["source"]["row_ranges"] == [[2, 3]]
     assert positive["data"]["source"]["cell_range"] == "A1:B3"
-    assert validate_tool_call("excel_analysis", "query", {"file_path": "left.xlsx", **scope,
-                                                           "query_plan": {"metrics": metrics}}).ok
+    assert validate_tool_call(
+        "excel_analysis",
+        "query",
+        {"file_path": "left.xlsx", **scope, "query_plan": {"metrics": metrics}},
+    ).ok
     assert not validate_tool_call(
         "excel_analysis", "query", {"file_path": "left.xlsx", "query_plan": {"metrics": metrics}}
     ).ok
-    changed = run("query", **{**scope, "expected_sha256": "0" * 64}, query_plan={"metrics": metrics})
+    changed = run(
+        "query", **{**scope, "expected_sha256": "0" * 64}, query_plan={"metrics": metrics}
+    )
     assert changed["error"] == "excel_plan_source_changed"
 
 

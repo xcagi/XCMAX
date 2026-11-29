@@ -387,7 +387,8 @@ _SPECIAL_OUTPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
     ("system_maintenance", "reinitialize_performance"): _result(
         data="object", http_status_code="integer"
     ),
-    ("excel_analysis", "read"): _result(data="object") | {
+    ("excel_analysis", "read"): _result(data="object")
+    | {
         "if": {"properties": {"success": {"const": True}}},
         "then": {"required": ["data"]},
     },
@@ -416,7 +417,8 @@ _SPECIAL_OUTPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
             },
         },
     },
-    ("excel_analysis", "query"): _result(data="object") | {
+    ("excel_analysis", "query"): _result(data="object")
+    | {
         "if": {"properties": {"success": {"const": True}}},
         "then": {"required": ["data"]},
     },

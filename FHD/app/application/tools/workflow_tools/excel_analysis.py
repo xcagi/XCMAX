@@ -576,9 +576,10 @@ class ExcelAnalysis:
         plan = args.get("query_plan")
         if "query_plan" in args and (action != "query" or not isinstance(plan, dict)):
             return {"success": False, "error": "invalid_excel_query_plan"}
-        if action == "query" and sum(
-            key in args for key in ("query_expression", "question", "query_plan")
-        ) > 1:
+        if (
+            action == "query"
+            and sum(key in args for key in ("query_expression", "question", "query_plan")) > 1
+        ):
             return {
                 "success": False,
                 "error_code": "ambiguous_query_input",
@@ -586,8 +587,10 @@ class ExcelAnalysis:
             }
         if action == "query" and not (
             ("query_plan" in args and isinstance(plan, dict))
-            or isinstance(expression, str) and expression.strip()
-            or isinstance(question, str) and question.strip()
+            or isinstance(expression, str)
+            and expression.strip()
+            or isinstance(question, str)
+            and question.strip()
         ):
             return {
                 "success": False,
@@ -630,15 +633,20 @@ class ExcelAnalysis:
                 "next_action": {
                     "tool_id": "excel_analysis",
                     "action": "read",
-                    "params": {"file_path": args["file_path"], **(
-                        {"view": "cells", "sheet_name": sheet, "cell_range": "A1:Z12"}
-                        if sheet else {"view": "sheets"}
-                    )},
+                    "params": {
+                        "file_path": args["file_path"],
+                        **(
+                            {"view": "cells", "sheet_name": sheet, "cell_range": "A1:Z12"}
+                            if sheet
+                            else {"view": "sheets"}
+                        ),
+                    },
                 },
             }
         if model_layout and action == "query" and isinstance(question, str) and question.strip():
             return {
-                "success": False, "error_code": "excel_query_plan_required",
+                "success": False,
+                "error_code": "excel_query_plan_required",
                 "message": "请根据原始单元格提交 query_plan，绑定工作表、明细范围、表头和源摘要。",
             }
         if plan is not None:
@@ -646,15 +654,22 @@ class ExcelAnalysis:
 
             cell_range, digest = args.get("cell_range"), args.get("expected_sha256")
             try:
-                left, start, right, stop = range_boundaries(cell_range if isinstance(cell_range, str) else "")
+                left, start, right, stop = range_boundaries(
+                    cell_range if isinstance(cell_range, str) else ""
+                )
             except (TypeError, ValueError):
                 left = start = right = stop = None
             if (
-                not isinstance(sheet, str) or not sheet.strip() or raw_header is None
+                not isinstance(sheet, str)
+                or not sheet.strip()
+                or raw_header is None
                 or None in (left, start, right, stop)
-                or header is None or header != raw_header
-                or not 1 <= left <= right <= 16384 or not header < start <= stop <= 1048576
-                or not isinstance(digest, str) or len(digest) != 64
+                or header is None
+                or header != raw_header
+                or not 1 <= left <= right <= 16384
+                or not header < start <= stop <= 1048576
+                or not isinstance(digest, str)
+                or len(digest) != 64
             ):
                 return {"success": False, "error": "invalid_excel_plan_source"}
             with path.open("rb") as stream:
@@ -750,9 +765,15 @@ class ExcelAnalysis:
         if action == "query":
             if plan is not None:
                 try:
-                    result = execute_query_plan(json.dumps(plan, ensure_ascii=False, allow_nan=False), df)
+                    result = execute_query_plan(
+                        json.dumps(plan, ensure_ascii=False, allow_nan=False), df
+                    )
                 except (ValueError, TypeError) as exc:
-                    return {"success": False, "error": "invalid_excel_query_plan", "message": str(exc)}
+                    return {
+                        "success": False,
+                        "error": "invalid_excel_query_plan",
+                        "message": str(exc),
+                    }
                 return {
                     **base,
                     "cell_range": cell_range,
