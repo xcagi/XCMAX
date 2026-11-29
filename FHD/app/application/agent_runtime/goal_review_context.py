@@ -112,7 +112,7 @@ def fold_review_evidence(payload: dict[str, Any]) -> dict[str, Any]:
                 and all(isinstance(item, dict) and item.keys() == value[0].keys() for item in value)
             ):
                 columns = [
-                    key for key in value[0] if any(item[key] != value[0][key] for item in value)
+                    key for key in value[0] if len({review_json(item[key]) for item in value}) > 1
                 ]
                 dense = {
                     "fields": columns,
