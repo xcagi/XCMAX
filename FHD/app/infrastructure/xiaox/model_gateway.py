@@ -45,13 +45,13 @@ _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 def model_request_timeout_seconds() -> float:
     """Upstream wait budget for one model request; the turn deadline still clamps it."""
-    raw = os.environ.get("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "180").strip()
+    raw = os.environ.get("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "300").strip()
     try:
         value = float(raw)
     except ValueError:
-        value = 180.0
+        value = 300.0
     if not math.isfinite(value):
-        value = 180.0
+        value = 300.0
     return max(30.0, min(value, 600.0))
 
 

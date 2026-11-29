@@ -373,7 +373,7 @@ def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
 
 def test_model_request_timeout_defaults_above_legacy_60s(monkeypatch):
     monkeypatch.delenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raising=False)
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
@@ -384,13 +384,13 @@ def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "9999")
     assert model_request_timeout_seconds() == 600.0
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "abc")
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
 def test_nonfinite_request_timeout_cannot_disable_the_deadline(monkeypatch, raw):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raw)
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 @pytest.mark.parametrize("as_date", [False, True])

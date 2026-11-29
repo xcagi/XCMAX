@@ -815,9 +815,21 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
         },
     )
     | {"dependentRequired": {"run_id": ["preview_revision"], "run_ids": ["preview_revisions"]}},
-    ("excel_import", "execute_import"): _object_schema(
-        ["pending_import_id"], {"pending_import_id": {"type": "string"}}
-    ),
+    ("excel_import", "execute_import"): {
+        "type": "object",
+        "anyOf": [{"required": ["run_id"]}, {"required": ["pending_import_id"]}],
+        "properties": {
+            "run_id": {
+                "type": "string",
+                "description": "elt_import.preview 返回的预演编号，按已核对预演执行导入",
+            },
+            "preview_revision": {
+                "type": "string",
+                "description": "与预演编号配套的确认版本；按预演执行时必填",
+            },
+            "pending_import_id": {"type": "string"},
+        },
+    },
     ("excel_import", "import_records"): _object_schema(
         ["records"], {"records": {"type": "array"}, "source": {"type": "string"}}
     ),

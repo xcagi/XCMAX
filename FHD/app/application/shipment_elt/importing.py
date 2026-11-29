@@ -191,8 +191,9 @@ class ImportCoordinator:
                 "kind": "shipment_delivery_elt",
             }
         product_result: dict[str, Any] = {"success": True, "skipped": True}
-        if import_products and candidates:
-            product_result = self._ports.import_products(_notes_to_product_records(candidates))
+        if import_products and notes:
+            # 幂等跳过的重复单据仍同步产品价格：改价重导不新增发货单，但价格要更新。
+            product_result = self._ports.import_products(_notes_to_product_records(notes))
             if not bool(product_result.get("success", True)):
                 return {
                     "success": False,
@@ -232,7 +233,7 @@ class ImportCoordinator:
             "message": f"送货单闭环完成：新建 {outcome.created}，跳过重复 {len(duplicates)}"
             + (f"，失败 {outcome.failed}" if outcome.failed else "")
             + (f"，已补偿撤销 {len(outcome.compensated)}" if outcome.compensated else "")
-            + ("；客户/产品已同步" if import_products and candidates else "")
+            + ("；客户/产品已同步" if import_products and notes else "")
             + ("（部分成功，未启用补偿）" if partial else ""),
             "file_name": file_name,
             "note_count": len(notes),

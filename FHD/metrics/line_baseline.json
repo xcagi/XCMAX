@@ -1,5 +1,5 @@
 {
-  "lines": 2841439,
+  "lines": 2841714,
   "updated": "2026-11-30",
-  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
+  "note": "修复批量考卷导入（报价优先、改价幂等、锁文件过滤、旧执行入口、模型等待默认值），并新增对应回归测试；净增主要为测试覆盖，未删除无关代码。用户要求全部修复并提交 PR。"
 }

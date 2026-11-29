@@ -3112,9 +3112,7 @@
         "execute_import": {
           "risk": "medium",
           "idempotent": false,
-          "required_params": [
-            "pending_import_id"
-          ],
+          "required_params": [],
           "availability": "shared",
           "action_class": "bulk_import"
         },
