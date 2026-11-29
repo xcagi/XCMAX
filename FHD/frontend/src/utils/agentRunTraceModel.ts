@@ -389,8 +389,10 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
       }).join('；') : ''
       const toolId = asString(data.tool_id)
       const action = asString(data.action)
+      const eventId = asString(ev.event_id)
       phases.push({ ...observation, kind: 'tool', status: 'failed',
-        node_id: asString(ev.event_id), tool_id: toolId, action,
+        started_event_id: eventId, started_at: asString(ev.created_at),
+        node_id: eventId, tool_id: toolId, action,
         title: [toolId, action].filter(Boolean).join('.') || '工具参数校验',
         error: defects || asString(data.reason) || toolFailureReason(data, ev.message),
         observations: [], waiting_approval: false, retries: 0, repair_history: [] })
