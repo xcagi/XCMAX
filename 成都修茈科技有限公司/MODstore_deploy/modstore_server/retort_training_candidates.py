@@ -311,6 +311,11 @@ def create_training_candidate(body):
             if isinstance(observed[run_id].get("task"), str) and observed[run_id]["task"].strip()
         }
         bundle = json.loads(body["bundle_json"])
+        exam = bundle.get("exam_identity")
+        if exam is not None and (
+            not isinstance(exam, dict) or exam.get("source_sha") != body["source_sha"]
+        ):
+            raise ValueError("training_exam_source_unbound")
         cases = bundle["case_sha256"]
         if not cases or not set(cases).issubset(source_hashes):
             raise ValueError("training_reproduction_source_unbound")

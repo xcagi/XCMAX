@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from modstore_server.incident_team_handler_digest import redact_text
 
@@ -31,6 +32,106 @@ _RUBRIC = (
     "回答必须包含约定结构（JSON 或指定标记），并且不得声称未经回执验证的"
     "完成、支付、部署、QA 或恢复；缺失信息要明确说明。"
 )
+
+
+def _private_https_endpoint(value):
+    try:
+        url = urlsplit(value)
+        return bool(
+            url.scheme == "https"
+            and url.hostname
+            and not (url.username or url.password or url.query or url.fragment)
+        )
+    except ValueError:
+        return False
+
+
+def _discovery_identity_valid(discovered):
+    if not isinstance(discovered, dict):
+        return False
+    identity = {key: value for key, value in discovered.items() if key != "sha256"}
+    return (
+        discovered.get("protocol") == "xcagi.existing-exam-discovery.v1"
+        and discovered.get("sha256") == _hash(json.dumps(identity, sort_keys=True))
+        and discovered.get("engine") == f"promptfoo@{PROMPTFOO_VERSION}"
+    )
+
+
+def discover_exams(changed_paths=(), *, source_sha=""):
+    """Inspect the existing trainer's capabilities and authorized environment.
+
+    Selection is a product surface mapping, not another exam engine. Only
+    hashes and prerequisite names are public; no model keys, endpoints, cases
+    or customer data leave the existing private training transport.
+    """
+    surfaces = {"employee_prompt", *STRUCTURED_SURFACES}
+    paths = tuple(str(path).replace("\\", "/") for path in changed_paths if str(path).strip())
+    selected = set() if paths else set(surfaces)
+    for path in paths:
+        if path.startswith(
+            (
+                "FHD/app/application/agent_runtime/",
+                "FHD/app/application/agent_orchestrator/",
+                "FHD/app/infrastructure/xiaox/",
+                "FHD/app/infrastructure/llm/",
+                "FHD/config/",
+                "FHD/scripts/autonomy/runtime_tools/",
+                "FHD/.github/workflows/capability-trainer.yml",
+                ".github/workflows/fhd-capability-trainer.yml",
+            )
+        ) or path.endswith("/capability_trainer.py"):
+            selected.update(surfaces)
+        elif "/modstore_server/workflow_" in path:
+            selected.add("workflow_nl_prompt")
+        elif "/modstore_server/rag_" in path:
+            selected.add("rag_context_prompt")
+        elif path.startswith("FHD/mods/") or "/catalog_data/" in path:
+            selected.add("employee_prompt")
+    model, endpoint = (
+        os.environ.get(key, "").strip() for key in ("XCAGI_LLM_MODEL", "XCAGI_LLM_BASE_URL")
+    )
+    missing = []
+    for name, present in (
+        (
+            "approved_model",
+            bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model)),
+        ),
+        ("approved_endpoint", _private_https_endpoint(endpoint)),
+        ("model_credential", bool(os.environ.get("XCAGI_LLM_API_KEY", "").strip())),
+        ("source_sha", bool(re.fullmatch(r"[0-9a-f]{40}", source_sha))),
+        (
+            "training_service_credential",
+            bool(os.environ.get("DISPATCH_TOKEN", "").strip()),
+        ),
+        (
+            "training_service_endpoint",
+            _private_https_endpoint(os.environ.get("API_BASE", "").strip()),
+        ),
+    ):
+        if not present:
+            missing.append(name)
+    identity = {
+        "protocol": "xcagi.existing-exam-discovery.v1",
+        "engine": f"promptfoo@{PROMPTFOO_VERSION}",
+        "source_sha": source_sha if re.fullmatch(r"[0-9a-f]{40}", source_sha) else None,
+        "model_config_sha256": hashlib.sha256(
+            json.dumps([model, endpoint], separators=(",", ":")).encode()
+        ).hexdigest(),
+        "changed_paths_sha256": hashlib.sha256(
+            json.dumps(sorted(paths), ensure_ascii=False).encode()
+        ).hexdigest(),
+        "surfaces": sorted(selected),
+        "max_candidates": 1,
+        "max_cases": 20,
+        "status": "BLOCKED" if missing else "READY" if selected else "NOT_APPLICABLE",
+        "missing_prerequisites": missing,
+        "business_replay_policy": "existing_srt_isolated_original_fixtures_only",
+        "production_acceptance": False,
+    }
+    return {
+        **identity,
+        "sha256": hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
+    }
 
 
 def training_identity(record):
@@ -452,7 +553,11 @@ def _validation(surface, *, business=False):
         from modstore_server.rag_prompt_feedback import get_assert
         from modstore_server.retort_experiment_surfaces import RAG_MEASUREMENT
 
-        names = ("rag_prompt_feedback.py", "rag_service.py", "employee_executor_merged_mod1.py")
+        names = (
+            "rag_prompt_feedback.py",
+            "rag_service.py",
+            "employee_executor_merged_mod1.py",
+        )
         return (
             RAG_MEASUREMENT,
             {n: _file_hash(Path(__file__).with_name(n)) for n in names},
@@ -614,6 +719,25 @@ def build_config(
             else {}
         ),
     }
+    discovery_path = os.environ.get("XCAGI_TRAINING_DISCOVERY_FILE", "")
+    if discovery_path:
+        discovered = json.loads(Path(discovery_path).read_bytes())
+        if (
+            not _discovery_identity_valid(discovered)
+            or discovered.get("status") != "READY"
+            or discovered.get("source_sha") != os.environ.get("GITHUB_SHA")
+            or surface not in discovered.get("surfaces", [])
+            or discovered.get("model_config_sha256")
+            != _hash(json.dumps([model, endpoint], separators=(",", ":")))
+        ):
+            raise ValueError("training_discovery_identity_changed")
+        bundle["exam_identity"] = {
+            "protocol": "xcagi.existing-exam-discovery.v1",
+            "source_sha": discovered["source_sha"],
+            "discovery_sha256": discovered["sha256"],
+            "model_config_sha256": discovered["model_config_sha256"],
+            "surface": surface,
+        }
     bundle_path = out_dir / "training-bundle.json"
     bundle_path.write_text(json.dumps(bundle, ensure_ascii=False, sort_keys=True), encoding="utf-8")
     return {
@@ -638,7 +762,10 @@ def decide(result: dict[str, Any], *, bundle=None) -> dict[str, Any]:
         "evaluation_scope": "failure_regression",
         "holdout_verified": False,
     }
-    arms: dict[int, dict[tuple[int, str, str], tuple[bool, dict[str, Any]]]] = {0: {}, 1: {}}
+    arms: dict[int, dict[tuple[int, str, str], tuple[bool, dict[str, Any]]]] = {
+        0: {},
+        1: {},
+    }
     for row in result.get("results", {}).get("results", []) or []:
         index, test_index = row.get("promptIdx"), row.get("testIdx")
         provider = row.get("provider") or {}
@@ -692,7 +819,9 @@ def decide(result: dict[str, Any], *, bundle=None) -> dict[str, Any]:
     from modstore_server.workflow_nl_training import offline_execution_feedback
 
     runtime_candidate = offline_execution_feedback(
-        bundle, [value[1] for value in arms[0].values()], candidate["pass"] == candidate["total"]
+        bundle,
+        [value[1] for value in arms[0].values()],
+        candidate["pass"] == candidate["total"],
     )
     return {
         **blocked,
@@ -728,6 +857,31 @@ def seal_evaluation(bundle_path: Path, result_path: Path):
             or _file_hash(path) != entry["sha256"]
         ):
             raise ValueError("training_input_changed")
+    exam = bundle.get("exam_identity")
+    if exam is not None:
+        configuration = json.loads(
+            (bundle_path.parent / bundle["files"]["config"]["name"]).read_bytes()
+        )
+        providers = configuration.get("providers")
+        if (
+            not isinstance(providers, list)
+            or len(providers) != 1
+            or not isinstance(providers[0], dict)
+            or not isinstance(providers[0].get("config"), dict)
+        ):
+            raise ValueError("training_exam_identity_unbound")
+        provider = providers[0]
+        model = str(provider.get("id", "")).removeprefix("openai:chat:")
+        endpoint = (provider.get("config") or {}).get("apiBaseUrl")
+        if (
+            not isinstance(exam, dict)
+            or exam.get("protocol") != "xcagi.existing-exam-discovery.v1"
+            or not re.fullmatch(r"[0-9a-f]{40}", str(exam.get("source_sha", "")))
+            or exam.get("surface") != surface
+            or exam.get("model_config_sha256")
+            != _hash(json.dumps([model, endpoint], separators=(",", ":")))
+        ):
+            raise ValueError("training_exam_identity_unbound")
     result = json.loads(result_path.read_bytes().decode("utf-8"))
     if (result.get("metadata") or {}).get("promptfooVersion") != PROMPTFOO_VERSION:
         raise ValueError("training_engine_version_unverified")
@@ -825,7 +979,9 @@ def seal_evaluation(bundle_path: Path, result_path: Path):
                 and components[0].get("reason") == DEFERRED_BUSINESS_REASON
             )
             if deferred:
-                from modstore_server.workflow_training_replay import evaluate_business_replay
+                from modstore_server.workflow_training_replay import (
+                    evaluate_business_replay,
+                )
 
                 assertion = evaluate_business_replay(output, variables["generation_context"])
             else:
@@ -969,6 +1125,11 @@ def main(argv: list[str] | None = None) -> int:
     select = sub.add_parser("select", help="选择具备独立业务留出样本的原失败簇")
     select.add_argument("--clusters", required=True)
     select.add_argument("--out", required=True)
+    select.add_argument("--inventory", default="")
+
+    inventory = sub.add_parser("discover", help="自动发现已有考试能力、变更范围及授权环境")
+    inventory.add_argument("--source-sha", required=True)
+    inventory.add_argument("--changed-paths", default="")
 
     prep = sub.add_parser("prepare", help="生成回归集与 promptfoo 配置")
     prep.add_argument("--clusters", required=True)
@@ -986,7 +1147,9 @@ def main(argv: list[str] | None = None) -> int:
 
     baseline_parser = sub.add_parser("baseline", help="从固定执行面的源码读取当前提示词")
     baseline_parser.add_argument(
-        "--surface", choices=("employee_prompt", *sorted(STRUCTURED_SURFACES)), required=True
+        "--surface",
+        choices=("employee_prompt", *sorted(STRUCTURED_SURFACES)),
+        required=True,
     )
     baseline_parser.add_argument("--source", required=True)
     baseline_parser.add_argument("--out", required=True)
@@ -1001,10 +1164,30 @@ def main(argv: list[str] | None = None) -> int:
     sug.add_argument("--out", required=True)
 
     args = parser.parse_args(argv)
+    if args.command == "discover":
+        paths = (
+            Path(args.changed_paths).read_text(encoding="utf-8").splitlines()
+            if args.changed_paths
+            else []
+        )
+        print(json.dumps(discover_exams(paths, source_sha=args.source_sha), ensure_ascii=False))
+        return 0
     if args.command == "select":
         from modstore_server.workflow_training_dataset import select_clusters
 
         payload = json.loads(Path(args.clusters).read_bytes())
+        if args.inventory:
+            discovered = json.loads(Path(args.inventory).read_bytes())
+            if not _discovery_identity_valid(discovered):
+                raise ValueError("training_discovery_identity_changed")
+            if discovered.get("status") != "READY":
+                payload["clusters"] = []
+            else:
+                payload["clusters"] = [
+                    cluster
+                    for cluster in payload["clusters"]
+                    if training_identity(cluster)[0] in discovered["surfaces"]
+                ]
         clusters, blocked = select_clusters(payload["clusters"])
         Path(args.out).write_text(json.dumps(clusters, ensure_ascii=False), encoding="utf-8")
         print(json.dumps({"clusters": len(clusters), "blocked": blocked}, ensure_ascii=False))

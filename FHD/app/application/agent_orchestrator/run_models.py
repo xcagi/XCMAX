@@ -425,8 +425,11 @@ class AgentRun:
         event_type: str,
         message: str = "",
         data: dict[str, Any] | None = None,
+        *,
+        event_id: str | None = None,
     ) -> RunEvent:
         from app.application.agent_orchestrator.task_context import ensure_run_trace
+        from app.application.agent_orchestrator.trace_observation import stamp_event
 
         context = ensure_run_trace(self, bind=event_type == "run.created" and not self.events)
         payload = {"harness": harness_event_context(self), **context, **dict(data or {})}
@@ -438,7 +441,9 @@ class AgentRun:
             event_type=event_type,
             message=message,
             data=payload,
+            event_id=event_id or new_id("evt"),
         )
+        stamp_event(self, event)
         self.events.append(event)
         self.touch()
         # Logging is observational; failure here must never retry committed tools.

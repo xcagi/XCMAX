@@ -235,6 +235,12 @@ class AgentTaskDispatcher:
                 before = self._diagnostic_cursor.get("after")
                 progressed = False
                 try:
+                    try:
+                        from app.infrastructure.llm.trace_store import maintain_trace_delivery
+
+                        maintain_trace_delivery()
+                    except BOUNDARY_ERRORS as exc:
+                        logger.warning("telemetry maintenance unavailable (%s)", type(exc).__name__)
                     scan_agent_diagnostics(
                         repository=self._run_repo,
                         cursor=self._diagnostic_cursor,

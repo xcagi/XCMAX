@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -71,16 +72,26 @@ def load_active_policy() -> RoutingMLP | None:
     if override:
         ver = override
     weights = None
+    expected_digest = None
     for p in manifest.get("policies") or []:
         if str(p.get("version")) == ver:
+            if p.get("status") == "candidate" or (
+                p.get("acceptance") is not None and p.get("acceptance") != "PASS"
+            ):
+                logger.warning("routing candidate has not passed independent release review")
+                return None
             rel = p.get("path") or f"policy_v{ver}.pt"
             weights = resolve_policy_file(rel)
+            expected_digest = p.get("sha256")
             break
     if weights is None or not weights.is_file():
         logger.debug("routing policy weights not found for version=%s", ver)
         return None
     model = RoutingMLP()
     try:
+        if expected_digest and hashlib.sha256(weights.read_bytes()).hexdigest() != expected_digest:
+            logger.warning("routing policy artifact no longer matches its accepted manifest")
+            return None
         state = torch.load(weights, map_location="cpu")
         model.load_state_dict(state)
         model.eval()

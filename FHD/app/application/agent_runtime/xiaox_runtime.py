@@ -22,6 +22,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
+from app.application.agent_orchestrator.trace_observation import (
+    SDK_METHODS,
+    record_runtime_exit,
+    record_runtime_progress,
+    record_sdk_event,
+)
 from app.application.agent_runtime.goal_verification_task import (
     begin_verification,
     compensable_verification,
@@ -38,7 +44,7 @@ from app.application.agent_runtime.verification_budget import (
     verification_reserve,
 )
 from app.application.tool_execution_deadline import remaining_invocation_seconds
-from app.domain.task_lifecycle.adapters import canonicalize
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, canonicalize
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES as _ACTIVE,
 )
@@ -78,7 +84,6 @@ if TYPE_CHECKING:
     from app.infrastructure.xiaox import XiaoxTransportConfig
 
 _CONTROL_POLL_SECONDS = 0.5
-_TERMINAL = frozenset({"completed", "failed", "cancelled", "rejected"})
 logger = logging.getLogger(__name__)
 
 
@@ -844,7 +849,7 @@ async def run_xiaox_agent(
                         run.metadata.pop(key, None)
                 _project_child_calls(run, rows)
                 if (
-                    run.status not in _TERMINAL
+                    run.status not in AGENT_TERMINAL_STATES
                     and run.status != "paused"
                     # The legacy input projection must not erase an explicit approval gate.
                     and (run.status, status) != ("waiting_approval", "waiting_user")
@@ -877,7 +882,6 @@ async def run_xiaox_agent(
 
                 if sources := released_chat_file_sources(run, result):
                     result["file_sources"] = sources
-                run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 metadata["runtime_status"] = runtime_status
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True
@@ -891,6 +895,14 @@ async def run_xiaox_agent(
                         "receipt_count": len(rows),
                     },
                 )
+                record_runtime_exit(run, result, rows)
+                result["observation_integrity"] = copy.deepcopy(
+                    run.metadata["loop_observation"]["integrity"]
+                )
+                run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
+                from app.application.agent_orchestrator.run_trace_quality import grade_trace
+
+                run.metadata["trace_quality"] = grade_trace(run)
 
             saved = mutate(finish)
             from app.application.agent_orchestrator.execution_lease import (
@@ -1159,7 +1171,11 @@ async def run_xiaox_agent(
                         from app.application.agent_orchestrator.run_terminal_metrics import (
                             observed_source_sha,
                         )
+                        from app.application.agent_orchestrator.run_trace_quality import (
+                            freeze_trace_rules,
+                        )
 
+                        freeze_trace_rules(run)
                         run.status = "running"
                         metadata["runtime_status"] = "running"
                         run.add_event(
@@ -1262,43 +1278,29 @@ async def run_xiaox_agent(
                                         texts.pop(key, None)
                                     else:
                                         texts[key] = str(item.get("text") or "")
-                                if method in {
-                                    "turn/started",
-                                    "turn/completed",
-                                    "item/started",
-                                    "item/completed",
-                                }:
-                                    data = {
-                                        "thread_id": thread_id,
-                                        "turn_id": turn_id,
-                                        "item_id": event.get("item_id") or item.get("id"),
-                                        "item_type": item.get("type"),
-                                        "status": (payload.get("turn") or {}).get("status")
-                                        or item.get("status"),
-                                    }
-                                    if item.get("type") == "mcpToolCall":
-                                        # Names are safe progress metadata; arguments and draft
-                                        # output stay private until a verified receipt exists.
-                                        data["tool_id"] = str(item.get("server") or "")[:128]
-                                        data["action"] = str(item.get("tool") or "")[:128]
+                                data = None
+                                if method in SDK_METHODS:
 
                                     def record(run: AgentRun, metadata: dict[str, Any]) -> None:
-                                        metadata["turn_id"] = turn_id
-                                        run.add_event(
-                                            "runtime.xiaox." + str(method).replace("/", "."),
-                                            data=data,
+                                        nonlocal data
+                                        data = record_sdk_event(
+                                            run, metadata, event, round_number=attempt + 1
                                         )
 
                                     mutate(record)
-                                    result["trajectory"].append(
-                                        {"round": attempt + 1, "event": method, **data}
-                                    )
-                                if on_event is not None and method in {
-                                    "turn/started",
-                                    "turn/completed",
-                                    "item/started",
-                                    "item/completed",
-                                }:
+                                    if data is not None:
+                                        result["trajectory"].append({"event": method, **data})
+                                if (
+                                    on_event is not None
+                                    and data is not None
+                                    and method
+                                    in {
+                                        "turn/started",
+                                        "turn/completed",
+                                        "item/started",
+                                        "item/completed",
+                                    }
+                                ):
                                     emitted = on_event(
                                         {
                                             "method": method,
@@ -1345,6 +1347,11 @@ async def run_xiaox_agent(
                             break
                         output = "\n\n".join(value for value in texts.values() if value.strip())
                         rows = store.receipt_snapshot(run_id)
+                        mutate(
+                            lambda run, _metadata: record_runtime_progress(
+                                run, rows, turn_id=turn_id
+                            )
+                        )
                         if proposal_options and not _has_blocking_receipt(
                             rows,
                             allow_verified_writes=_allows_verified_write_compensation(

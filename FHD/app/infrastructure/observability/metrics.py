@@ -156,6 +156,12 @@ _DIAGNOSTIC_SCAN_TIME = Gauge(
     registry=_REGISTRY,
 )
 _diagnostic_finding_labels: set[tuple[str, str]] = set()
+_TRACE_DELIVERY = Gauge(
+    "xcagi_trace_delivery",
+    "Local telemetry delivery health; SQL audit is independent",
+    ("measure",),
+    registry=_REGISTRY,
+)
 _CHAT_TTFT_MS = Histogram(
     "xcagi_chat_ttft_ms",
     "对话流式首 token 延迟（毫秒）",
@@ -285,6 +291,27 @@ def observe_chat_ttft(duration_ms: float) -> None:
     if not _guard():
         return
     _CHAT_TTFT_MS.observe(max(0.0, float(duration_ms)))
+
+
+def observe_trace_delivery(status: dict) -> None:
+    if not _guard():
+        return
+    for key in (
+        "pending",
+        "oldest_pending_seconds",
+        "last_success",
+        "failures",
+        "dropped",
+        "local_queued",
+        "local_persisted",
+        "local_failed",
+        "local_pending",
+        "last_local_success",
+    ):
+        value = float(status.get(key) or 0)
+        _TRACE_DELIVERY.labels(measure=key).set(max(0, value) if isfinite(value) else 0)
+    _TRACE_DELIVERY.labels(measure="authorized").set(int(status.get("authorized") is True))
+    _TRACE_DELIVERY.labels(measure="degraded").set(int(bool(status.get("error"))))
 
 
 def snapshot() -> dict[str, float]:

@@ -137,6 +137,11 @@ def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(
     store.run.status = "waiting_user"
     now[0] += 1000  # Time spent waiting for a user does not consume active time.
     resumed = Transport(store)
+    # A new native SDK turn has a new identity; replaying turn-one is deduplicated.
+    for notification in resumed.events:
+        notification["turn_id"] = "turn-two"
+        if "turn" in notification["payload"]:
+            notification["payload"]["turn"]["id"] = "turn-two"
     asyncio.run(invoke(store, resumed, completion_mode="reply", on_event=elapsed))
     assert resumed.config.turn_timeout_seconds == 23
     assert store.run.metadata["xiaox_runtime"]["active_seconds"] == 14

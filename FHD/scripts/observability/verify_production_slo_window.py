@@ -75,6 +75,19 @@ def _metric_errors(payload: dict[str, Any], window: str) -> list[str]:
     return errors
 
 
+def _admissible(payload: dict[str, Any]) -> bool:
+    return (
+        telemetry_admissible(payload)
+        and all(
+            isinstance(payload.get(key), (int, float))
+            and not isinstance(payload[key], bool)
+            and 0.99 <= payload[key] <= 1.0
+            for key in ("coverage", "scrape_coverage")
+        )
+        and payload.get("day0_eligible") is True
+    )
+
+
 def verify_window(
     evidence_dir: Path,
     *,
@@ -97,6 +110,7 @@ def verify_window(
     records, blockers, previous_hash, epoch, audit = load_evidence_chain(evidence_dir)
 
     latest_by_day: dict[date, dict[str, Any]] = {}
+    admissible_samples: list[datetime] = []
     for payload in records:
         if payload.get("mode") != "formal" or payload.get("release_id") != release_id:
             continue
@@ -108,6 +122,8 @@ def verify_window(
         if stamp > observed_at or recorded_at > observed_at:
             blockers.append("future_collection_record")
             continue
+        if _admissible(payload):
+            admissible_samples.append(stamp)
         day = stamp.date()
         previous = latest_by_day.get(day)
         # Backfills are committed later but must not supersede a newer sample.
@@ -119,16 +135,7 @@ def verify_window(
 
     formal_by_day: dict[date, dict[str, Any]] = {}
     for day, payload in latest_by_day.items():
-        if (
-            telemetry_admissible(payload)
-            and all(
-                isinstance(payload.get(key), (int, float))
-                and not isinstance(payload[key], bool)
-                and 0.99 <= payload[key] <= 1.0
-                for key in ("coverage", "scrape_coverage")
-            )
-            and payload.get("day0_eligible") is True
-        ):
+        if _admissible(payload):
             formal_by_day[day] = payload
     end = max(latest_by_day, default=None)
     latest_at = _timestamp(latest_by_day[end].get("generated_at")) if end is not None else None
@@ -149,11 +156,15 @@ def verify_window(
     # window. Calendar dates alone do not prove elapsed time: samples can overlap
     # or leave gaps even on consecutive dates. Gaps below the collector's own
     # scrape resolution are recorded, not treated as a restart of observation.
-    # Waiting after collection cannot extend the measured interval.
+    # Keep all original intervals, including repeated collections on one day.
+    # Waiting and tolerated gaps cannot extend the actual measured duration.
     covered_start = covered_end = None
+    covered_seconds = 0.0
     collection_gaps = []
-    for day in continuous:
-        sample_end = _timestamp(formal_by_day[day].get("generated_at"))
+    continuous_dates = set(continuous)
+    for sample_end in sorted(set(admissible_samples)):
+        if sample_end.date() not in continuous_dates:
+            continue
         try:
             sample_start = sample_end - timedelta(seconds=SCRAPE_WINDOW_SECONDS)
         except OverflowError:
@@ -166,8 +177,10 @@ def verify_window(
             )
         if covered_end is None or gap > SCRAPE_INTERVAL_SECONDS:
             covered_start = sample_start
+            covered_seconds = float(SCRAPE_WINDOW_SECONDS)
+        else:
+            covered_seconds += (sample_end - max(sample_start, covered_end)).total_seconds()
         covered_end = sample_end
-    covered_seconds = (covered_end - covered_start).total_seconds() if covered_start else 0
     required_seconds = required_days * 86400
     if covered_seconds < required_seconds:
         blockers.append(f"formal_continuous_seconds:{covered_seconds:.6f}/{required_seconds}")

@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """NeuroBus NN 路由策略在线更新 daemon。
 
-定期从 routing_decisions.jsonl 读取带 reward 的样本（规则路由的实际 SLA/success），
-喂给 OnlineLearner，达到阈值后触发增量更新，保存新版本 policy。
-
-reward 计算：reward = sla_hit * 0.6 + success * 0.4
-（用规则路由的实际结果作为 proxy reward，教 NN 模仿规则路由的正确决策）
+定期从现有 SQL 账本发现独立核验成功的执行，并回读验证 routing_decisions.jsonl
+中的证据引用。达到阈值后由 OnlineLearner 保存候选策略；当前策略及灰度保持不变。
+独立留出考试和授权发布仍由原有治理流程负责。
 
 运行方式：
   # 单次运行（cron/CronJob 触发）
@@ -29,35 +27,31 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
+import os
 import signal
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+from filelock import FileLock
 
 FHD_ROOT = Path(__file__).resolve().parents[2]
 if str(FHD_ROOT) not in sys.path:
     sys.path.insert(0, str(FHD_ROOT))
 
+from app.domain.task_lifecycle.adapters import SUCCEEDED_STATES
 from app.neuro_bus.routing.policy_paths import resolve_policy_file
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 DEFAULT_LOG = resolve_policy_file("routing_decisions.jsonl")
 STATE_FILE = resolve_policy_file(".online_update_state.json", for_write=True)
-CANARY_STATE_FILE = resolve_policy_file("canary_state.json", for_write=True)
 
 logger = logging.getLogger("online_update_daemon")
 
 PROCESSOR_TO_IDX = {"reflex": 0, "subconscious": 1, "conscious": 2}
 _RUNNING = True
-
-# 自动切灰度阈值（NN 准确率 vs 规则基线）
-# 影子模式 → 10% 灰度 → 50% 灰度 → 全量
-CANARY_THRESHOLDS = [
-    (0.70, 1.0, "full"),  # 准确率 ≥ 70% → 全量
-    (0.60, 0.5, "canary"),  # 准确率 ≥ 60% → 50% 灰度
-    (0.50, 0.1, "canary"),  # 准确率 ≥ 50% → 10% 灰度
-    (0.00, 0.0, "shadow"),  # 准确率 < 50% → 影子模式
-]
 
 
 def _signal_handler(signum, frame):
@@ -66,21 +60,43 @@ def _signal_handler(signum, frame):
     logger.info("收到退出信号，准备退出...")
 
 
+def _read_state() -> dict:
+    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.is_file() else {}
+    if (
+        not isinstance(state, dict)
+        or type(state.get("offset", 0)) is not int
+        or state.get("offset", 0) < 0
+    ):
+        raise ValueError("invalid online learning checkpoint")
+    return state
+
+
 def _load_state() -> int:
-    """读取上次处理到的字节偏移。"""
-    try:
-        if STATE_FILE.is_file():
-            return json.loads(STATE_FILE.read_text()).get("offset", 0)
-    except RECOVERABLE_ERRORS:
-        pass
-    return 0
+    """读取上次处理到的字节偏移；损坏检查点不能静默重新训练。"""
+    return _read_state().get("offset", 0)
 
 
-def _save_state(offset: int) -> None:
+def _save_state(offset: int, *, dataset_digest: str | None = None) -> None:
+    """Atomically update the existing cursor while preserving cohort dedupe."""
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
     try:
-        STATE_FILE.write_text(json.dumps({"offset": offset}))
-    except RECOVERABLE_ERRORS as e:
-        logger.warning("保存 state 失败：%s", e)
+        with FileLock(str(STATE_FILE) + ".lock", timeout=0):
+            state = _read_state()
+            state["offset"] = offset
+            if dataset_digest is not None:
+                state["quality_dataset_sha256"] = dataset_digest
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=STATE_FILE.parent, delete=False
+            ) as output:
+                temporary = Path(output.name)
+                json.dump(state, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, STATE_FILE)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _read_new_samples(log_path: Path, offset: int) -> tuple[list[dict], int]:
@@ -93,17 +109,22 @@ def _read_new_samples(log_path: Path, offset: int) -> tuple[list[dict], int]:
         if size < offset:
             # 日志被截断/轮转，从头开始
             offset = 0
-        with log_path.open("r", encoding="utf-8") as f:
+        with log_path.open("rb") as f:
             f.seek(offset)
-            for line in f:
+            new_offset = offset
+            while line := f.readline():
+                # A producer may still be appending this record, including a
+                # partial UTF-8 code point. Resume before it on the next tick.
+                if not line.endswith(b"\n"):
+                    break
+                new_offset = f.tell()
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     samples.append(json.loads(line))
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
-            new_offset = f.tell()
         return samples, new_offset
     except RECOVERABLE_ERRORS as e:
         logger.warning("读取日志失败：%s", e)
@@ -111,96 +132,147 @@ def _read_new_samples(log_path: Path, offset: int) -> tuple[list[dict], int]:
 
 
 def _extract_reward(row: dict) -> tuple[float | None, bool | None, bool | None]:
-    """从路由日志行提取 (reward, sla_hit, success)。
+    """Unknown outcomes are not successful training examples.
 
-    影子模式样本无 SLA 数据，用 action 作为弱监督信号（reward=1.0），
-    教 NN 模仿规则路由的决策分布。
+    A sampled routing choice or model prediction is not a task outcome. These
+    observations may train a candidate only after independently reading the
+    original SQL run; they never authorize release of that candidate.
     """
-    sla_hit = row.get("sla_hit")
-    success = row.get("success")
+    success, sla_hit = row.get("success"), row.get("sla_hit")
+    if type(success) is not bool or type(sla_hit) is not bool:
+        return None, None, None
     reward = row.get("reward")
-    if reward is None and (sla_hit is not None or success is not None):
-        sh = bool(sla_hit) if sla_hit is not None else False
-        ss = bool(success) if success is not None else False
-        reward = sh * 0.6 + ss * 0.4
     if reward is None:
-        # 影子模式样本：用 action 作为弱监督（reward=1.0）
-        reward = 1.0
-    return reward, sla_hit, success
+        reward = sla_hit * 0.6 + success * 0.4
+    if (
+        isinstance(reward, bool)
+        or not isinstance(reward, (int, float))
+        or not math.isfinite(reward)
+        or not 0 <= reward <= 1
+    ):
+        return None, None, None
+    return float(reward), sla_hit, success
 
 
-def _evaluate_nn_accuracy(samples: list[dict]) -> float:
-    """评估 NN policy 在样本上的准确率（NN action == 规则 action 的比例）。
+def _verified_training_sample(row: dict) -> bool:
+    """Resolve a local learning reference to the original independently judged run.
 
-    影子模式样本的 action 是 NN 的决策，outcome="policy_shadow"。
-    规则 action 从 extra.rule_action 或顶层 rule_action 字段读取。
-    如果没有 rule_action，用 action 作为 label（NN 模仿自身，准确率=100%）。
+    The producer cannot set a boolean to bypass this readback. Missing legacy
+    references remain in the log but are excluded from online policy updates.
     """
-    if not samples:
-        return 0.0
-    from app.neuro_bus.routing.policy_nn import predict_with_confidence
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+    from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.neuro_bus.routing.features import build_routing_features
 
-    correct = 0
-    total = 0
-    for row in samples[-500:]:  # 最近 500 条
-        features = list(row.get("features") or [])
-        if len(features) != 16:
-            continue
-        action_str = str(row.get("action") or "").strip().lower()
-        if action_str not in PROCESSOR_TO_IDX:
-            continue
-        rule_action_idx = PROCESSOR_TO_IDX[action_str]
-        nn_idx, _ = predict_with_confidence(features)
-        if nn_idx == rule_action_idx:
-            correct += 1
-        total += 1
-    return correct / total if total > 0 else 0.0
+    extra = row.get("extra")
+    reference = extra.get("trace_quality_ref") if isinstance(extra, dict) else None
+    if (
+        not isinstance(reference, dict)
+        or not isinstance(reference.get("run_id"), str)
+        or not reference.get("sha256")
+    ):
+        return False
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        return False
+    run = repository.get(reference["run_id"])
+    if run is None or run.status not in SUCCEEDED_STATES or run.intent != "xiaox.runtime":
+        return False
+    report = grade_trace(run)
+    # Xiaox is the conscious execution path. A different router decision needs
+    # its own recorded action binding; do not invent it from an outcome label.
+    return bool(
+        report["status"] == "PASS"
+        and report["sha256"] == reference["sha256"]
+        and row.get("action") == "conscious"
+        and row.get("success") is True
+        # No authoritative SLA threshold is currently bound to this reference.
+        and _extract_reward(row) == (0.4, False, True)
+        and row.get("features") == build_routing_features(run.message)
+        and row.get("trace_id") == ensure_run_trace(run, live=False)["trace_id"]
+    )
 
 
-def _auto_adjust_canary(accuracy: float) -> tuple[float, str]:
-    """根据 NN 准确率自动调整 canary_ratio 和 mode。
+def _discover_verified_samples(limit: int) -> tuple[list[dict], str]:
+    """Discover finalized SQL observations on the existing daemon's schedule.
 
-    返回 (canary_ratio, mode)。
+    The run ledger is the only source; the cursor below is only a training
+    dataset dedupe hint. No new task queue, business writes or model calls.
     """
-    for threshold, ratio, mode in CANARY_THRESHOLDS:
-        if accuracy >= threshold:
-            return ratio, mode
-    return 0.0, "shadow"
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+    from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.neuro_bus.routing.features import build_routing_features
 
-
-def _write_canary_state(
-    canary_ratio: float, mode: str, accuracy: float, version: int | None
-) -> None:
-    """写入 canary_state.json，policy_router 会动态读取。"""
-    import datetime
-
-    state = {
-        "canary_ratio": canary_ratio,
-        "mode": mode,
-        "nn_accuracy": round(accuracy, 4),
-        "active_version": version,
-        "updated_at": datetime.datetime.now(datetime.UTC).isoformat(),
-    }
-    try:
-        CANARY_STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False))
-        logger.info(
-            "canary_state 已更新：mode=%s ratio=%.2f accuracy=%.4f version=%s",
-            mode,
-            canary_ratio,
-            accuracy,
-            version,
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        return [], ""
+    samples = []
+    # One ordered SQL projection shares the limit across canonical/legacy
+    # success states; the run primary key keeps the inventory unique.
+    for run in repository.list_recent(
+        matches=lambda run: run.status in SUCCEEDED_STATES,
+        limit=max(1, min(limit, 10000)),
+    ):
+        if run.intent != "xiaox.runtime" or "trace_quality" not in run.metadata:
+            continue
+        report = grade_trace(run)
+        if report["status"] != "PASS":
+            continue
+        latency = run.metadata.get("active_duration_ms")
+        if (
+            isinstance(latency, bool)
+            or not isinstance(latency, (int, float))
+            or not math.isfinite(latency)
+            or latency < 0
+        ):
+            continue
+        samples.append(
+            {
+                "trace_id": ensure_run_trace(run, live=False)["trace_id"],
+                "features": build_routing_features(run.message),
+                "action": "conscious",
+                "latency_ms": latency,
+                "success": True,
+                # A verified business result does not establish an SLA threshold.
+                "sla_hit": False,
+                "reward": 0.4,
+                "extra": {"trace_quality_ref": {"run_id": run.run_id, "sha256": report["sha256"]}},
+            }
         )
-    except RECOVERABLE_ERRORS as e:
-        logger.warning("写入 canary_state 失败：%s", e)
+    digest = canonical_digest(
+        sorted(row["extra"]["trace_quality_ref"]["sha256"] for row in samples)
+    )
+    return samples, digest
 
 
 def run_once(args: argparse.Namespace) -> dict:
+    """Use the existing daemon lock to avoid concurrent candidate updates."""
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(STATE_FILE) + ".run.lock", timeout=0):
+        return _run_once(args)
+
+
+def _run_once(args: argparse.Namespace) -> dict:
     """单次运行：读新样本 → 喂 OnlineLearner → 触发更新（如达阈值）。"""
     from app.neuro_bus.routing.online_learner import OnlineLearner
 
     log_path = Path(args.log_path)
     offset = _load_state()
     samples, new_offset = _read_new_samples(log_path, offset)
+    dataset_digest = ""
+    try:
+        discovered, dataset_digest = _discover_verified_samples(args.window_size)
+        state = _read_state()
+        if dataset_digest != state.get("quality_dataset_sha256"):
+            samples.extend(discovered)
+    except RECOVERABLE_ERRORS:
+        logger.warning("Independent SQL learning evidence is unavailable")
+        dataset_digest = ""
 
     if not samples:
         logger.info("无新样本（offset=%d）", offset)
@@ -213,6 +285,8 @@ def run_once(args: argparse.Namespace) -> dict:
             "update_threshold": args.update_threshold,
             "updated": False,
             "new_version": None,
+            "promotion_status": "BLOCKED",
+            "promotion_reason": "independent_holdout_and_authorization_required",
         }
 
     learner = OnlineLearner(
@@ -225,9 +299,22 @@ def run_once(args: argparse.Namespace) -> dict:
     # 把当前窗口填满（从最近样本回填）
     fed = 0
     skipped = 0
+    seen = set()
     for row in samples:
-        features = list(row.get("features") or [])
-        if len(features) != 16:
+        if not isinstance(row, dict):
+            skipped += 1
+            continue
+        features = row.get("features")
+        if (
+            not isinstance(features, list)
+            or len(features) != 16
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in features
+            )
+        ):
             skipped += 1
             continue
         action_str = str(row.get("action") or "").strip().lower()
@@ -236,6 +323,19 @@ def run_once(args: argparse.Namespace) -> dict:
             continue
         action_idx = PROCESSOR_TO_IDX[action_str]
         reward, sla_hit, success = _extract_reward(row)
+        extra = row.get("extra")
+        reference = extra.get("trace_quality_ref") if isinstance(extra, dict) else None
+        identity = json.dumps(reference, sort_keys=True) if isinstance(reference, dict) else ""
+        try:
+            verified = (
+                reward is not None and identity not in seen and _verified_training_sample(row)
+            )
+        except RECOVERABLE_ERRORS:
+            verified = False
+        if not verified:
+            skipped += 1
+            continue
+        seen.add(identity)
         learner.record_decision(
             features=features,
             action=action_idx,
@@ -244,8 +344,6 @@ def run_once(args: argparse.Namespace) -> dict:
             success=success,
         )
         fed += 1
-
-    _save_state(new_offset)
 
     result = {
         "new_samples": len(samples),
@@ -258,6 +356,8 @@ def run_once(args: argparse.Namespace) -> dict:
         "nn_accuracy": None,
         "canary_mode": None,
         "canary_ratio": None,
+        "promotion_status": "BLOCKED",
+        "promotion_reason": "independent_holdout_and_authorization_required",
     }
 
     logger.info(
@@ -271,43 +371,33 @@ def run_once(args: argparse.Namespace) -> dict:
 
     # 检查是否触发更新
     if learner.should_update():
+        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
         logger.info("窗口达阈值 %d，触发在线更新...", args.update_threshold)
-        new_version = learner.update_policy()
+        new_version = learner.update_policy(dataset_sha256=canonical_digest(sorted(seen)))
         if new_version:
             result["updated"] = True
             result["new_version"] = new_version
             logger.info("在线更新成功：新版本 v%s", new_version)
             # 更新后清空窗口（下次从零开始积累）
             learner._window.clear()
+            _save_state(new_offset, dataset_digest=dataset_digest or None)
 
-            # 评估新版本准确率并自动调整 canary
-            accuracy = _evaluate_nn_accuracy(samples)
-            canary_ratio, mode = _auto_adjust_canary(accuracy)
-            _write_canary_state(canary_ratio, mode, accuracy, new_version)
-            result["nn_accuracy"] = accuracy
-            result["canary_mode"] = mode
-            result["canary_ratio"] = canary_ratio
-            logger.info(
-                "自动切灰度：accuracy=%.4f → mode=%s ratio=%.2f",
-                accuracy,
-                mode,
-                canary_ratio,
-            )
+            # Candidate training rows are never reused as their own exam.
+            # The existing independent review / authorized release path owns
+            # promotion. Keep the current model and canary unchanged here.
         else:
             logger.warning("在线更新失败")
     else:
+        # The daemon's learner is per tick. Keep valid sub-threshold records at
+        # the original offset so the next tick can accumulate them losslessly.
+        if not fed:
+            _save_state(new_offset)
         logger.info(
             "窗口 %d/%d，未达阈值，不更新",
             len(learner._window),
             args.update_threshold,
         )
-        # 即使不更新，也评估当前 policy 准确率并调整 canary
-        accuracy = _evaluate_nn_accuracy(samples)
-        canary_ratio, mode = _auto_adjust_canary(accuracy)
-        _write_canary_state(canary_ratio, mode, accuracy, None)
-        result["nn_accuracy"] = accuracy
-        result["canary_mode"] = mode
-        result["canary_ratio"] = canary_ratio
 
     return result
 
@@ -370,14 +460,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         result = run_once(args)
-        canary_info = ""
-        if result.get("canary_mode"):
-            canary_info = f"，accuracy={result['nn_accuracy']:.4f} → {result['canary_mode']}({result['canary_ratio']:.2f})"
         print(
             f"[once] 新样本 {result['new_samples']}，喂入 {result['fed_to_learner']}，"
             f"窗口 {result['window_size']}/{result['update_threshold']}"
             + (f"，更新 → v{result['new_version']}" if result["updated"] else "，未更新")
-            + canary_info
         )
         return 0
 

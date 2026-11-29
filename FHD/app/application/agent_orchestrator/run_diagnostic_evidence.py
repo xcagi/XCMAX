@@ -398,6 +398,29 @@ def replay_reproduction(snapshot: dict[str, Any]) -> dict[str, Any] | None:
         raise ValueError("invalid diagnostic reproduction snapshot") from exc
 
 
+def diagnostic_regression_case(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Automatically turn a sanitized failure into an inert, frozen regression.
+
+    The existing replay adapter is the runner. No file paths, command strings,
+    model credentials, production tools or raw customer inputs are executable.
+    This proves classifier reproducibility, never a successful business repair.
+    """
+    finding = replay_reproduction(snapshot)
+    body = {
+        "protocol": "xcagi.diagnostic-regression.v1",
+        "case_id": snapshot["sha256"],
+        "snapshot_sha256": snapshot["sha256"],
+        "runner": "run_diagnostic_evidence.replay_reproduction",
+        "execution_mode": "diagnostic_snapshot_only",
+        "expected_sha256": diagnostic_digest(finding),
+        "classification_replay": "PASS",
+        "real_model_exam": "BLOCKED",
+        "business_repair_verified": False,
+        "production_side_effects_allowed": False,
+    }
+    return {**body, "sha256": diagnostic_digest(body)}
+
+
 def build_diagnostic_evidence(
     run,
     execution,
@@ -409,6 +432,7 @@ def build_diagnostic_evidence(
     stale_after_seconds=300.0,
     missing_child_refs=(),
 ):
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
     from app.application.agent_orchestrator.task_context import ensure_run_trace
 
     context = _dict(run.metadata.get("task_context"))
@@ -466,6 +490,8 @@ def build_diagnostic_evidence(
         },
         "business_replay_allowed": False,
         "reproduction": reproduction,
+        "regression_case": diagnostic_regression_case(reproduction),
+        "trace_quality": grade_trace(run),
         "diagnosis": "suspected"
         if finding["kind"]
         in {

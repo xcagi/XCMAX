@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import os
 import random
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 from app.neuro_bus.routing.policy_nn import (
     get_policy,
@@ -34,6 +39,22 @@ def _manifest_path() -> Path:
 
 def _policies_dir() -> Path:
     return writable_policies_dir()
+
+
+def _read_manifest() -> dict:
+    path = _manifest_path()
+    manifest = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.is_file()
+        else {"active_version": "0", "policies": []}
+    )
+    if (
+        not isinstance(manifest, dict)
+        or not isinstance(manifest.get("policies"), list)
+        or any(not isinstance(entry, dict) for entry in manifest["policies"])
+    ):
+        raise ValueError("routing policy manifest is invalid")
+    return manifest
 
 
 class OnlineLearner:
@@ -91,14 +112,43 @@ class OnlineLearner:
         """窗口样本数 >= update_threshold 时触发更新。"""
         return len(self._window) >= self.update_threshold
 
-    def update_policy(self) -> str | None:
+    def update_policy(self, *, dataset_sha256: str | None = None) -> str | None:
+        """Save one candidate per frozen cohort; resume after a cursor-write crash."""
+        try:
+            if dataset_sha256 is not None and (
+                len(dataset_sha256) != 64
+                or any(char not in "0123456789abcdef" for char in dataset_sha256)
+            ):
+                raise ValueError("invalid routing training dataset identity")
+            directory = _policies_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(directory / ".online-training.lock"), timeout=0):
+                if dataset_sha256:
+                    for entry in _read_manifest()["policies"]:
+                        if entry.get("training_dataset_sha256") != dataset_sha256:
+                            continue
+                        version = str(entry.get("version", ""))
+                        if (
+                            not version.isdigit()
+                            or entry.get("path") != f"policy_v{version}.pt"
+                            or self._compute_sha256(resolve_policy_file(entry["path"]))
+                            != entry.get("sha256")
+                        ):
+                            raise ValueError("routing candidate evidence has changed")
+                        return version
+                return self._train_candidate(dataset_sha256)
+        except RECOVERABLE_ERRORS as exc:
+            logger.error("online candidate update failed: %s", exc)
+            return None
+
+    def _train_candidate(self, dataset_sha256: str | None) -> str | None:
         """从滑动窗口采样，off-policy 修正后增量更新策略。
 
         步骤：
         1. 从窗口采样全部样本
         2. 计算重要性采样权重 IS = 1/π(action|features)（π 用当前 policy 的 softmax 概率）
         3. SGD on reward-weighted CrossEntropyLoss with sample weights
-        4. 保存新版本 policy_v{N+1}.pt + 更新 manifest.json
+        4. 保存新候选 policy_v{N+1}.pt，不替换当前推理策略
         5. 返回新版本号；失败返回 None
 
         torch 不可用时优雅降级返回 None。
@@ -111,12 +161,14 @@ class OnlineLearner:
             logger.info("empty window, skip online update")
             return None
 
-        policy = get_policy()
-        if policy is None:
+        active_policy = get_policy()
+        if active_policy is None:
             logger.warning("no active policy loaded, skip online update")
             return None
 
         try:
+            # An unevaluated candidate must not mutate the inference singleton.
+            policy = copy.deepcopy(active_policy)
             # 1. 准备训练数据
             samples = list(self._window)
             features_list = [s[0] for s in samples]
@@ -156,12 +208,14 @@ class OnlineLearner:
             policy.eval()
 
             # 6. 保存新版本
+            directory = _policies_dir()
+            directory.mkdir(parents=True, exist_ok=True)
             new_version = self._next_version()
-            new_path = _policies_dir() / f"policy_v{new_version}.pt"
+            new_path = directory / f"policy_v{new_version}.pt"
+            if new_path.exists():
+                raise FileExistsError("candidate policy version already exists")
             save_policy_state_dict(new_path, policy)
-
-            # 7. 更新 manifest
-            self._update_manifest(new_version, new_path)
+            self._update_manifest(new_version, new_path, dataset_sha256=dataset_sha256)
 
             logger.info(
                 "online update done: version=%s, samples=%d, loss=%.4f",
@@ -177,32 +231,40 @@ class OnlineLearner:
     def _next_version(self) -> str:
         """从 manifest 读取最大版本号 +1。"""
         try:
-            manifest_file = _manifest_path()
-            if not manifest_file.is_file():
-                return "1"
-            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            manifest = _read_manifest()
             versions = [
                 int(p.get("version", "0"))
                 for p in manifest.get("policies", [])
                 if str(p.get("version", "")).isdigit()
             ]
-            max_v = max(versions) if versions else 0
+            active = str(manifest.get("active_version", "0"))
+            # A crash after saving weights may precede the manifest rename.
+            # Retain such unaccepted artifacts, and allocate beyond them rather
+            # than permanently retrying/overwriting the same orphaned path.
+            disk_versions = {
+                int(value)
+                for path in _policies_dir().glob("policy_v*.pt")
+                if (value := path.stem.removeprefix("policy_v")).isdigit()
+            }
+            if orphaned := disk_versions - set(versions):
+                logger.warning(
+                    "retaining %d unregistered routing candidate artifacts", len(orphaned)
+                )
+            max_v = max([*versions, *disk_versions, int(active) if active.isdigit() else 0])
             return str(max_v + 1)
-        except RECOVERABLE_ERRORS:
-            return "1"
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError("routing policy manifest cannot allocate a candidate") from exc
 
-    def _update_manifest(self, version: str, weights_path: Path) -> None:
-        """更新 manifest.json：追加新版本，设置 active_version。"""
+    def _update_manifest(
+        self, version: str, weights_path: Path, *, dataset_sha256: str | None = None
+    ) -> None:
+        """Append an unevaluated candidate while preserving the active version."""
         # 读取走 userData→bundle 回退；写入必须落可写目录（桌面 bundle 只读）
-        manifest_file = _manifest_path()
         write_file = resolve_policy_file("manifest.json", for_write=True)
         try:
-            if manifest_file.is_file():
-                manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            else:
-                manifest = {"active_version": "0", "policies": []}
-        except RECOVERABLE_ERRORS:
-            manifest = {"active_version": "0", "policies": []}
+            manifest = _read_manifest()
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError("routing policy manifest is unavailable") from exc
 
         sha256 = self._compute_sha256(weights_path)
         trained_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -212,16 +274,31 @@ class OnlineLearner:
             "path": f"policy_v{version}.pt",
             "sha256": sha256,
             "trained_at": trained_at,
+            "status": "candidate",
+            "acceptance": "BLOCKED",
+            "acceptance_reason": "independent_holdout_and_authorization_required",
         }
+        if dataset_sha256 is not None:
+            new_entry["training_dataset_sha256"] = dataset_sha256
 
-        # 移除同版本旧条目（幂等）
-        manifest["policies"] = [
-            p for p in manifest.get("policies", []) if str(p.get("version")) != version
-        ]
+        if str(manifest.get("active_version")) == version or any(
+            str(entry.get("version")) == version for entry in manifest.get("policies", [])
+        ):
+            raise ValueError("routing policy candidate version already exists")
         manifest["policies"].append(new_entry)
-        manifest["active_version"] = version
-
-        write_file.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=write_file.parent, delete=False
+            ) as output:
+                temporary = Path(output.name)
+                json.dump(manifest, output, ensure_ascii=False, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, write_file)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _compute_sha256(path: Path) -> str:
