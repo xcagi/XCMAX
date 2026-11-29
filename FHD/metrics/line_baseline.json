@@ -1,5 +1,5 @@
 {
-  "lines": 2841039,
+  "lines": 2841323,
   "updated": "2026-11-29",
-  "note": "PR #3683 charter-150 approval/execution/data-boundary fixes: adds approval workspace components and runtime scheduler regressions (+840 lines net); required evidence for charter compliance, no removable equivalent"
+  "note": "PR #3687 self-heal repository transfer verification: +280 lines of GitHub stable-ID verification and exact-SHA regressions after #3683 landed; no removable equivalent"
 }
