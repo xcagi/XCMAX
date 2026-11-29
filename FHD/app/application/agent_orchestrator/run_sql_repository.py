@@ -758,7 +758,9 @@ class SQLAlchemyAgentRunRepository:
             if previous is None:
                 raise ValueError("原任务不存在，不能续跑")
             if previous.metadata.get("runtime_type") == "xiaox":
-                from app.infrastructure.xiaox.binding import validate_failed_retry_update
+                from app.infrastructure.xiaox.receipt_projection import (
+                    validate_failed_retry_update,
+                )
 
                 validate_failed_retry_update(db, run, previous)
             else:

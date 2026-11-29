@@ -1165,9 +1165,13 @@ def test_pause_resume_and_cancel_historical_run(local_tools, trusted_actor, monk
         assert cancelled["final_output"]["cancelled"] is True
 
 
-def test_retry_agent_run_preserves_original_plan_and_task_identity() -> None:
+def test_retry_agent_run_preserves_original_plan_and_task_identity(
+    local_tools, trusted_actor, monkeypatch
+) -> None:
     repository = get_agent_run_repository()
-    client = _client("owner")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, role="admin")
+    client = _client(actor=actor)
     created = client.post(
         "/api/agent/tasks",
         json={
@@ -1178,10 +1182,24 @@ def test_retry_agent_run_preserves_original_plan_and_task_identity() -> None:
             "params": {"keyword": "库存"},
         },
     ).json()["data"]
-    original = repository.get(created["run_id"])
-    original.status, original.steps[0].status = "failed", "failed"
-    repository.save(original)
-    get_task_execution_repository().transition(original.run_id, "failed", error_code="tool_failed")
+    grant = client.get(f"/api/agent/runs/{created['run_id']}").json()["approval"]["grant"]
+    approved = client.post(
+        f"/api/agent/runs/{created['run_id']}/continue", json={"approval_grant": grant}
+    )
+    assert approved.status_code == 202
+    assert approved.json()["data"]["status"] == "queued"
+    with patch(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool",
+        return_value={
+            "success": False,
+            "error_code": "query_failed",
+            "message": "原查询失败",
+        },
+    ) as original_execute:
+        original = _drain_background_run(created["run_id"])
+    assert original.status == "failed", original.error
+    assert original.steps[0].status == "failed"
+    original_execute.assert_called_once()
     with patch("app.application.facades.tools_facade.execute_registered_workflow_tool") as execute:
         response = client.post(
             f"/api/agent/runs/{original.run_id}/retry",
@@ -1193,14 +1211,14 @@ def test_retry_agent_run_preserves_original_plan_and_task_identity() -> None:
             },
         )
         replay = client.post(f"/api/agent/runs/{original.run_id}/retry", json={})
-    assert response.status_code == replay.status_code == 200
+    assert response.status_code == replay.status_code == 200, (response.text, replay.text)
     assert response.json()["data"]["run_id"] == replay.json()["data"]["run_id"] == original.run_id
     retried = repository.get(original.run_id)
     assert retried.metadata["task_context"] == original.metadata["task_context"]
     assert retried.metadata["plan"] == original.metadata["plan"]
     assert retried.steps[0].step_id == original.steps[0].step_id
     assert retried.status == get_task_execution_repository().get(original.run_id).state == "queued"
-    assert len(repository.list_recent(user_id="owner")) == 1
+    assert len(repository.list_recent(user_id=str(actor.user_id))) == 1
     execute.assert_not_called()
 
 
@@ -1467,10 +1485,14 @@ def test_task_ssot_lists_details_and_archives_per_tenant() -> None:
     assert client.get("/api/agent/tasks").json()["count"] == 0
 
 
-def test_completed_workspace_result_is_durably_marked_read_per_tenant() -> None:
+def test_completed_workspace_result_is_durably_marked_read_per_tenant(
+    local_tools, trusted_actor, monkeypatch
+) -> None:
     repository = get_agent_run_repository()
     repository.clear()
-    client = _client("workspace-owner", tenant_id="tenant-a")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, tenant_id=7, role="admin")
+    client = _client(actor=actor)
     body = {
         "task_id": "workspace-result-001",
         "title": "客户B销售结果",
@@ -1479,11 +1501,20 @@ def test_completed_workspace_result_is_durably_marked_read_per_tenant() -> None:
         "params": {"keyword": "客户B"},
     }
     created = client.post("/api/agent/tasks", json=body).json()["data"]
-    run = repository.get(created["run_id"])
-    assert run is not None
-    run.status = "completed"
-    run.steps[0].status = "completed"
-    repository.save(run)
+    grant = client.get(f"/api/agent/runs/{created['run_id']}").json()["approval"]["grant"]
+    approved = client.post(
+        f"/api/agent/runs/{created['run_id']}/continue", json={"approval_grant": grant}
+    )
+    assert approved.status_code == 202
+    assert approved.json()["data"]["status"] == "queued"
+    with patch(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool",
+        return_value={"success": True, "data": [{"name": "客户B"}]},
+    ) as execute:
+        run = _drain_background_run(created["run_id"])
+    assert run.status == "completed", run.error
+    assert run.steps[0].status == run.tool_calls[0].status == "completed"
+    execute.assert_called_once()
 
     unread = client.get("/api/agent/tasks").json()["data"][0]
     assert unread["attention_state"] == "result_unread"
@@ -1499,7 +1530,7 @@ def test_completed_workspace_result_is_durably_marked_read_per_tenant() -> None:
     assert persisted["attention_state"] == ""
     assert persisted["unread_count"] == 0
     assert (
-        _client("workspace-owner", tenant_id="tenant-b")
+        _client(str(actor.user_id), tenant_id="other-tenant")
         .post(f"/api/agent/tasks/{body['task_id']}/read")
         .status_code
         == 404

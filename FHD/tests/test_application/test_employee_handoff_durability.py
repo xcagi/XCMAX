@@ -452,7 +452,7 @@ def test_inflight_handoff_reads_original_child_then_accepts_its_late_receipt(
     monkeypatch.setattr(AgentOrchestrator, "start_run_from_plan", defer)
     first = _commit(handoff_env)
     assert first["success"] is False
-    assert first["execution_state"] == "running"
+    assert first["execution_state"] == "queued"
     assert not first.get("reconciliation_required")
     assert first["retryable"] is False
     drop_process_idempotency_memory()
@@ -460,6 +460,7 @@ def test_inflight_handoff_reads_original_child_then_accepts_its_late_receipt(
     repository = handoff_env.repository()
     original_parent = repository.get(first["parent_run_id"])
     child = repository.get(first["child_run_id"])
+    assert child.status == "queued"
     assert not child.tool_calls
     AgentOrchestrator(repository=repository).execute_dispatched_run(child.run_id)
     completed = repository.get(child.run_id)
