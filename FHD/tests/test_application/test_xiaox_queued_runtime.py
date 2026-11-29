@@ -668,3 +668,53 @@ def test_legacy_source_cannot_skip_parent_receipt_validation():
 
     with pytest.raises(PermissionError, match="来源校验"):
         action_parent({"source": "codex_runtime", "parent_run_id": "old"})
+
+
+def test_missing_model_terminal_freezes_only_verified_read_receipts():
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.infrastructure.xiaox.receipt_projection import (
+        frozen_analysis_receipts,
+        missing_model_read_evidence,
+    )
+
+    parent = AgentRun(user_id="2", message="read and analyze", status="paused")
+    call = {
+        "tool_id": "excel_analysis",
+        "action": "read",
+        "params": {"file_path": "original-upload", "sheet_name": "sheet"},
+    }
+    call.update(
+        state="completed",
+        read_only=True,
+        fingerprint=canonical_digest(call),
+        child_run_id="child",
+        child_task_id="task",
+        receipt={
+            "success": True, "verified": True, "status": "completed",
+            "run_id": "child", "task_id": "task",
+        },
+    )
+    metadata = {
+        "revoked": True,
+        "calls": {"read": call},
+        "model_requests": {
+            "model-original": {
+                "state": "reserved", "gateway_kind": "market", "purpose": "execution",
+                "gateway_receipt_state": "receipt_missing",
+            },
+        },
+    }
+    parent.metadata["xiaox_runtime"] = metadata
+    assert missing_model_read_evidence(parent) == (
+        "model-original", {"read": canonical_digest(call["receipt"])}
+    )
+    call["read_only"] = False
+    assert missing_model_read_evidence(parent) is None
+    call["read_only"] = True
+    _, reads = missing_model_read_evidence(parent)
+    metadata["receipt_only_analysis"] = {"reads": reads}
+    assert frozen_analysis_receipts(metadata)["read"]["receipt"] == call["receipt"]
+    call["receipt"]["status"] = "unknown"
+    with pytest.raises(XiaoxBindingError, match="原读取回执已变化"):
+        frozen_analysis_receipts(metadata)

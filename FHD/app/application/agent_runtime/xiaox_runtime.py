@@ -976,11 +976,16 @@ async def run_xiaox_agent(
                 metadata["dispatch_phase"] = "preparing"
 
         mutate(begin_active)
+        evidence_analysis = grant.binding.metadata.get("receipt_only_analysis")
+        scope = (
+            f'{run_id}:receipt-only:{evidence_analysis["previous_thread_id"]}'
+            if evidence_analysis else run_id
+        )
         actual_config = replace(
             config,
             provider_token=grant.model_token,
             mcp_token=grant.mcp_token,
-            scope_id=hashlib.sha256(run_id.encode()).hexdigest(),
+            scope_id=hashlib.sha256(scope.encode()).hexdigest(),
             turn_timeout_seconds=timeout,
             enforce_turn_deadline=task_has_deadline,
         )
@@ -1068,7 +1073,12 @@ async def run_xiaox_agent(
             runtime_status = "completed"
         else:
             goal_feedback = _compensation_feedback(binding, rows)
-            from app.infrastructure.xiaox.receipt_projection import resumed_model_output
+            from app.infrastructure.xiaox.receipt_projection import (
+                frozen_analysis_receipts,
+                resumed_model_output,
+            )
+
+            receipt_only = bool(binding.metadata.get("receipt_only_analysis"))
 
             if recovered := resumed_model_output(binding.run):
                 goal_feedback = json.dumps(
@@ -1106,7 +1116,9 @@ async def run_xiaox_agent(
                                 "binding_conflict", "恢复返回了不同的 Xiaox 会话"
                             )
                     else:
-                        conversation, quoted_history = _split_conversation_history(binding)
+                        conversation, quoted_history = (
+                            ([], []) if receipt_only else _split_conversation_history(binding)
+                        )
                         thread_id = await active.start_thread(
                             developer_instructions=developer_instructions,
                             **({"history": conversation} if conversation else {}),
@@ -1135,16 +1147,28 @@ async def run_xiaox_agent(
                     )
                     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
 
-                    text = _input_text(
-                        task,
-                        quoted_history,
-                        input_data,
-                        goal=binding.run.metadata.get("runtime_goal_contract"),
-                        answers=goal_answers(binding.run),
-                        recalled_attachment=await asyncio.to_thread(
-                            recalled_attachment_view, binding.run, binding.context
-                        ),
-                    )
+                    if receipt_only:
+                        text = json.dumps(
+                            {
+                                "instruction": "仅用以下已核验的原读取回执补齐分析并交付原目标。"
+                                "不得打开附件、重读工具或补造数据。预览行与原始读取冲突时，以原始读取为准。",
+                                "original_request": binding.run.metadata["runtime_goal_contract"]["request"]["text"],
+                                "verified_reads": frozen_analysis_receipts(binding.metadata),
+                            },
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        )
+                    else:
+                        text = _input_text(
+                            task,
+                            quoted_history,
+                            input_data,
+                            goal=binding.run.metadata.get("runtime_goal_contract"),
+                            answers=goal_answers(binding.run),
+                            recalled_attachment=await asyncio.to_thread(
+                                recalled_attachment_view, binding.run, binding.context
+                            ),
+                        )
                     result["session_messages"] = [{"role": "user", "content": task}]
                     action_schema = None
                     structured_plan = (

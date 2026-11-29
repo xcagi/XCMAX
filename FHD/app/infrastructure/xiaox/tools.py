@@ -281,6 +281,14 @@ class XiaoxToolBridge:
         with self._scope(token) as binding:
             if name not in XIAOX_TOOL_NAMES:
                 raise XiaoxBindingError("unknown_tool", "工具不属于当前运行接口")
+            if binding.metadata.get("receipt_only_analysis"):
+                from app.infrastructure.xiaox.receipt_projection import frozen_analysis_receipts
+
+                receipts = frozen_analysis_receipts(binding.metadata)
+                key = arguments.get("call_id")
+                if name == "task_evidence" and isinstance(key, str) and key in receipts:
+                    return receipts[key]["receipt"]
+                raise XiaoxBindingError("evidence_only", "本轮只允许查看原已核验回执")
             arguments = self._normalize_workbook_arguments(binding, name, arguments)
             violations = validate_arguments(arguments)[:16] if validate_arguments else []
             binding = self.store.admit_tool_invocation(

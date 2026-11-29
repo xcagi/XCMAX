@@ -474,7 +474,10 @@ def control_xiaox_run(
     """Called only after the normal route's authenticated ownership check."""
     from app.application.agent_runtime.gateway import run_runtime_task
     from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
-    from app.infrastructure.xiaox.receipt_projection import reconcile_model_receipts
+    from app.infrastructure.xiaox.receipt_projection import (
+        missing_model_read_evidence,
+        reconcile_model_receipts,
+    )
 
     store = XiaoxBindingStore(orchestrator._repo)
     data = body or {}
@@ -512,6 +515,29 @@ def control_xiaox_run(
             if run.status != "paused" or binding.metadata.get("generation") != original_generation:
                 raise XiaoxBindingError("binding_conflict", "对账期间原任务状态已变化")
             store._validate_authority(run, binding.metadata)
+        missing = next(
+            (
+                key
+                for key, call in (binding.metadata.get("model_requests") or {}).items()
+                if call.get("state") in {"reserved", "unknown"}
+                and call.get("gateway_receipt_state") == "receipt_missing"
+            ),
+            None,
+        )
+        analysis = (
+            missing_model_read_evidence(run)
+            if missing and action == "resume" and not ({"message", "attachment_upload_ids"} & data.keys())
+            else None
+        )
+        if missing and analysis is None:
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error_code": "model_receipt_missing",
+                    "message": f"原模型请求 {missing} 的终态回执缺失，原任务及工具回执已保留。",
+                },
+                status_code=409,
+            )
         if model_unsettled(binding.metadata) and any(
             call.get("state") in {"reserved", "unknown"}
             and call.get("gateway_receipt_state") == "settling"
@@ -525,7 +551,7 @@ def control_xiaox_run(
                 },
                 status_code=409,
             )
-        if requires_retry_reconciliation(run) or model_unsettled(binding.metadata):
+        if requires_retry_reconciliation(run) or (model_unsettled(binding.metadata) and analysis is None):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚需核对，不能续跑")
         rows = store.receipt_snapshot(run.run_id)
         if any(row.get("state") in {"unknown", "claimed"} for row in rows):
@@ -602,6 +628,22 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
+                if analysis:
+                    if missing_model_read_evidence(parent) != analysis:
+                        raise XiaoxBindingError("evidence_mismatch", "原回执已变化，不能恢复")
+                    model_key, reads = analysis
+                    # Keep the original request, its budget reservation and attempt number.
+                    # Only the already-audited missing terminal releases the execution gate.
+                    metadata["model_requests"][model_key]["state"] = "receipt_missing"
+                    metadata["model_reconciliation_required"] = False
+                    metadata["receipt_only_analysis"] = {
+                        "reads": reads, "previous_thread_id": metadata.pop("thread_id", None),
+                    }
+                    parent.add_event(
+                        "runtime.model.receipt_only_resume",
+                        "仅沿用已核验的读取回执恢复分析",
+                        {"model_request_id": model_key, "read_call_ids": list(reads)},
+                    )
                 parent.status = "running"
                 parent.error = ""
                 parent.metadata["control"] = {

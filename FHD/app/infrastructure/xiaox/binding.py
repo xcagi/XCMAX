@@ -651,6 +651,8 @@ class XiaoxBindingStore:
         def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal created
             created = False
+            if metadata.get("receipt_only_analysis"):
+                raise XiaoxBindingError("evidence_only", "本轮只允许查看原已核验回执")
             if metadata.get("active_phase") == "verification":
                 raise XiaoxBindingError("verification_only", "独立核验阶段不能派发业务工具")
             if metadata.get("waiting_input"):

@@ -265,6 +265,7 @@ def preserve_run_evidence(
     if allow_verified_xiaox_recovery and run.status == "queued":
         from app.infrastructure.xiaox.receipt_projection import (
             MODEL_RECEIPT_SOURCE,
+            evidence_analysis_setup_failed,
             model_receipt_recovery,
         )
 
@@ -272,8 +273,13 @@ def preserve_run_evidence(
         key = pending.get("request_key")
         request = (run.metadata.get("runtime_requests") or {}).get(key) or {}
         settled_model_only = (
-            request.get("source") == MODEL_RECEIPT_SOURCE
-            and model_receipt_recovery(previous) == (key, request.get("model_request_id"))
+            (
+                evidence_analysis_setup_failed(previous)
+                or (
+                    request.get("source") == MODEL_RECEIPT_SOURCE
+                    and model_receipt_recovery(previous) == (key, request.get("model_request_id"))
+                )
+            )
             and run.metadata.get("xiaox_runtime") == old.get("xiaox_runtime")
             and run.metadata.get("runtime_goal_digest") == old.get("runtime_goal_digest")
             and not run.metadata.get("recovery")

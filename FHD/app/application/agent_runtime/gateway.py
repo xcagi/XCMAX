@@ -564,7 +564,11 @@ async def run_runtime_task_async(
                 return _duplicate_result(parent, request, repository)
             if not is_resume:
                 raise XiaoxBindingError("request_conflict", "原运行任务缺少已绑定的请求标识")
-            if parent.status != "blocked":
+            from app.infrastructure.xiaox.receipt_projection import evidence_analysis_setup_failed
+
+            if parent.status != "blocked" and not (
+                start_queued and evidence_analysis_setup_failed(parent)
+            ):
                 store._validate_control(parent)
         elif ancestor is not None:
             store._validate_control(ancestor)
