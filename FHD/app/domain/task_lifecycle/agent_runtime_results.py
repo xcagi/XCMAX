@@ -290,6 +290,11 @@ def pending_verification_reply(
         "goal_verification_schema_rejected": "核验服务未接受核验格式。",
         "goal_verification_output_incomplete": "核验服务返回的报告不完整。",
         "goal_verification_format_invalid": "核验服务返回的报告格式无效。",
+        "goal_verification_timeout": "独立核验未在时限内结束。",
+        "goal_verification_transport_error": "核验服务暂时未返回有效结果。",
+        "goal_verification_input_over_budget": "核验输入超出模型容量。",
+        "goal_verification_budget_exhausted": "独立核验额度已用完。",
+        "goal_verification_unavailable": "独立核验暂未生成有效报告。",
     }.get(report.get("error_code"))
     if report.get("error_code") == "goal_verification_invalid_gap" and any(
         isinstance(attempt, dict) and attempt.get("state") == "invalid_provenance"
@@ -360,6 +365,7 @@ def classify_runtime_result(
         for row in rows
     )
     if "unknown" in states or unbound_write or model_unsettled(metadata):
+        output = result.get("goal_response", result.get("output"))
         result.update(
             exit_status="unknown",
             execution_state="unknown",
@@ -369,6 +375,25 @@ def classify_runtime_result(
             error="执行或模型计量结果尚未确定，请核对原任务回执",
             output="执行或模型计量结果尚未确定，请核对原任务回执。",
         )
+        remaining_models = [
+            call
+            for call in (metadata.get("model_requests") or {}).values()
+            if call.get("state") in {"reserved", "unknown"}
+        ]
+        if (
+            metadata.get("direct_chat_delivery") is True
+            and runtime_status == "completed"
+            and not metadata.get("waiting_input")
+            and remaining_models
+            and all(call.get("purpose") == "verification" for call in remaining_models)
+            and all(row.get("read_only") is True and receipt_verified(row) for row in rows)
+            and isinstance(output, str)
+            and output.strip()
+        ):
+            result["pending_verification_reply"] = {
+                "text": output,
+                "reason": "核验请求仍在对账。答复已生成，核验状态待确认。",
+            }
         return "blocked"
     if states & WAITING_STATES:
         waiting = [row.get("receipt") or {} for row in rows if receipt_state(row) in WAITING_STATES]
@@ -466,14 +491,18 @@ def classify_runtime_result(
             output="部分业务写入已确认，后续操作未完成；请核对原任务回执，勿重复提交。",
         )
         return "blocked"
-    direct_chat_delivery = (
+    candidate = (
+        pending_verification_reply(reviewed_output, rows, metadata, report)
+        if not coverage["completed"]
+        else None
+    )
+    advisory_reply = (
         completion_mode == "auto"
         and runtime_status == "completed"
         and metadata.get("direct_chat_delivery") is True
-        and bool(reviewed_output.strip())
-        and all(row.get("read_only") is True and receipt_verified(row) for row in rows)
+        and candidate is not None
     )
-    mode = "reply" if direct_chat_delivery else str(coverage["mode"])
+    mode = "reply" if advisory_reply else str(coverage["mode"])
     if runtime_status != "completed" and (
         not coverage["completed"] or mode == "reply" or runtime_status in {"cancelled", "paused"}
     ):
@@ -486,8 +515,8 @@ def classify_runtime_result(
             output="本轮运行尚未完成，未确认任务完成。",
         )
         return "failed"
-    if not (coverage["completed"] or direct_chat_delivery):
-        if candidate := pending_verification_reply(reviewed_output, rows, metadata, report):
+    if not (coverage["completed"] or advisory_reply):
+        if candidate:
             result["pending_verification_reply"] = candidate
         feedback = str(report.get("feedback") or "原始目标仍需逐项核对。")
         failure_output = {
@@ -521,6 +550,8 @@ def classify_runtime_result(
             runtime_completed=True,
         )
         return "failed"
+    if advisory_reply and candidate:
+        result["verification_advisory"] = candidate["reason"]
     result["goal_response"] = reviewed_output
     if mode == "business" and (runtime_status != "completed" or not reviewed_output.strip()):
         result.update(

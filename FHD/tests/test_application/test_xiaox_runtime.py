@@ -119,28 +119,60 @@ def test_reply_is_completed_without_claiming_business_success(setup_runtime):
 
 
 @pytest.mark.parametrize("effect", ["text", "read", "write", "unconfirmed_read"])
-def test_chat_only_skips_review_for_text_and_confirmed_reads(setup_runtime, effect):
+def test_verifier_failure_preserves_chat_reply_without_approving_effect(
+    setup_runtime, monkeypatch, effect
+):
+    from app.application.agent_runtime import goal_verifier
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
     invoke, _ = setup_runtime
-    rows = (
-        []
-        if effect == "text"
-        else [{**receipt(verified=effect != "unconfirmed_read"), "read_only": effect != "write"}]
-    )
+    rows = [] if effect == "text" else [
+        {**receipt(verified=effect != "unconfirmed_read"), "read_only": effect != "write"}
+    ]
     store = Store(rows=rows)
     store.run.metadata["runtime_direct_chat_delivery"] = True
-    store.review_kind = "write" if effect == "write" else "read"
-    result = asyncio.run(
-        invoke(store, Transport(store, completed("原答复")), completion_mode="auto")
-    )
+    original = goal_verifier.verify_runtime_goal
 
+    def unavailable(*args, **kwargs):
+        report = original(*args, **kwargs)
+        report.update(
+            status="unavailable", accepted=False, review=None,
+            error_code="goal_verification_timeout",
+        )
+        report["report_digest"] = canonical_digest(
+            {key: value for key, value in report.items() if key != "report_digest"}
+        )
+        return report
+
+    monkeypatch.setattr(goal_verifier, "verify_runtime_goal", unavailable)
+    result = asyncio.run(invoke(store, Transport(store, completed("原答复")), completion_mode="auto"))
+    assert "runtime_goal_verification_task" in store.run.metadata
+    assert result["business_completed"] is False
     if effect in {"text", "read"}:
         assert result["exit_status"] == "reply_completed"
         assert result["output"] == "原答复"
-        assert result["business_completed"] is False
-        assert "runtime_goal_verification_task" not in store.run.metadata
+        assert result["verification_advisory"]
     else:
-        assert "runtime_goal_verification_task" in store.run.metadata
         assert result["exit_status"] != "reply_completed"
+
+
+@pytest.mark.parametrize("purpose", ["execution", "verification"])
+def test_chat_preserves_only_ready_answer_when_model_charge_is_unknown(purpose):
+    from app.application.agent_runtime.chat import runtime_chat_payload
+    from app.domain.task_lifecycle.agent_runtime_results import classify_runtime_result
+
+    result = {"output": "原答复"}
+    status = classify_runtime_result(
+        result, [],
+        {"direct_chat_delivery": True, "model_requests": {
+            "pending": {"state": "unknown", "purpose": purpose},
+        }},
+        "auto", "completed",
+    )
+    payload = runtime_chat_payload(result)
+    assert status == "blocked" and payload["requires_reconciliation"] is True
+    assert payload["success"] is False
+    assert ("原答复" in payload["response"]) is (purpose == "verification")
 
 
 def test_reply_delivers_final_answer_without_commentary(setup_runtime):

@@ -393,7 +393,6 @@ async def run_xiaox_agent(
     turn_deadline: asyncio.Timeout | None = None
     fatal_error: Exception | None = None
     verification_only = False
-    direct_chat_delivery = False
     task_has_deadline = True
 
     def mutate(fn: Callable[[AgentRun, dict[str, Any]], None]) -> Any:
@@ -656,7 +655,13 @@ async def run_xiaox_agent(
                 rows,
                 {
                     **_classification_metadata(binding),
-                    "direct_chat_delivery": direct_chat_delivery and not verification_interrupted,
+                    "direct_chat_delivery": (
+                        binding.run.metadata.get("runtime_direct_chat_delivery") is True
+                        and output_channel(result["output"]) == "reply"
+                        and not binding.run.metadata.get("runtime_requested_deliverable")
+                        and not requires_actions(binding.metadata.get(CONTROL_KEY) or {})
+                        and not pending_tool_rejection(binding.run, binding.metadata, rows)
+                    ),
                 },
                 completion_mode,
                 "completed" if verification_interrupted else runtime_status,
@@ -732,7 +737,10 @@ async def run_xiaox_agent(
                     failure_stage="recovery",
                     failure_reason=message,
                 )
-            elif result.get("error_code") == "goal_verification_invalid_gap":
+            elif (
+                result.get("error_code") == "goal_verification_invalid_gap"
+                and result.get("reply_completed") is not True
+            ):
                 status = "blocked"
                 result.update(
                     ok=False,
@@ -1564,20 +1572,6 @@ async def run_xiaox_agent(
                                 result["plan_unavailable"] = plan_delivery.output
                         channel = output_channel(output) if not structured_plan else "reply"
                         control = binding.metadata[CONTROL_KEY]
-                        if (
-                            binding.run.metadata.get("runtime_direct_chat_delivery") is True
-                            and channel == "reply"
-                            and output.strip()
-                            and not structured_plan
-                            and not requires_actions(control)
-                            and not pending_tool_rejection(binding.run, binding.metadata, rows)
-                            and all(
-                                row.get("read_only") is True and _receipt_verified(row)
-                                for row in rows
-                            )
-                        ):
-                            direct_chat_delivery = True
-                            break
                         unchanged = control.get("last_review_signature") == review_signature(
                             binding.run, rows, output
                         )

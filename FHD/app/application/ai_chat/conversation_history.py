@@ -354,7 +354,9 @@ def restore_runtime_history_files(page: dict[str, Any], context: dict[str, Any])
                             row["metadata"] = json.dumps({**metadata, "ui": ui}, ensure_ascii=False)
                         row["content"] = _SECRET_TEXT.sub(
                             lambda match: f"{match.group(1) or match.group(3)}[已隐藏]",
-                            public_runtime_result(reply["text"])
+                            public_runtime_result(
+                                f"{reply['text']}\n\n> **核验提示**　{reply['reason']}"
+                            )
                             if direct_reply
                             else payload["response"],
                         )

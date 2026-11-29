@@ -107,17 +107,23 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
     text = str(result.get("output") or result.get("error") or "本轮执行未完成")
     pending_reply = result.get("pending_verification_reply")
     verification_pending = (
-        state == "blocked"
-        and result.get("ok") is False
-        and not reconciling
+        result.get("ok") is False
         and not result.get("pending_approval")
-        and result.get("exit_status")
-        in {"goal_verification_invalid_gap", "goal_verification_required"}
         and isinstance(pending_reply, dict)
         and bool(pending_reply.get("text") and pending_reply.get("reason"))
+        and (
+            state == "unknown"
+            or state == "blocked"
+            and not reconciling
+            and result.get("exit_status")
+            in {"goal_verification_invalid_gap", "goal_verification_required"}
+        )
     )
     if verification_pending:
         text = f"{pending_reply['text']}\n\n> **答复待核验**　{pending_reply['reason']}"
+    if state == "completed" and result.get("reply_completed") is True:
+        if reason := result.get("verification_advisory"):
+            text = f"{text}\n\n> **核验提示**　{reason}"
     qualification_blocked = (
         result.get("ok") is False
         and state == "blocked"
@@ -143,7 +149,7 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
         text = "本轮运行时限已耗尽，任务未完成。已收到的回执已保留。"
     if result.get("pending_approval"):
         text = "任务已进入审批，请通过审批入口处理；原任务及参数已保留。"
-    if result.get("reconciliation_required"):
+    if result.get("reconciliation_required") and not verification_pending:
         reason = {
             "runtime_budget_exhausted": "本轮运行时限已耗尽",
             "goal_verification_transport_error": "独立核验未收到模型网关的终态回执",
