@@ -345,6 +345,10 @@ def verify_independent_result(
 ) -> dict[str, Any]:
     """Read server-selected evidence under the original authenticated task scope."""
     action = (step.tool_id, step.action)
+    if action == ("super_employee", "execute"):
+        from app.application.super_employee.canonical import verify_receipt
+
+        return verify_receipt(run=run, step=step, call=call, output=output, context=context)
     attachment_read = action == ("conversation_history", "read_attachment")
     employee = (
         str(
@@ -393,6 +397,7 @@ def verify_independent_result(
     surface_action = supports_surface_verification(step.tool_id, step.action)
     from app.application.agent_orchestrator.verification_multitask import (
         OPERATIONS,
+        canonical_employee_request,
         employee_payload,
     )
 
@@ -401,6 +406,9 @@ def verify_independent_result(
         and str(employee_payload(step.params).get("continuity_action") or "").strip() in OPERATIONS
     )
     employee_admission = action == ("employee", "execute") and employee == "clerk"
+    employee_canonical = action == ("employee", "execute") and canonical_employee_request(
+        step.params
+    )
     office_stage = action == ("excel_import", "office_stage")
     template_mutation = step.tool_id == "document_template" and step.action in {
         "create",
@@ -450,6 +458,7 @@ def verify_independent_result(
         or kellai_action
         or surface_action
         or employee_admission
+        or employee_canonical
         or elt_preview
         or employee_completion
         or office_stage
@@ -507,6 +516,12 @@ def verify_independent_result(
             from app.application.agent_orchestrator.verification_workbook import verify_workbook
 
             return verify_workbook(run, step, call, output, context)
+        if employee_canonical:
+            from app.application.agent_orchestrator.verification_multitask import (
+                verify_canonical_employee_completion,
+            )
+
+            return verify_canonical_employee_completion(run, step, call, output, context, employee)
         if employee_completion:
             from app.application.agent_orchestrator.verification_multitask import (
                 verify_employee_completion,

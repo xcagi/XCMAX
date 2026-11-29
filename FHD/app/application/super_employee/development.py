@@ -175,7 +175,7 @@ class DevelopmentWorkflow:
         base_cwd: str,
         context: dict[str, Any] | None = None,
     ) -> str:
-        """开发任务全闭环：隔离 worktree → coding → view(验证,失败修一次) → push → 清理。"""
+        """兼容旧入口名；只执行一轮编码、验证和发布，失败交还调用方处理。"""
         persistent = self._worktrees.persistent_path()
         if persistent:
             with _relay_wt_lock(persistent):
@@ -215,19 +215,6 @@ class DevelopmentWorkflow:
             execution_started = True
             stage = "verification"
             ok, vmsg = self._coding.verify(wt_path)
-            try:
-                max_fix = max(1, int(os.environ.get("XCMAX_DEV_LOOP_MAX_FIX") or "3"))
-            except (TypeError, ValueError):
-                max_fix = 3
-            attempt = 0
-            while not ok and attempt < max_fix:
-                attempt += 1
-                stage = "cli"
-                body = self._coding.run_once(
-                    cli_path, self._coding.fix_prompt(vmsg, wt_path), wt_path
-                )
-                stage = "verification"
-                ok, vmsg = self._coding.verify(wt_path)
             if not ok:
                 raise CliExecutionError(
                     self._p.display_tool,

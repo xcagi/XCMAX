@@ -376,10 +376,14 @@ def _actions_fhd(
 ) -> dict[str, Any]:
     actions_cfg = _normalize_actions_cfg(config)
     handlers = _handler_list(actions_cfg)
-    # 专属工具拦截：input_data.handler=specialized 时直接走专属工具调度，
-    # 不受 manifest 声明的 handlers 限制（让 llm_md/echo 类员工也能用专属工具）
+    # Deterministic pack adapters may invoke their specialized primitive. Agent
+    # requests always use the canonical tool catalog, gate and execution ledger.
     raw_input = reasoning.get("input") if isinstance(reasoning, dict) else None
-    if isinstance(raw_input, dict) and str(raw_input.get("handler") or "").strip() == "specialized":
+    if (
+        "agent" not in handlers
+        and isinstance(raw_input, dict)
+        and str(raw_input.get("handler") or "").strip() == "specialized"
+    ):
         ws = str(workspace_root or os.getcwd())
         spec_ctx = _build_enriched_ctx(employee_id, ws)
         spec_out = _run_maybe_async(handle_specialized, employee_id, raw_input, spec_ctx)

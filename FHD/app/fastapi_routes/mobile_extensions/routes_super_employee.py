@@ -389,6 +389,9 @@ class SuperEmployeeRoutes:
                     status_code=400,
                 )
             context = dict((body or {}).get("context") or {})
+            from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+            context = request_runtime_context(request, context)
             context.setdefault("source", "mobile_im")
             context.setdefault("client_surface", "mobile")
             context.setdefault("target_devices", ["all"])
@@ -682,6 +685,9 @@ class SuperEmployeeRoutes:
                 status_code=400,
             )
         context = dict(body.context or {})
+        from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+        context = request_runtime_context(request, context)
         context.setdefault("source", "mobile_im")
         context.setdefault("client_surface", "mobile")
         context.setdefault("target_devices", ["all"])

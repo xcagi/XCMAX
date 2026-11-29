@@ -490,7 +490,7 @@ async def test_attachment_context_keeps_full_evidence_and_original_turn_identity
     assert payload["execution_state"] == "queued" and not observed
     parent = await asyncio.to_thread(runtime.compiled.drain, payload["run_id"])
     assert parent.status == "completed", parent.error
-    assert len(observed) == 1 and collect.await_args.kwargs["user_id"] == "1"
+    assert len(observed) == 1 and collect.await_args.kwargs["store"].scope.owner_user_id == "1"
     assert len(runtime.compiled.model_requests) == 1
     assert all(
         "FINAL-EVIDENCE-MARKER" in json.dumps(prompt) for prompt in runtime.compiled.model_requests
@@ -506,6 +506,110 @@ async def test_attachment_context_keeps_full_evidence_and_original_turn_identity
     replay = memory.prepare_chat_turn(original.message, context)
     assert replay["data"]["replay"] and replay["response"] == "attachment reply"
     assert len(runtime.compiled.transports) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_owned_attachment_preview_and_upload_reach_only_the_original_runtime(
+    runtime, monkeypatch, tmp_path, streaming
+):
+    from io import BytesIO
+
+    from app.application.attachment_artifacts.models import ArtifactRecord, ArtifactScope, SheetInfo
+    from app.application.attachment_artifacts.store import ArtifactStore
+    from app.application.elt.service_uploads import UploadServiceMixin
+    from app.db.session import get_db
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    owner = runtime.actor
+    artifact_id, foreign_id = "a" * 40, "f" * 40
+    for account, identity, name in (
+        (owner.user_id, artifact_id, "legacy-owned.csv"),
+        (999, foreign_id, "foreign-secret.csv"),
+    ):
+        ArtifactStore(scope=ArtifactScope(str(account), str(owner.tenant_id))).save(
+            ArtifactRecord(
+                id=identity,
+                name=name,
+                suffix=".csv",
+                size=40,
+                sha1=identity,
+                created_at="2026-11-15T10:00:00",
+                sheets=[
+                    SheetInfo(
+                        name="rows",
+                        columns=["name", "price"],
+                        row_count=2,
+                        rows_preview=[["owned-preview", "120"]],
+                        truncated=True,
+                    )
+                ],
+            )
+        )
+    with tenant_scope(owner.tenant_id), get_db() as db:
+        upload = UploadServiceMixin().save_upload(
+            db,
+            owner_user_id=owner.user_id,
+            file_name="canonical.csv",
+            content_type="text/csv",
+            stream=BytesIO(b"name,price\ncanonical-file,240\n"),
+        )
+    before_kernel = AsyncMock(side_effect=AssertionError("entrypoint must not run a model"))
+    monkeypatch.setattr(
+        "app.infrastructure.llm.invoke.chat_completion_openai_format", before_kernel
+    )
+    body = _body()
+    body.context.update(
+        artifact_ids=[artifact_id, foreign_id], attachment_upload_ids=[upload["upload_id"]]
+    )
+    _script_reply(runtime, body.message, "attachment reply")
+    observed = []
+
+    def review(prompt):
+        assessment = fixture_goal_review(prompt, kind="reply", source=body.message)
+        source_id = next(
+            key
+            for key, value in prompt["file_evidence"][upload["upload_id"]]["blocks"].items()
+            if "canonical-file,240" in value
+        )
+        response_id = next(
+            key for key, value in prompt["response_blocks"].items() if value == "attachment reply"
+        )
+        assessment["goals"][0].update(
+            file_basis="passages",
+            file_citations=[{"source_block_id": source_id, "response_block_id": response_id}],
+        )
+        assessment["feedback_disposition"] = "none"
+        return assessment
+
+    runtime.compiled.review = review
+
+    def inspect(binding):
+        context = binding.context
+        assert context["attachment_upload_ids"] == [upload["upload_id"]]
+        assert context["file_context"]["attachment_manifest"] == [
+            {"id": artifact_id, "name": "legacy-owned.csv", "suffix": ".csv"}
+        ]
+        preview = context["file_context"]["attachment_evidence"]
+        assert "owned-preview" in preview and "不代表已读取完整文件" in preview
+        assert "foreign-secret" not in preview
+        attachments = binding.run.metadata["runtime_goal_contract"]["request"]["attachments"]
+        assert (
+            len(attachments) == 1 and attachments[0]["metadata"]["upload_id"] == upload["upload_id"]
+        )
+        assert "canonical-file" in json.dumps(attachments)
+        observed.append(binding.run.run_id)
+
+    runtime.compiled.on_turn = inspect
+    payload = await _dispatch(runtime, body, streaming)
+    assert payload["execution_state"] == "queued" and not observed
+    before_kernel.assert_not_called()
+    parent = await asyncio.to_thread(runtime.compiled.drain, payload["run_id"])
+    assert parent.status == "completed", parent.error
+    assert observed == [parent.run_id]
+    assert len(runtime.compiled.model_requests) == len(runtime.compiled.transports) == 1
+    before_kernel.assert_not_called()
 
 
 @pytest.mark.asyncio

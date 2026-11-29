@@ -1,10 +1,12 @@
-"""Branch-coverage tests for app/application/super_employee_service.py.
+"""Native tool primitive branch tests for super_employee_service.py.
+
+Public admission, approvals and deduplication use the real SQL canonical tests.
 
 Focus areas not covered by the existing cov files (test_super_employee_service_cov.py,
 test_super_employee_service_branch_cov2.py, test_codex_super_employee_service_branch_cov.py):
 
-- ``invoke`` 全流程（CLI 直答 / 派工接受 / 派工兜底回退）
-- ``invoke_stream`` 与 ``_run_cli_streaming``（异步流式）
+- ``_invoke_native`` 单次工具执行（CLI 直答 / 派工接受 / 派工兜底回退）
+- ``_invoke_native_stream`` 与 ``_run_cli_streaming``（异步流式）
 - ``_parse_stream_json_line`` 各事件类型
 - ``_build_dispatch_request`` 工厂/产品域与 source 映射
 - 设备选择套件：``_device_eligible`` / ``_select_para_devices`` / ``_resolve_para_tier``
@@ -163,12 +165,12 @@ class TestInvokeStream:
 
     def test_empty_message_yields_error(self, tmp_path):
         svc = _make_svc(tmp_path)
-        events = _run_agen(svc.invoke_stream(user_id=1, message="  "))
+        events = _run_agen(svc._invoke_native_stream(user_id=1, message="  "))
         assert events == [{"type": "error", "message": "message 不能为空"}]
 
     def test_faq_canned_direct(self, tmp_path):
         svc = _make_svc(tmp_path)
-        events = _run_agen(svc.invoke_stream(user_id=1, message="你是谁"))
+        events = _run_agen(svc._invoke_native_stream(user_id=1, message="你是谁"))
         assert events[0]["type"] == "status"
         assert events[-1]["type"] == "done"
         assert events[-1]["result"]["dispatcher"] == "faq"
@@ -178,7 +180,7 @@ class TestInvokeStream:
         svc = _make_svc(tmp_path)
         # 非 FAQ 且 CLI 不可用不能以占位文案结束成功。
         with patch.object(svc, "_cli_path", return_value=""):
-            events = _run_agen(svc.invoke_stream(user_id=1, message="你好呀普通对话"))
+            events = _run_agen(svc._invoke_native_stream(user_id=1, message="你好呀普通对话"))
         assert events[-1]["type"] == "error"
         assert events[-1]["error_code"] == "cli_unavailable"
 
@@ -192,7 +194,7 @@ class TestInvokeStream:
             patch.object(svc, "_run_dev_task_loop", return_value="任务完成啦"),
         ):
             events = _run_agen(
-                svc.invoke_stream(user_id=1, message="修复 bug", context={"mode": "code"})
+                svc._invoke_native_stream(user_id=1, message="修复 bug", context={"mode": "code"})
             )
         assert events[0]["type"] == "status"
         assert events[-1]["type"] == "done"
@@ -208,7 +210,7 @@ class TestInvokeStream:
             patch.object(svc, "_run_dev_task_loop", side_effect=OSError("boom")),
         ):
             events = _run_agen(
-                svc.invoke_stream(user_id=1, message="修复 bug", context={"mode": "code"})
+                svc._invoke_native_stream(user_id=1, message="修复 bug", context={"mode": "code"})
             )
         assert events[-1]["type"] == "error"
         assert "boom" not in json.dumps(events)
@@ -234,7 +236,7 @@ class TestInvokeStream:
 
             stream.return_value = _fake_stream("/fake/codex", "prompt", "cwd")
             events = _run_agen(
-                svc.invoke_stream(user_id=1, message="讲个故事吧", context={"mode": "chat"})
+                svc._invoke_native_stream(user_id=1, message="讲个故事吧", context={"mode": "chat"})
             )
         assert events[-1]["type"] == "done"
         assert events[-1]["result"]["response"] == "part1part2"
@@ -255,7 +257,7 @@ class TestInvokeStream:
 
             stream.return_value = _fake_stream("/fake/codex", "prompt", "cwd")
             events = _run_agen(
-                svc.invoke_stream(user_id=1, message="讲个故事吧", context={"mode": "chat"})
+                svc._invoke_native_stream(user_id=1, message="讲个故事吧", context={"mode": "chat"})
             )
         assert events[-1]["type"] == "error"
         assert events[-1]["message"] == "cli crashed"
@@ -275,7 +277,7 @@ class TestInvokeStream:
 
             stream.return_value = _fake_stream("/fake/codex", "prompt", "cwd")
             events = _run_agen(
-                svc.invoke_stream(user_id=1, message="讲讲天气", context={"mode": "chat"})
+                svc._invoke_native_stream(user_id=1, message="讲讲天气", context={"mode": "chat"})
             )
         assert events[-1]["type"] == "error"
         assert events[-1]["error_code"] == "cli_empty_response"
@@ -481,11 +483,11 @@ class TestInvoke:
     def test_empty_message_raises(self, tmp_path):
         svc = _make_svc(tmp_path)
         with pytest.raises(ValueError, match="不能为空"):
-            svc.invoke(user_id=1, message="  ")
+            svc._invoke_native(user_id=1, message="  ")
 
     def test_cli_direct_canned_reply(self, tmp_path):
         svc = _make_svc(tmp_path)
-        result = svc.invoke(user_id=1, message="你是谁", context={"mode": "chat"})
+        result = svc._invoke_native(user_id=1, message="你是谁", context={"mode": "chat"})
         assert result["dispatch"]["accepted"] is True
         assert result["dispatch"]["status"] == "completed"
         assert result["dispatch"]["dispatcher"] == "codex_direct"
@@ -508,7 +510,7 @@ class TestInvoke:
             patch.object(svc, "_dispatch", return_value=accepted),
             patch.object(svc, "_fetch_para_task", return_value=None),
         ):
-            result = svc.invoke(user_id=1, message="修复 bug", context={"mode": "code"})
+            result = svc._invoke_native(user_id=1, message="修复 bug", context={"mode": "code"})
         assert result["dispatch"]["accepted"] is True
         assert result["assistant_message"]["kind"] == DISPATCHER_MESSAGE_KIND
 
@@ -519,7 +521,7 @@ class TestInvoke:
             patch.object(svc, "_dispatch", return_value=dispatch),
             patch.object(svc, "_compose_direct_chat_reply", return_value=("兜底答案", "codex_cli")),
         ):
-            result = svc.invoke(user_id=1, message="修复 bug", context={"mode": "code"})
+            result = svc._invoke_native(user_id=1, message="修复 bug", context={"mode": "code"})
         assert result["dispatch"]["accepted"] is True
         assert result["dispatch"]["queued"] is False
         assert result["dispatch"]["fallback"] == "codex_cli"
@@ -536,14 +538,14 @@ class TestInvoke:
                 return_value=("", "codex_cli"),
             ),
         ):
-            result = svc.invoke(user_id=1, message="修复 bug", context={"mode": "code"})
+            result = svc._invoke_native(user_id=1, message="修复 bug", context={"mode": "code"})
         # CLI 不可用的空结果保留原派工状态。
         assert result["assistant_message"]["kind"] == DISPATCHER_MESSAGE_KIND
 
     def test_factory_token_rejected_logs_warning(self, tmp_path, caplog):
         svc = _make_svc(tmp_path)
         with patch("app.application.super_employee_service.logger") as mock_logger:
-            svc.invoke(
+            svc._invoke_native(
                 user_id=1, message="增强功能", context={"mode": "code", CONTEXT_TOKEN_KEY: "wrong"}
             )
         mock_logger.warning.assert_called_once()
@@ -1431,6 +1433,7 @@ class TestRelayRealWorkspace:
 
     def test_relay_force_direct(self, tmp_path):
         svc = _make_svc(tmp_path)
+        svc._relay_cli_trusted = True
         with patch(
             "app.application.super_employee_service.resolve_verified_relay_workspace_root",
             return_value="/relay/root",
@@ -1439,6 +1442,7 @@ class TestRelayRealWorkspace:
 
     def test_relay_mobile_source(self, tmp_path):
         svc = _make_svc(tmp_path)
+        svc._relay_cli_trusted = True
         with patch(
             "app.application.super_employee_service.resolve_verified_relay_workspace_root",
             return_value="/relay/root",

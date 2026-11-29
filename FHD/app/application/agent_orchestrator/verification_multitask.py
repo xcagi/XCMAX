@@ -43,6 +43,55 @@ class Unavailable(ValueError):
     pass
 
 
+def canonical_employee_request(params: dict[str, Any]) -> bool:
+    """Choose SQL continuity readback from the host call, never an output claim."""
+    payload = employee_payload(params)
+    if str(payload.get("agent_run_id") or payload.get("task_id") or "").startswith("run_"):
+        return True
+    steps = payload.get("steps")
+    return bool(
+        str(payload.get("continuity_action") or "start") == "start"
+        and isinstance(steps, list)
+        and steps
+        and all(
+            isinstance(item, dict)
+            and (
+                (isinstance(item.get("tool_id"), str) and isinstance(item.get("action"), str))
+                or (isinstance(item.get("tool"), str) and "." in item["tool"])
+            )
+            for item in steps
+        )
+    )
+
+
+def _canonical_request_matches_plan(payload: dict[str, Any], plan: dict[str, Any]) -> bool:
+    raw = payload.get("steps")
+    if not isinstance(raw, list) or not raw:
+        return False
+    expected: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            return False
+        tool_id, action = item.get("tool_id"), item.get("action")
+        if not tool_id and isinstance(item.get("tool"), str) and "." in item["tool"]:
+            tool_id, action = item["tool"].rsplit(".", 1)
+        expected.append(
+            {
+                "node_id": item.get("step_id", f"s{index + 1}"),
+                "tool_id": tool_id,
+                "action": action,
+                "params": item.get("params", {}),
+                "depends_on": item.get("depends_on", [expected[-1]["node_id"]] if expected else []),
+            }
+        )
+    nodes = plan.get("nodes")
+    return (
+        isinstance(nodes, list)
+        and all(isinstance(node, dict) for node in nodes)
+        and [{key: node.get(key) for key in expected[0]} for node in nodes] == expected
+    )
+
+
 def _scope(node: dict, user: str, tenant: str) -> None:
     if (
         node.get("user_id") != user
@@ -363,3 +412,130 @@ def verify_employee_completion(run, step, call, output, context, employee) -> di
         return report
     except Unavailable as exc:
         return _report("inconclusive", str(exc), source)
+
+
+def verify_canonical_employee_completion(
+    run, step, call, output, context, employee
+) -> dict[str, Any]:
+    """Read a fixed employee plan's original SQL receipts, without running it again."""
+    from app.application.agent_orchestrator.result_verification import (
+        latest_step_call,
+        verify_step_result,
+    )
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.employee_runtime.agent import restore_xiaox_employee_gate
+    from app.application.employee_runtime.task_continuity import CANONICAL_PROTOCOL, _project_run
+    from app.infrastructure.workspace import workspace_root
+
+    source = "canonical_employee_run"
+    repository = get_agent_run_repository()
+    data = output.get("data") or {}
+    if not isinstance(repository, SQLAlchemyAgentRunRepository) or not isinstance(data, dict):
+        return _report("inconclusive", "employee_original_run_unavailable", source)
+    child = repository.get(str(data.get("agent_run_id") or ""))
+    if child is None or child.run_id == run.run_id:
+        return _report("inconclusive", "employee_original_run_unavailable", source)
+    original = child.metadata.get("runtime_context") or {}
+    plan = child.metadata.get("plan") or {}
+    binding = plan.get("metadata") or {}
+    workspace = workspace_root()
+    payload = employee_payload(step.params)
+    operation = str(payload.get("continuity_action") or "start")
+    if (
+        binding.get("employee_continuity_protocol") != CANONICAL_PROTOCOL
+        or binding.get("source") != SOURCE
+        or binding.get("employee_id") != employee
+        or original.get("employee_id") != employee
+        or str(child.user_id) != str(context.get("user_id"))
+        or any(
+            original.get(key) != context.get(key)
+            for key in (
+                "user_id",
+                "tenant_id",
+                "mod_id",
+                "active_mod_id",
+                "_actor_authorization",
+                "_mod_authorization",
+                "_credential_authorization",
+                "session_id",
+                "conversation_id",
+                "_conversation_revision",
+            )
+        )
+        or binding.get("workspace_sha256")
+        != task_admission_origin({}, workspace)["workspace_sha256"]
+        or binding.get("workspace_sha256")
+        != (call.metadata.get("verification_contract") or {}).get("workspace_sha256")
+        or child.metadata.get("plan_sha256") != canonical_hash(plan)
+        or data != _project_run(child, employee)
+    ):
+        return _report("failed", "employee_original_scope_changed", source)
+    if operation == "start":
+        if (
+            not _canonical_request_matches_plan(payload, plan)
+            or original.get("parent_run_id") != run.run_id
+            or any(
+                original.get(key) != value
+                for key, value in {
+                    "run_id": run.run_id,
+                    "step_id": step.step_id,
+                    "node_id": step.node_id,
+                    "idempotency_key": context.get("idempotency_key"),
+                }.items()
+            )
+        ):
+            return _report("failed", "employee_original_admission_changed", source)
+    elif (
+        operation not in {"read", "resume", "retry_step"}
+        or str(payload.get("agent_run_id") or payload.get("task_id") or "") != child.run_id
+    ):
+        return _report("failed", "employee_original_admission_changed", source)
+    if child.status != "completed" or data.get("business_success") is not True:
+        return _report("inconclusive", "employee_original_task_incomplete", source)
+    actions, gate = restore_xiaox_employee_gate(employee, original)
+    if actions != binding.get("runtime_allowed_actions"):
+        return _report("inconclusive", "result_read_permission_unavailable", source)
+    checks = []
+    for original_step in child.steps:
+        original_call = latest_step_call(child, original_step)
+        current = {
+            **original,
+            **task_execution_context(child, original_step),
+            "run_id": child.run_id,
+            "step_id": original_step.step_id,
+            "node_id": original_step.node_id,
+        }
+        if (
+            original_call is None
+            or original_step.status != "completed"
+            or actor_tool_denial(
+                original_step.tool_id, original_step.action, current, original_step.params
+            )
+            or gate(original_step.tool_id, original_step.action, original_step.params).get("ok")
+            is not True
+        ):
+            return _report("inconclusive", "result_read_permission_unavailable", source)
+        checked = verify_step_result(
+            run=child, step=original_step, call=original_call, context=current
+        )
+        if checked.get("accepted") is not True:
+            return _report("inconclusive", "employee_original_receipt_unverified", source)
+        checks.extend(checked["checks"])
+    if not checks:
+        return _report("inconclusive", "employee_original_receipt_unverified", source)
+    report = _report(
+        "verified",
+        "result_verified",
+        source,
+        task_id=child.run_id,
+        parent_run_id=str(original.get("parent_run_id") or ""),
+        employee_id=employee,
+        plan_sha256=child.metadata["plan_sha256"],
+        business_effect_verified=True,
+        scope="original_execution_receipts",
+    )
+    report["checks"].extend(checks)
+    return report

@@ -36,6 +36,8 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
+A01 入口收敛和历史 JSON 续跑协议的退休边界统一维护于 [唯一执行链](docs/architecture/PROCESS_FLOW_SSOT.md#21-智能对话与业务工作流的唯一执行链)。员工及群聊回复使用原 Runtime，固定业务计划继续使用原 AgentOrchestrator；架构门禁阻止薄适配器重新引入模型选工具或自行重派。固定预览、已签名员工包的工具原语与外部 CLI 进程读写不作为第二个 Agent 内核。
+
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。
 
 独立目标核验沿用固定 Codex SDK `0.171.0`、仓库内 LangGraph 检查点及现有 SQLAlchemy 任务、租约、请求和计费账本。产品适配只保存原目标、完整回执、候选回复、模型路由和核验器版本的摘要，以及已结算模型响应与未完成目标；通用编排组件不掌握这些宿主授权与业务证据，因此在原运行时增加适配，不另建 Agent Runtime。执行阶段从原调用、费用和活跃时长预算中预留核验资源；调用和费用通常保留四分之一、至少一次完整核验，核验总调用上限至多三次。补偿前仍须留出下一次核验资源，所有请求消耗原账本，不补充原总预算；同一核验检查点最多尝试三次（含首次）。未决副作用或模型费用继续等待原账本对账；核验恢复不启动 SDK 执行，缺口补偿仍经过原工具权限、审批与幂等入口。
@@ -309,8 +311,8 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 | `sales.execute_closed_loop` | 原批准客户、产品、币种、行金额、交付量、原幂等出库流水及后续库存变动链，与实际账簿和原会计凭证独立核对 | 凭据未知、历史收款缺少可验证会计归属或当前账簿不一致时不放行；账内收款不能代替银行原始到账凭据 |
 | `sales.confirm/cancel/deliver/invoice/payment/credit_note` | 执行前冻结原订单观察，执行后按原租户/Mod 读取订单状态、出库流水、收款分配及平衡分录；非原幂等键的新动作不能借用旧流水 | 需当前订单/账簿读取权限；缺失记录、并发歧义、金额/数量不符仍待核验；证明请求后置状态，不推断因果 |
 | `enterprise_cognition.bind_goal/plan/evaluate` | 原目标哈希、原父子任务准入及冻结观察对应的 MemoryV2 记录 | 方案准入不等于业务完成，待审批子任务不可被核验终结；记忆仍按原确认、拒绝、纠正流程治理 |
-| `employee.execute` 的 clerk 显式 start | 原员工账本中的服务端任务、账号、租户、工作区与创建事件；只核验准入，业务结果保持 pending/success=False | 准入回执不证明后续执行；子任务实际执行与业务完成需要各自原始回执 |
-| `employee.execute` 的 `run_tools/child_return/chain` 收尾 | 原任务与全部必需子任务集合、父子关系、账号/租户/工作区、原计划与执行回执逐项核对，继续读取原独立核验与文件证据 | 任一必需子任务未完成、原账本/来源/权限变化或原回执缺失均不放行；不把其它 continuity 操作自动视为已核验 |
+| `employee.execute` 的已注册连续性计划 | 原 SQL 子 run、首次调用、计划摘要、员工权限门与工作区逐项绑定，再回读每个原工具回执 | 缺少父子关联、权限已撤销、参数或证据变化均不放行；重读与恢复不重派已完成动作 |
+| 历史 clerk 准入与 `run_tools/child_return/chain` 收尾 | 只读原 JSON 任务与必需子任务、账号/租户/工作区、原计划和注册交接回执 | 仅用于历史核对，旧协议不再执行；准入不证明业务完成，未核对结果不能自动重放 |
 | `purchase.create_order/update_order/approve_order/cancel_order/create_inbound` | 原租户和审批订单、价格/数量/供应商范围，以及收货、库存和应付关联按原事务与独立 SQL 读回核验；创建单号绑定原 run/step/tenant | 缺原订单、额度或归属不符时拒绝；受理与材料回执不能替代真实业务记录，结果未知时禁止重放 |
 | `elt_import.execute` 的六类 SQL 目标 | 执行前冻结原预演、审批计划及来源摘要；执行后独立回读原行级账本及 `dynamic_table`、客户、产品、客户产品、采购单、发货记录的真实字段、归属与关联 | 同内容去重仍须核对真实目标；计划、来源、租户或数据不符时不放行。考勤、导出、知识库、Webhook 等其他目标尚无本适配器，保持待核验；未知执行不能因读回成功而重放 |
 | `browser.observe/execute`、`computer_execute`、具备后置条件的 AIOPEN/MCP 写动作 | 原调用冻结断言；原制品/效果记录的实际观察与文件字节，或同一屏幕/浏览器代次的新只读观察 | 明确 DOM、像素、页面或文件范围及 `business_effect_verified=false`；历史记录不证明当前状态，缺条件、丢失会话或权限不足仍待核对 |

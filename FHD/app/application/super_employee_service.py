@@ -300,6 +300,14 @@ class SuperEmployeeService:
     def invoke(
         self, *, user_id: int, message: str, context: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        from .super_employee.canonical import submit
+
+        return submit(self, user_id=user_id, message=message, context=context)
+
+    def _invoke_native(
+        self, *, user_id: int, message: str, context: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """One external attempt, called only inside the registered core tool handler."""
         ctx = dict(context) if isinstance(context, dict) else {}
         request_id = str(ctx.get("request_id") or uuid.uuid4().hex)
         with self._messages.dispatch_lock(user_id, request_id):
@@ -315,7 +323,10 @@ class SuperEmployeeService:
             raise ValueError("message 不能为空")
         ctx = dict(context) if isinstance(context, dict) else {}
         self._grant = CapabilityGrant.resolve(ctx)
-        self._relay_cli_trusted = ctx.get("force_cli_direct") is True
+        from app.application.desktop_relay.authorization import trusted_native_context
+
+        self._relay_cli_trusted = trusted_native_context(ctx)
+        ctx.pop("_verified_relay_execution", None)
         token_attempt = bool(str(ctx.get(CONTEXT_TOKEN_KEY) or "").strip())
         ctx.pop(CONTEXT_TOKEN_KEY, None)
         if self._grant.is_factory:
@@ -526,6 +537,27 @@ class SuperEmployeeService:
     async def invoke_stream(
         self, *, user_id: int, message: str, context: dict[str, Any] | None = None
     ) -> AsyncIterator[dict[str, Any]]:
+        """Project the same durable run; waiting for approval never starts a native CLI."""
+        from .super_employee.canonical import submit
+
+        result = await asyncio.to_thread(
+            submit, self, user_id=user_id, message=message, context=context, stream=True
+        )
+        if result.get("error_code") and not result.get("run_id"):
+            yield {"type": "error", **result}
+            return
+        state = str(result.get("execution_state") or "unknown")
+        yield {
+            "type": "status",
+            "text": state,
+            "run_id": result.get("run_id"),
+            "execution_state": state,
+        }
+        yield {"type": "done", "result": result}
+
+    async def _invoke_native_stream(
+        self, *, user_id: int, message: str, context: dict[str, Any] | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
         """LAN 模式下的流式直答：跳过 Para 派工，直接本地 CLI 执行并逐事件 yield。
 
         yield 事件格式：
@@ -547,12 +579,15 @@ class SuperEmployeeService:
                 previous = self._messages.read_dispatch_request(user_id, request_id)
             if previous and previous.get("dispatch_receipt"):
                 result = await asyncio.to_thread(
-                    self.invoke, user_id=user_id, message=text, context=ctx
+                    self._invoke_native, user_id=user_id, message=text, context=ctx
                 )
                 yield {"type": "done", "result": result}
                 return
         self._grant = CapabilityGrant.resolve(ctx)
-        self._relay_cli_trusted = ctx.get("force_cli_direct") is True
+        from app.application.desktop_relay.authorization import trusted_native_context
+
+        self._relay_cli_trusted = trusted_native_context(ctx)
+        ctx.pop("_verified_relay_execution", None)
         ctx.pop(CONTEXT_TOKEN_KEY, None)
         canned = self._direct_reply_body(text)
         if canned:

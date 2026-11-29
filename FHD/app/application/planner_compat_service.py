@@ -310,12 +310,13 @@ async def _with_attachment_evidence(
         scope = artifact_scope_from_context(body.context)
         if scope is None or not isinstance(raw_ids, (list, tuple, set)) or not raw_ids:
             return body, []
+        # Legacy artifacts retain only an owned, fixed preview. Keep the caller's
+        # attachment_upload_ids intact for canonical goal admission to validate
+        # and read; ArtifactRecord has no durable artifact-to-upload mapping.
         evidence = await collect_evidence(
             body.message,
             list(raw_ids),
             store=ArtifactStore(scope=scope),
-            user_id=scope.owner_user_id,
-            memory_context=body.context,
         )
         block = evidence_system_block(evidence["evidence"])
         manifest = evidence.get("manifest") or []

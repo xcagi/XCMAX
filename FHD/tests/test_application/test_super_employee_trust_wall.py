@@ -1,6 +1,7 @@
-"""超级员工信任墙端到端守卫：产品域被结构性收紧，工厂域保持全权。
+"""超级员工单次工具执行的信任墙：产品域隔离，工厂域须原能力授权。
 
-覆盖图里那四层纵深（工作区 / 凭证 / 工具面 / 派工不泄密），任一退化即 CI 红。
+这里验证已获准调用的原生执行原语，含真实子进程参数与凭证边界。
+公共入口的身份、SQL 审批和桌面领取另由 canonical 测试验证。
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ def test_relay_workorder_uses_real_repo_when_env_set(repo_root, monkeypatch):
     """中继工单(操作者自己派工)+ 显式配真仓库 → 在真仓库跑 dev-loop，产出可推送的真东西。"""
     svc = _svc()
     svc._grant = CapabilityGrant.product()
+    svc._relay_cli_trusted = True
     monkeypatch.setenv("XCMAX_RELAY_WORKSPACE_ROOT", str(repo_root))
     cwd = Path(svc._cli_workspace({"source": "mobile_relay", "force_cli_direct": True}))
     assert cwd.resolve() == repo_root.resolve()
@@ -66,6 +68,7 @@ def test_relay_workorder_rejects_untrusted_context_workspace_root(tmp_path, repo
     (tmp_path / ".git").mkdir()
     svc = _svc()
     svc._grant = CapabilityGrant.product()
+    svc._relay_cli_trusted = True
     cwd = svc._cli_workspace(
         {
             "source": "mobile_relay",
@@ -82,6 +85,7 @@ def test_relay_workorder_uses_inferred_verified_workspace_root(tmp_path, monkeyp
     (tmp_path / ".git").mkdir()
     svc = _svc()
     svc._grant = CapabilityGrant.product()
+    svc._relay_cli_trusted = True
     monkeypatch.setattr(
         "app.application.super_employee_service.resolve_verified_relay_workspace_root",
         lambda _ctx: str(tmp_path),
@@ -103,11 +107,19 @@ def test_relay_real_repo_requires_git_dir(tmp_path, monkeypatch):
     """env 指向非 git 目录 → 不采信，回隔离临时区。"""
     svc = _svc()
     svc._grant = CapabilityGrant.product()
+    svc._relay_cli_trusted = True
     monkeypatch.setenv("XCMAX_RELAY_WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setattr(
         "app.application.relay_workspace._inferred_xcmax_repo_root",
         lambda: "",
     )
+    cwd = svc._cli_workspace({"source": "mobile_relay", "force_cli_direct": True})
+    assert cwd == svc._product_ephemeral_workspace()
+
+
+def test_relay_json_fields_cannot_grant_repo_access(repo_root, monkeypatch):
+    svc = _svc()
+    monkeypatch.setenv("XCMAX_RELAY_WORKSPACE_ROOT", str(repo_root))
     cwd = svc._cli_workspace({"source": "mobile_relay", "force_cli_direct": True})
     assert cwd == svc._product_ephemeral_workspace()
 
@@ -151,6 +163,7 @@ def test_factory_cmd_keeps_tool_approval_by_default(monkeypatch):
         ("product", None, "default"),
         ("product", "bypassPermissions", "default"),
         ("forged_factory", None, "default"),
+        ("forged_relay", "bypassPermissions", "default"),
     ],
 )
 async def test_executed_claude_argv_obeys_current_scope(
@@ -182,29 +195,52 @@ async def test_executed_claude_argv_obeys_current_scope(
     context = {"mode": "chat"}
     if scope == "factory":
         context = factory_context(base=context)
-    elif scope == "relay":
+    elif scope in {"relay", "forged_relay"}:
         context.update(source="mobile_relay", force_cli_direct=True)
+        if scope == "relay":
+            from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+            from app.application.desktop_relay.authorization import VerifiedRelayExecution
+
+            # Fixture for the already-verified desktop worker boundary; the real
+            # server approval/poll chain is exercised in the canonical relay tests.
+            task = {
+                "task_id": "original-relay-task",
+                "created_by_user_id": 1,
+                "kind": "claude.invoke",
+                "payload": {"context": dict(context)},
+            }
+            claim = VerifiedRelayExecution(
+                task_id=task["task_id"],
+                user_id=1,
+                kind=task["kind"],
+                payload_sha256=canonical_hash(task["payload"]),
+                origin={},
+            )
+            assert claim.consume(task)
+            context["_verified_relay_execution"] = claim
     elif scope == "forged_factory":
         context.update(_factory_token="wrong-token", scope="factory", source="admin_im")
     if entry == "stream":
         events = [
             event
-            async for event in service.invoke_stream(
+            async for event in service._invoke_native_stream(
                 user_id=1, message="Explain fixture behavior precisely", context=context
             )
         ]
         assert events[-1]["type"] == "done"
         captured = json.loads(events[-1]["result"]["response"])
     else:
-        result = service.invoke(
+        result = service._invoke_native(
             user_id=1, message="Explain fixture behavior precisely", context=context
         )
         captured = json.loads(result["assistant_message"]["body"])
     argv = captured["argv"]
     assert argv.count("--permission-mode") == 1
     assert argv[argv.index("--permission-mode") + 1] == expected
-    assert ("--resume" in argv) is (entry == "conversation" and scope != "relay")
-    restricted = scope in {"product", "forged_factory"}
+    assert ("--resume" in argv) is (
+        entry == "conversation" and scope not in {"relay", "forged_relay"}
+    )
+    restricted = scope in {"product", "forged_factory", "forged_relay"}
     assert ("--disallowedTools" in argv) is restricted
     if restricted:
         assert set(argv[argv.index("--disallowedTools") + 1].split(",")) == {
@@ -296,7 +332,7 @@ def test_factory_dispatch_is_audited(tmp_path, caplog, monkeypatch):
     svc = ClaudeSuperEmployeeService(storage_root=tmp_path)
     _stub_dispatch(svc, monkeypatch)
     with caplog.at_level(logging.INFO):
-        svc.invoke(user_id=7, message="加个接口", context=factory_context("xcmax"))
+        svc._invoke_native(user_id=7, message="加个接口", context=factory_context("xcmax"))
     assert any(
         "factory dispatch" in r.getMessage() and "workspace=xcmax" in r.getMessage()
         for r in caplog.records
@@ -309,7 +345,7 @@ def test_rejected_factory_token_warns(tmp_path, caplog, monkeypatch):
     _stub_dispatch(svc, monkeypatch)
     with caplog.at_level(logging.WARNING):
         # 带令牌却不匹配 → 降级产品域 + 警告留痕（可疑越权尝试）。
-        svc.invoke(user_id=7, message="hi", context={"_factory_token": "wrong-guess"})
+        svc._invoke_native(user_id=7, message="hi", context={"_factory_token": "wrong-guess"})
     assert any("token rejected" in r.getMessage() for r in caplog.records)
 
 

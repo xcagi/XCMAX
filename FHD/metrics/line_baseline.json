@@ -1,5 +1,5 @@
 {
-  "lines": 2841439,
+  "lines": 2842808,
   "updated": "2026-11-30",
-  "note": "PR #3714 MOD initialization route isolation regressions: +116 lines of store route/network-failure coverage after #3687 landed; no removable equivalent"
+  "note": "A01 唯一执行内核：生产代码净删 288 行，真实 SQL/HTTP/E2EE 与并发负控测试净增 1253 行，入口防回流守卫和工具注册净增 395 行，现有文档净增 9 行，合计必要净增 1369 行。按本轮完成 A01 的任务登记显式增长，保留审批与重复执行负控；四处超限源码已登记精确 blob 的架构评审请求，待 PR 评审与主序列确认，不代表人工批准。"
 }

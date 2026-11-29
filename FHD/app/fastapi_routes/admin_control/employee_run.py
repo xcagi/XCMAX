@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -24,7 +23,6 @@ from app.application.agent_orchestrator.unified_task import (
     publish_task_run,
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
-from app.domain.task_lifecycle.control import RETRYABLE_CODES, failure_retries, jittered_delay
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_outcome_unknown,
@@ -76,66 +74,47 @@ class EmployeeRunner:
     def run(self, work: EmployeeWork) -> JsonObject:
         run_id = self._backend.start(work)
         work.payload["run_id"] = run_id
-        attempts = 1
-        while True:
-            # Unknown and approval results are not retried. A retryable failure
-            # runs again on this same run, up to three attempts.
-            raw = self._backend.execute(work, run_id)
-            result = (
-                raw
-                if isinstance(raw, dict)
-                else {
-                    "success": False,
-                    "error": "invalid employee result",
-                    "execution_state": "unknown",
-                    "reconciliation_required": True,
-                }
-            )
-            ok, reason = self._backend.verify(work.employee_id, result)
-            pending = pending_employee_result(result)
-            success = ok and result.get("success") is not False and not pending
-            error = (
-                ""
-                if success
-                else reason or str(result.get("message") or result.get("error") or "执行失败")
-            )
-            status = (
-                "success"
-                if success
-                else "unknown"
-                if self._backend.requires_reconciliation(result)
-                else "awaiting_approval"
-                if self._backend.awaits_approval(result)
-                else "failed"
-            )
-            if pending:
-                state = str(pending["execution_state"])
-                status = {
-                    "waiting_approval": "awaiting_approval",
-                    "accepted": "running",
-                    "pending": "running",
-                    "queued": "running",
-                    "planning": "running",
-                    "retrying": "running",
-                    "processing": "running",
-                }.get(state, state)
-            error_code = (
-                str(result.get("error_code") or "")
-                if status == "failed"
-                and all(
-                    receipt.get("retryable") is not False
-                    for receipt in execution_result_envelopes(result)
-                )
-                and str(result.get("error_code") or "") in RETRYABLE_CODES
-                else ""
-            )
-            if failure_retries(attempts, error_code):
-                time.sleep(jittered_delay(attempts, jitter_ratio=0.2, rng=_rng()))
-                attempts += 1
-                continue
-            if status == "failed" and error_code == "timeout":
-                status = "timed_out"
-            break
+        # The canonical runtime owns retries and recovery of the admitted task.
+        # An employee error label does not prove that its first call had no effect.
+        raw = self._backend.execute(work, run_id)
+        result = (
+            raw
+            if isinstance(raw, dict)
+            else {
+                "success": False,
+                "error": "invalid employee result",
+                "execution_state": "unknown",
+                "reconciliation_required": True,
+            }
+        )
+        ok, reason = self._backend.verify(work.employee_id, result)
+        pending = pending_employee_result(result)
+        success = ok and result.get("success") is not False and not pending
+        error = (
+            ""
+            if success
+            else reason or str(result.get("message") or result.get("error") or "执行失败")
+        )
+        status = (
+            "success"
+            if success
+            else "unknown"
+            if self._backend.requires_reconciliation(result)
+            else "awaiting_approval"
+            if self._backend.awaits_approval(result)
+            else "failed"
+        )
+        if pending:
+            state = str(pending["execution_state"])
+            status = {
+                "waiting_approval": "awaiting_approval",
+                "accepted": "running",
+                "pending": "running",
+                "queued": "running",
+                "planning": "running",
+                "retrying": "running",
+                "processing": "running",
+            }.get(state, state)
         self._backend.finish(
             run_id,
             tenant_id=work.tenant_id,
@@ -143,15 +122,18 @@ class EmployeeRunner:
             output=result,
             error=error,
             verified=False,
-            attempts=attempts,
-            error_code=error_code,
+            attempts=1,
+            # Keep the original error in output, without scheduling another call
+            # through the employee display ledger's legacy retry classification.
+            error_code="",
             approver=str(work.user_id) if status == "awaiting_approval" else "",
         )
         response: JsonObject = {
             "success": success,
             "source": "local",
             "run_id": run_id,
-            "attempts": attempts,
+            "attempts": 1,
+            "retryable": False,
             "data": result,
             "execution_state": "completed" if success else status,
             **{key: value for key, value in pending.items() if key != "run_id"},
@@ -162,12 +144,6 @@ class EmployeeRunner:
         if not success:
             response["message"] = error
         return response
-
-
-def _rng():
-    import random
-
-    return random.Random()
 
 
 def employee_task_id(context: dict[str, Any], key: str) -> str:

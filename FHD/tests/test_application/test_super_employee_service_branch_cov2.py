@@ -15,7 +15,7 @@ test_super_employee_service_cov.py (147 tests) 和 test_codex_super_employee_ser
 - _run_conversation_turn：idle/hardcap/resume 失效/新 sid
 - _verify_workspace：自定义命令 / py 编译错误 / 无改动 / 重命名路径
 - _commit_and_push：无改动 / commit 失败 / push 失败 / 异常
-- _run_dev_task_loop：worktree 失败 / 验证失败 / 修复循环
+- _run_dev_task_loop：worktree 失败 / 验证失败不重派 / 首轮成功发布
 - _prepare_worktree：非 git / worktree add 失败
 - _session_get/_session_set：文件读写异常
 - _ensure_session_workspace：已有工作区 / 非 git / worktree add 分支
@@ -1471,18 +1471,35 @@ class TestRunDevTaskLoop:
         assert error.value.receipt["execution_state"] == "not_started"
         run_once.assert_not_called()
 
-    def test_verify_fail_triggers_fix(self, tmp_path) -> None:
-        svc = _make_svc(tmp_path, cli_runner=_stdout_runner("fixed"))
+    @pytest.mark.parametrize("legacy_fix_limit", ["1", "4", "invalid"])
+    def test_verify_failure_preserves_original_without_retry(
+        self, tmp_path, monkeypatch, legacy_fix_limit
+    ) -> None:
+        monkeypatch.setenv("XCMAX_DEV_LOOP_MAX_FIX", legacy_fix_limit)
+        svc = _make_svc(tmp_path, cli_runner=_stdout_runner("original output"))
         wt_path = str(tmp_path / "wt")
         Path(wt_path).mkdir()
         with (
             patch.object(svc, "_prepare_worktree", return_value=(wt_path, "branch")),
-            patch.object(svc, "_verify_workspace", side_effect=[(False, "error"), (True, "ok")]),
-            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")),
-            patch.object(svc, "_remove_worktree"),
+            patch.object(svc, "_run_cli_once", return_value="original output") as run_once,
+            patch.object(
+                svc, "_verify_workspace", side_effect=[(False, "error"), (True, "ok")]
+            ) as verify,
+            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")) as publish,
+            patch.object(svc, "_remove_worktree") as cleanup,
+            pytest.raises(CliExecutionError) as error,
         ):
-            result = svc._run_dev_task_loop("/fake/cli", "do task", str(tmp_path))
-            assert "fixed" in result
+            svc._run_dev_task_loop("/fake/cli", "do task", str(tmp_path))
+        assert error.value.receipt["error_code"] == "development_verification_failed"
+        assert error.value.receipt["partial_text"] == "original output"
+        assert error.value.receipt["workspace"] == wt_path
+        assert error.value.receipt["workspace_preserved"] is True
+        assert error.value.receipt["outcome"] == "unknown"
+        assert error.value.receipt["retryable"] is False
+        run_once.assert_called_once()
+        verify.assert_called_once_with(wt_path)
+        publish.assert_not_called()
+        cleanup.assert_not_called()
 
     def test_success_path(self, tmp_path) -> None:
         svc = _make_svc(tmp_path, cli_runner=_stdout_runner("done"))
@@ -1490,13 +1507,18 @@ class TestRunDevTaskLoop:
         Path(wt_path).mkdir()
         with (
             patch.object(svc, "_prepare_worktree", return_value=(wt_path, "branch")),
-            patch.object(svc, "_verify_workspace", return_value=(True, "ok")),
-            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")),
-            patch.object(svc, "_remove_worktree"),
+            patch.object(svc, "_run_cli_once", return_value="done") as run_once,
+            patch.object(svc, "_verify_workspace", return_value=(True, "ok")) as verify,
+            patch.object(svc, "_commit_and_push", return_value=(True, "pushed")) as publish,
+            patch.object(svc, "_remove_worktree") as cleanup,
         ):
             result = svc._run_dev_task_loop("/fake/cli", "do task", str(tmp_path))
             assert "done" in result
             assert "✅" in result
+        run_once.assert_called_once()
+        verify.assert_called_once_with(wt_path)
+        publish.assert_called_once_with(wt_path, "branch", "do task")
+        cleanup.assert_called_once_with(str(tmp_path), wt_path)
 
 
 # ───────────────────── _ensure_session_workspace ─────────────────────

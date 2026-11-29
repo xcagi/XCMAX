@@ -629,7 +629,6 @@ def test_admin_nested_no_retry_receipt_preserves_original_effect(
         wrapper: {"success": False, "retryable": False, "summary": "original effect retained"},
         **({"retryable": outer_retryable} if outer_retryable is not None else {}),
     }
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         replay = client.post("/employees/clerk/execute", json=entry.body).json()
@@ -650,33 +649,43 @@ def test_admin_nested_no_retry_receipt_preserves_original_effect(
         )
 
 
-def test_admin_safe_retry_still_dispatches_one_effect(admin_employee, monkeypatch):
+@pytest.mark.parametrize("code", ["timeout", "upstream_unavailable", "rate_limited"])
+@pytest.mark.parametrize("retryable", [None, True])
+def test_admin_transient_error_after_effect_does_not_replay(
+    admin_employee, monkeypatch, code, retryable
+):
     from collections import OrderedDict
 
     from app.utils.resilience import rate_limiter
 
     monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
     entry = admin_employee
-    dispatch = entry.invocation.side_effect
-
-    def fail_before_dispatch(*args, **kwargs):
-        if entry.invocation.call_count < 3:
-            return {
-                "success": False,
-                "error_code": "upstream_unavailable",
-                "retryable": True,
-                "execution_status": "not_started",
-            }
-        return dispatch(*args, **kwargs)
-
-    entry.invocation.side_effect = fail_before_dispatch
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
+    # The real SQL effect is committed before the provider returns an error label.
+    # That label cannot establish that the original invocation had no effect.
+    entry.state.output = {
+        "success": False,
+        "error": "provider did not confirm the committed operation",
+        "error_code": code,
+        **({"retryable": retryable} if retryable is not None else {}),
+    }
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         replay = client.post("/employees/clerk/execute", json=entry.body).json()
-    assert first["run_id"] == replay["run_id"]
-    assert first["attempts"] == replay["attempts"] == entry.invocation.call_count == 3
+        read = client.get(
+            "/employees/clerk/runs", params={"idempotency_key": "stable-request"}
+        ).json()
+    assert first["run_id"] == replay["run_id"] == read["run_id"]
     with entry.factory() as db:
+        effects = db.connection().exec_driver_sql("SELECT count(*) FROM admin_employee_effects")
+        assert (effects.scalar(), entry.invocation.call_count, first["attempts"]) == (1, 1, 1)
+    assert first["attempts"] == replay["attempts"] == read["attempts"] == 1
+    assert not first["success"] and not replay["success"] and not read["success"]
+    assert read["retryable"] is False and read["data"]["error_code"] == code
+    with entry.factory() as db:
+        assert db.query(AgentRunRecord).count() == db.query(AgentTaskRecord).count() == 1
+        row = db.query(EmployeeRunLog).one()
+        assert row.status == "failed" and row.attempts == 1
+        assert json.loads(row.output_json) == read["data"]
         assert (
             db.connection().exec_driver_sql("SELECT count(*) FROM admin_employee_effects").scalar()
             == 1
@@ -742,7 +751,7 @@ def test_admin_programming_error_is_logged_without_replaying_original_effect(
     ],
 )
 def test_admin_employee_explicit_no_retry_preserves_original_effect(
-    admin_employee, monkeypatch, code, marker, status
+    admin_employee, code, marker, status
 ):
     entry = admin_employee
     entry.state.output = {
@@ -751,7 +760,6 @@ def test_admin_employee_explicit_no_retry_preserves_original_effect(
         "error_code": code,
         **marker,
     }
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         repeated = client.post("/employees/clerk/execute", json=entry.body).json()
@@ -774,9 +782,7 @@ def test_admin_employee_explicit_no_retry_preserves_original_effect(
 
 
 @pytest.mark.parametrize("code", ["timeout", "upstream_unavailable", "rate_limited"])
-def test_admin_employee_safe_retry_reuses_original_run_without_replaying_effect(
-    admin_employee, monkeypatch, code
-):
+def test_admin_employee_not_started_receipt_does_not_create_an_outer_retry(admin_employee, code):
     entry = admin_employee
     dispatch = entry.invocation.side_effect
 
@@ -792,21 +798,24 @@ def test_admin_employee_safe_retry_reuses_original_run_without_replaying_effect(
         return dispatch(*args, **kwargs)
 
     entry.invocation.side_effect = fail_before_dispatch
-    monkeypatch.setattr(employee_run.time, "sleep", lambda _: None)
     with entry.client() as client:
         first = client.post("/employees/clerk/execute", json=entry.body).json()
         repeated = client.post("/employees/clerk/execute", json=entry.body).json()
-    assert entry.invocation.call_count == 3
-    assert first["run_id"] == repeated["run_id"]
-    assert first["attempts"] == repeated["attempts"] == 3
-    # A completed local execution remains unverified until independent readback.
-    assert not first["success"] and first["execution_state"] == "unknown"
+        read = client.get(
+            "/employees/clerk/runs", params={"idempotency_key": "stable-request"}
+        ).json()
+    assert entry.invocation.call_count == 1
+    assert first["run_id"] == repeated["run_id"] == read["run_id"]
+    assert first["attempts"] == repeated["attempts"] == read["attempts"] == 1
+    assert not first["success"] and first["execution_state"] == "failed"
+    assert read["retryable"] is False and read["data"]["error_code"] == code
     with entry.factory() as db:
         row = db.query(EmployeeRunLog).one()
-        assert row.status == "success" and row.attempts == 3 and row.verified == 0
+        assert row.status == "failed" and row.attempts == 1 and row.verified == 0
+        assert json.loads(row.output_json) == read["data"]
         assert (
             db.connection().exec_driver_sql("SELECT count(*) FROM admin_employee_effects").scalar()
-            == 1
+            == 0
         )
 
 

@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from app.utils.operational_errors import BOUNDARY_ERRORS
+from tests.fixtures.relay_native import execute_native_worker
 
 
 @pytest.fixture
@@ -205,7 +206,7 @@ def test_repeated_start_does_not_collect_active_workspaces(relay, monkeypatch):
 
 def test_accepted_dispatch_without_ids_does_not_consume_unrelated_result(relay, monkeypatch):
     service = Mock()
-    service.invoke.return_value = {"dispatch": {"status": "accepted", "accepted": True}}
+    service._invoke_native.return_value = {"dispatch": {"status": "accepted", "accepted": True}}
     service.list_messages.return_value = [
         {
             "role": "assistant",
@@ -217,8 +218,9 @@ def test_accepted_dispatch_without_ids_does_not_consume_unrelated_result(relay, 
     ]
     for name in ("Claude", "Codex", "Cursor", "Trae"):
         monkeypatch.setattr(relay, f"{name}SuperEmployeeService", lambda: service)
-    result = relay._execute_task(
-        {"kind": "codex.invoke", "created_by_user_id": 7, "payload": {"message": "hello"}}
+    result = execute_native_worker(
+        relay._execute_task,
+        {"kind": "codex.invoke", "created_by_user_id": 7, "payload": {"message": "hello"}},
     )
     assert result["_relay_status"] == "blocked"
     assert "assistant_message" not in result.get("codex", {})
@@ -658,7 +660,7 @@ def test_independent_executor_waits_for_correlated_result_with_fake_clock():
     class Service:
         reads = 0
 
-        def invoke(self, *, user_id: int, message: str, context: JsonObject) -> JsonObject:
+        def _invoke_native(self, *, user_id: int, message: str, context: JsonObject) -> JsonObject:
             assert user_id == 7
             assert context["force_cli_direct"] is True
             return {"dispatch": {"accepted": True, "request_id": "req-now", "task_id": "task-now"}}
@@ -698,8 +700,13 @@ def test_independent_executor_waits_for_correlated_result_with_fake_clock():
         ),
         logging.getLogger("relay-test-executor"),
     )
-    result = executor.execute(
-        {"kind": "codex.invoke", "created_by_user_id": 7, "payload": {"message": "修复 example.py"}}
+    result = execute_native_worker(
+        executor.execute,
+        {
+            "kind": "codex.invoke",
+            "created_by_user_id": 7,
+            "payload": {"message": "修复 example.py"},
+        },
     )
     assert result["_relay_status"] == "completed"
     assert result["codex"]["assistant_message"]["request_id"] == "req-now"
@@ -846,7 +853,7 @@ def test_desktop_components_round_trip_through_local_asgi_and_sqlite(relay, monk
                 "/api/mobile/v1/relay/tasks",
                 json={
                     "relay_id": registered["relay_id"],
-                    "kind": "codex.invoke",
+                    "kind": "git.diff",
                     "payload": envelope,
                 },
             )

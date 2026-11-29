@@ -262,11 +262,71 @@ def _employee_runtime_gate_denial(
     try:
         from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 
-        parent = get_agent_run_repository().get(parent_id) if parent_id else None
-        if parent is None or parent.metadata.get("runtime_type") != "xiaox":
-            return denied if employee_bound else None
-        if not parent.metadata.get("runtime_gate_required"):
-            return denied if employee_bound else None
+        repository = get_agent_run_repository()
+        parent = repository.get(parent_id) if parent_id else None
+        allowed_actions = None
+        if employee_bound:
+            # Explicit employee plans have no model parent. The persisted
+            # canonical run binds the same employee gate for initial dispatch,
+            # approval, and recovery; caller context alone cannot opt into it.
+            from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+            from app.application.employee_runtime.task_continuity import (
+                CANONICAL_PROTOCOL,
+                SOURCE,
+            )
+
+            current = repository.get(str(context.get("run_id") or ""))
+            plan = (current.metadata.get("plan") or {}) if current else {}
+            binding = plan.get("metadata") or {}
+            if binding.get("employee_continuity_protocol") == CANONICAL_PROTOCOL:
+                original_step = (
+                    next(
+                        (
+                            item
+                            for item in current.steps
+                            if item.step_id == context.get("step_id")
+                            and item.node_id == context.get("node_id")
+                        ),
+                        None,
+                    )
+                    if current
+                    else None
+                )
+                original_call = (
+                    validate_tool_call(
+                        original_step.tool_id, original_step.action, original_step.params
+                    )
+                    if original_step is not None
+                    else None
+                )
+                if (
+                    current is None
+                    or binding.get("source") != SOURCE
+                    or current.metadata.get("plan_sha256") != canonical_hash(plan)
+                    or binding.get("employee_id") != context.get("employee_id")
+                    or binding.get("employee_gate_contract")
+                    != context.get("_employee_gate_contract")
+                    or original_call is None
+                    or not original_call.ok
+                    or (
+                        original_call.tool_id,
+                        original_call.action,
+                        original_call.normalized_params
+                        or (original_step.params if original_step else {}),
+                    )
+                    != (tool_id, action, params)
+                ):
+                    return denied
+                parent = current
+                allowed_actions = binding.get("runtime_allowed_actions")
+        if allowed_actions is None:
+            if parent is None or parent.metadata.get("runtime_type") != "xiaox":
+                return denied if employee_bound else None
+            if not parent.metadata.get("runtime_gate_required"):
+                return denied if employee_bound else None
+            allowed_actions = parent.metadata.get("runtime_allowed_actions")
+        if parent is None:
+            return denied
         original = parent.metadata.get("runtime_context") or {}
         if (
             parent.status in {"cancelled", "failed", "completed", "unknown"}
@@ -304,7 +364,7 @@ def _employee_runtime_gate_denial(
             original,
             input_data=parent.metadata.get("_xiaox_input_data"),
         )
-        if actions != parent.metadata.get("runtime_allowed_actions"):
+        if actions != allowed_actions:
             return denied
         verdict = gate(tool_id, action, dict(params))
         if not isinstance(verdict, dict) or verdict.get("ok") is not True:

@@ -54,6 +54,7 @@ from app.application.ai_group_chat_service import (
     _xiaoc_assistant_member,
 )
 from app.mod_sdk import assistant_ssot
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
 
@@ -143,6 +144,7 @@ def make_service(
     executor=None,
     completion_fn=None,
     department_loader=None,
+    runtime_context=None,
 ) -> AiGroupChatService:
     return AiGroupChatService(
         storage_root=tmp_path,
@@ -152,6 +154,7 @@ def make_service(
         or (fake_enterprise_departments if mode == "enterprise" else fake_departments),
         employee_loader=(employees if callable(employees) else (lambda: employees or [])),
         mode=mode,
+        runtime_context=runtime_context,
     )
 
 
@@ -2823,128 +2826,158 @@ class TestExecuteEmployeeWork:
 
 
 class TestInvokeSuperEmployeeTask:
-    """_invoke_super_employee_task 的分支覆盖。"""
+    """Group dispatch submits once to the authenticated public core boundary."""
 
-    def test_invoke_super_employee_task_with_relay_success(self, tmp_path: Path):
-        class FakeRelay:
-            def list_desktops(self, *, user_id):
-                return [{"relay_id": "r1", "status": "paired", "last_seen_at": "2026-01-01"}]
-
-            def create_task(self, *, user_id, relay_id, kind, payload):
-                return {"task_id": "relay-task-1", "status": "queued"}
-
-        svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
-        result = svc._invoke_super_employee_task(
-            employee_id="codex-super-employee",
-            task="做任务",
-            input_data={"group_id": "g1", "group_name": "群", "work_order_id": "wo1"},
-            user_id=1,
-        )
-        assert result["success"] is True
-        assert result["dispatcher"] == "mobile_relay"
-        assert result["task_id"] == "relay-task-1"
-
-    def test_invoke_super_employee_task_relay_returns_none_falls_back_to_invoke(
-        self, tmp_path: Path
+    def test_invoke_super_employee_task_waits_for_core_before_relay(
+        self, tmp_path: Path, trusted_actor
     ):
-        class FakeRelay:
-            def list_desktops(self, *, user_id):
-                return []  # no paired desktops
-
-            def create_task(self, *, user_id, relay_id, kind, payload):
-                return {"task_id": "x"}
-
-        class FakeSuperService:
-            def invoke(self, *, user_id, message, context):
-                return {
-                    "dispatch": {"status": "queued", "accepted": True, "request_id": "req1"},
-                    "assistant_message": {"body": "已接单"},
-                }
-
-        svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
-        svc._super_employee_service = lambda eid: FakeSuperService()  # type: ignore[method-assign]
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
+        public = MagicMock()
+        public.invoke.return_value = {
+            "agent_run_id": "core-run-fixture",
+            "task_id": "core-task-fixture",
+            "dispatch": {"status": "waiting_approval", "accepted": False},
+            "assistant_message": {"body": "外部工具任务等待审批，尚未执行。"},
+            "approval": {"run_id": "core-run-fixture"},
+        }
+        relay = MagicMock(side_effect=AssertionError("Group entry must not bypass the core"))
+        svc._mobile_relay_service = relay
+        svc._super_employee_service = lambda _eid: public
         result = svc._invoke_super_employee_task(
             employee_id="codex-super-employee",
             task="做任务",
             input_data={"group_id": "g1", "group_name": "群", "work_order_id": "wo1"},
             user_id=1,
         )
+        public.invoke.assert_called_once()
+        submitted = public.invoke.call_args.kwargs
+        assert submitted["user_id"] == owner.user_id
+        assert submitted["message"] == "做任务"
+        assert submitted["context"]["_actor_authorization"] == owner.context["_actor_authorization"]
+        assert submitted["context"]["mode"] == "task"
+        assert submitted["context"]["work_order_id"] == "wo1"
+        relay.assert_not_called()
+        assert result["success"] is False
+        assert result["status"] == "waiting_approval"
+        assert result["agent_run_id"] == "core-run-fixture"
+        assert result["agent_task_id"] == "core-task-fixture"
+        assert result["approval"] == {"run_id": "core-run-fixture"}
+        assert result["task_id"] == ""
+
+    def test_invoke_super_employee_task_projects_existing_core_dispatch_receipt(
+        self, tmp_path: Path, trusted_actor
+    ):
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        public = MagicMock()
+        # This is a projection fixture for a receipt already returned by the core;
+        # the group adapter may not create another relay task to manufacture it.
+        public.invoke.return_value = {
+            "dispatch": {
+                "status": "queued",
+                "accepted": True,
+                "request_id": "req1",
+                "task_id": "existing-relay-task",
+                "dispatcher": "mobile_relay",
+            },
+            "assistant_message": {"body": "已接单"},
+        }
+        svc = make_service(tmp_path, runtime_context=owner.context)
+        relay = MagicMock(side_effect=AssertionError("A receipt must not be dispatched again"))
+        svc._mobile_relay_service = relay
+        svc._super_employee_service = lambda _eid: public
+        result = svc._invoke_super_employee_task(
+            employee_id="codex-super-employee",
+            task="做任务",
+            input_data={"group_id": "g1", "group_name": "群", "work_order_id": "wo1"},
+            user_id=1,
+        )
+        public.invoke.assert_called_once()
+        relay.assert_not_called()
         assert result["success"] is True
+        assert result["status"] == "queued"
         assert result["summary"] == "已接单"
+        assert result["task_id"] == "existing-relay-task"
+        assert result["dispatch_request_id"] == "req1"
+        assert result["dispatcher"] == "mobile_relay"
 
-    def test_invoke_super_employee_task_relay_exception_falls_back(self, tmp_path: Path):
-        class FakeRelay:
-            def list_desktops(self, *, user_id):
-                raise OSError("relay down")
-
-        class FakeSuperService:
-            def invoke(self, *, user_id, message, context):
-                return {
-                    "dispatch": {"status": "failed", "accepted": False, "reason": "拒绝"},
-                    "assistant_message": {},
-                }
-
-        svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
-        svc._super_employee_service = lambda eid: FakeSuperService()  # type: ignore[method-assign]
+    def test_invoke_super_employee_task_preserves_core_refusal_without_relay(
+        self, tmp_path: Path, trusted_actor
+    ):
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        public = MagicMock()
+        public.invoke.return_value = {
+            "dispatch": {"status": "failed", "accepted": False, "reason": "拒绝"},
+            "assistant_message": {},
+        }
+        svc = make_service(tmp_path, runtime_context=owner.context)
+        relay = MagicMock(side_effect=AssertionError("Core refusal cannot authorize fallback"))
+        svc._mobile_relay_service = relay
+        svc._super_employee_service = lambda _eid: public
         result = svc._invoke_super_employee_task(
             employee_id="codex-super-employee",
             task="做任务",
             input_data={"group_id": "g1", "group_name": "群", "work_order_id": "wo1"},
             user_id=1,
         )
+        public.invoke.assert_called_once()
+        relay.assert_not_called()
         assert result["success"] is False
         assert "拒绝" in result["risk"]
 
-    def test_invoke_super_employee_task_no_dispatch_uses_assistant_status(self, tmp_path: Path):
-        class FakeSuperService:
-            def invoke(self, *, user_id, message, context):
-                return {
-                    "assistant_message": {"status": "completed", "body": "完成了"},
-                }
-
-        svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
-        svc._super_employee_service = lambda eid: FakeSuperService()  # type: ignore[method-assign]
-
-        class FakeRelay:
-            def list_desktops(self, *, user_id):
-                return []
-
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+    def test_invoke_super_employee_task_no_dispatch_uses_assistant_status(
+        self, tmp_path: Path, trusted_actor
+    ):
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        public = MagicMock()
+        public.invoke.return_value = {
+            "assistant_message": {"status": "completed", "body": "完成了"},
+        }
+        svc = make_service(tmp_path, runtime_context=owner.context)
+        svc._super_employee_service = lambda _eid: public
         result = svc._invoke_super_employee_task(
             employee_id="codex-super-employee",
             task="做任务",
             input_data={"group_id": "g1", "group_name": "群", "work_order_id": "wo1"},
             user_id=1,
         )
+        public.invoke.assert_called_once()
         assert result["status"] == "completed"
 
-    def test_invoke_super_employee_task_empty_summary_uses_default(self, tmp_path: Path):
-        class FakeSuperService:
-            def invoke(self, *, user_id, message, context):
-                return {
-                    "dispatch": {"status": "queued", "accepted": True},
-                    "assistant_message": {},
-                }
-
-        svc = make_service(tmp_path)
-
-        class FakeRelay:
-            def list_desktops(self, *, user_id):
-                return []
-
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
-        svc._super_employee_service = lambda eid: FakeSuperService()  # type: ignore[method-assign]
+    def test_invoke_super_employee_task_empty_summary_uses_default(
+        self, tmp_path: Path, trusted_actor
+    ):
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        public = MagicMock()
+        public.invoke.return_value = {
+            "dispatch": {"status": "queued", "accepted": True},
+            "assistant_message": {},
+        }
+        svc = make_service(tmp_path, runtime_context=owner.context)
+        svc._super_employee_service = lambda _eid: public
         result = svc._invoke_super_employee_task(
             employee_id="codex-super-employee",
             task="做任务",
             input_data={"group_id": "g1", "group_name": "群", "work_order_id": "wo1"},
             user_id=1,
         )
+        public.invoke.assert_called_once()
         assert "执行队列" in result["summary"]
+
+    def test_missing_actor_blocks_public_provider_and_relay(self, tmp_path: Path):
+        from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
+
+        svc = make_service(tmp_path)
+        public = MagicMock()
+        relay = MagicMock()
+        svc._super_employee_service = public
+        svc._mobile_relay_service = relay
+        with pytest.raises(AgentModAuthorizationError, match="可信登录"):
+            svc._invoke_super_employee_task(
+                employee_id="codex-super-employee", task="做任务", input_data={}, user_id=1
+            )
+        public.assert_not_called()
+        relay.assert_not_called()
 
 
 class TestCreateSuperEmployeeRelayTask:
@@ -2966,7 +2999,7 @@ class TestCreateSuperEmployeeRelayTask:
                 return []
 
         svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+        svc._mobile_relay_service = lambda: FakeRelay()
         result = svc._create_super_employee_relay_task(
             employee_id="codex-super-employee",
             task="做任务",
@@ -2981,7 +3014,7 @@ class TestCreateSuperEmployeeRelayTask:
                 raise OSError("relay error")
 
         svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+        svc._mobile_relay_service = lambda: FakeRelay()
         result = svc._create_super_employee_relay_task(
             employee_id="codex-super-employee",
             task="做任务",
@@ -2995,11 +3028,11 @@ class TestCreateSuperEmployeeRelayTask:
             def list_desktops(self, *, user_id):
                 return [{"relay_id": "r1", "status": "paired", "last_seen_at": "2026-01-01"}]
 
-            def create_task(self, *, user_id, relay_id, kind, payload):
+            def create_task(self, *, user_id, relay_id, kind, payload, runtime_context):
                 return "not-a-dict"
 
         svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+        svc._mobile_relay_service = lambda: FakeRelay()
         result = svc._create_super_employee_relay_task(
             employee_id="codex-super-employee",
             task="做任务",
@@ -3015,11 +3048,11 @@ class TestCreateSuperEmployeeRelayTask:
             def list_desktops(self, *, user_id):
                 return [{"relay_id": "r1", "status": "paired", "last_seen_at": "2026-01-01"}]
 
-            def create_task(self, *, user_id, relay_id, kind, payload):
+            def create_task(self, *, user_id, relay_id, kind, payload, runtime_context):
                 return {"task_id": "", "status": "queued"}
 
         svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+        svc._mobile_relay_service = lambda: FakeRelay()
         result = svc._create_super_employee_relay_task(
             employee_id="codex-super-employee",
             task="做任务",
@@ -3031,25 +3064,35 @@ class TestCreateSuperEmployeeRelayTask:
         assert result["reconciliation_required"] is True
 
     def test_create_relay_task_success(self, tmp_path: Path):
+        calls = []
+        original_context = {"run_id": "original-run", "step_id": "original-step"}
+        original_payload = {"message": "做任务", "branch": "original-branch"}
+
         class FakeRelay:
             def list_desktops(self, *, user_id):
                 return [{"relay_id": "r1", "status": "paired", "last_seen_at": "2026-01-01"}]
 
-            def create_task(self, *, user_id, relay_id, kind, payload):
+            def create_task(self, *, user_id, relay_id, kind, payload, runtime_context):
+                calls.append((user_id, relay_id, kind, payload, runtime_context))
                 return {"task_id": "relay-task-1", "status": "queued"}
 
         svc = make_service(tmp_path)
-        svc._mobile_relay_service = lambda: FakeRelay()  # type: ignore[method-assign]
+        svc._mobile_relay_service = lambda: FakeRelay()
         result = svc._create_super_employee_relay_task(
             employee_id="codex-super-employee",
             task="做任务",
-            input_data={"group_id": "g1"},
+            input_data={
+                "group_id": "g1",
+                "_relay_payload": original_payload,
+                "_runtime_context": original_context,
+            },
             user_id=1,
         )
         assert result is not None
         assert result["success"] is True
         assert result["task_id"] == "relay-task-1"
         assert result["dispatcher"] == "mobile_relay"
+        assert calls == [(1, "r1", "codex.invoke", original_payload, original_context)]
 
 
 # ---------------------------------------------------------------------------
@@ -3433,12 +3476,13 @@ class TestSuperEmployeeReply:
     """_super_employee_reply 的分支覆盖。"""
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_codex_success(self, tmp_path: Path):
+    async def test_super_employee_reply_codex_success(self, tmp_path: Path, trusted_actor):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 return {"assistant_message": {"body": "Codex 回复"}}
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.codex_super_employee_service.CodexSuperEmployeeService"
         ) as mock:
@@ -3452,12 +3496,13 @@ class TestSuperEmployeeReply:
         assert result == "Codex 回复"
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_cursor_success(self, tmp_path: Path):
+    async def test_super_employee_reply_cursor_success(self, tmp_path: Path, trusted_actor):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 return {"assistant_message": {"body": "Cursor 回复"}}
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.cursor_super_employee_service.CursorSuperEmployeeService"
         ) as mock:
@@ -3471,12 +3516,13 @@ class TestSuperEmployeeReply:
         assert result == "Cursor 回复"
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_claude_success(self, tmp_path: Path):
+    async def test_super_employee_reply_claude_success(self, tmp_path: Path, trusted_actor):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 return {"assistant_message": {"body": "Claude 回复"}}
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.claude_super_employee_service.ClaudeSuperEmployeeService"
         ) as mock:
@@ -3490,12 +3536,15 @@ class TestSuperEmployeeReply:
         assert result == "Claude 回复"
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_empty_body_returns_default(self, tmp_path: Path):
+    async def test_super_employee_reply_empty_body_returns_default(
+        self, tmp_path: Path, trusted_actor
+    ):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 return {"assistant_message": {"body": ""}}
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.codex_super_employee_service.CodexSuperEmployeeService"
         ) as mock:
@@ -3509,12 +3558,13 @@ class TestSuperEmployeeReply:
         assert "暂时无法回应" in result
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_no_assistant_message(self, tmp_path: Path):
+    async def test_super_employee_reply_no_assistant_message(self, tmp_path: Path, trusted_actor):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 return {}
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.codex_super_employee_service.CodexSuperEmployeeService"
         ) as mock:
@@ -3528,12 +3578,15 @@ class TestSuperEmployeeReply:
         assert "暂时无法回应" in result
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_exception_returns_error(self, tmp_path: Path):
+    async def test_super_employee_reply_exception_returns_error(
+        self, tmp_path: Path, trusted_actor
+    ):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 raise OSError("服务不可用")
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.codex_super_employee_service.CodexSuperEmployeeService"
         ) as mock:
@@ -3548,12 +3601,13 @@ class TestSuperEmployeeReply:
         assert "服务不可用" in result
 
     @pytest.mark.asyncio
-    async def test_super_employee_reply_with_no_name(self, tmp_path: Path):
+    async def test_super_employee_reply_with_no_name(self, tmp_path: Path, trusted_actor):
         class FakeService:
             def invoke(self, *, user_id, message, context):
                 return {"assistant_message": {"body": "ok"}}
 
-        svc = make_service(tmp_path)
+        owner = trusted_actor(user_id=1, role="admin", tier="admin")
+        svc = make_service(tmp_path, runtime_context=owner.context)
         with patch(
             "app.application.codex_super_employee_service.CodexSuperEmployeeService"
         ) as mock:

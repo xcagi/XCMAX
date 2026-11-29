@@ -84,17 +84,17 @@ def test_explicit_failure_is_not_overwritten_by_unavailable_projection(ledger, n
     assert record["verification"]["status"] == "failed"
 
 
-def test_final_projection_does_not_enter_the_same_run_retry_loop(ledger, monkeypatch):
-    monkeypatch.setattr("app.fastapi_routes.admin_control.employee_run.time.sleep", lambda _: None)
+def test_final_projection_does_not_enter_the_same_run_retry_loop(ledger):
     timeout = {"success": False, "error": "upstream timeout", "error_code": "timeout"}
     receipt = {"success": True, "summary": "done after retry"}
     backend, response = run_receipts(timeout, timeout, receipt)
-    assert backend.run_ids == [response["run_id"]] * 3
-    assert response["attempts"] == 3 and response["success"] is True
-    assert response["data"] == receipt
-    assert response["verification"]["status"] == "inconclusive"
+    assert backend.run_ids == [response["run_id"]]
+    assert response["attempts"] == 1 and response["success"] is False
+    assert response["data"] == timeout and response["retryable"] is False
+    assert response["verification"]["status"] == "failed"
     record = ledger.list_employee_run_logs("clerk", tenant_id=1)[0]
-    assert record["attempts"] == 3 and record["status"] == "success"
+    assert record["attempts"] == 1 and record["status"] == "failed"
+    assert ledger.employee_lifecycle(response["run_id"], tenant_id=1)["available_at"] == ""
 
 
 @pytest.mark.parametrize("boundary", ["backend", "ledger"])

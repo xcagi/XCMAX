@@ -9,6 +9,7 @@ from app.application.group_chat.dispatch_targeting import DispatchTargeting
 from app.application.group_chat.employee_registry import (
     _normalize_branch_context,
     _with_required_group_members,
+    group_runtime_turn,
 )
 from app.application.group_chat.projections import ChatProjection
 from app.application.group_chat.protocols import (
@@ -95,30 +96,33 @@ class GroupConversation:
             responders = self.targeting.pick_dispatch_targets(members, body, mentions)
             discussion_messages: list[dict[str, Any]] = []
             if DispatchTargeting.should_run_super_discussion(responders):
-                discussion_messages, responders = await self.actions.discuss(
+                with group_runtime_turn(user_msg):
+                    discussion_messages, responders = await self.actions.discuss(
+                        group=group,
+                        task=body,
+                        candidates=responders,
+                        user_id=user_id,
+                        history=history,
+                        mentions=mentions,
+                        persist=True,
+                    )
+                new_messages.extend(discussion_messages)
+            with group_runtime_turn(user_msg):
+                dispatch_messages, work_orders = await self.actions.dispatch(
                     group=group,
+                    members=responders,
                     task=body,
-                    candidates=responders,
                     user_id=user_id,
-                    history=history,
-                    mentions=mentions,
+                    sender_name=sender_name or "我",
+                    branch_context=branch_context,
                     persist=True,
                 )
-                new_messages.extend(discussion_messages)
-            dispatch_messages, work_orders = await self.actions.dispatch(
-                group=group,
-                members=responders,
-                task=body,
-                user_id=user_id,
-                sender_name=sender_name or "我",
-                branch_context=branch_context,
-                persist=True,
-            )
             new_messages.extend(dispatch_messages)
         else:
             responders = DispatchTargeting.pick_responders(members, body, mentions)
             for member in responders:
-                reply = await self.actions.reply(group, member, history, user_id=user_id)
+                with group_runtime_turn(user_msg):
+                    reply = await self.actions.reply(group, member, history, user_id=user_id)
                 ai_msg = self.make_row(
                     user_id=user_id,
                     group_id=group_id,
