@@ -129,6 +129,7 @@ def recover_abandoned_goal_verification(
         _current_rows,
         _identity,
         compensable_verification,
+        interrupted_chat_reply,
         interrupted_verification,
         verify_artifact_bytes,
     )
@@ -290,6 +291,8 @@ def recover_abandoned_goal_verification(
                 else {}
             ),
         }
+        if reply := interrupted_chat_reply(run, current, current_rows):
+            result["pending_verification_reply"] = reply
         run.status = "blocked"
         run.error = ""
         if checkpoint["state"] == "verified":

@@ -391,6 +391,23 @@ def test_repair_cannot_change_substantive_judgments(verifier, mutation):
     assert status == "blocked" and "pending_verification_reply" not in result
 
 
+def test_provenance_normalization_expands_only_unique_frozen_reply_span(verifier):
+    request = "请分开报告当年新增的欠款和以前年度的尾款各是多少，注明实际取数来源。"
+    verifier.run.message = request
+    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.rows = []
+    verifier.output = "当年新增欠款 5 元，以前年度尾款 10 元。"
+    short_quote = "请分开报告当年新增的欠款……注明实际取数来源。"
+    cited = goal(short_quote, kind="reply", evidence_ids=["response"])
+    verifier.replies = [response(review(cited))]
+
+    report = verifier.verify()
+
+    assert report["accepted"]
+    assert report["review"]["goals"][0]["source"] == request
+    assert len(verifier.requests) == 1
+
+
 @pytest.mark.parametrize("read_only", [True, False])
 def test_verification_failure_keeps_a_settled_read_only_answer_visible(verifier, read_only):
     question = "请汇总当前欠款和往年尾款"

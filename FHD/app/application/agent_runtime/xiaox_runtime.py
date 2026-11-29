@@ -26,6 +26,7 @@ from app.application.agent_runtime.goal_verification_task import (
     begin_verification,
     compensable_verification,
     finish_verification,
+    interrupted_chat_reply,
     interrupted_verification,
     resumable_verification,
     save_verification_progress,
@@ -676,6 +677,8 @@ async def run_xiaox_agent(
                     error_code="goal_verification_interrupted",
                     error="独立核验中断，原执行结果与核验检查点已保留",
                 )
+                if reply := interrupted_chat_reply(binding.run, binding.metadata, rows):
+                    result["pending_verification_reply"] = reply
             budget_stop = _budget_stop_reason(binding)
             if budget_stop:
                 result["planning_stop_reason"] = budget_stop

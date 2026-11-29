@@ -369,8 +369,9 @@ def test_host_change_during_probe_preserves_failure_without_publishing_pass(tmp_
     assert len(result["evidence_refs"]) == 1 and not destination.exists()
 
 
+@pytest.mark.parametrize("attachment_review", ["PASS", "FAIL"])
 def test_private_evidence_writer_preserves_digest_on_windows_newline_translation(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, attachment_review
 ):
     from app.infrastructure.xiaox import transport
 
@@ -391,13 +392,17 @@ def test_private_evidence_writer_preserves_digest_on_windows_newline_translation
     # Exercise publication and readback, not real-provider qualification.
     monkeypatch.setattr(qualification, "_run_probe", synthetic_probe)
     monkeypatch.setattr(
-        qualification, "_checks", lambda *_args: dict.fromkeys(QUALIFICATION_CHECKS, "PASS")
+        qualification, "_checks", lambda *_args: {
+            **dict.fromkeys(QUALIFICATION_CHECKS, "PASS"),
+            "attachment_review_schema": attachment_review,
+        }
     )
     settings = RuntimeSettings(
         route=route(), runtime_root=tmp_path, qualification_file=tmp_path / "qualification.json"
     )
     result = qualification.qualify_runtime(settings, owner_scope="synthetic-test-only")
     assert result["ok"] is True
+    assert result["checks"]["attachment_review_schema"] == attachment_review
     assert settings.require_qualified() == settings.route
 
 

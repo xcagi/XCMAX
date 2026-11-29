@@ -230,11 +230,36 @@ def reply_has_two_decimal_amounts(output: str) -> bool:
     return bool(amounts) and all(len(amount.partition(".")[2]) == 2 for amount in amounts)
 
 
-def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
-    """Normalize current-request aliases only for verbatim frozen request text."""
+def resolve_shortened_source_quote(quote: str, text: str) -> str:
+    """Expand an omitted passage only when the exact match is unique."""
+    if quote in text:
+        return quote
+    parts = [part.strip() for part in re.split(r"…+|\.{3,}", quote)]
+    if not 2 <= len(parts) <= 8 or any(len(part) < 4 for part in parts):
+        return quote
+    offsets = [text.find(part) for part in parts]
+    if any(
+        offset < 0 or text.find(part, offset + 1) >= 0
+        for part, offset in zip(parts, offsets, strict=True)
+    ):
+        return quote
+    if any(
+        not 0 < right - left - len(part) <= 160
+        for left, right, part in zip(offsets[:-1], offsets[1:], parts[:-1], strict=True)
+    ):
+        return quote
+    span = text[offsets[0] : offsets[-1] + len(parts[-1])]
+    return span if len(span) <= 4000 else quote
+
+
+def normalize_review_provenance(
+    raw: Any, contract: dict[str, Any], answers: Sequence[dict[str, Any]] = ()
+) -> Any:
+    """Normalize only aliases and exact spans of the original source."""
     if not isinstance(raw, dict) or not isinstance(raw.get("goals"), list):
         return raw
     request = contract["request"]["text"]
+    sources = goal_source_catalogue(contract, answers)
     for goal in raw["goals"]:
         if isinstance(goal, dict) and goal.get("file_citations") is None:
             goal.pop("file_citations", None)
@@ -245,6 +270,10 @@ def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
             and goal["source"] in request
         ):
             goal["source_id"] = "request"
+        if isinstance(goal, dict) and isinstance(source := goal.get("source"), str):
+            entry = sources.get(goal.get("source_id"), {})
+            if entry.get("role") == "user" and goal.get("kind") in {"reply", "constraint"}:
+                goal["source"] = resolve_shortened_source_quote(source, entry["text"])
         if (
             isinstance(goal, dict)
             and is_reply_amount_format(goal)

@@ -269,9 +269,52 @@ def settled_output_limit(run: Any, rows: list[dict]) -> int:
     return limit if type(limit) is int and limit >= 512 else 0
 
 
-def can_replay_amount_format_review(run: Any, rows: list[dict]) -> bool:
-    """Revalidate settled reply-only format citations without another model or file read."""
-    from app.domain.task_lifecycle.goal_review_models import is_reply_amount_format
+def interrupted_chat_reply(run: Any, metadata: dict[str, Any], rows: list[dict]) -> dict[str, str] | None:
+    """Recover the frozen reply at the existing verifier checkpoint."""
+    from app.domain.task_lifecycle.react_progress import (
+        CONTROL_KEY,
+        output_channel,
+        pending_tool_rejection,
+        requires_actions,
+    )
+
+    job = run.metadata.get(JOB_KEY) or {}
+    output = job.get("output")
+    if (
+        run.metadata.get("runtime_direct_chat_delivery") is not True
+        or run.metadata.get("runtime_requested_deliverable")
+        or not isinstance(output, str)
+        or not output.strip()
+        or output_channel(output) != "reply"
+        or metadata.get("waiting_input")
+        or requires_actions(metadata.get(CONTROL_KEY) or {})
+        or pending_tool_rejection(run, metadata, rows)
+        or any(row.get("read_only") is not True or not receipt_verified(row) for row in rows)
+        or any(
+            call.get("purpose") != "verification" and call.get("state") in {"reserved", "unknown"}
+            for call in (metadata.get("model_requests") or {}).values()
+        )
+    ):
+        return None
+    try:
+        if job.get("job_id") != _identity(run, rows, output)["job_id"]:
+            return None
+    except (KeyError, TypeError, ValueError, XiaoxBindingError):
+        return None
+    reason = (
+        "独立核验中断，原核验将从已保存的检查点继续。"
+        if job.get("state") in {"pending", "running"}
+        else "独立核验中断，答复和原核验检查点已保留。"
+    )
+    return {"text": output, "reason": reason}
+
+
+def can_replay_normalized_review(run: Any, rows: list[dict]) -> bool:
+    """Revalidate a settled report when exact source or format normalization changes it."""
+    from app.domain.task_lifecycle.goal_review_models import (
+        is_reply_amount_format,
+        normalize_review_provenance,
+    )
 
     job = run.metadata.get(JOB_KEY) or {}
     metadata = run.metadata.get("xiaox_runtime") or {}
@@ -298,7 +341,13 @@ def can_replay_amount_format_review(run: Any, rows: list[dict]) -> bool:
         or any(receipt_state(row) not in {"completed", "failed"} for row in rows)
     ):
         return False
-    goals = (report.get("review") or {}).get("goals") or []
+    review = report.get("review") or {}
+    normalized = normalize_review_provenance(
+        copy.deepcopy(review), run.metadata["runtime_goal_contract"], goal_answers(run)
+    )
+    goals = review.get("goals") or []
+    if [goal["source"] for goal in goals] != [goal["source"] for goal in normalized.get("goals", [])]:
+        return True
     return any(
         is_reply_amount_format(goal)
         and goal.get("file_citations")

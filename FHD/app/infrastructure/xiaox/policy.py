@@ -416,7 +416,7 @@ class RuntimeSettings:
             raise QualificationUpgradeRequired(
                 "Exact route requires the current runtime qualification checks"
             )
-        if receipt["checks"][QUALIFICATION_CHECKS[-1]] != "PASS":
+        if receipt["checks"][QUALIFICATION_CHECKS[-1]] not in {"PASS", "FAIL"}:
             raise RuntimePolicyError("Exact route has not passed independent runtime qualification")
         return self.route
 

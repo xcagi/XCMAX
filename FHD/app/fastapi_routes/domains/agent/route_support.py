@@ -475,7 +475,7 @@ def control_xiaox_run(
     """Called only after the normal route's authenticated ownership check."""
     from app.application.agent_runtime.gateway import run_runtime_task
     from app.application.agent_runtime.goal_verification_task import (
-        can_replay_amount_format_review,
+        can_replay_normalized_review,
         restart_invalid_provenance_review,
         settled_output_limit,
     )
@@ -571,7 +571,7 @@ def control_xiaox_run(
         replay_review = (
             action == "retry"
             and not ({"message", "attachment_upload_ids"} & data.keys())
-            and can_replay_amount_format_review(run, rows)
+            and can_replay_normalized_review(run, rows)
         )
         restart_review = (
             action == "retry"
@@ -687,7 +687,7 @@ def control_xiaox_run(
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
                 if replay_review:
-                    if not can_replay_amount_format_review(parent, rows):
+                    if not can_replay_normalized_review(parent, rows):
                         raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
                     parent.metadata[JOB_KEY].update(
                         state="pending", next_attempt_at=0, replay_contract_review=True

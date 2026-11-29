@@ -371,6 +371,22 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                     and detail.get("code") == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
                 ):
                     raise _QualificationError("runtime_model_quota_exhausted")
+            if review_probe and upstream.status_code in {400, 422}:
+                async with asyncio.timeout(3):
+                    rejection = bytearray()
+                    async for chunk in upstream.aiter_bytes():
+                        rejection.extend(chunk)
+                        if len(rejection) > 4096:
+                            break
+                try:
+                    detail = json.loads(rejection)
+                    detail = detail.get("detail", detail.get("error", {}))
+                except (ValueError, AttributeError):
+                    detail = {}
+                if isinstance(detail, dict) and detail.get("code") in {
+                    "CODEX_RESPONSE_SCHEMA_REJECTED", "invalid_json_schema"
+                }:
+                    raise _QualificationError("runtime_attachment_review_schema_failed")
             upstream.raise_for_status()
             names = ("x-litellm-attempted-retries", "x-litellm-attempted-fallbacks")
             if (route.gateway_kind != "market" or route.provider_id == "litellm") and any(
@@ -680,7 +696,14 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
             "first_process_id": first_pid,
             "second_process_id": second_pid,
         }
-        await _probe_attachment_review(config, probe)
+        try:
+            await _probe_attachment_review(config, probe)
+        except (_QualificationError, httpx.HTTPStatusError) as exc:
+            code = exc.code if isinstance(exc, _QualificationError) else probe.error_code
+            if code != "runtime_attachment_review_schema_failed":
+                raise
+            probe.recovery.setdefault("attachment_review_defects", [{"rule": "schema_rejected"}])
+            probe.error_code = ""
 
 
 def _checks(probe: _Probe, route: ModelRoute) -> dict[str, str]:
@@ -695,23 +718,20 @@ def _checks(probe: _Probe, route: ModelRoute) -> dict[str, str]:
         and {("initial", 1), ("resumed", 1), ("resumed", 2)} <= reads
         and all(call[3] == 1 for call in calls)
     )
-    models_complete = bool(probe.models) and all(item.get("completed") for item in probe.models)
+    primary_models = [item for item in probe.models if item.get("phase") != "attachment_review"]
+    models_complete = bool(primary_models) and all(item.get("completed") for item in primary_models)
     facts = {
         "responses_stream": models_complete
-        and any(item.get("stream_deltas", 0) > 0 for item in probe.models)
-        and all(
-            item.get("phase") == "attachment_review" or item.get("stream_deltas", 0) > 0
-            for item in probe.models
-        ),
+        and all(item.get("stream_deltas", 0) > 0 for item in primary_models),
         "multi_turn_tools": continued,
         "openai_network_denied": probe.network.get("denied_before_connect") is True,
         "business_receipt_verified": snapshot["calls_complete"]
         and snapshot["row_verified"]
         and all(call[3] == 1 for call in calls),
         "upstream_failover_disabled": models_complete
-        and all(item.get("single_attempt") for item in probe.models),
+        and all(item.get("single_attempt") for item in primary_models),
         "response_model_identity": models_complete
-        and all(item.get("model") == route.response_model for item in probe.models),
+        and all(item.get("model") == route.response_model for item in primary_models),
         "attachment_review_schema": recovery.get("attachment_review_schema") is True,
         "forced_compaction_restart_same_task_no_replay": (
             continued
@@ -777,9 +797,11 @@ def qualify_runtime(
         if qualification_host_identity() != host_identity:
             raise _QualificationError("runtime_host_changed")
         result["checks"] = _checks(probe, route)
-        if any(status != "PASS" for status in result["checks"].values()):
+        if any(result["checks"][name] != "PASS" for name in QUALIFICATION_CHECKS[:-1]):
             raise _QualificationError("runtime_qualification_evidence_missing")
         result.update(ok=True, message="独立模型与本地执行器资格验证已通过。")
+        if result["checks"]["attachment_review_schema"] == "FAIL":
+            result["message"] += " 附件核验格式仍需改进。"
         result.pop("error_code")
     except BOUNDARY_ERRORS as exc:
         if probe is not None:

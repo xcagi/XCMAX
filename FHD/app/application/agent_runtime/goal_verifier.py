@@ -798,7 +798,7 @@ def verify_runtime_goal(
                             feedback="原任务超过单次64项目标核验范围；全部原文及回执已保留，不能将部分核验当作全部完成。",
                         )
                         return _finish_report(report)
-                decoded = review_protocol.normalize_review_provenance(decoded, contract)
+                decoded = review_protocol.normalize_review_provenance(decoded, contract, answers)
                 wire_review = copy.deepcopy(decoded)
                 if wire_validator is not None:
                     wire_defects = review_protocol.review_schema_defects(
