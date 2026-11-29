@@ -1456,7 +1456,9 @@ async def llm_chat_request_state(
         )
         if recovered is not None:
             state = "completed"
-    terminal = response_receipt(db, int(user.id), client_request_id) if state == "completed" else None
+    terminal = (
+        response_receipt(db, int(user.id), client_request_id) if state == "completed" else None
+    )
     return {"client_request_id": client_request_id, "state": state, **(terminal or {})}
 
 

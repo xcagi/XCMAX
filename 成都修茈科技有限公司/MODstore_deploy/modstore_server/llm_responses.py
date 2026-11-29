@@ -439,7 +439,9 @@ async def run_billed_responses(
                     if terminal is None:
                         raise ValueError("Responses stream ended without terminal usage")
                     await close()
-                    async with asyncio.timeout(max(0.0, deadline - asyncio.get_running_loop().time())):
+                    async with asyncio.timeout(
+                        max(0.0, deadline - asyncio.get_running_loop().time())
+                    ):
                         await settle(terminal["response"], headers, events)
                     yield _sse(terminal)
                 except _ERRORS as exc:
