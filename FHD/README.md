@@ -174,13 +174,19 @@ Webhook 接收方对每个业务分片须返回 HTTP 200/201 的 JSON 提交回�
 工作组10统一入口（从 `FHD/` 执行）：
 
 ```bash
+# 跨模块定向回归：审批、原回执、恢复、核验与交付；不需要模型凭据或 Toxiproxy。
+python scripts/dev/run_agent_fault_regression.py --contracts-only
 # PR 工程回归；须安装上表固定版本 Toxiproxy，可用 TOXIPROXY_SERVER_BIN 指定路径。
 python scripts/dev/run_agent_fault_regression.py --faults-only
 # 完整 WG10 验收：同时重验已有真实模型流水线的原始报告和全部三轮 JSONL。
 python scripts/dev/run_agent_fault_regression.py --model-reports test_reports
 ```
 
-`faults-junit.xml` 与 `wg10.json` 记录当前 SHA、源码是否修改、依赖版本和逐项结果。缺用例、skip/xfail、失败、未生成报告均不算通过；`--faults-only` 成功只表示 J01–J09 工程场景通过，`wg10_accepted` 仍为 false。完整验收复用 `verify_task_benchmark_evidence.py`，拒绝旧 SHA、脏源码、缺失或改动的原始回执、规则兜底和观察模式；J10 沿用现有 13×3 留出集及 0.4 门槛，不冒充工作组11的 99% / 长周期目标。
+`faults-junit.xml` 与 `wg10.json` 记录当前 SHA、源码是否修改、依赖版本和逐项结果。缺用例、skip/xfail、失败、未生成报告均不算通过；`--faults-only` 成功只表示 J01–J09 与 C01–C03 工程场景通过，`wg10_accepted` 仍为 false。完整验收复用 `verify_task_benchmark_evidence.py`，拒绝旧 SHA、脏源码、缺失或改动的原始回执、规则兜底和观察模式；J10 沿用现有 13×3 留出集及 0.4 门槛，不冒充工作组11的 99% / 长周期目标。
+
+跨模块矩阵继续由同一入口维护：C01 核对审批、任务与执行队列的事务，以及 HTTP 消费者看到的原业务和文件身份；C02 在提交前、提交后丢确认、恢复排队等断点核对原回执与业务不重复；C03 核对独立核验、撤权、租约和交付边界。复用 pytest、SQLAlchemy、原生子进程与已有外部服务替身，不增加故障运行时。模型替身和合成工作簿只证明这些生产代码的工程契约。
+
+`--contracts-only` 的成功字段是 `contracts_passed`；`faults_passed` 与 `wg10_accepted` 始终为 false。报告的 `matrix_sources` 列出实际选择的测试入口，原生 collection 与 JUnit 逐个参数实例匹配。完整和 `--faults-only` 模式也包含 C01–C03。对应 CI 只按这些模块及其依赖的路径触发，始终保留诊断制品；真实模型、PostgreSQL、真机与长周期验收仍须各自原始证据。
 
 | 项目 | 固定回归入口与真实边界 |
 |---|---|
