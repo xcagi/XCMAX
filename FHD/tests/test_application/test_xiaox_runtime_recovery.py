@@ -18,7 +18,7 @@ from tests.test_application.test_xiaox_runtime import Store, Transport, complete
 from tests.test_application.test_xiaox_runtime import setup_runtime as setup_runtime
 
 
-@pytest.mark.parametrize("citation", ["s1", "unknown"])
+@pytest.mark.parametrize("citation", ["s1", "unknown", "scalar"])
 def test_attachment_qualification_reuses_live_review_contract(
     tmp_path, monkeypatch, citation
 ):
@@ -57,6 +57,12 @@ def test_attachment_qualification_reuses_live_review_contract(
             "s1": evidence["response_blocks"]["r1"]
         }
         assert evidence["output_schema"] == payload["text"]["format"]["schema"]
+        assessment = evidence["output_schema"]["$defs"]["GoalAssessment"]
+        assert "allOf" not in assessment
+        for field in ("evidence_ids", "file_citations"):
+            assert assessment["properties"][field]["type"] == "array"
+        if citation == "scalar":
+            report["goals"][0].update(evidence_ids="response", file_citations={})
         return httpx.Response(
             200,
             json={
@@ -93,12 +99,15 @@ def test_attachment_qualification_reuses_live_review_contract(
             match="runtime_attachment_review_schema_failed",
         ):
             asyncio.run(qualification._probe_attachment_review(config, probe))
-        assert probe.recovery["attachment_review_defects"] == [
+        assert probe.recovery["attachment_review_defects"] == ([
+            {"path": ["goals", 0, field], "rule": "type"}
+            for field in ("evidence_ids", "file_citations")
+        ] if citation == "scalar" else [
             {
                 "path": ["goals", 0, "file_citations", 0, "source_block_id"],
                 "rule": "enum",
             }
-        ]
+        ])
 
 
 class ShutdownTransport(Transport):

@@ -8,6 +8,7 @@ is a disposable probe, with no production capability dispatcher attached.
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import secrets
@@ -493,6 +494,19 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
         source_block_ids=tuple(sources),
         response_block_ids=tuple(responses),
     )
+    # A single grounded reply has no conditional branches. Publish that shape
+    # explicitly for gateways that compile array properties from the wire schema.
+    # The host still validates the response against the full runtime contract below.
+    wire_schema = copy.deepcopy(schema)
+    assessment = wire_schema["$defs"]["GoalAssessment"]
+    assessment.pop("allOf")
+    assessment["required"].extend(("file_basis", "file_citations"))
+    assessment["properties"]["kind"]["enum"] = ["reply"]
+    assessment["properties"]["status"]["enum"] = ["satisfied"]
+    assessment["properties"]["file_basis"]["enum"] = ["passages"]
+    for key in ("evidence_ids", "file_citations"):
+        assessment["properties"][key].update(minItems=1, maxItems=1)
+    wire_schema["properties"]["goals"]["maxItems"] = 1
     probe.phase = "attachment_review"
     async with httpx.AsyncClient(trust_env=False, timeout=65.0) as client:
         reply = await client.post(
@@ -513,14 +527,14 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
                         "source_catalogue": protocol.goal_source_catalogue(contract),
                         "file_evidence": documents,
                         "response_blocks": responses,
-                        "output_schema": schema,
+                        "output_schema": wire_schema,
                     }
                 ),
                 "text": {
                     "format": {
                         "type": "json_schema",
                         "name": "runtime_goal_review",
-                        "schema": schema,
+                        "schema": wire_schema,
                         "strict": False,
                     }
                 },
@@ -541,6 +555,8 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
         )
         result = protocol.normalize_review_provenance(result, contract)
         defects = protocol.review_schema_defects(
+            Draft202012Validator(wire_schema).iter_errors(result)
+        ) or protocol.review_schema_defects(
             Draft202012Validator(schema).iter_errors(result)
         )
         if defects:
