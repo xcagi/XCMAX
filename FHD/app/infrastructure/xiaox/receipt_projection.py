@@ -223,7 +223,11 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
         ModelReservationError,
         PlatformModelReceiptScope,
     )
-    from app.infrastructure.llm.retry_policy import MODEL_QUOTA_EXHAUSTED, MODEL_SCHEMA_REJECTED
+    from app.infrastructure.llm.retry_policy import (
+        MODEL_CONTEXT_LIMIT,
+        MODEL_QUOTA_EXHAUSTED,
+        MODEL_SCHEMA_REJECTED,
+    )
     from app.infrastructure.xiaox.model_gateway import (
         _ZERO_USAGE,
         _finish,
@@ -315,7 +319,11 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
             rejection = payload.get("rejection")
             if isinstance(rejection, dict):
                 code = rejection.get("code")
-                if code in (MODEL_SCHEMA_REJECTED, MODEL_QUOTA_EXHAUSTED) and rejection == {
+                if code in (
+                    MODEL_SCHEMA_REJECTED,
+                    MODEL_QUOTA_EXHAUSTED,
+                    MODEL_CONTEXT_LIMIT,
+                ) and rejection == {
                     "code": code,
                     "provider": expected.provider_id,
                     "model": expected.model.removeprefix(expected.provider_id + "/"),

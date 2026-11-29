@@ -1017,7 +1017,17 @@ def test_market_deadline_uses_signed_budget_and_propagates_parent_ceiling(
 
 
 @pytest.mark.parametrize(
-    "defect", [None, "settling", "foreign_request", "changed_config", "missing_usage", "unverified_attempts"]
+    "defect",
+    [
+        None,
+        "settling",
+        "foreign_request",
+        "changed_config",
+        "missing_usage",
+        "unverified_attempts",
+        "context_rejection",
+        "unreleased_context_rejection",
+    ],
 )
 def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
     market_gateway, monkeypatch, defect
@@ -1068,6 +1078,23 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
         assert request.headers["authorization"] == "Bearer original-account-session"
         if defect == "settling":
             return httpx.Response(200, json={"state": "settling", "client_request_id": key})
+        if defect in {"context_rejection", "unreleased_context_rejection"}:
+            return httpx.Response(
+                200,
+                json={
+                    "state": "completed",
+                    "client_request_id": key,
+                    "rejection": {
+                        "code": "CODEX_UPSTREAM_CONTEXT_LIMIT",
+                        "provider": "enterprise",
+                        "model": "local-agent",
+                        "response_model": response["model"],
+                        "key_source": "platform",
+                        "config_revision": "rev-1",
+                        "billing_status": "released" if defect == "context_rejection" else "held",
+                    },
+                },
+            )
         return httpx.Response(
             200,
             json={
@@ -1089,7 +1116,14 @@ def test_original_market_receipt_reconciles_once_without_model_or_tool_replay(
     reconcile_model_receipts(store, store.run)
     assert len(reads) == 1 and len(calls) == 1
     assert store.run.status == "blocked" and not store.run.tool_calls
-    if defect:
+    if defect == "context_rejection":
+        assert original["state"] == "failed"
+        assert not store.binding.metadata["model_reconciliation_required"]
+        assert original["diagnostic"]["failure_kind"] == "model_input_over_budget"
+        assert "verification_response" not in original
+        assert original["verification_job_id"] == "original-review"
+        assert original["verification_input_digest"] == "original-evidence"
+    elif defect:
         assert (
             original["state"] == "unknown"
             and store.binding.metadata["model_reconciliation_required"]

@@ -35,6 +35,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.goal_review_models import GoalReview
 from app.domain.task_lifecycle.react_progress import invalid_review_recoverable
+from app.infrastructure.llm.retry_policy import MODEL_CONTEXT_LIMIT
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 
 _RECOVERABLE = frozenset(
@@ -571,7 +572,15 @@ def finish_verification(
         code = review.get("error_code") or ""
         state = str(review.get("status") or "unavailable")
         retry = {"state": state, "terminal_code": ""}
-        if (job.get("output_limit_retry") or job.get("replay_contract_review")) and state != "verified":
+        input_limit_recovery = any(
+            call.get("purpose") == "verification"
+            and call.get("verification_job_id") == job["job_id"]
+            and (call.get("reconciled_rejection") or {}).get("code") == MODEL_CONTEXT_LIMIT
+            for call in (metadata.get("model_requests") or {}).values()
+        )
+        if state != "verified" and (
+            job.get("output_limit_retry") or job.get("replay_contract_review") or input_limit_recovery
+        ):
             retry = {"state": "blocked", "terminal_code": code}
         elif state not in {"verified", "needs_work"}:
             retry = _retry_state(job, metadata, recoverable=code in _RECOVERABLE)
