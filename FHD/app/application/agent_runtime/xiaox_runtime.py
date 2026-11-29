@@ -1250,7 +1250,13 @@ async def run_xiaox_agent(
                                 if repeated and not stalled_turn:
                                     live_rows = store.receipt_snapshot(run_id)
                                     if (
-                                        loop_stop.get("repetitions") != 8
+                                        (
+                                            loop_stop.get("repetitions") != 8
+                                            and not (
+                                                loop_stop.get("repetitions") == 2
+                                                and loop_stop.get("repeat_schema_rejection") is True
+                                            )
+                                        )
                                         or loop_stop.get("period") not in {1, 2, 3, 4}
                                         or observed.metadata.get("waiting_input")
                                         or any(

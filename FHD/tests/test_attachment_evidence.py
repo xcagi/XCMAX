@@ -101,6 +101,8 @@ async def test_heuristic_reads_rows_for_quoted_column(
     result = await module.collect_evidence('统计"金额"的合计', [ARTIFACT_ID], store=store)
     tools = [item["tool"] for item in result["trace"]]
     assert tools == ["describe_attachment", "read_slice"]
+    assert '"header_confirmed": false' in result["evidence"]
+    assert "单号 | 客户 | 金额\nA001" in result["evidence"]
     assert "A001 | 张三 | 120" in result["evidence"]
 
 

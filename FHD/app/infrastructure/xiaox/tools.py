@@ -43,6 +43,7 @@ from app.infrastructure.xiaox.tool_schemas import (
 )
 from app.infrastructure.xiaox.tool_schemas import (
     action_schema_violations,
+    normalize_schema_numbers,
     normalize_workbook_input,
 )
 from app.infrastructure.xiaox.tool_schemas import (
@@ -594,6 +595,35 @@ class XiaoxToolBridge:
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
         from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 
+        if spec.tool_id == "excel_analysis" and spec.action in {"query", "aggregate", "statistics"}:
+            from jsonschema import Draft202012Validator
+
+            from app.application.agent_runtime.conversation_attachments import (
+                original_conversation_uploads,
+            )
+            from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
+
+            params = dict(params)
+            if "header_row" not in params and params.get("sheet_name") and any(
+                item.upload_id == params.get("file_path")
+                for item in original_conversation_uploads(binding.run)
+            ):
+                headers = {
+                    previous["header_row"]
+                    for row in (binding.metadata.get("calls") or {}).values()
+                    if row.get("tool_id") == spec.tool_id and row.get("action") == "read"
+                    and (previous := row.get("params") or {}).get("file_path") == params["file_path"]
+                    and previous.get("sheet_name") == params["sheet_name"]
+                    and type(previous.get("header_row")) is int
+                    and receipt_verified(row)
+                }
+                if len(headers) == 1:
+                    params["header_row"] = next(iter(headers))
+            metric = params.get("metrics")
+            if spec.action == "aggregate" and isinstance(metric, dict) and "op" in metric:
+                params["metrics"] = [metric]
+            params = normalize_schema_numbers(params, Draft202012Validator(spec.input_schema))
+            args = {**args, "params": params}
         blocked = deny_reason(
             binding.context.get(CONTEXT_KEY),
             spec.tool_id,

@@ -78,8 +78,11 @@ def _artifact_briefs(store: ArtifactStore, artifact_ids: list[str]) -> list[dict
                 "sheets": [
                     {
                         "name": sheet.name,
-                        "columns": list(sheet.columns)[:12],
-                        "row_count": sheet.row_count,
+                        **(
+                            {"first_row": sheet.columns[:12], "header_confirmed": False}
+                            if record.suffix in {".xlsx", ".xlsm"}
+                            else {"columns": sheet.columns[:12], "row_count": sheet.row_count}
+                        ),
                     }
                     for sheet in record.sheets
                 ],
@@ -302,6 +305,10 @@ async def collect_evidence(
     used: list[str] = []
     records: dict[str, ArtifactRecord | None] = {brief["id"]: None for brief in briefs}
     names = {brief["id"]: str(brief.get("name") or brief["id"]) for brief in briefs}
+    workbooks = {
+        brief["id"]: next((sheet["name"] for sheet in brief["sheets"]), "")
+        for brief in briefs if brief["suffix"] in {".xlsx", ".xlsm"}
+    }
 
     for call in calls[: max(1, limit_calls)]:
         tool = str(call.get("tool") or "")
@@ -309,6 +316,17 @@ async def collect_evidence(
         args = raw_args if isinstance(raw_args, dict) else {}
         if tool != "list_attachments" and str(args.get("artifact_id") or "") not in names:
             continue
+        if str(args.get("artifact_id") or "") in workbooks:
+            # The artifact index stores the first nonempty row separately. Give the
+            # model those cells back before it decides what the worksheet means.
+            if tool == "aggregate_rows":
+                tool = "read_slice"
+                args = {
+                    "artifact_id": args["artifact_id"],
+                    "sheet": args.get("sheet") or workbooks[args["artifact_id"]],
+                }
+            if tool in {"describe_attachment", "read_slice", "search_rows"}:
+                args = {**args, "physical_rows": True}
         started = time.perf_counter()
         try:
             output = execute_tool(tool, args, store)
