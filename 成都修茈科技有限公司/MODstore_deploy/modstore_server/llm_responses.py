@@ -16,7 +16,7 @@ from typing import Any
 import anyio
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from openai import APIError
+from openai import APIError, APIStatusError
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from sqlalchemy.orm import Session
 from starlette.types import Send
@@ -37,6 +37,7 @@ from modstore_server.llm_gateway_contract import (
     StreamReceiptBudget,
     codex_route_contract,
     gateway_body,
+    gateway_single_attempt,
 )
 from modstore_server.llm_key_resolver import read_chat_route_token
 from modstore_server.llm_model_concurrency import (
@@ -58,6 +59,7 @@ _MAX_RECEIPT_BYTES = 16_777_216
 _CONCURRENCY_WAIT_S = 8.0
 _TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
 _ERRORS: tuple[type[Exception], ...] = (HTTPException, APIError, *RECOVERABLE_ERRORS)
+_QUOTA_REJECTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
 
 
 def _error(code: str, message: str, *, status: int = 409, **detail: Any) -> HTTPException:
@@ -161,8 +163,10 @@ def _identity(response: Any, expected: str, response_id: str | None = None) -> s
 
 
 def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
-    wire = receipt["wire"]
     headers = {**receipt["headers"], "X-XCMax-Request-Replayed": "true"}
+    if receipt.get("rejection"):
+        return _quota_rejection_response(headers)
+    wire = receipt["wire"]
     if wire.get("events") is not None:
         return StreamingResponse(
             iter(_sse(event) for event in wire["events"]),
@@ -170,6 +174,32 @@ def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
             headers=headers,
         )
     return JSONResponse(wire["response"], headers=headers)
+
+
+def _quota_rejection_response(headers: dict[str, str] | None = None) -> JSONResponse:
+    return JSONResponse(
+        {"detail": {"code": _QUOTA_REJECTED, "message": "所选模型的供应商用量额度已用尽。"}},
+        status_code=429,
+        headers=headers,
+    )
+
+
+def _confirmed_quota_rejection(error: APIStatusError, upstream_vendor: str) -> bool:
+    body = error.body if isinstance(error.body, dict) else {}
+    detail = body.get("error", body)
+    message = detail.get("message") if isinstance(detail, dict) else None
+    if error.status_code != 429 or not isinstance(message, str):
+        return False
+    vendor = upstream_vendor.casefold()
+    if vendor in {"xiaomi", "xiaomi_mimo"}:
+        return message.casefold().strip() in {
+            "quota exhausted",
+            "ratelimiterror: xiaomi_mimoexception - error code: 429 - quota exhausted",
+            "xiaomi_mimoexception - error code: 429 - quota exhausted",
+        }
+    return vendor == "moonshot" and (
+        "You've reached your 5-hour usage limit. Your quota will reset" in message
+    )
 
 
 async def run_billed_responses(
@@ -388,8 +418,49 @@ async def run_billed_responses(
             truncation="disabled",
             extra_body=gateway_body(provider),
         )
-        async with asyncio.timeout(timeout):
-            await transport.open(body)
+        try:
+            async with asyncio.timeout(timeout):
+                await transport.open(body)
+        except APIStatusError as exc:
+            counters = {
+                name: exc.response.headers[name]
+                for name in ("x-litellm-attempted-retries", "x-litellm-attempted-fallbacks")
+                if name in exc.response.headers
+            }
+            if (
+                transport.attempts != 1
+                or transport.denied
+                or (counters and not gateway_single_attempt(counters))
+                or (not byok and not hold.enabled)
+                or not _confirmed_quota_rejection(exc, runtime["upstream_vendor"])
+            ):
+                raise
+            receipt = {
+                "operation": "responses",
+                **route.public_metadata(),
+                "client_request_id": key,
+                "request_id": request_id,
+                "hold_no": hold.hold_no,
+                "billed": False,
+                "charge_amount": "0.00",
+                "headers": {},
+                "rejection": {
+                    "code": _QUOTA_REJECTED,
+                    "response_model": runtime["response_model"],
+                    "billing_status": "byok" if byok else "released",
+                },
+            }
+            # Persist the refusal before the wallet operation so a later
+            # receipt lookup can reconcile it without another model request.
+            with anyio.CancelScope(shield=True):
+                ledger.prepare_settlement(db, row, receipt)
+                if not byok:
+                    async with asyncio.timeout(
+                        max(0.0, deadline - asyncio.get_running_loop().time())
+                    ):
+                        await wallet.release(auth, hold, _QUOTA_REJECTED, request_id)
+                complete_receipt(db, row, receipt)
+            return _quota_rejection_response()
         source = transport.source
         headers = transport.headers
         if body.get("stream"):

@@ -217,7 +217,7 @@ def billed(db, monkeypatch):
         if state["status"] != 200:
             result = httpx.Response(
                 state["status"],
-                json={"error": {"message": "upstream unavailable"}},
+                json={"error": {"message": state.get("error_message", "upstream unavailable")}},
                 headers=state["headers"],
             )
         elif body.get("stream"):
@@ -509,6 +509,51 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
     assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
     billed["wallet"].release.assert_not_awaited()
     assert ledger.lookup(db, 7, KEY, 90) == "settling"
+
+
+@pytest.mark.parametrize("wallet_response_lost", [False, True])
+async def test_xiaomi_quota_is_a_terminal_refusal_recoverable_by_request_id(
+    billed, db, wallet_response_lost
+):
+    capabilities = {**CAPABILITIES, "upstream_vendor": "xiaomi_mimo"}
+    billed["contract"] = {
+        "runtime": codex_route_contract("litellm", "account-model", capabilities),
+        "model_capabilities": capabilities,
+    }
+    billed["status"] = 429
+    billed["error_message"] = (
+        "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted"
+    )
+    if wallet_response_lost:
+        billed["wallet"].release.side_effect = TimeoutError("lost release response")
+        with pytest.raises(HTTPException) as unresolved:
+            await billed["call"]()
+        assert unresolved.value.status_code == 409
+        assert ledger.lookup(db, 7, KEY, 90) == "settling"
+        billed["wallet"].read_hold.return_value = {
+            "status": "released",
+            "hold_no": "wallet-hold-7",
+            "request_id": ledger.attempt_request_id(7, KEY, 1),
+            "provider": "litellm",
+            "model": "account-model",
+        }
+        assert await recovery.recover_receipt(db, 7, KEY, "test-authorization")
+    else:
+        result = await billed["call"]()
+        assert result.status_code == 429
+    assert recovery.response_request_state(db, 7, KEY, "completed")["rejection"] == {
+        "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+        "provider": "litellm",
+        "model": "account-model",
+        "response_model": CAPABILITIES["response_model"],
+        "key_source": "platform",
+        "config_revision": "revision-a",
+        "billing_status": "released",
+    }
+    assert recovery.response_receipt(db, 8, KEY) is None
+    assert len(billed["requests"]) == 1 and db.query(LlmCallLog).count() == 0
+    billed["wallet"].release.assert_awaited_once()
+    billed["wallet"].settle.assert_not_awaited()
 
 
 async def test_byok_throttle_cannot_block_the_platform_route(billed, db, monkeypatch):
