@@ -419,9 +419,10 @@ async def run_billed_responses(
             extra_body=gateway_body(provider),
         )
         if runtime["upstream_vendor"].casefold() == "moonshot":
-            # Kimi's Responses endpoint rejects this OpenAI-specific option.
+            # Kimi's Responses endpoint rejects these OpenAI defaults.
             # Context is still supplied explicitly and validated by the host.
             body.pop("truncation", None)
+            body.pop("service_tier", None)
         try:
             async with asyncio.timeout(timeout):
                 await transport.open(body)

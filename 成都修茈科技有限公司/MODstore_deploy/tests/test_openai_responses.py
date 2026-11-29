@@ -251,7 +251,7 @@ def billed(db, monkeypatch):
 
 
 @pytest.mark.parametrize(("vendor", "expected"), [("moonshot", None), ("openai", "disabled")])
-async def test_forward_only_supported_truncation_option(billed, vendor, expected):
+async def test_forward_only_supported_responses_options(billed, vendor, expected):
     capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
     billed["contract"] = {
         "runtime": codex_route_contract("litellm", "account-model", capabilities),
@@ -259,7 +259,9 @@ async def test_forward_only_supported_truncation_option(billed, vendor, expected
     }
     result = await billed["call"]()
     assert result.status_code == 200
-    assert json.loads(billed["requests"][0].content).get("truncation") == expected
+    forwarded = json.loads(billed["requests"][0].content)
+    assert forwarded.get("truncation") == expected
+    assert forwarded.get("service_tier") == (None if expected is None else "default")
 
 
 @pytest.mark.parametrize("stream", [False, True])
