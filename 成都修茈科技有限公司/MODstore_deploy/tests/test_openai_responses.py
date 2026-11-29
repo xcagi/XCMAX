@@ -217,7 +217,7 @@ def billed(db, monkeypatch):
         if state["status"] != 200:
             result = httpx.Response(
                 state["status"],
-                json={"error": {"message": "upstream unavailable"}},
+                json={"error": {"message": state.get("error_message", "upstream unavailable")}},
                 headers=state["headers"],
             )
         elif body.get("stream"):
@@ -248,6 +248,20 @@ def billed(db, monkeypatch):
 
     state["call"] = call
     return state
+
+
+@pytest.mark.parametrize(("vendor", "expected"), [("moonshot", None), ("openai", "disabled")])
+async def test_forward_only_supported_responses_options(billed, vendor, expected):
+    capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
+    billed["contract"] = {
+        "runtime": codex_route_contract("litellm", "account-model", capabilities),
+        "model_capabilities": capabilities,
+    }
+    result = await billed["call"]()
+    assert result.status_code == 200
+    forwarded = json.loads(billed["requests"][0].content)
+    assert forwarded.get("truncation") == expected
+    assert forwarded.get("service_tier") == (None if expected is None else "default")
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -511,6 +525,67 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
     assert ledger.lookup(db, 7, KEY, 90) == "settling"
 
 
+@pytest.mark.parametrize("wallet_response_lost", [False, True])
+@pytest.mark.parametrize(
+    "vendor, status, code, message",
+    [
+        (
+            "xiaomi_mimo",
+            429,
+            "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted",
+        ),
+        (
+            "moonshot",
+            400,
+            "CODEX_UPSTREAM_CONTEXT_LIMIT",
+            'litellm.BadRequestError: OpenAIException - {"error":{"message":"Your request exceeded k3-256k model token limit: 262144","type":"invalid_request_error"}}',
+        ),
+    ],
+)
+async def test_terminal_refusal_is_recoverable_by_request_id(
+    billed, db, wallet_response_lost, vendor, status, code, message
+):
+    capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
+    billed["contract"] = {
+        "runtime": codex_route_contract("litellm", "account-model", capabilities),
+        "model_capabilities": capabilities,
+    }
+    billed["status"] = status
+    billed["error_message"] = message
+    if wallet_response_lost:
+        billed["wallet"].release.side_effect = TimeoutError("lost release response")
+        with pytest.raises(HTTPException) as unresolved:
+            await billed["call"]()
+        assert unresolved.value.status_code == 409
+        assert ledger.lookup(db, 7, KEY, 90) == "settling"
+        billed["wallet"].read_hold.return_value = {
+            "status": "released",
+            "hold_no": "wallet-hold-7",
+            "request_id": ledger.attempt_request_id(7, KEY, 1),
+            "provider": "litellm",
+            "model": "account-model",
+        }
+        assert await recovery.recover_receipt(db, 7, KEY, "test-authorization")
+    else:
+        result = await billed["call"]()
+        assert result.status_code == status
+    assert (await billed["call"]()).status_code == status
+    assert recovery.response_request_state(db, 7, KEY, "completed")["rejection"] == {
+        "code": code,
+        "provider": "litellm",
+        "model": "account-model",
+        "response_model": CAPABILITIES["response_model"],
+        "key_source": "platform",
+        "config_revision": "revision-a",
+        "billing_status": "released",
+    }
+    assert recovery.response_receipt(db, 8, KEY) is None
+    assert len(billed["requests"]) == 1 and db.query(LlmCallLog).count() == 0
+    billed["wallet"].release.assert_awaited_once()
+    billed["wallet"].settle.assert_not_awaited()
+
+
 async def test_byok_throttle_cannot_block_the_platform_route(billed, db, monkeypatch):
     monkeypatch.setattr(responses, "_CONCURRENCY_WAIT_S", 0.0)
     concurrency.seed(db, CONCURRENCY_KEY, 4)
@@ -664,3 +739,60 @@ async def test_malformed_tool_history_does_not_dispatch_or_hold(billed, db, argu
     billed["wallet"].preauthorize.assert_not_awaited()
     assert not billed["requests"]
     assert ledger.lookup(db, 7, KEY, 90) == "not_found"
+
+
+async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispatch(billed, db):
+    response = await billed["call"](body=_payload(stream=True))
+    frames = response.body_iterator
+    await anext(frames)
+    await frames.aclose()
+    saved = recovery.response_receipt(db, 7, KEY)
+    assert saved["response"]["status"] == "completed"
+    assert saved["headers"]["X-XCMax-Upstream-Attempts"] == "1"
+    assert recovery.response_receipt(db, 8, KEY) is None
+    assert len(billed["requests"]) == billed["wallet"].settle.await_count == 1
+    assert db.query(LlmCallLog).count() == 1
+    assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
+
+
+async def test_transport_closes_after_the_terminal_receipt_is_durable(billed, db, monkeypatch):
+    original_close = transport.ResponsesTransport.close
+    observed_states = []
+
+    async def close(self):
+        observed_states.append(ledger.lookup(db, 7, KEY, 90))
+        await original_close(self)
+
+    monkeypatch.setattr(transport.ResponsesTransport, "close", close)
+    result, _ = await _consume(await billed["call"](body=_payload(stream=True)))
+    assert result["status"] == "completed"
+    assert observed_states and set(observed_states) == {"completed"}
+
+
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+async def test_asgi_disconnect_persists_original_terminal(billed, db, disconnect_at):
+    from starlette.requests import ClientDisconnect
+
+    billed["pause"] = asyncio.Event()
+    body = _payload(stream=True)
+    request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
+    response = await responses.run_billed_responses(request, db, SimpleNamespace(id=7), body)
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            raise BrokenPipeError
+
+    async def receive():
+        pytest.fail("ASGI 2.4 uses send failures to report disconnection")
+
+    running = asyncio.create_task(
+        response({**request.scope, "asgi": {"spec_version": "2.4"}}, receive, send)
+    )
+    billed["pause"].set()
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(running, timeout=5)
+    saved = recovery.response_receipt(db, 7, KEY)
+    assert saved["response"]["status"] == "completed"
+    assert len(billed["requests"]) == db.query(LlmCallLog).count() == 1
+    billed["wallet"].settle.assert_awaited_once()
+    assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
