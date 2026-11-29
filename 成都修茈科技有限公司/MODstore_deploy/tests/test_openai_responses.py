@@ -680,6 +680,20 @@ async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispa
     assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
 
 
+async def test_transport_closes_after_the_terminal_receipt_is_durable(billed, db, monkeypatch):
+    original_close = transport.ResponsesTransport.close
+    observed_states = []
+
+    async def close(self):
+        observed_states.append(ledger.lookup(db, 7, KEY, 90))
+        await original_close(self)
+
+    monkeypatch.setattr(transport.ResponsesTransport, "close", close)
+    result, _ = await _consume(await billed["call"](body=_payload(stream=True)))
+    assert result["status"] == "completed"
+    assert observed_states and set(observed_states) == {"completed"}
+
+
 @pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
 async def test_asgi_disconnect_persists_original_terminal(billed, db, disconnect_at):
     from starlette.requests import ClientDisconnect

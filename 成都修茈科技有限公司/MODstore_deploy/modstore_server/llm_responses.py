@@ -199,7 +199,7 @@ async def run_billed_responses(
         )
         if isinstance(receipt, dict) and receipt.get("operation") == "responses":
             return _replay(receipt)
-    if state in {"conflict", "completed", "settling", "processing"}:
+    if state in {"conflict", "completed", "settling", "processing", "receipt_missing"}:
         raise _error(
             "CODEX_REQUEST_UNRESOLVED",
             "原请求正在处理或结算待核对，请保留原请求键查询，勿重新付费执行。",
@@ -350,7 +350,10 @@ async def run_billed_responses(
         }
         ledger.prepare_settlement(db, row, receipt)
         if not byok:
-            await wallet.settle(auth, hold, charge, request_id)
+            # The provider deadline governs inference. Keep the original terminal
+            # durable even if the wallet needs a separate reconciliation window.
+            async with asyncio.timeout(min(30.0, timeout)):
+                await wallet.settle(auth, hold, charge, request_id)
         completed = complete_receipt(db, row, receipt)
         concurrency.report_success(db, model_key)
         return completed
@@ -438,11 +441,8 @@ async def run_billed_responses(
                             yield _sse(data)
                     if terminal is None:
                         raise ValueError("Responses stream ended without terminal usage")
+                    await settle(terminal["response"], headers, events)
                     await close()
-                    async with asyncio.timeout(
-                        max(0.0, deadline - asyncio.get_running_loop().time())
-                    ):
-                        await settle(terminal["response"], headers, events)
                     yield _sse(terminal)
                 except _ERRORS as exc:
                     db.rollback()
@@ -457,8 +457,10 @@ async def run_billed_responses(
                         }
                     )
                 finally:
-                    await close()
-                    release_slot()
+                    try:
+                        await close()
+                    finally:
+                        release_slot()
 
             producer = produce()
             started = False
@@ -508,9 +510,7 @@ async def run_billed_responses(
         if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > _MAX_RECEIPT_BYTES:
             raise ValueError("Responses result exceeds the receipt limit")
         with anyio.CancelScope(shield=True):
-            async with asyncio.timeout(max(0.0, deadline - asyncio.get_running_loop().time())):
-                await close()
-                settled = await settle(result, headers)
+            settled = await settle(result, headers)
         return JSONResponse(settled["wire"]["response"], headers=headers)
     except HTTPException:
         if row.state == "failed":
@@ -524,5 +524,7 @@ async def run_billed_responses(
         raise unresolved() from None
     finally:
         if not handed_off:
-            await close()
-            release_slot()
+            try:
+                await close()
+            finally:
+                release_slot()
