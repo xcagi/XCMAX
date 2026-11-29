@@ -340,6 +340,53 @@ def test_pause_before_worker_admission_can_resume_without_discarding_the_parent(
     assert len(state.calls) == 1 and len(state.repository.list_recent()) == 1
 
 
+@pytest.mark.parametrize("legacy_split", [False, True])
+@pytest.mark.parametrize("queue_failure", [False, True])
+def test_resume_revoked_worker_updates_parent_and_queue_together(
+    runtime_entry, monkeypatch, queue_failure, legacy_split
+):
+    state = runtime_entry
+    run_id = create(state)
+    assert state.client.post(f"/api/agent/runs/{run_id}/pause").status_code == 200
+    store = XiaoxBindingStore(state.repository)
+    old_worker = ""
+
+    def stopped_worker(run, metadata):
+        nonlocal old_worker
+        pending = run.metadata["_xiaox_queued_request"]
+        old_worker = canonical_digest({"turn_id": pending["worker_turn_id"], "owner": run.user_id})
+        metadata["generation"] = pending["generation"] + 1
+        run.metadata["runtime_requests"][old_worker] = {"state": "admitted"}
+        metadata["model_requests"] = {"model-original": {"state": "completed"}}
+        if legacy_split:
+            run.status = "failed"
+            run.metadata["control"] = {"state": "running"}
+            run.add_event("run.interrupted", "startup settled the old partial write")
+
+    store.update(run_id, stopped_worker)
+    if queue_failure:
+        def reject_enqueue(*_args, **_kwargs):
+            raise ValueError("test queue failure")
+
+        monkeypatch.setattr(type(state.queue), "enqueue_in_session", reject_enqueue)
+
+    response = state.client.post(
+        f"/api/agent/runs/{run_id}/retry" if legacy_split else f"/api/agent/runs/{run_id}/resume",
+        json={"request_id": "resume-revoked-worker"},
+    )
+    assert response.status_code == (409 if queue_failure else 202), response.text
+    parent = state.repository.get(run_id)
+    expected = "paused" if queue_failure else "queued"
+    assert state.queue.get(run_id).state == expected
+    assert parent.status == ("failed" if legacy_split and queue_failure else expected)
+    assert parent.metadata["runtime_requests"][old_worker]["state"] == (
+        "admitted" if queue_failure else "returned"
+    )
+    assert parent.metadata["xiaox_runtime"]["model_requests"]["model-original"] == {
+        "state": "completed"
+    }
+
+
 @pytest.mark.parametrize("published", [False, True])
 def test_resume_queries_the_original_pending_model_receipt(runtime_entry, monkeypatch, published):
     state = runtime_entry

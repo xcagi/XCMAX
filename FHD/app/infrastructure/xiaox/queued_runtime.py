@@ -441,6 +441,7 @@ def enqueue_resume(
     mutation: Callable[[AgentRun, dict[str, Any]], None],
     *,
     model_receipt: tuple[str, str] | None = None,
+    prepare: Callable[[AgentRun, dict[str, Any]], None] | None = None,
 ) -> AgentRun:
     """Publish a continuation and its queue row in the same host transaction."""
     from app.db.models.agent import AgentTaskExecutionRecord
@@ -448,6 +449,7 @@ def enqueue_resume(
     from app.domain.task_lifecycle.control import SessionBook, remember
     from app.infrastructure.xiaox.receipt_projection import (
         evidence_analysis_setup_failed,
+        interrupted_pause_split,
         model_receipt_recovery,
     )
 
@@ -455,6 +457,7 @@ def enqueue_resume(
     repository = store.repository
     queue = durable_queue(repository)
     setup_retry = evidence_analysis_setup_failed(parent)
+    legacy_pause = prepare is not None and interrupted_pause_split(parent)
     current = copy.deepcopy(parent)
     metadata = current.metadata.setdefault("xiaox_runtime", {})
     if model_receipt is not None and model_receipt_recovery(parent) != model_receipt:
@@ -510,6 +513,8 @@ def enqueue_resume(
                      code="xiaox_model_receipt_recovered", actor="")
             book.put("agent", tenant, current.run_id, control)
             execution.state = "blocked"
+        elif prepare is not None:
+            prepare(current, metadata)
         elif setup_retry:
             current.status = "running"
             current.error = ""
@@ -527,15 +532,15 @@ def enqueue_resume(
         pending = current.metadata.get("_xiaox_queued_request") or {}
         if metadata.get("coordinator_active"):
             raise XiaoxBindingError("binding_conflict", "原任务已有待执行或活动的运行请求")
+        paused_worker = False
         if pending.get("state") == "queued":
             worker_key = canonical_digest(
                 {"turn_id": pending.get("worker_turn_id"), "owner": current.user_id}
             )
             requests = current.metadata.get("runtime_requests") or {}
             retired_worker = requests.get(worker_key)
-            evidence_resume = (
-                bool(metadata.get("receipt_only_analysis"))
-                and execution is not None
+            paused_worker = (
+                execution is not None
                 and execution.state == "paused"
                 and metadata.get("revoked") is True
                 and type(pending.get("generation")) is int
@@ -544,15 +549,15 @@ def enqueue_resume(
                 and retired_worker.get("state") == "admitted"
             )
             if metadata.get("close_reason") != "paused" or (
-                not evidence_resume
+                not paused_worker
                 and (
                     metadata.get("generation", 0) != pending.get("generation")
                     or retired_worker is not None
                 )
             ):
                 raise XiaoxBindingError("binding_conflict", "原排队请求尚未安全结束")
-            # A pause before worker admission has no runtime turn to reconcile.
-            # Settle that request; the explicit resume receives its own identity.
+            # Retire the unclaimed request or the paused worker's revoked turn.
+            # Model and tool receipts stay in the parent and are checked below.
             returned = {
                 "state": "returned",
                 "returned_at": utc_now_iso(),
@@ -564,8 +569,10 @@ def enqueue_resume(
                 },
             }
             requests[pending["request_key"]].update(returned)
-            if evidence_resume:
+            if paused_worker:
                 requests[worker_key].update(copy.deepcopy(returned))
+        if legacy_pause and not paused_worker:
+            raise XiaoxBindingError("binding_conflict", "旧暂停任务没有匹配的已撤销执行权")
         if model_unsettled(metadata) or any(
             call.get("state") in {"claimed", "unknown"}
             for call in metadata.get("calls", {}).values()
@@ -573,7 +580,7 @@ def enqueue_resume(
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚未确定，不能重放")
         mutation(current, metadata)
         if not repository.save_if_unchanged_in_session(
-            db, current, parent, allow_verified_xiaox_recovery=bool(model_receipt) or setup_retry
+            db, current, parent, allow_verified_xiaox_recovery=bool(model_receipt) or setup_retry or legacy_pause
         ):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
         queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)

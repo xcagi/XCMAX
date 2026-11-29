@@ -116,6 +116,24 @@ def evidence_analysis_setup_failed(run: AgentRun) -> bool:
     )
 
 
+def interrupted_pause_split(run: AgentRun) -> bool:
+    """Recognize the old resume half-write that startup marked as interrupted."""
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    return (
+        run.status == "failed"
+        and not requires_retry_reconciliation(run)
+        and any(event.event_type == "run.interrupted" for event in run.events)
+        and (run.metadata.get("control") or {}).get("state") == "running"
+        and pending.get("state") == "queued"
+        and metadata.get("close_reason") == "paused"
+        and metadata.get("revoked") is True
+        and not metadata.get("coordinator_active")
+        and not model_unsettled(metadata)
+        and all(receipt_state(row) != "unknown" for row in (metadata.get("calls") or {}).values())
+    )
+
+
 def model_receipt_recovery(run: AgentRun) -> tuple[str, str] | None:
     """Authorize only the model-only uncertainty on a stopped original turn."""
     from app.application.agent_runtime.verification_budget import JOB_KEY

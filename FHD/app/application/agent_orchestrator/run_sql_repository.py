@@ -266,6 +266,7 @@ def preserve_run_evidence(
         from app.infrastructure.xiaox.receipt_projection import (
             MODEL_RECEIPT_SOURCE,
             evidence_analysis_setup_failed,
+            interrupted_pause_split,
             model_receipt_recovery,
         )
 
@@ -275,6 +276,7 @@ def preserve_run_evidence(
         settled_model_only = (
             (
                 evidence_analysis_setup_failed(previous)
+                or interrupted_pause_split(previous)
                 or (
                     request.get("source") == MODEL_RECEIPT_SOURCE
                     and model_receipt_recovery(previous) == (key, request.get("model_request_id"))

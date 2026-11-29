@@ -607,6 +607,8 @@ def control_xiaox_run(
             turn_input = {**(original_input or {}), "attachment_upload_ids": upload_ids}
         request_key = canonical_digest({"turn_id": request_id, "owner": run.user_id})
         duplicate = request_key in (run.metadata.get("runtime_requests") or {})
+        prepare = None
+        command = None
         if not duplicate:
             if (
                 binding.metadata.get("coordinator_active")
@@ -655,13 +657,15 @@ def control_xiaox_run(
                     "run.resumed", "原 Xiaox 任务恢复", {"command_id": command.command_id}
                 )
 
-            store.update(run.run_id, resume)
-            # The parent command is the authority to resume its still-reserved
-            # paused child through the original frozen-plan transaction.
-            from app.fastapi_routes.domains.agent.agent_routes import _control_agent_run
+            children = [child for child in _children(store, run) if child.status == "paused"]
+            if not children:
+                prepare = resume
+            else:
+                # Paused children use the original frozen-plan control path.
+                from app.fastapi_routes.domains.agent.agent_routes import _control_agent_run
 
-            for child in _children(store, run):
-                if child.status == "paused":
+                store.update(run.run_id, resume)
+                for child in children:
                     response = _control_agent_run(
                         child.run_id,
                         action="resume",
@@ -676,9 +680,6 @@ def control_xiaox_run(
                             run.run_id, lambda parent, metadata: setattr(parent, "status", "paused")
                         )
                         return response
-            store.repository.mark_task_control(
-                command.command_id, "applied", applied_at=utc_now_iso()
-            )
         result = run_runtime_task(
             run_id=run.run_id,
             task=message or run.message,
@@ -690,7 +691,15 @@ def control_xiaox_run(
             completion_mode=run.metadata.get("runtime_completion_mode", "business"),
             start_queued=True,
             answer_to_waiting_input=bool(message and binding.metadata.get("waiting_input")),
+            _prepare_queued_resume=prepare,
         )
+        if command is not None:
+            store.repository.mark_task_control(
+                command.command_id,
+                "applied" if result.get("execution_state") in {"queued", "running", "waiting_user"}
+                else "rejected",
+                applied_at=utc_now_iso(),
+            )
         response = run_response(store.repository.get(run.run_id), principal=principal)
         response["runtime_result"] = result
         code = (

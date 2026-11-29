@@ -389,6 +389,7 @@ async def run_runtime_task_async(
     start_queued: bool = False,
     _repository: SQLAlchemyAgentRunRepository | None = None,
     _task_id: str | None = None,
+    _prepare_queued_resume: Callable[[AgentRun, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Create or explicitly resume a durable host-owned runtime parent."""
     resolved_id = str(run_id or "")
@@ -567,7 +568,9 @@ async def run_runtime_task_async(
             from app.infrastructure.xiaox.receipt_projection import evidence_analysis_setup_failed
 
             if parent.status != "blocked" and not (
-                start_queued and evidence_analysis_setup_failed(parent)
+                start_queued and (
+                    _prepare_queued_resume is not None or evidence_analysis_setup_failed(parent)
+                )
             ):
                 store._validate_control(parent)
         elif ancestor is not None:
@@ -762,7 +765,7 @@ async def run_runtime_task_async(
                 )
                 from app.infrastructure.xiaox.queued_runtime import enqueue_resume
 
-                queued = enqueue_resume(store, parent, claim)
+                queued = enqueue_resume(store, parent, claim, prepare=_prepare_queued_resume)
                 admitted = True
                 notify_agent_task_dispatcher()
                 return dict(public_runtime_result(queued.final_output["xiaox_result"]))
