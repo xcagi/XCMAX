@@ -346,6 +346,8 @@ def begin_verification(
         run.metadata[JOB_KEY] = job
         metadata["active_phase"] = "verification"
         store._validate_current(run, metadata, generation)
+        if run.status == "queued":
+            run.status = "running"
         run.add_event(
             "runtime.goal.verification.started",
             "已保存独立核验检查点",

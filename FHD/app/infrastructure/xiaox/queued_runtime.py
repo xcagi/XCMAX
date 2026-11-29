@@ -201,7 +201,7 @@ def recover_abandoned_goal_verification(
         float(job.get("observed_at") or job.get("started_at") or 0),
     )
 
-    def recover(run: AgentRun, current: dict[str, Any]) -> None:
+    def recover(run: AgentRun, current: dict[str, Any]) -> AgentRun | None:
         checkpoint = run.metadata.get(JOB_KEY) or {}
         if (
             current.get("generation") != metadata.get("generation")
@@ -330,6 +330,15 @@ def recover_abandoned_goal_verification(
         )
         if claimed:
             _return_queue_result(run, pending["request_key"], result)
+        run.add_event(
+            "runtime.goal.verification.recovered",
+            "原核验执行者已退出，仅恢复核验",
+            {
+                "job_id": checkpoint["job_id"],
+                "generation": current["generation"],
+            },
+        )
+        parked = copy.deepcopy(run) if claimed and retryable else None
         if claimed and retryable:
             key = f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
             if key in run.metadata["runtime_requests"]:
@@ -352,16 +361,27 @@ def recover_abandoned_goal_verification(
                     "answer_to_waiting_input": False,
                 },
             )
-        run.add_event(
-            "runtime.goal.verification.recovered",
-            "原核验执行者已退出，仅恢复核验",
-            {
-                "job_id": checkpoint["job_id"],
-                "generation": current["generation"],
-            },
-        )
+        return parked
 
-    store.update(run_id, recover)
+    from app.db.models.agent import AgentRunRecord
+
+    previous = binding.run
+    current = copy.deepcopy(previous)
+    parked = recover(current, current.metadata["xiaox_runtime"])
+    with store.repository.transaction() as db:
+        # The claimed repository fences the original queue lease first. Share
+        # the run fence with control admission before checking pause/cancel.
+        db.query(AgentRunRecord).filter_by(run_id=run_id).update(
+            {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+        )
+        store._validate_control(previous)
+        expected = previous
+        if parked is not None:
+            if not store.repository.save_if_unchanged_in_session(db, parked, previous):
+                raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
+            expected = parked
+        if not store.repository.save_if_unchanged_in_session(db, current, expected):
+            raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
     return True
 
 
