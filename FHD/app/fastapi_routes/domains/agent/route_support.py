@@ -44,6 +44,7 @@ from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
     XiaoxBindingStore,
     canonical_digest,
+    prepare_xiaox_resume,
 )
 from app.utils.json_safe import json_safe
 
@@ -563,18 +564,21 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
-                parent.status = "running"
-                parent.error = ""
-                parent.metadata["control"] = {
-                    "state": "running",
-                    "requested_by": principal.user_id,
-                    "command_id": command.command_id,
-                }
-                parent.add_event(
-                    "run.resumed", "原 Xiaox 任务恢复", {"command_id": command.command_id}
+                prepare_xiaox_resume(
+                    parent, requested_by=principal.user_id, command_id=command.command_id
                 )
 
-            store.update(run.run_id, resume)
+            try:
+                store.update(
+                    run.run_id,
+                    resume,
+                    retry_failed=action == "retry" and run.status == "failed",
+                )
+            except (XiaoxBindingError, ValueError):
+                store.repository.mark_task_control(
+                    command.command_id, "rejected", applied_at=utc_now_iso()
+                )
+                raise
             # The parent command is the authority to resume its still-reserved
             # paused child through the original frozen-plan transaction.
             from app.fastapi_routes.domains.agent.agent_routes import _control_agent_run

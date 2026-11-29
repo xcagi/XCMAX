@@ -219,6 +219,15 @@ def _forbid_execution(monkeypatch):
     )
 
 
+def _state_changes_after(saved, original):
+    original_ids = {event.event_id for event in original.events}
+    return [
+        (event.data["from_status"], event.data["to_status"])
+        for event in saved.events
+        if event.event_type == "run.state_changed" and event.event_id not in original_ids
+    ]
+
+
 @pytest.mark.parametrize(
     "pending_business_review", ["settled_timeout", "queued_timeout"], indirect=True
 )
@@ -246,6 +255,11 @@ def test_settled_timeout_recovers_only_verification_and_original_business_receip
         == state.original_parent.metadata["runtime_goal_contract"]
     )
     assert state.queue.get(state.parent_id).state == "succeeded"
+    assert _state_changes_after(saved, state.original_parent) == [
+        ("blocked", "queued"),
+        ("queued", "running"),
+        ("running", "completed"),
+    ]
 
 
 def test_concurrent_recovery_scanners_publish_one_original_queue_request(
@@ -457,6 +471,12 @@ def test_startup_and_new_queue_lease_recover_a_process_loss_after_settled_review
     assert after.final_output["xiaox_result"]["business_completed"] is True, after.final_output
     assert after.metadata[JOB_KEY]["state"] == "verified"
     assert after.metadata[JOB_KEY]["attempts"] == 2
+    assert _state_changes_after(after, before) == [
+        ("running", "blocked"),
+        ("blocked", "queued"),
+        ("queued", "running"),
+        ("running", "completed"),
+    ]
     assert (
         after.metadata["xiaox_runtime"]["active_seconds"]
         >= before.metadata["xiaox_runtime"]["active_seconds"]
@@ -489,6 +509,102 @@ def test_startup_parks_expired_synchronous_review_then_original_scanner_recovers
     after = state.drain(state.parent_id)
     assert after.final_output["xiaox_result"]["business_completed"] is True
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+
+
+@pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
+@pytest.mark.parametrize("fault", ["after_parked", "cancel", "replaced_lease"])
+def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim(
+    pending_business_review, monkeypatch, fault
+):
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta
+
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    from app.db.models.agent import AgentRunRecord
+    from app.domain.task_lifecycle.control import SessionBook
+    from app.infrastructure.xiaox.queued_runtime import (
+        _ClaimedRuntimeRepository,
+        recover_abandoned_goal_verification,
+    )
+
+    state = pending_business_review
+    _restore_last_pre_crash_commit(state)
+    _forbid_execution(monkeypatch)
+    execution = state.queue.claim("restarted-verifier", lease_seconds=120)
+    assert execution is not None
+    claimed = _ClaimedRuntimeRepository(state.repository, execution, "restarted-verifier")
+    transaction = claimed.transaction
+    before = {}
+    parked = []
+
+    @contextmanager
+    def compete_before_lock(*, read_only=False):
+        # The original receipt refresh has completed. Inject a real competing
+        # command/claim before the recovery transaction acquires either fence.
+        if fault == "cancel":
+            state.repository.request_task_control(
+                state.parent_id, "cancel", requested_by=str(state.actor.user_id)
+            )
+        elif fault == "replaced_lease":
+            now = datetime.fromisoformat(execution.lease_expires_at) + timedelta(seconds=1)
+            replacement = state.queue.claim(
+                "replacement-verifier",
+                lease_seconds=120,
+                now=now.isoformat(),
+                run_id=state.parent_id,
+            )
+            assert replacement is not None
+            assert replacement.execution_count == execution.execution_count + 1
+        before["run"] = state.repository.get(state.parent_id).to_dict()
+        before["queue"] = state.queue.get(state.parent_id).to_dict()
+        with state.actor.factory() as db:
+            before["control"] = copy.deepcopy(
+                SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)
+            )
+        with transaction(read_only=read_only) as db:
+            yield db
+
+    if fault == "after_parked":
+        save = claimed.save_in_session
+
+        def fail_after_parked(db, run, **kwargs):
+            save(db, run, **kwargs)
+            db.flush()
+            parked.append(db.get(AgentRunRecord, state.parent_id).status)
+            assert parked == ["blocked"]
+            raise OSError("injected failure after the blocked checkpoint was flushed")
+
+    store = XiaoxBindingStore(claimed)
+    receipt_snapshot = store.receipt_snapshot
+
+    def refresh_then_install_fault(run_id):
+        rows = receipt_snapshot(run_id)
+        monkeypatch.setattr(claimed, "transaction", compete_before_lock)
+        if fault == "after_parked":
+            monkeypatch.setattr(claimed, "save_in_session", fail_after_parked)
+        return rows
+
+    monkeypatch.setattr(store, "receipt_snapshot", refresh_then_install_fault)
+    expected = {
+        "after_parked": OSError,
+        "cancel": XiaoxBindingError,
+        "replaced_lease": WorkerLeaseLost,
+    }[fault]
+    with pytest.raises(expected) as rejected:
+        recover_abandoned_goal_verification(store, state.parent_id, claimed=True)
+    if fault == "cancel":
+        assert rejected.value.code == "cancelled"
+        assert state.repository.latest_task_control(state.parent_id).status == "requested"
+    assert parked == (["blocked"] if fault == "after_parked" else [])
+    assert state.repository.get(state.parent_id).to_dict() == before["run"]
+    assert state.queue.get(state.parent_id).to_dict() == before["queue"]
+    with state.actor.factory() as db:
+        assert (
+            SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)
+            == before["control"]
+        )
+    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert state.names() == ["verification-only-customer"]
 
 
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss_unknown"], indirect=True)
@@ -671,6 +787,12 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
     assert stale_run_reconciler.reconcile_stale_running_runs() == 0
     saved = state.drain(state.parent_id)
     assert saved.final_output["xiaox_result"]["business_completed"] is True, saved.final_output
+    assert _state_changes_after(saved, original) == [
+        ("running", "blocked"),
+        ("blocked", "queued"),
+        ("queued", "running"),
+        ("running", "completed"),
+    ]
     assert len(state.dispatches) == 1 and state.names() == ["verification-only-customer"]
     assert len(state.transports) == len(state.model_requests) == 2
     assert any(

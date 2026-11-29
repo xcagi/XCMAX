@@ -25,6 +25,7 @@ from app.application.agent_orchestrator.task_models import (
     task_from_run,
     tenant_id_of_run,
 )
+from app.domain.task_lifecycle.adapters import LegacyTransitionError, assert_legacy_transition
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,7 @@ class InMemoryAgentRunRepository:
         *,
         allow_safe_retry: bool = False,
         allow_planning_replacement: bool = False,
+        require_requested_status: bool = False,
     ) -> AgentRun:
         from app.application.agent_orchestrator.business_harness import (
             ensure_terminal_business_result,
@@ -174,7 +176,12 @@ class InMemoryAgentRunRepository:
                 allow_safe_retry=allow_safe_retry,
                 allow_planning_replacement=allow_planning_replacement,
             )
+            preserved_status = run.status
             ensure_terminal_business_result(run)
+            if previous is not None and run.status != preserved_status:
+                assert_legacy_transition("agent", previous.status, run.status)
+            if require_requested_status and run.status != requested_status:
+                raise LegacyTransitionError("权威回执未接受请求的任务状态")
             from app.application.agent_orchestrator.run_terminal_metrics import (
                 record_state_transition,
                 record_terminal_transition,
@@ -224,7 +231,10 @@ class InMemoryAgentRunRepository:
                 or current.to_dict() != previous.to_dict()
             ):
                 return False
-            self._save(run, allow_planning_replacement=True)
+            try:
+                self._save(run, allow_planning_replacement=True, require_requested_status=True)
+            except LegacyTransitionError:
+                return False
             return True
 
     def save_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:

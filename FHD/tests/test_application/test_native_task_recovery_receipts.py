@@ -191,6 +191,50 @@ def test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim(
         ]
 
 
+@pytest.mark.parametrize("competing_action", ["cancel", "claim"])
+def test_explicit_retry_loses_to_cancellation_or_new_worker_claim(
+    trusted_actor, monkeypatch, competing_action
+):
+    from app.application.agent_orchestrator.approval_grant import ApprovalGrantError
+    from app.domain.task_lifecycle import adapters
+
+    actor = trusted_actor(role="admin")
+    repository, queue = _repositories(actor)
+    original = repository.save(_run(actor, status="failed", completed_write=True))
+    queue.enqueue(original)
+    queue.transition(original.run_id, "failed", error_code="tool_failed")
+    before = repository.get(original.run_id).to_dict()
+    allowed = adapters.execution_requeue_allowed
+    changed = False
+
+    def compete(state, *, retryable=False):
+        nonlocal changed
+        result = allowed(state, retryable=retryable)
+        if not changed:
+            changed = True
+            with queue.transaction() as db:
+                queue.enqueue_in_session(db, original, retryable=True)
+            if competing_action == "cancel":
+                queue.transition(original.run_id, "cancelled")
+            else:
+                assert queue.claim("new-worker", run_id=original.run_id, lease_seconds=60)
+        return result
+
+    monkeypatch.setattr(adapters, "execution_requeue_allowed", compete)
+    with pytest.raises(ApprovalGrantError, match="执行权已变化"):
+        AgentOrchestrator(repository=repository).retry_run(
+            original.run_id,
+            requested_by=str(actor.user_id),
+            auto_execute=False,
+            runtime_context=actor.context,
+            authenticated_binding=actor.principal.mod_authorization,
+        )
+    assert repository.get(original.run_id).to_dict() == before
+    execution = queue.get(original.run_id)
+    assert execution.state == ("cancelled" if competing_action == "cancel" else "running")
+    assert execution.lease_owner == ("" if competing_action == "cancel" else "new-worker")
+
+
 @pytest.mark.parametrize("business_status", [None, "failed"])
 def test_concurrent_retry_preserves_original_write_receipt_and_atomically_requeues_same_run(
     trusted_actor, monkeypatch, business_status

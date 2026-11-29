@@ -95,6 +95,38 @@ def test_authority_arguments_and_unbound_tools_never_publish_tasks(bridge_setup)
     assert len(setup.store.repository.list_recent()) == 1
 
 
+@pytest.mark.parametrize("status", ["timed_out", "succeeded", "unknown"])
+def test_inactive_run_cannot_dispatch_with_a_live_grant(bridge_setup, monkeypatch, status):
+    setup = bridge_setup
+    description = setup.bridge.invoke(
+        setup.grant.mcp_token, "capability_describe", {"tool_id": "customers", "action": "query"}
+    )
+    run = setup.store.repository.get(setup.run.run_id)
+    run.status = status
+    setup.store.repository.save(run)
+    before = setup.store.repository.get(run.run_id).to_dict()
+    assert not before["metadata"]["xiaox_runtime"].get("revoked")
+    dispatched = []
+    monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", dispatched.append)
+
+    with pytest.raises(XiaoxBindingError) as error:
+        setup.bridge.invoke(
+            setup.grant.mcp_token,
+            "execute_action",
+            {
+                "call_id": "late-call",
+                "tool_id": "customers",
+                "action": "query",
+                "params": {},
+                "schema_digest": description["capability"]["schema_digest"],
+            },
+        )
+    assert error.value.code == "run_inactive"
+    assert dispatched == []
+    assert len(setup.store.repository.list_recent()) == 1
+    assert setup.store.repository.get(run.run_id).to_dict() == before
+
+
 def test_dispatch_exception_settles_child_and_releases_next_call(bridge_setup, monkeypatch):
     setup = bridge_setup
 
@@ -585,6 +617,9 @@ def test_http_403_inside_transport_success_does_not_verify_business_success(
         },
     )
     child = setup.store.repository.get(result["run_id"])
+    for status in ("queued", "running"):
+        child.status = status
+        setup.store.repository.save(child)
     child.status = "completed"
     step = child.steps[0]
     step.status = "completed"
