@@ -80,6 +80,7 @@ class XiaoxTransportConfig:
     timeout_seconds: float = 60.0
     turn_timeout_seconds: float = 180.0
     enforce_turn_deadline: bool = True
+    verification_input_ceiling: int | None = None
 
     def __post_init__(self) -> None:
         if not Path(self.runtime_root).is_absolute():
@@ -96,6 +97,11 @@ class XiaoxTransportConfig:
         limit = self.auto_compact_token_limit
         if limit is not None and (type(limit) is not int or not 0 < limit < self.context_window):
             raise ValueError("Xiaox compaction threshold must fit the model context")
+        review_limit = self.verification_input_ceiling
+        if review_limit is not None and (
+            type(review_limit) is not int or not 0 < review_limit <= self.context_window
+        ):
+            raise ValueError("Xiaox verification input capacity must fit the model context")
         if not self.mcp_tools or set(self.mcp_tools) - set(XIAOX_TOOL_NAMES):
             raise ValueError("Xiaox may only expose the controlled business bridge tools")
         for value in (self.timeout_seconds, self.turn_timeout_seconds):

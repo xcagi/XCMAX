@@ -28,8 +28,8 @@ from app.application.agent_runtime.configuration import (
     get_account_runtime_settings,
 )
 from app.application.agent_runtime.goal_verification_task import can_replay_review_locally
-from app.application.agent_runtime.verification_budget import JOB_KEY
 from app.application.agent_runtime.instructions import goal_instructions as _goal_instructions
+from app.application.agent_runtime.verification_budget import JOB_KEY
 from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
@@ -570,9 +570,8 @@ async def run_runtime_task_async(
             from app.infrastructure.xiaox.receipt_projection import evidence_analysis_setup_failed
 
             if parent.status != "blocked" and not (
-                start_queued and (
-                    _prepare_queued_resume is not None or evidence_analysis_setup_failed(parent)
-                )
+                start_queued
+                and (_prepare_queued_resume is not None or evidence_analysis_setup_failed(parent))
             ):
                 store._validate_control(parent)
         elif ancestor is not None:
@@ -588,7 +587,9 @@ async def run_runtime_task_async(
             raise XiaoxBindingError("goal_verification_changed", "原核验回执或证据已变化")
         # Local replay needs the original route authorization, not a fresh model probe.
         deferred = (
-            local_review or start_paused or start_queued
+            local_review
+            or start_paused
+            or start_queued
             or (parent is not None and parent.status == "blocked")
         )
         explicit_settings = settings is not None
@@ -816,6 +817,9 @@ async def run_runtime_task_async(
                 mcp_token="placeholder-runtime-grant",  # replaced before transport starts
                 context_window=route.effective_context_window,
                 auto_compact_token_limit=route.input_token_budget,
+                verification_input_ceiling=min(
+                    route.max_input_tokens or route.context_window, route.effective_context_window
+                ),
                 codex_bin=settings.codex_bin,
                 turn_timeout_seconds=settings.turn_timeout_seconds,
                 enforce_turn_deadline=False,

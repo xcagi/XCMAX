@@ -19,6 +19,12 @@ from jsonschema.exceptions import SchemaError
 from pydantic import ValidationError
 
 from app.application.agent_runtime.conversation_attachments import recalled_conversation_uploads
+from app.application.agent_runtime.goal_review_context import (
+    fold_review_evidence,
+    review_input_limit,
+    review_input_size,
+    review_json,
+)
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
@@ -325,12 +331,16 @@ def verify_runtime_goal(
         return _finish_report(report)
     file_evidence = runtime_file_evidence(contract, snapshot)
     stale_files: set[str] = set()
-    if not (output_limit_retry or replay_contract) and file_evidence is not None and (
-        recalled := {
-            key
-            for key, source in file_evidence.items()
-            if source["origin"] == "conversation_uploads"
-        }
+    if (
+        not (output_limit_retry or replay_contract)
+        and file_evidence is not None
+        and (
+            recalled := {
+                key
+                for key, source in file_evidence.items()
+                if source["origin"] == "conversation_uploads"
+            }
+        )
     ):
         from app.application.agent_runtime.conversation_attachments import recalled_attachment_view
 
@@ -531,14 +541,6 @@ def verify_runtime_goal(
                     feedback="目标核验已达时限，原任务未确认完成。",
                 )
                 break
-            if attempt and (consume_format_retry is None or not consume_format_retry()):
-                break
-            if attempt and not _current_review_inputs(binding, contract, snapshot, rows, output):
-                report.update(
-                    error_code="goal_verification_evidence_changed",
-                    feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
-                )
-                return _finish_report(report)
             messages = [
                 {
                     "role": "system",
@@ -547,7 +549,7 @@ def verify_runtime_goal(
                 },
                 {
                     "role": "user",
-                    "content": json.dumps(payload, ensure_ascii=False, allow_nan=False),
+                    "content": review_json(payload),
                 },
             ]
             if error:
@@ -563,6 +565,47 @@ def verify_runtime_goal(
             output_budget = min(capacity, output_estimate * (attempt + 1))
             diagnostic["max_output_tokens"] = output_budget
             report["attempts"].append(diagnostic)
+            if replay_response is None:
+                context_window = int(config.context_window)
+                input_ceiling = int(
+                    getattr(config, "verification_input_ceiling", None) or context_window
+                )
+                limit = review_input_limit(context_window, input_ceiling, output_budget)
+                size = review_input_size(messages, schema)
+                if size > limit:
+                    folded = fold_review_evidence(payload)
+                    folded.pop("output_schema")
+                    messages[1]["content"] = review_json(folded)
+                    size = review_input_size(messages, schema)
+                    diagnostic["evidence_folded"] = True
+                    if size > limit:
+                        floor = min(
+                            capacity,
+                            review_output_floor(
+                                str(route.get("upstream_vendor") or ""), config.model
+                            ),
+                        )
+                        room = review_input_limit(context_window, context_window, 0) - size
+                        if room >= floor and room > prior_limit:
+                            output_budget = min(output_budget, room)
+                            limit = review_input_limit(context_window, input_ceiling, output_budget)
+                            diagnostic["max_output_tokens"] = output_budget
+                diagnostic.update(input_bound=size, input_limit=limit)
+                if size > limit:
+                    diagnostic["state"] = "input_over_budget"
+                    report.update(
+                        error_code="goal_verification_input_over_budget",
+                        feedback="独立核验的原文与证据超出当前模型输入容量，原候选答案和回执已保留。",
+                    )
+                    return _finish_report(report)
+            if attempt and (consume_format_retry is None or not consume_format_retry()):
+                break
+            if attempt and not _current_review_inputs(binding, contract, snapshot, rows, output):
+                report.update(
+                    error_code="goal_verification_evidence_changed",
+                    feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
+                )
+                return _finish_report(report)
             try:
                 if replay_response is not None:
                     raw = copy.deepcopy(replay_response["response"])
@@ -623,7 +666,10 @@ def verify_runtime_goal(
                         feedback="所选模型拒绝了附件核验格式，原操作回执已保留。",
                     )
                     return _finish_report(report)
-                if getattr(exc, "code", None) in (MODEL_UPSTREAM_RATE_LIMITED, MODEL_QUOTA_EXHAUSTED):
+                if getattr(exc, "code", None) in (
+                    MODEL_UPSTREAM_RATE_LIMITED,
+                    MODEL_QUOTA_EXHAUSTED,
+                ):
                     quota_exhausted = exc.code == MODEL_QUOTA_EXHAUSTED
                     diagnostic["state"] = "upstream_rate_limited"
                     report.update(
@@ -676,7 +722,9 @@ def verify_runtime_goal(
                 break
             if raw.get("status") == "incomplete":
                 diagnostic["state"] = "incomplete"
-                diagnostic["incomplete_reason"] = (raw.get("incomplete_details") or {}).get("reason")
+                diagnostic["incomplete_reason"] = (raw.get("incomplete_details") or {}).get(
+                    "reason"
+                )
                 format_failure = False
                 report.update(
                     error_code=(
