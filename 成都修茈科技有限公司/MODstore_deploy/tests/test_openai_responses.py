@@ -642,3 +642,25 @@ def test_responses_route_requires_the_existing_account_authentication(monkeypatc
     with TestClient(app) as client:
         response = client.post("/v1/responses", json=_payload())
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize("arguments", ['{"name":', "[]", None])
+async def test_malformed_tool_history_does_not_dispatch_or_hold(billed, db, arguments):
+    body = _payload(
+        input=[
+            {
+                "type": "function_call",
+                "call_id": "original-call",
+                "name": "read_orders",
+                "arguments": arguments,
+            }
+        ],
+    )
+    with pytest.raises(HTTPException) as error:
+        await billed["call"](body=body)
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "CODEX_REQUEST_INVALID"
+    assert error.value.detail["item_index"] == 0
+    billed["wallet"].preauthorize.assert_not_awaited()
+    assert not billed["requests"]
+    assert ledger.lookup(db, 7, KEY, 90) == "not_found"
