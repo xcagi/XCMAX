@@ -493,7 +493,10 @@ def test_agent_orchestrator_ignores_continue_for_non_waiting_step():
     ):
         orchestrator = AgentOrchestrator(repository=repo)
         waiting = orchestrator.start_run_from_plan(
-            plan=_business_plan(write=True), user_id="u1", message="请把客户 星光贸易 写入数据库"
+            plan=_business_plan(write=True),
+            user_id="u1",
+            message="请把客户 星光贸易 写入数据库",
+            auto_execute=False,
         )
         waiting.status = "running"
         waiting.steps[0].status = "pending"

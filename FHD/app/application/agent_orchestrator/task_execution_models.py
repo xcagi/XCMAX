@@ -7,24 +7,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 from app.application.agent_orchestrator.run_models import AgentRun
+from app.domain.task_lifecycle.machine import TaskState
 
-ExecutionState = Literal[
-    "queued",
-    "running",
-    "waiting_approval",
-    "waiting_input",
-    "waiting_auth",
-    "unknown",
-    "succeeded",
-    "failed",
-    "timed_out",
-    "cancelled",
-    "rejected",
-    "claimed",
-    "paused",
-    "blocked",
-    "completed",
-]
+ExecutionState = TaskState | Literal["claimed", "completed"]
 
 
 def dispatched_run_state(run: AgentRun) -> tuple[str, str]:

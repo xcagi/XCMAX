@@ -281,6 +281,7 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
         persist_chat_turn,
         reconcile_queued_chat_reply,
     )
+    from app.db.models.agent import AgentRunRecord
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.infrastructure.tenant_scope import tenant_scope
 
@@ -316,6 +317,7 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
     run.status = "blocked"
     repository.save(run)
     assert reconcile_queued_chat_reply(context, turn, run.run_id)
+    blocked = repository.get(run.run_id).to_dict()
 
     latest = {
         "run_id": run.run_id,
@@ -337,7 +339,17 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
     }
     run.final_output["xiaox_result"] = latest
     run.status = "completed"
-    repository.save(run)
+    with pytest.raises(ValueError, match="blocked → completed"):
+        repository.save(run)
+    assert repository.get(run.run_id).to_dict() == blocked
+    # Restore a historical committed reply snapshot for transcript-only repair.
+    # The ordinary writer still rejects an unverified blocked-to-success jump.
+    run.touch()
+    with repository.transaction() as db:
+        record = db.get(AgentRunRecord, run.run_id)
+        record.status, record.updated_at = run.status, run.updated_at
+        record.payload_json = json.dumps(run.to_dict(), ensure_ascii=False)
+    committed = repository.get(run.run_id).to_dict()
     with tenant_scope(runtime.actor.tenant_id):
         history = store.get_history(
             session_id="boundary-session", user_id=runtime.actor.user_id, turn_id=turn
@@ -348,6 +360,9 @@ def test_same_input_retry_repairs_original_chat_reply(runtime, monkeypatch):
     assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
     assert [row["id"] for row in history["messages"]] == ack["message_ids"]
     assert not reconcile_queued_chat_reply(context, turn, run.run_id)
+    assert repository.get(run.run_id).to_dict() == committed
+    assert len(repository.list_recent(user_id=owner)) == 1
+    assert runtime.compiled.transports == runtime.compiled.model_requests == []
 
 
 @pytest.mark.asyncio

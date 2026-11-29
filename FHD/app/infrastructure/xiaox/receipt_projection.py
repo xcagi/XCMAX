@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NoReturn
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun
@@ -20,6 +20,7 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES,
@@ -33,7 +34,14 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_state,
     receipt_verified,
 )
-from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+from app.infrastructure.xiaox.binding import (
+    _KEY,
+    XiaoxBinding,
+    XiaoxBindingError,
+    XiaoxBindingStore,
+    _identity,
+    prepare_xiaox_resume,
+)
 from app.infrastructure.xiaox.receipts import project_child_calls, resume_error
 
 logger = logging.getLogger(__name__)
@@ -164,6 +172,229 @@ def project_receipt_state(
         },
     )
     return projected
+
+
+def valid_receipt_projection_update(
+    run: AgentRun, previous: AgentRun, *, verified_child_recovery: bool = False
+) -> bool:
+    """Match the exact projection of frozen receipts, never a requested status.
+
+    The caller must also lock and re-read the original child and queue rows in
+    its SQL transaction. Ordinary saves cannot enable this reconciliation seam.
+    """
+    calls = (previous.metadata.get("xiaox_runtime") or {}).get("calls")
+    if not isinstance(calls, dict) or any(not isinstance(call, dict) for call in calls.values()):
+        return False
+    expected = project_receipt_state(
+        copy.deepcopy(previous),
+        [{"call_id": call_id, **call} for call_id, call in calls.items()],
+        verified_child_recovery=verified_child_recovery,
+    )
+    if expected is None:
+        return False
+
+    def evidence(value: AgentRun) -> dict[str, Any]:
+        snapshot = value.to_dict()
+        snapshot.pop("updated_at")
+        snapshot["events"] = [
+            event
+            if index < len(previous.events)
+            else {key: item for key, item in event.items() if key not in {"event_id", "created_at"}}
+            for index, event in enumerate(snapshot["events"])
+        ]
+        return snapshot
+
+    return evidence(run) == evidence(expected)
+
+
+def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> None:
+    """Prove one closed Xiaox failure can resume, under the original SQL run fence."""
+    from types import SimpleNamespace
+
+    from app.application.agent_orchestrator.run_lifecycle import (
+        requires_retry_reconciliation,
+        safe_continuation_error,
+    )
+    from app.application.agent_orchestrator.task_execution_models import _task_id_of
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord, AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.adapters import LegacyTransitionError
+    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_state
+    from app.domain.task_lifecycle.control import SessionBook
+    from app.infrastructure.xiaox.receipts import _failed_execution_receipt, read_call_receipt
+
+    def reject() -> NoReturn:
+        raise LegacyTransitionError("原 Xiaox 失败任务未满足安全续跑核验")
+
+    def closed_execution(owner: AgentRun, states: set[str] | frozenset[str]) -> Any:
+        # Workers lock queue then run. Do not wait for their queue while this
+        # transaction owns the parent run; a busy row is a denied retry.
+        execution = (
+            db.query(AgentTaskExecutionRecord)
+            .filter_by(run_id=owner.run_id)
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        if execution is None:
+            if db.query(AgentTaskExecutionRecord.run_id).filter_by(run_id=owner.run_id).first():
+                reject()
+        elif (
+            (execution.task_id, execution.user_id, execution.tenant_id)
+            != (_task_id_of(owner), owner.user_id, tenant_id_of_run(owner))
+            or execution.state not in states
+            or execution.lease_owner
+            or execution.lease_expires_at
+            or execution.last_error_code == "needs_verification"
+        ):
+            reject()
+        if SessionBook(db).get("agent", tenant_id_of_run(owner), owner.run_id).get("effects"):
+            reject()
+        return execution
+
+    metadata = previous.metadata.get(_KEY)
+    if (
+        previous.status != "failed"
+        or run.status != "queued"
+        or previous.metadata.get("runtime_type") != "xiaox"
+        or not isinstance(metadata, dict)
+        or type(metadata.get("version")) is not int
+        or metadata["version"] != 1
+        or type(metadata.get("generation")) is not int
+        or metadata["generation"] < 1
+        or metadata.get("identity_digest") != _identity(previous)
+        or metadata.get("revoked") is not True
+        or metadata.get("coordinator_active") is not False
+        or metadata.get("token_hashes") != {}
+        or not metadata.get("closed_at")
+        or requires_retry_reconciliation(previous)
+        or not isinstance(metadata.get("model_requests", {}), dict)
+        or model_unsettled(metadata)
+        or previous.metadata.get("reserved_cost_units", 0) != 0
+    ):
+        reject()
+    try:
+        goal = XiaoxBindingStore._validate_goal(previous, metadata)
+    except XiaoxBindingError as exc:
+        raise LegacyTransitionError("原 Xiaox 目标合同不能核验") from exc
+    if (
+        not goal
+        or metadata.get("goal_digest") != goal
+        or previous.metadata.get("runtime_goal_digest") != goal
+    ):
+        reject()
+    models = metadata.get("model_requests", {})
+    calls = metadata.get("calls")
+    if (
+        not isinstance(models, dict)
+        or any(
+            not isinstance(row, dict) or row.get("state") not in {"completed", "failed"}
+            for row in models.values()
+        )
+        or not isinstance(calls, dict)
+    ):
+        reject()
+    command = (
+        db.query(AgentTaskCommandRecord)
+        .filter_by(run_id=previous.run_id)
+        .order_by(
+            AgentTaskCommandRecord.created_at.desc(), AgentTaskCommandRecord.command_id.desc()
+        )
+        .with_for_update()
+        .first()
+    )
+    control = run.metadata.get("control") or {}
+    if (
+        command is None
+        or not isinstance(control, dict)
+        or command.action != "resume"
+        or command.status != "requested"
+        or command.task_id != _task_id_of(previous)
+        or command.requested_by != previous.user_id
+        or control.get("command_id") != command.command_id
+        or control.get("requested_by") != command.requested_by
+    ):
+        reject()
+    expected = copy.deepcopy(previous)
+    prepare_xiaox_resume(expected, requested_by=command.requested_by, command_id=command.command_id)
+    if (
+        len(run.events) != len(expected.events)
+        or not run.events[-1].event_id
+        or run.events[-1].event_id in {event.event_id for event in previous.events}
+    ):
+        reject()
+    expected.events[-1].event_id = run.events[-1].event_id
+    expected.events[-1].created_at = run.events[-1].created_at
+    expected.updated_at = run.updated_at
+    if run.to_dict() != expected.to_dict():
+        reject()
+    if closed_execution(previous, {"failed"}) is None and previous.metadata.get(
+        "_xiaox_queued_request"
+    ):
+        reject()
+    children = {}
+    for call in calls.values():
+        if (
+            not isinstance(call, dict)
+            or call.get("reservation_state") != "settled"
+            or call.get("reservation_units") != 0
+            or receipt_state(call)
+            not in {"completed", "failed", "cancelled", "rejected", "blocked"}
+            or not call.get("child_run_id")
+        ):
+            reject()
+        child_id = call["child_run_id"]
+        # Read identity first, then lock child queue before its run, matching
+        # the existing child worker's lock order.
+        record = db.get(AgentRunRecord, child_id)
+        observed = SQLAlchemyAgentRunRepository._record_to_run(record) if record else None
+        if observed is None:
+            reject()
+        closed_execution(observed, AGENT_TERMINAL_STATES | {"blocked"})
+        record = (
+            db.query(AgentRunRecord)
+            .filter_by(run_id=child_id)
+            .populate_existing()
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        child = SQLAlchemyAgentRunRepository._record_to_run(record) if record is not None else None
+        if (
+            child is None
+            or child.to_dict() != observed.to_dict()
+            or child.user_id != previous.user_id
+            or tenant_id_of_run(child) != tenant_id_of_run(previous)
+            or mod_id_of_run(child) != mod_id_of_run(previous)
+            or (child.metadata.get("runtime_context") or {}).get("parent_run_id") != previous.run_id
+            or (call.get("receipt") or {}).get("child_updated_at") != child.updated_at
+            or requires_retry_reconciliation(child)
+        ):
+            reject()
+        if child.status in {"failed", "blocked"}:
+            no_effect = (
+                _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
+                if len(child.steps) == len(child.tool_calls) == 1
+                else None
+            )
+            if not (
+                no_effect is not None
+                and receipt_state(call) == "failed"
+                and call["receipt"].get("execution") == no_effect
+            ) and safe_continuation_error(child):
+                reject()
+        children[child_id] = child
+    # The receipt reader sees only the child snapshots locked in this transaction.
+    reader: Any = SimpleNamespace(
+        repository=SimpleNamespace(get=children.get),
+        _validate_goal=XiaoxBindingStore._validate_goal,
+    )
+    binding = XiaoxBinding(previous)
+    try:
+        if any(
+            read_call_receipt(reader, binding, call) != call["receipt"] for call in calls.values()
+        ):
+            reject()
+    except XiaoxBindingError as exc:
+        raise LegacyTransitionError("原 Xiaox 子任务回执不能核验") from exc
 
 
 def refresh_xiaox_receipts(

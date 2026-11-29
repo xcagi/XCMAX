@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.infrastructure.observability.metrics import observe_run_terminal
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_models import AgentRun
 
-_TERMINAL = {"completed", "failed", "cancelled", "rejected"}
 _PENDING = "agent_run_terminal_metrics"
 _STATE_EVENT = "run.state_changed"
 _REASON_EVENTS = {
@@ -142,7 +142,7 @@ def record_state_transition(
 def record_terminal_transition(run, previous, session=None):
     # Comparing the locked persisted status deduplicates repeat saves and CAS
     # retries, while allowing a genuinely restarted run to terminate again.
-    if run.status not in _TERMINAL or (previous and previous.status == run.status):
+    if run.status not in AGENT_TERMINAL_STATES or (previous and previous.status == run.status):
         return
     if session is None:
         _observe_terminal(run.status)

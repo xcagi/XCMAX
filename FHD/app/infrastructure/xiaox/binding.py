@@ -20,6 +20,7 @@ from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
 
 _KEY = "xiaox_runtime"
@@ -131,6 +132,17 @@ class XiaoxGrant:
     model_token: str
 
 
+def prepare_xiaox_resume(run: AgentRun, *, requested_by: str, command_id: str) -> None:
+    """Stage the original control intent; the existing worker starts execution."""
+    run.status, run.error = "queued", ""
+    run.metadata["control"] = {
+        "state": "running",
+        "requested_by": requested_by,
+        "command_id": command_id,
+    }
+    run.add_event("run.resumed", "原 Xiaox 任务恢复", {"command_id": command_id})
+
+
 class XiaoxBindingStore:
     def __init__(self, repository: SQLAlchemyAgentRunRepository | None = None) -> None:
         if repository is None:
@@ -167,6 +179,7 @@ class XiaoxBindingStore:
         mutation: Callable[[AgentRun, dict[str, Any]], None],
         *,
         generation: int | None = None,
+        retry_failed: bool = False,
     ) -> XiaoxBinding:
         """Retry only pure metadata changes, never replay a business callback."""
         for _ in range(8):
@@ -178,8 +191,12 @@ class XiaoxBindingStore:
             metadata = current.metadata.setdefault(_KEY, {})
             if generation is not None:
                 self._validate_current(current, metadata, generation)
+            if retry_failed:
+                self._validate_authority(previous, metadata)
             mutation(current, metadata)
-            if self.repository.save_if_unchanged(current, previous):
+            if self.repository.save_if_unchanged(
+                current, previous, **({"allow_safe_retry": True} if retry_failed else {})
+            ):
                 return self.get(run_id)
         raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
 
@@ -345,7 +362,7 @@ class XiaoxBindingStore:
                 raise XiaoxBindingError(code, "任务已请求取消或暂停")
         if run.status in {"cancelled", "paused"}:
             raise XiaoxBindingError(run.status, "任务已取消或暂停")
-        if run.status in {"completed", "failed", "rejected", "blocked"}:
+        if run.status in AGENT_TERMINAL_STATES | {"blocked", "unknown"}:
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
     def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:

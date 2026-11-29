@@ -70,7 +70,7 @@ def test_confirm_completes_the_gate_and_resumes_the_same_run():
     apply_plan_confirmation(run, step_id=confirm.step_id, confirmed=True)
     assert confirm.status == "completed"
     assert confirm.output["answer_confirmed"] is True
-    assert run.status == "running"
+    assert run.status == "queued"
     assert run.error == ""
     # 预览步骤保持已完成，目标清空节点仍未执行。
     assert run.steps[0].status == "completed"
