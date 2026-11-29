@@ -25,6 +25,7 @@ from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_repository import (
     SQLAlchemyTaskExecutionRepository,
+    set_task_execution_repository_for_tests,
 )
 
 _FINAL = {"succeeded", "failed", "timed_out", "cancelled", "rejected", "unknown"}
@@ -189,6 +190,8 @@ class DurableLifecycleFaultMachine(RuleBasedStateMachine):
             assert self.queue.lifecycle(run_id)["effects"] == effects, "unsettled evidence erased"
 
     def teardown(self):
+        # Hypothesis can retain an instance after its temporary database is gone.
+        set_task_execution_repository_for_tests(None)
         self.engine.dispose()
         self.directory.cleanup()
 
@@ -197,6 +200,27 @@ TestDurableLifecycleFaultMachine = DurableLifecycleFaultMachine.TestCase
 TestDurableLifecycleFaultMachine.settings = settings(
     max_examples=30, stateful_step_count=40, derandomize=True, database=None, deadline=None
 )
+
+
+def test_fault_machine_teardown_retires_reconnected_queues():
+    from app.application.agent_orchestrator.task_execution_repository import (
+        locate_task_execution,
+    )
+
+    set_task_execution_repository_for_tests(None)
+    machine = DurableLifecycleFaultMachine()
+    directory = Path(machine.directory.name)
+    # Hypothesis and traceback frames may retain both sides of a reconnect.
+    _original_queue = machine.queue
+    try:
+        machine.restart()
+        assert locate_task_execution(machine.run.run_id)[0] in (_original_queue, machine.queue)
+        machine.teardown()
+        assert not directory.exists()
+        assert locate_task_execution("next-test-task") == (None, None)
+    finally:
+        set_task_execution_repository_for_tests(None)
+        machine.teardown()
 
 
 def _apply_control(repository, previous, action):
@@ -288,13 +312,17 @@ def test_nonterminal_pause_allows_fresh_control_generation(tmp_path, next_contro
                 original.run_id, "resume", requested_by="owner"
             )
             resumed = copy.deepcopy(paused)
-            resumed.status = "running"
+            resumed.status = "queued"
             resumed.metadata["control"] = {
                 "state": "running",
                 "requested_by": "owner",
                 "command_id": command.command_id,
             }
             assert repository.save_if_unchanged(resumed, paused)
+            queued = repository.get(original.run_id)
+            resumed = copy.deepcopy(queued)
+            resumed.status = "running"
+            assert repository.save_if_unchanged(resumed, queued)
             latest = repository.get(original.run_id)
         assert command.command_id != pause_command.command_id
         assert latest.metadata["control"]["command_id"] == command.command_id

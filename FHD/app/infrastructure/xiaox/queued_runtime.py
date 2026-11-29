@@ -10,11 +10,16 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy.orm import Session
 
-from app.application.agent_orchestrator.run_models import AgentRun, RunContextScope, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    RunContextScope,
+    RunStatus,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_execution_models import AgentTaskExecution
 from app.application.agent_orchestrator.task_execution_repository import (
@@ -196,7 +201,7 @@ def recover_abandoned_goal_verification(
         float(job.get("observed_at") or job.get("started_at") or 0),
     )
 
-    def recover(run: AgentRun, current: dict[str, Any]) -> None:
+    def recover(run: AgentRun, current: dict[str, Any]) -> AgentRun | None:
         checkpoint = run.metadata.get(JOB_KEY) or {}
         if (
             current.get("generation") != metadata.get("generation")
@@ -325,6 +330,15 @@ def recover_abandoned_goal_verification(
         )
         if claimed:
             _return_queue_result(run, pending["request_key"], result)
+        run.add_event(
+            "runtime.goal.verification.recovered",
+            "原核验执行者已退出，仅恢复核验",
+            {
+                "job_id": checkpoint["job_id"],
+                "generation": current["generation"],
+            },
+        )
+        parked = copy.deepcopy(run) if claimed and retryable else None
         if claimed and retryable:
             key = f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
             if key in run.metadata["runtime_requests"]:
@@ -347,16 +361,27 @@ def recover_abandoned_goal_verification(
                     "answer_to_waiting_input": False,
                 },
             )
-        run.add_event(
-            "runtime.goal.verification.recovered",
-            "原核验执行者已退出，仅恢复核验",
-            {
-                "job_id": checkpoint["job_id"],
-                "generation": current["generation"],
-            },
-        )
+        return parked
 
-    store.update(run_id, recover)
+    from app.db.models.agent import AgentRunRecord
+
+    previous = binding.run
+    current = copy.deepcopy(previous)
+    parked = recover(current, current.metadata["xiaox_runtime"])
+    with store.repository.transaction() as db:
+        # The claimed repository fences the original queue lease first. Share
+        # the run fence with control admission before checking pause/cancel.
+        db.query(AgentRunRecord).filter_by(run_id=run_id).update(
+            {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+        )
+        store._validate_control(previous)
+        expected = previous
+        if parked is not None:
+            if not store.repository.save_if_unchanged_in_session(db, parked, previous):
+                raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
+            expected = parked
+        if not store.repository.save_if_unchanged_in_session(db, current, expected):
+            raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
     return True
 
 
@@ -439,8 +464,13 @@ def enqueue_resume(
     mutation: Callable[[AgentRun, dict[str, Any]], None],
 ) -> AgentRun:
     """Publish a continuation and its queue row in the same host transaction."""
+    from app.application.agent_orchestrator.task_models import task_from_run
     from app.db.models.agent import AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.adapters import execution_requeue_allowed
+    from app.domain.task_lifecycle.adapters import (
+        canonical_execution_state,
+        canonicalize,
+        execution_requeue_allowed,
+    )
     from app.domain.task_lifecycle.control import SessionBook
 
     store._reject_legacy_binding(parent)
@@ -454,6 +484,13 @@ def enqueue_resume(
     with repository.transaction() as db:
         execution = db.get(AgentTaskExecutionRecord, parent.run_id)
         if execution is not None:
+            task = task_from_run(parent)
+            if (execution.user_id, str(execution.tenant_id or ""), execution.task_id) != (
+                parent.user_id,
+                task.tenant_id,
+                task.task_id,
+            ):
+                raise XiaoxBindingError("owner_changed", "原执行队列不属于当前任务")
             control = SessionBook(db).get("agent", str(execution.tenant_id or ""), parent.run_id)
             if (
                 execution.lease_owner
@@ -470,6 +507,8 @@ def enqueue_resume(
                     AgentTaskExecutionRecord.run_id == parent.run_id,
                     AgentTaskExecutionRecord.state == execution.state,
                     AgentTaskExecutionRecord.execution_count == execution.execution_count,
+                    AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
+                    AgentTaskExecutionRecord.lease_expires_at == execution.lease_expires_at,
                 )
                 .update(
                     {AgentTaskExecutionRecord.updated_at: execution.updated_at},
@@ -519,8 +558,30 @@ def enqueue_resume(
             for call in metadata.get("calls", {}).values()
         ):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚未确定，不能重放")
+        expected = parent
+        if canonicalize("agent", parent.status) == "running":
+            parked = canonical_execution_state(str(execution.state)) if execution else ""
+            if execution is None or parked not in {
+                "waiting_approval",
+                "waiting_input",
+                "waiting_auth",
+                "blocked",
+            }:
+                raise XiaoxBindingError("binding_conflict", "原任务缺少已让出执行权的队列回执")
+            # The worker already yielded this exact queue row. Persist that
+            # existing fact before requeueing; both checkpoints roll back if
+            # publishing the continuation or queue fails below.
+            current.status = cast(RunStatus, parked)
+            current.add_event(
+                "runtime.queue_wait_observed",
+                "已核对原后台队列的等待状态",
+                {"queue_state": parked, "execution_count": execution.execution_count},
+            )
+            if not repository.save_if_unchanged_in_session(db, current, parent):
+                raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
+            expected = copy.deepcopy(current)
         mutation(current, metadata)
-        if not repository.save_if_unchanged_in_session(db, current, parent):
+        if not repository.save_if_unchanged_in_session(db, current, expected):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
         queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)
     return current

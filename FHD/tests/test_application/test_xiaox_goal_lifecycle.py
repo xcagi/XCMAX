@@ -68,6 +68,7 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     assert waiting["needs_user_input"] and not waiting["business_completed"]
     assert state.receipts == [] and state.model_requests == []
     parent = state.repository.get(waiting["run_id"])
+    before_resume_events = len(parent.events)
     contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
     assert contract["request"]["text"] == "依次查询两个产品"
     assert not parent.metadata.get("runtime_frozen_plan")
@@ -79,6 +80,12 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     }
     result = asyncio.run(state.invoke(**options))
     parent = state.repository.get(parent.run_id)
+    resumed_states = [
+        (event.data["from_status"], event.data["to_status"])
+        for event in parent.events[before_resume_events:]
+        if event.event_type == "run.state_changed"
+    ]
+    assert resumed_states[:2] == [("waiting_user", "queued"), ("queued", "running")]
     assert parent.metadata["runtime_goal_contract"] == contract
     assert goal_answers(parent)[0]["answer"] == "first 和 second"
     assert result["run_id"] == parent.run_id and len(state.transports) == 2
@@ -100,6 +107,66 @@ def test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent(
     assert len(state.transports) == 2 and len(state.receipts) == 2
     with pytest.raises(XiaoxBindingError):
         reopened.authenticate(state.token)
+
+
+@pytest.mark.parametrize(
+    ("gate", "after_grant"),
+    [
+        ("paused", False),
+        ("waiting_auth", False),
+        ("waiting_approval", False),
+        ("unknown", False),
+        ("waiting_approval", True),
+    ],
+)
+def test_clarification_answer_does_not_consume_an_independent_gate(
+    goal_runtime, monkeypatch, gate, after_grant
+):
+    state = goal_runtime
+    state.script = lambda _binding, _text: state.bridge.invoke(
+        state.token, "request_input", {"question": "请确认产品名称。"}
+    )["question"]
+    waiting = asyncio.run(state.invoke())
+    parent = state.repository.get(waiting["run_id"])
+    if gate in {"waiting_auth", "unknown"}:
+        parent.status = "queued"
+        state.repository.save(parent)
+        if gate == "unknown":
+            parent.status = "running"
+            state.repository.save(parent)
+    if after_grant:
+        create = XiaoxBindingStore.create
+
+        def gate_after_grant(store, *args, **kwargs):
+            grant = create(store, *args, **kwargs)
+            latest = state.repository.get(parent.run_id)
+            latest.status = gate
+            state.repository.save(latest)
+            return grant
+
+        monkeypatch.setattr(XiaoxBindingStore, "create", gate_after_grant)
+    else:
+        parent.status = gate
+        state.repository.save(parent)
+    question = copy.deepcopy(parent.metadata["xiaox_runtime"]["waiting_input"])
+    contract = copy.deepcopy(parent.metadata["runtime_goal_contract"])
+
+    result = asyncio.run(
+        state.invoke(
+            run_id=parent.run_id,
+            task="first",
+            answer_to_waiting_input=True,
+            runtime_context={**state.actor.context, "turn_id": "answer-with-independent-gate"},
+        )
+    )
+
+    saved = state.repository.get(parent.run_id)
+    assert not result["ok"] and not result["business_completed"]
+    assert saved.status == gate
+    assert saved.metadata["xiaox_runtime"]["waiting_input"] == question
+    assert saved.metadata["runtime_goal_contract"] == contract
+    assert goal_answers(saved) == []
+    assert len(state.transports) == 1 and state.receipts == state.model_requests == []
 
 
 def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime):

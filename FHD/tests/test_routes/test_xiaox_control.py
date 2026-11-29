@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,11 @@ from app.application.agent_orchestrator.task_execution_repository import (
 )
 from app.fastapi_routes.domains.agent.agent_routes import router
 from app.infrastructure.auth.agent_principal import require_agent_principal
-from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+from app.infrastructure.xiaox.binding import (
+    XiaoxBindingError,
+    XiaoxBindingStore,
+    prepare_xiaox_resume,
+)
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
@@ -119,6 +124,10 @@ def test_pause_resume_uses_saved_instructions_and_original_xiaox_run(control_set
 
     def runtime(**kwargs):
         seen.append(kwargs)
+        assert setup.store.repository.get(setup.run.run_id).status == "queued"
+        setup.store.update(
+            setup.run.run_id, lambda run, metadata: setattr(run, "status", "running")
+        )
         setup.store.update(
             setup.run.run_id, lambda run, metadata: setattr(run, "status", "completed")
         )
@@ -172,6 +181,296 @@ def test_retry_is_dispatched_to_xiaox_without_native_plan_replay(control_setup, 
     response = setup.client.post(f"/api/agent/runs/{setup.run.run_id}/retry")
     assert response.status_code == 200, response.text
     assert seen[0]["run_id"] == setup.run.run_id
+
+
+def _failed_retry(setup, *, queued=True, status="failed"):
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+    current = setup.store.repository.get(setup.run.run_id)
+    queue.get(current.run_id)
+    if queued:
+        queue.enqueue(current)
+        lease = queue.claim("original-worker", lease_seconds=60, run_id=current.run_id)
+        queue.finish(
+            current.run_id,
+            "original-worker",
+            "failed",
+            execution_count=lease.execution_count,
+            error_code="definite_failure",
+        )
+    setup.store.close(current.run_id, "failed")
+    current = setup.store.repository.get(current.run_id)
+    current.status, current.error = status, "original failure"
+    current.metadata.update(
+        ai_cost_budget_units=40,
+        ai_cost_units_total=3,
+        runtime_requests={
+            "original": {"state": "returned", "result": {"execution_state": "failed"}}
+        },
+    )
+    setup.store.repository.save(current)
+    command = setup.store.repository.request_task_control(
+        current.run_id, "resume", requested_by=current.user_id
+    )
+    previous = setup.store.repository.get(current.run_id)
+    candidate = copy.deepcopy(previous)
+    prepare_xiaox_resume(candidate, requested_by=current.user_id, command_id=command.command_id)
+    return previous, candidate, queue
+
+
+def _retry_snapshot(setup, queue):
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.domain.task_lifecycle.control import SessionBook
+
+    run = setup.store.repository.get(setup.run.run_id)
+    task = setup.store.repository.get_task(
+        user_id=run.user_id,
+        task_id=setup.store.repository._run_task_id(run),
+        tenant_id=tenant_id_of_run(run),
+    )
+    execution = queue.get(run.run_id)
+    with setup.actor.factory() as db:
+        effects = SessionBook(db).get("agent", tenant_id_of_run(run), run.run_id)
+    return (
+        run.to_dict(),
+        task.to_dict(),
+        execution.to_dict() if execution else None,
+        effects,
+        setup.store.repository.latest_task_control(run.run_id).to_dict(),
+    )
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_only_explicit_verified_retry_can_requeue_a_closed_failure(control_setup, queued):
+    setup = control_setup
+    previous, candidate, queue = _failed_retry(setup, queued=queued)
+    before = _retry_snapshot(setup, queue)
+    assert not setup.store.repository.save_if_unchanged(copy.deepcopy(candidate), previous)
+    assert _retry_snapshot(setup, queue) == before
+    assert setup.store.repository.save_if_unchanged(candidate, previous, allow_safe_retry=True)
+    saved = setup.store.repository.get(previous.run_id)
+    assert saved.status == "queued" and saved.error == ""
+    assert saved.metadata["xiaox_runtime"] == previous.metadata["xiaox_runtime"]
+    assert saved.metadata["runtime_requests"] == previous.metadata["runtime_requests"]
+    assert saved.metadata["ai_cost_budget_units"] == 40
+    assert saved.metadata["ai_cost_units_total"] == 3
+    assert _retry_snapshot(setup, queue)[2:] == before[2:]
+
+
+@pytest.mark.parametrize(
+    "tamper", ["goal", "budget", "calls", "requests", "identity", "generation", "event", "command"]
+)
+def test_retry_flag_cannot_authorize_other_candidate_changes(control_setup, tamper):
+    setup = control_setup
+    previous, candidate, queue = _failed_retry(setup)
+    if tamper == "goal":
+        candidate.metadata["runtime_goal_contract"]["request"]["text"] = "another goal"
+    elif tamper == "budget":
+        candidate.metadata["ai_cost_units_total"] = 0
+    elif tamper == "calls":
+        candidate.metadata["xiaox_runtime"]["calls"]["new"] = {"state": "completed"}
+    elif tamper == "requests":
+        candidate.metadata["runtime_requests"] = {}
+    elif tamper == "identity":
+        candidate.user_id = "foreign"
+    elif tamper == "generation":
+        candidate.metadata["xiaox_runtime"]["generation"] += 1
+    elif tamper == "event":
+        candidate.events[-1].message = "forged event"
+    else:
+        candidate.metadata["control"]["command_id"] = "unrequested"
+    before = _retry_snapshot(setup, queue)
+    assert not setup.store.repository.save_if_unchanged(candidate, previous, allow_safe_retry=True)
+    assert _retry_snapshot(setup, queue) == before
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "unknown",
+        "model",
+        "call",
+        "coordinator",
+        "lease",
+        "effects",
+        "needs_verification",
+        "queue_identity",
+        "missing_queue",
+    ],
+)
+def test_retry_proof_rejects_unsettled_or_unowned_work_without_writes(control_setup, blocker):
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.control import SessionBook
+
+    setup = control_setup
+    previous, candidate, queue = _failed_retry(
+        setup, status="unknown" if blocker == "unknown" else "failed"
+    )
+    if blocker in {"model", "call", "coordinator", "missing_queue"}:
+
+        def unsafe(run, metadata):
+            if blocker == "model":
+                metadata["model_requests"] = {"pending": {"state": "reserved"}}
+            elif blocker == "call":
+                metadata["calls"] = {
+                    "pending": {
+                        "state": "claimed",
+                        "reservation_state": "held",
+                        "reservation_units": 1,
+                    }
+                }
+            elif blocker == "coordinator":
+                metadata["coordinator_active"] = True
+            else:
+                run.metadata["_xiaox_queued_request"] = {"state": "returned"}
+
+        setup.store.update(previous.run_id, unsafe)
+    with setup.actor.factory.begin() as db:
+        execution = db.get(AgentTaskExecutionRecord, previous.run_id)
+        if blocker == "lease":
+            execution.lease_owner, execution.lease_expires_at = "late-worker", "9999-01-01"
+        elif blocker == "needs_verification":
+            execution.last_error_code = "needs_verification"
+        elif blocker == "queue_identity":
+            execution.task_id = "another-task"
+        elif blocker == "missing_queue":
+            db.delete(execution)
+        elif blocker == "effects":
+            book = SessionBook(db)
+            body = book.get("agent", tenant_id_of_run(previous), previous.run_id)
+            body["effects"] = ["unresolved-write"]
+            book.put("agent", tenant_id_of_run(previous), previous.run_id, body)
+    previous = setup.store.repository.get(previous.run_id)
+    command = setup.store.repository.latest_task_control(previous.run_id)
+    candidate = copy.deepcopy(previous)
+    prepare_xiaox_resume(candidate, requested_by=previous.user_id, command_id=command.command_id)
+    before = _retry_snapshot(setup, queue)
+    assert not setup.store.repository.save_if_unchanged(candidate, previous, allow_safe_retry=True)
+    assert _retry_snapshot(setup, queue) == before
+
+
+def test_retry_rolls_back_run_and_events_if_task_projection_fails(control_setup, monkeypatch):
+    setup = control_setup
+    previous, candidate, queue = _failed_retry(setup)
+    before = _retry_snapshot(setup, queue)
+
+    def fail_projection(*args):
+        raise RuntimeError("task projection failed")
+
+    monkeypatch.setattr(setup.store.repository, "_save_task_record", fail_projection)
+    with pytest.raises(RuntimeError, match="task projection failed"):
+        setup.store.repository.save_if_unchanged(candidate, previous, allow_safe_retry=True)
+    assert _retry_snapshot(setup, queue) == before
+
+
+def _read_child_receipt(setup, monkeypatch, *, success):
+    dispatched = []
+
+    def dispatch(tool, action, params):
+        dispatched.append((tool, action))
+        return {
+            "success": success,
+            "data": [{"model_number": "original"}] if success else [],
+            **(
+                {}
+                if success
+                else {
+                    "error": "definite read failure",
+                    "execution": {
+                        "outcome": "not_executed",
+                        "committed": False,
+                        "effect": "none",
+                    },
+                }
+            ),
+        }
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    bridge = XiaoxToolBridge(setup.store, AgentOrchestrator(repository=setup.store.repository))
+    description = bridge.invoke(
+        setup.grant.mcp_token, "capability_describe", {"tool_id": "products", "action": "query"}
+    )
+    receipt = bridge.invoke(
+        setup.grant.mcp_token,
+        "execute_action",
+        {
+            "call_id": "original-read",
+            "tool_id": "products",
+            "action": "query",
+            "params": {},
+            "schema_digest": description["capability"]["schema_digest"],
+        },
+    )
+    return receipt, dispatched
+
+
+def test_failed_parent_retry_keeps_a_real_verified_child_receipt(
+    control_setup, monkeypatch, local_tools
+):
+    setup = control_setup
+    receipt, dispatched = _read_child_receipt(setup, monkeypatch, success=True)
+    assert receipt["status"] == "completed" and receipt["verified"] is True
+    previous, _, _ = _failed_retry(setup, queued=False)
+    frozen = copy.deepcopy(previous.metadata["xiaox_runtime"]["calls"])
+    child = setup.store.repository.get(receipt["run_id"]).to_dict()
+    monkeypatch.setattr(
+        "app.application.agent_runtime.gateway.run_runtime_task",
+        lambda **kwargs: {"execution_state": "queued"},
+    )
+    response = setup.client.post(f"/api/agent/runs/{previous.run_id}/retry")
+    assert response.status_code == 202, response.text
+    assert setup.store.repository.get(previous.run_id).status == "queued"
+    assert setup.store.get(previous.run_id).metadata["calls"] == frozen
+    assert setup.store.repository.get(receipt["run_id"]).to_dict() == child
+    assert dispatched == [("products", "query")]
+
+
+@pytest.mark.parametrize("blocker", ["non_retryable", "effects", "lease"])
+def test_retry_rechecks_failed_child_control_effects_and_lease(
+    control_setup, monkeypatch, local_tools, blocker
+):
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.domain.task_lifecycle.control import SessionBook
+
+    setup = control_setup
+    receipt, dispatched = _read_child_receipt(setup, monkeypatch, success=False)
+    assert receipt["status"] == "failed"
+    child = setup.store.repository.get(receipt["run_id"])
+    child_queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+    child_queue.get(child.run_id)
+    if blocker == "non_retryable":
+        child.metadata["non_retryable"] = True
+        setup.store.repository.save(child)
+    elif blocker == "effects":
+        with setup.actor.factory.begin() as db:
+            SessionBook(db).put(
+                "agent",
+                tenant_id_of_run(child),
+                child.run_id,
+                {"effects": ["original-unsettled-effect"]},
+            )
+    else:
+        child_queue.enqueue(child)
+        assert child_queue.claim("still-running", lease_seconds=120, run_id=child.run_id)
+    snapshot = setup.store.receipt_snapshot(setup.run.run_id)
+    assert snapshot[0]["receipt"]["status"] == "failed"
+    assert snapshot[0]["receipt"].get("reconciliation_required") is not True
+    previous, candidate, queue = _failed_retry(setup, queued=False)
+    before = _retry_snapshot(setup, queue)
+    child_before = setup.store.repository.get(child.run_id).to_dict()
+    assert not setup.store.repository.save_if_unchanged(candidate, previous, allow_safe_retry=True)
+    assert _retry_snapshot(setup, queue) == before
+    assert setup.store.repository.get(child.run_id).to_dict() == child_before
+    assert dispatched == [("products", "query")]
 
 
 def test_unknown_parent_never_resumes_either_engine(control_setup, monkeypatch):
@@ -320,6 +619,9 @@ def test_child_cannot_retry_or_resume_after_releasing_parent_budget(
     if binding_error:
         assert setup.client.post(f"/api/agent/runs/{child.run_id}/pause").status_code == 200
     else:
+        for status in ("queued", "running"):
+            child.status = status
+            setup.store.repository.save(child)
         child.status = "failed"
         setup.store.repository.save(child)
         setup.store.receipt_snapshot(setup.run.run_id)

@@ -70,6 +70,156 @@ def _make_repo(tmp_path, name: str):
     return engine, factory, SQLAlchemyAgentRunRepository(session_factory=factory)
 
 
+@pytest.fixture
+def safe_checkpoint(tmp_path, monkeypatch):
+    from app.application.agent_orchestrator import AgentOrchestrator
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+    from app.db.models.agent import AgentTaskExecutionRecord
+
+    monkeypatch.delenv("XCAGI_DESKTOP_MODE", raising=False)
+    engine, factory, repo = _make_repo(tmp_path, "safe-checkpoint.db")
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    plan = PlanGraph(
+        plan_id="original-plan",
+        intent="query",
+        nodes=[
+            WorkflowNode(
+                node_id=f"read-{index}",
+                tool_id="business_db",
+                action="read",
+                params={"entity": "customers", "id": index},
+                risk="low",
+                idempotent=True,
+            )
+            for index in (1, 2)
+        ],
+    )
+    run = AgentRun(
+        user_id="owner", message="resume original reads", status="running", plan_id=plan.plan_id
+    )
+    run.steps = [AgentOrchestrator._step_from_node(node) for node in plan.nodes]
+    run.steps[0].status, run.steps[0].output = "completed", {"success": True, "count": 7}
+    run.steps[1].status = "running"
+    run.metadata.update(
+        plan=plan_to_dict(plan),
+        runtime_context={"tenant_id": "7"},
+        task_context={"task_id": "original-task"},
+        ai_budget={"used": 2, "maximum": 3},
+    )
+    repo.save(run)
+    queue.enqueue(run)
+    assert queue.claim("old-worker", lease_seconds=30) is not None
+    with factory.begin() as db:
+        db.get(AgentTaskExecutionRecord, run.run_id).lease_expires_at = _iso(-300)
+    _backdate_run(factory, run.run_id, status="running", updated_at=_iso(-300))
+    set_agent_run_repository_for_tests(repo)
+    try:
+        yield types.SimpleNamespace(repo=repo, queue=queue, factory=factory, run_id=run.run_id)
+    finally:
+        set_agent_run_repository_for_tests(None)
+        engine.dispose()
+
+
+def test_safe_checkpoint_validates_original_lease_before_requeue(safe_checkpoint, monkeypatch):
+    from app.db.models.agent import AgentTaskExecutionRecord
+
+    state = safe_checkpoint
+    before = state.repo.get(state.run_id)
+    validate = reconciler.validate_checkpoint_recovery
+    observations = []
+
+    def verify_before_reset(db, candidate, previous, *, now):
+        lease = db.get(AgentTaskExecutionRecord, state.run_id)
+        observations.append((lease.state, lease.lease_owner, previous.status))
+        assert lease.lease_expires_at <= now
+        validate(db, candidate, previous, now=now)
+
+    monkeypatch.setattr(reconciler, "validate_checkpoint_recovery", verify_before_reset)
+    assert reconciler.reconcile_stale_running_runs() == 1
+    recovered = state.repo.get(state.run_id)
+    assert observations == [("running", "old-worker", "running")]
+    assert recovered.status == "queued"
+    assert recovered.steps[0].to_dict() == before.steps[0].to_dict()
+    assert recovered.steps[1].status == "pending"
+    assert recovered.metadata["ai_budget"] == before.metadata["ai_budget"]
+    assert recovered.metadata["plan"] == before.metadata["plan"]
+    queued = state.queue.get(state.run_id)
+    assert queued.state == "queued" and queued.recovery_count == 1
+    assert not queued.lease_owner
+    assert state.queue.claim("new-worker", run_id=state.run_id, lease_seconds=30) is not None
+
+
+def test_checkpoint_run_and_queue_roll_back_together(safe_checkpoint, monkeypatch):
+    state = safe_checkpoint
+    run_before = state.repo.get(state.run_id).to_dict()
+    queue_before, history = (
+        state.queue.get(state.run_id).to_dict(),
+        state.queue.lifecycle(state.run_id),
+    )
+    enqueue = SQLAlchemyTaskExecutionRepository.enqueue_in_session
+
+    def interrupted_enqueue(self, db, run, **kwargs):
+        enqueue(self, db, run, **kwargs)
+        raise RuntimeError("injected interruption after queue staging")
+
+    monkeypatch.setattr(
+        SQLAlchemyTaskExecutionRepository, "enqueue_in_session", interrupted_enqueue
+    )
+    with pytest.raises(RuntimeError, match="injected interruption"):
+        reconciler.reconcile_stale_running_runs()
+    assert state.repo.get(state.run_id).to_dict() == run_before
+    assert state.queue.get(state.run_id).to_dict() == queue_before
+    assert state.queue.lifecycle(state.run_id) == history
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["ordinary_save", "live_lease", "unknown_effect", "receipt", "approval", "budget", "cancel"],
+)
+def test_checkpoint_recovery_seam_rejects_missing_or_changed_evidence(safe_checkpoint, fault):
+    import copy
+
+    from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
+    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.control import SessionBook
+
+    state = safe_checkpoint
+    if fault == "live_lease":
+        with state.factory.begin() as db:
+            db.get(AgentTaskExecutionRecord, state.run_id).lease_expires_at = _iso(300)
+    elif fault == "unknown_effect":
+        with state.factory.begin() as db:
+            book = SessionBook(db)
+            body = book.get("agent", "7", state.run_id)
+            body["effects"] = ["unconfirmed-write"]
+            book.put("agent", "7", state.run_id, body)
+    elif fault == "cancel":
+        state.repo.request_task_control(state.run_id, "cancel", requested_by="owner")
+    before = state.repo.get(state.run_id)
+    queue_before, history = (
+        state.queue.get(state.run_id).to_dict(),
+        state.queue.lifecycle(state.run_id),
+    )
+    candidate = copy.deepcopy(before)
+    prepare_safe_continuation(candidate, requested_by="startup", reason="process_restart")
+    if fault == "receipt":
+        candidate.steps[0].output["count"] = 99
+    elif fault == "approval":
+        candidate.metadata["approval_receipt"] = {"approved_by": "invented"}
+    elif fault == "budget":
+        candidate.metadata["ai_budget"]["used"] = 0
+    with pytest.raises(ValueError):
+        with state.repo.transaction() as db:
+            state.repo.save_in_session(
+                db,
+                candidate,
+                **({} if fault == "ordinary_save" else {"checkpoint_recovery_at": _iso()}),
+            )
+    assert state.repo.get(state.run_id).to_dict() == before.to_dict()
+    assert state.queue.get(state.run_id).to_dict() == queue_before
+    assert state.queue.lifecycle(state.run_id) == history
+
+
 def test_interrupted_running_run_and_task_are_converged(tmp_path, monkeypatch) -> None:
     from app.application.agent_orchestrator import run_terminal_metrics
 

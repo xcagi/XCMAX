@@ -322,7 +322,7 @@ def test_detailed_setup_failure_retains_original_chat_task(setup_gateway, monkey
 
 
 def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_gateway):
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
 
     state = setup_gateway
     options = {"start_paused": True, "completion_mode": "auto"}
@@ -344,8 +344,14 @@ def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_
     command = state.repository.request_task_control(
         binding.run_id, "resume", requested_by=binding.run.user_id
     )
+    store.update(
+        binding.run_id,
+        lambda parent, _meta: prepare_xiaox_resume(
+            parent, requested_by=parent.user_id, command_id=command.command_id
+        ),
+    )
     state.repository.mark_task_control(command.command_id, "applied")
-    store.update(binding.run_id, lambda parent, _meta: setattr(parent, "status", "running"))
+    assert store.get(binding.run_id).run.status == "queued"
     result = asyncio.run(
         state.invoke(
             run_id=binding.run_id,
@@ -389,7 +395,7 @@ def test_replay_and_conflict_do_not_load_configuration_when_qualification_is_mis
 def test_paused_account_task_defers_qualification_until_original_task_runs(
     setup_gateway, monkeypatch
 ):
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
 
     state = setup_gateway
     qualification = state.settings.qualification_file.read_text()
@@ -405,9 +411,17 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
     original = state.settings.route.runtime_identity()
     assert parent.metadata["runtime_route"] == original
     assert state.calls == state.servers == []
-    XiaoxBindingStore(state.repository).update(
-        parent.run_id, lambda run, _meta: setattr(run, "status", "running")
+    command = state.repository.request_task_control(
+        parent.run_id, "resume", requested_by=parent.user_id
     )
+    XiaoxBindingStore(state.repository).update(
+        parent.run_id,
+        lambda run, _meta: prepare_xiaox_resume(
+            run, requested_by=run.user_id, command_id=command.command_id
+        ),
+    )
+    state.repository.mark_task_control(command.command_id, "applied")
+    assert state.repository.get(parent.run_id).status == "queued"
     resumed = asyncio.run(
         state.invoke(
             settings=None,

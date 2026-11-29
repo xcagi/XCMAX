@@ -360,7 +360,7 @@ def test_planning_generation_requires_cas_and_rejects_late_saves(tmp_path, durab
     waiting.metadata["plan"] = plan_to_dict(plan)
     previous = repo.save(waiting)
     replacement = copy.deepcopy(previous)
-    replacement.status = "running"
+    replacement.status = "queued"
     replacement.steps = [AgentStep("read", "print", "list", idempotent=True)]
     replacement.metadata["plan"] = plan_to_dict(
         PlanGraph(
@@ -389,6 +389,8 @@ def test_planning_generation_requires_cas_and_rejects_late_saves(tmp_path, durab
         assert repo.save_if_unchanged(replacement, previous)
         current = repo.get(previous.run_id)
         assert [step.tool_id for step in current.steps] == ["print"]
+        current.status = "running"
+        current = repo.save(current)
         current.status, current.steps[0].status = "completed", "completed"
         current.steps[0].output = {"success": True, "receipt": "committed"}
         completed = repo.save(current)
