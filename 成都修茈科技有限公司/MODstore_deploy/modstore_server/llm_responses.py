@@ -63,9 +63,7 @@ _QUOTA_REJECTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
 _INPUT_LIMIT = "CODEX_UPSTREAM_CONTEXT_LIMIT"
 
 
-def _error(
-    code: str, message: str, *, status: int = 409, **detail: Any
-) -> HTTPException:
+def _error(code: str, message: str, *, status: int = 409, **detail: Any) -> HTTPException:
     return HTTPException(status, {"code": code, "message": message, **detail})
 
 
@@ -179,9 +177,7 @@ def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
     return JSONResponse(wire["response"], headers=headers)
 
 
-def _rejection_response(
-    code: str, headers: dict[str, str] | None = None
-) -> JSONResponse:
+def _rejection_response(code: str, headers: dict[str, str] | None = None) -> JSONResponse:
     if code == _INPUT_LIMIT:
         return JSONResponse(
             {"detail": {"code": code, "message": "模型拒绝了超出上下文上限的输入。"}},
