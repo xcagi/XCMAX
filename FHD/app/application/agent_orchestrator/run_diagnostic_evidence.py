@@ -71,6 +71,9 @@ _STAGES = frozenset(
 _PUBLIC_CODES = frozenset(
     [
         "runtime_budget_exhausted",
+        "model_call_budget_exhausted",
+        "tool_call_budget_exhausted",
+        "tool_loop_detected",
         "runtime_policy_blocked",
         "permission_denied",
         "invalid_params",
@@ -100,6 +103,7 @@ _PUBLIC_CODES = frozenset(
         "progress_stalled",
         "unclassified_failure",
         "child_receipt_missing",
+        "run_queue_state_conflict",
     ]
 )
 _CONTROL_CODES = _PUBLIC_CODES | {"goal_verification_required", "runtime_failed"}
@@ -122,6 +126,7 @@ _KINDS = (
     | {
         "lease_expired",
         "deadline_exceeded",
+        "state_conflict",
     }
 )
 _IDENTIFIER = re.compile(r"^(?:run|task|evt|call|step|req)_[0-9a-f]{32}$")
@@ -257,7 +262,7 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
             "state": _enum(execution.state, _STATES),
             **{
                 key: _clock(getattr(execution, key, None))
-                for key in ("heartbeat_at", "lease_expires_at", "available_at")
+                for key in ("heartbeat_at", "lease_expires_at", "available_at", "updated_at")
             },
         },
     }
@@ -462,7 +467,7 @@ def build_diagnostic_evidence(
         "updated_at": _clock(run.updated_at),
         "execution": {
             key: _clock(getattr(execution, key, None))
-            for key in ("heartbeat_at", "lease_expires_at", "available_at")
+            for key in ("heartbeat_at", "lease_expires_at", "available_at", "updated_at")
         },
         "business_replay_allowed": False,
         "reproduction": reproduction,

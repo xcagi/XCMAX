@@ -35,7 +35,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_wait_reason,
     normalize_execution_result,
 )
-from app.utils.operational_errors import RECOVERABLE_ERRORS
+from app.utils.operational_errors import RECOVERABLE_ERRORS, operational_failure_category
 
 _SQL_TENANT_SCOPED_TOOL_IDS = frozenset(
     {
@@ -796,24 +796,29 @@ class AgentToolExecutor:
                 except (WorkerLeaseLost, TimeoutError, PermissionError, RuntimeError):
                     raise
                 except RECOVERABLE_ERRORS as exc:
-                    from app.infrastructure.llm.retry_policy import is_transport_error
-
-                    safe_read_retry = (
-                        call_read_only
-                        and is_transport_error(exc)
-                        and not isinstance(
-                            exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError)
-                        )
-                        and not invocation_requires_reconciliation()
-                    )
+                    category = operational_failure_category(exc)
+                    unknown_effects = not call_read_only or invocation_requires_reconciliation()
+                    safe_read_retry = category == "transient" and not unknown_effects
                     result = {
                         "success": False,
                         "error_code": "tool_unavailable" if safe_read_retry else "tool_exception",
                         "message": "工具执行失败",
                         "exception_type": type(exc).__name__,
+                        "failure_category": "unknown_side_effects" if unknown_effects else category,
+                        "recovery_strategy": "reconcile"
+                        if unknown_effects
+                        else "retry"
+                        if safe_read_retry
+                        else "stop",
                         "retryable": safe_read_retry,
                     }
-                    if not safe_read_retry:
+                    if safe_read_retry:
+                        from app.utils.resilience.retry import retry_after_seconds
+
+                        headers = getattr(getattr(exc, "response", None), "headers", {})
+                        if (delay := retry_after_seconds(headers.get("retry-after"))) is not None:
+                            result["retry_after_seconds"] = delay
+                    if unknown_effects:
                         result.update(outcome="unknown", reconciliation_required=True)
                 finally:
                     if idem_key and not isinstance(result, dict):
@@ -986,6 +991,21 @@ def execute_with_tool_deadline(
 
     started = time.monotonic()
     ceiling = started + remaining_invocation_seconds(math.inf)
+    for repair in step.repair_history:
+        if repair.get("source") != "tool_spec.automatic_retry":
+            continue
+        value = repair.get("deadline_at")
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+        ):
+            return {
+                "success": False,
+                "error_code": "invalid_tool_retry_deadline",
+                "retryable": False,
+            }
+        ceiling = min(ceiling, started + value - time.time())
     deadline = min(started + timeout, ceiling)
     if deadline <= started:
         return {

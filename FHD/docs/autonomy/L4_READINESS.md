@@ -79,6 +79,10 @@ python scripts/dev/autonomy_operating_gate.py \
 
 `protocol.rounds` 冻结 `run_id`、`task_id`、`cohort`（basic/complex/recovery/handoff）和 `goal_sha256`，`frozen_at` 必须早于执行；执行与核验清单须覆盖同一全集。每轮 PASS/FAIL/BLOCKED/UNKNOWN 都留在分母中；重复身份、漏轮、变更目标或复用请求不能充数。原模型网关、任务/工具账本、业务独立读回与设备验收记录须由独立采集方核对并映射到该协议。验收器不会自行运行100轮/1000轮、补原始业务数据、签名或长期历史；当前13×3、40%留出集可作诊断，不能当作K01/K02通过。
 
+006恢复量化复用此入口：`metrics.K03.recovery_006` 按完整冻结恢复轮次计算成功率，独立恢复时间必须位于原故障发生与原任务结束之间；平均/P95/最大耗时只统计已核实成功的恢复并显示样本数，不能当作全部异常的耗时。独立核验记录增加 `resumed_task_id`、`completed_step_ids_before_fault`、`completed_step_ids_after_recovery`，须从原SQL任务/检查点读回，分别量化原身份保留率与已确认步骤丢失。缺字段或未完成业务效果独立对账时对应数值为null、006目标保持BLOCKED；只有原效果全集核对一致才报告重复副作用为0。006建议的99.9%目标单独返回 `target_status`，不修改原WG11的99%门槛；样本达标不替代生产真实性、8h/72h/30d或权限/预算验收。72h故障和恢复还必须落在所关联原任务的实际存续区间，不能挪用观察窗口内其他任务的故障。
+
+工程自动测量由原WG10故障测试通过 pytest 原生 `user_properties` 发出SQL身份、检查点、外部写入次数与单调时钟区间，原 `run_agent_fault_regression.py` 自动写入 `wg10.json.recovery_006`；采集须覆盖原生nodeid和全部参数，遗漏/跳过/畸形测量保持BLOCKED/null。租约接管耗时从注入租约过期后的可接管时刻计算；取消队列对账与未知副作用保护分别计量，后者不能充当业务恢复成功。结果标记 `measured_engineering_fixture`，SQL队列测试未测的业务副作用保持null。本仓生产证据采集尚未自动发出上述新增身份/检查点字段，006.47生产自动量化仍待接通，工程测试不填补8h/72h/30d证据。
+
 原 `closure-evidence-report` 工作流支持 `acceptance_profile=agent-stability`、`release_sha`、`stability_evidence_run_id`。它只在受保护main执行，从同一仓库、同一源码的原始main运行下载 `xcagi-independent-operating-evidence`，下载前后核对源run/attempt；签名清单的 `ci_run_id`/`ci_run_attempt` 必须是对应正整数。手动审核该来源时可向上述命令追加 `--ci-run-id ID --ci-run-attempt ATTEMPT`，两项必须同时提供。审核环境 `xcmax-independent-acceptance` 应由独立方配置main准入和原审核保护，再注入 `XCAGI_INDEPENDENT_AUDIT_HMAC_KEY`；不得把该密钥交给生产Agent或提交到证据目录。
 
 工作流只上传脱敏判定报告，不再公开原始客户、任务或设备记录。原 `release-closure` 路径继续要求既有四项来源和90天门槛。部分证据未到期时对应K项保持BLOCKED，不影响已收集原件；签名或来源损坏则整体拒绝。HMAC证明清单完整性及独立签发责任，不能证明捏造的原始记录是真实业务；独立审核方仍须从权威系统核查并签署。

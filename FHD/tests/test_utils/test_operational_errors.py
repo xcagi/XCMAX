@@ -1,7 +1,9 @@
 """Operational catches must not turn programming errors into successful fallbacks."""
 
+import errno
 import json
 import runpy
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ from app.utils.operational_errors import (
     INFRA_TRANSIENT,
     OPERATIONAL_ERRORS,
     RECOVERABLE_ERRORS,
+    operational_failure_category,
 )
 
 
@@ -91,3 +94,37 @@ def test_ci_gate_rejects_indirect_arithmetic_error_membership(tmp_path):
     problems = check()
     assert any("ZeroDivisionError" in item for item in problems)
     assert any("ArithmeticError" in item for item in problems)
+
+
+@pytest.mark.parametrize(
+    "error,category",
+    [
+        (RuntimeError("private defect"), "programming"),
+        (KeyError("missing internal key"), "programming"),
+        (PermissionError("restricted path"), "permission"),
+        (FileNotFoundError("missing artifact"), "permanent"),
+        (OSError(errno.ENOSPC, "disk full"), "permanent"),
+        (OSError(errno.ENETUNREACH, "network down"), "transient"),
+        (ImportError("missing runtime"), "permanent"),
+        (ConnectionError("transport interrupted"), "transient"),
+        (TimeoutError("uncertain request"), "transient"),
+        (sqlite3.OperationalError("no such table: locked"), "permanent"),
+        (sqlite3.OperationalError("database is locked"), "transient"),
+        (ValueError("invalid input"), "business"),
+        (Exception("unknown failure"), "unclassified"),
+    ],
+)
+def test_failure_classification_is_separate_from_replay_permission(error, category):
+    assert operational_failure_category(error) == category
+
+
+@pytest.mark.parametrize(
+    "status,category",
+    [(400, "permanent"), (403, "permission"), (429, "transient"), (503, "transient")],
+)
+def test_http_status_classification_does_not_depend_on_exception_text(status, category):
+    import httpx
+
+    response = httpx.Response(status, request=httpx.Request("GET", "https://example.test/"))
+    error = httpx.HTTPStatusError("private response", request=response.request, response=response)
+    assert operational_failure_category(error) == category

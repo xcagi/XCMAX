@@ -13,6 +13,7 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from app.application.agent_orchestrator.approval_grant import _params_hash
@@ -768,7 +769,13 @@ def recover_terminal_outcome(
 
 
 def reconcile_pending_outcomes(
-    *, repository=None, limit: int = 10, now: float | None = None, stopped=None, observer=None
+    *,
+    repository=None,
+    limit: int = 10,
+    now: float | None = None,
+    stopped=None,
+    observer=None,
+    submit=None,
 ) -> int:
     """Periodic/startup repair of completed runs, including a crash before any hook."""
     repository = repository or get_agent_run_repository()
@@ -777,6 +784,20 @@ def reconcile_pending_outcomes(
     for run in _candidates(repository, current_time, max(1, min(int(limit), 100))):
         if stopped is not None and stopped():
             break
+        if submit is not None:
+            attempted += int(
+                submit(
+                    run.run_id,
+                    partial(
+                        recover_terminal_outcome,
+                        run.run_id,
+                        repository=repository,
+                        observer=observer,
+                        now=current_time,
+                    ),
+                )
+            )
+            continue
         if (
             recover_terminal_outcome(
                 run.run_id, repository=repository, observer=observer, now=current_time

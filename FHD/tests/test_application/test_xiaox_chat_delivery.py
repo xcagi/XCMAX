@@ -126,11 +126,13 @@ def test_dispatcher_recovers_chat_delivery_after_restart_without_reexecuting(
     if control == "stopped":
         dispatcher._stop.set()
     for _ in range(2):
-        dispatcher._last_outcome_recovery = float("-inf")
+        for observer in dispatcher._outcome_workers.values():
+            observer.finished_at = float("-inf")
         dispatcher._recover_outcomes()
-        if dispatcher._outcome_worker is not None:
-            dispatcher._outcome_worker.join(timeout=5)
-            assert not dispatcher._outcome_worker.is_alive()
+        for observer in dispatcher._outcome_workers.values():
+            assert observer.thread is not None
+            observer.thread.join(timeout=5)
+            assert not observer.thread.is_alive()
     with state.actor.factory() as db:
         rows = db.query(AIConversation).order_by(AIConversation.id).all()
         assert [row.id for row in rows] == ack["message_ids"]

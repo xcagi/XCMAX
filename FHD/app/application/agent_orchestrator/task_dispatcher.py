@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import importlib
 import logging
 import os
 import threading
@@ -75,6 +76,17 @@ class _ActiveWorker:
     last_heartbeat: float
 
 
+@dataclass
+class _RecoveryObserver:
+    """Process-local scan health; business recovery stays in the SQL ledger."""
+
+    thread: threading.Thread | None = None
+    started_at: float = 0.0
+    finished_at: float = float("-inf")
+    outcome: str = "pending"
+    error_type: str = ""
+
+
 def _configured_worker_count() -> int:
     raw = os.environ.get("XCAGI_AGENT_TASK_WORKERS", "4").strip()
     try:
@@ -113,8 +125,8 @@ class AgentTaskDispatcher:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._coordinator: threading.Thread | None = None
-        self._outcome_worker: threading.Thread | None = None
-        self._last_outcome_recovery = float("-inf")
+        self._outcome_workers: dict[str, _RecoveryObserver] = {}
+        self._recovery_reads: dict[tuple[str, str], threading.Thread] = {}
         self._xiaox_resume_cursor: dict[str, str] = {}
         self._chat_delivery_cursor: dict[str, str] = {}
         self._diagnostic_worker: threading.Thread | None = None
@@ -130,7 +142,9 @@ class AgentTaskDispatcher:
     def start(self) -> None:
         if self._coordinator is not None and self._coordinator.is_alive():
             return
-        self._stop.clear()
+        # A timed-out stop must not revive an older observer's in-flight scan.
+        # The old worker retains its stopped event and is never replaced alive.
+        self._stop = threading.Event()
         self._coordinator = threading.Thread(
             target=self._run_loop,
             name=f"{self._instance_id}-coordinator",
@@ -139,23 +153,25 @@ class AgentTaskDispatcher:
         self._coordinator.start()
 
     def stop(self, *, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
         self._stop.set()
         self._wake.set()
         coordinator = self._coordinator
         if coordinator is not None:
-            coordinator.join(timeout=max(0.0, float(timeout)))
-        deadline = time.monotonic() + max(0.0, float(timeout))
+            coordinator.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._active_lock:
             workers = [item.thread for item in self._active.values()]
+            workers.extend(
+                item.thread for item in self._outcome_workers.values() if item.thread is not None
+            )
+            workers.extend(self._recovery_reads.values())
+            if self._diagnostic_worker is not None:
+                workers.append(self._diagnostic_worker)
         for worker in workers:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             worker.join(timeout=remaining)
-        if self._outcome_worker is not None:
-            self._outcome_worker.join(timeout=max(0.0, deadline - time.monotonic()))
-        if self._diagnostic_worker is not None:
-            self._diagnostic_worker.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def notify(self) -> None:
         self._wake.set()
@@ -170,12 +186,27 @@ class AgentTaskDispatcher:
                 }
                 for item in self._active.values()
             ]
+            recovery = {
+                name: {
+                    "running": bool(item.thread and item.thread.is_alive()),
+                    "outcome": item.outcome,
+                    "error_type": item.error_type,
+                    "elapsed_seconds": max(
+                        0.0,
+                        (time.monotonic() if item.outcome == "running" else item.finished_at)
+                        - item.started_at,
+                    ),
+                }
+                for name, item in self._outcome_workers.items()
+            }
         return {
             "instance_id": self._instance_id,
             "max_workers": self._max_workers,
             "active_count": len(active),
             "active": active,
             "running": bool(self._coordinator and self._coordinator.is_alive()),
+            "recovery_observers": recovery,
+            "recovery_readbacks": len(self._recovery_reads),
         }
 
     def _run_loop(self) -> None:
@@ -228,21 +259,41 @@ class AgentTaskDispatcher:
         ):
             return
         self._last_diagnostic_scan = now
+        stopped = self._stop
         try:
-            from app.application.agent_orchestrator.run_diagnostics import scan_agent_diagnostics
 
             def observe() -> None:
                 before = self._diagnostic_cursor.get("after")
                 progressed = False
                 try:
+                    if stopped.is_set():
+                        return
+                    from app.application.agent_orchestrator.run_diagnostics import (
+                        scan_agent_diagnostics,
+                    )
+
+                    # A cold import or import-lock wait belongs to this observer.
+                    # Completing it after stop never revives the old scan.
+                    if stopped.is_set():
+                        return
                     scan_agent_diagnostics(
                         repository=self._run_repo,
                         cursor=self._diagnostic_cursor,
-                        stopped=self._stop.is_set,
+                        stopped=stopped.is_set,
                     )
                     progressed = bool(
                         self._diagnostic_cursor and self._diagnostic_cursor.get("after") != before
                     )
+                except BOUNDARY_ERRORS as exc:
+                    logger.warning(
+                        "agent diagnostic observer remains pending (%s)", type(exc).__name__
+                    )
+                    try:
+                        from app.infrastructure.observability.metrics import observe_diagnostic_scan
+
+                        observe_diagnostic_scan(outcome="error")
+                    except BOUNDARY_ERRORS:
+                        logger.warning("agent diagnostic observer metric unavailable")
                 finally:
                     # Continue a bounded unfinished sweep promptly. Idle/error
                     # retries wait from completion, not from a slow scan's start.
@@ -269,67 +320,166 @@ class AgentTaskDispatcher:
                 logger.warning("agent diagnostic startup metric unavailable")
 
     def _recover_outcomes(self) -> None:
-        """Reconcile evidence independently so readback cannot delay worker leases."""
-        now = time.monotonic()
-        if (
-            self._stop.is_set()
-            or (self._outcome_worker is not None and self._outcome_worker.is_alive())
-            or now - self._last_outcome_recovery < 30.0
-        ):
+        """Isolate the five existing observers without another recovery scheduler.
+
+        One bounded worker per kind prevents a stuck readback from starving other
+        recovery paths or leases. Never abandon/replace a live thread: its original
+        SQL observation token still owns any outstanding reconciliation.
+        """
+        if self._stop.is_set():
             return
-        self._last_outcome_recovery = now
+        scans = (
+            (
+                "goal_verification",
+                "app.application.agent_runtime.goal_verification_task",
+                "enqueue_pending_goal_verifications",
+                self._goal_verification_cursor,
+            ),
+            (
+                "verification",
+                "app.application.agent_orchestrator.verification_recovery",
+                "reconcile_pending_verifications",
+                None,
+            ),
+            (
+                "outcome",
+                "app.application.enterprise_cognition.outcomes",
+                "reconcile_pending_outcomes",
+                None,
+            ),
+            (
+                "continuation",
+                "app.infrastructure.xiaox.receipt_projection",
+                "resume_ready_xiaox_runs",
+                self._xiaox_resume_cursor,
+            ),
+            (
+                "delivery",
+                "app.application.ai_chat.queued_chat_delivery",
+                "reconcile_pending_chat_replies",
+                self._chat_delivery_cursor,
+            ),
+        )
+        with self._active_lock:
+            for kind, module, function, cursor in scans:
+                observer = self._outcome_workers.setdefault(kind, _RecoveryObserver())
+                if (
+                    self._stop.is_set()
+                    or observer.thread is not None
+                    and observer.thread.is_alive()
+                    or time.monotonic() - observer.finished_at < 30.0
+                ):
+                    continue
+                observer.started_at = time.monotonic()
+                observer.outcome, observer.error_type = "running", ""
+                observer.thread = threading.Thread(
+                    target=self._recover_outcome,
+                    args=(kind, module, function, cursor, observer, self._stop),
+                    name=f"{self._instance_id}-recover-{kind}",
+                    daemon=True,
+                )
+                try:
+                    observer.thread.start()
+                except BOUNDARY_ERRORS as exc:
+                    observer.thread = None
+                    observer.finished_at = time.monotonic()
+                    observer.outcome, observer.error_type = "error", type(exc).__name__
+                    logger.warning(
+                        "agent recovery observer %s could not start (%s)", kind, type(exc).__name__
+                    )
 
-        def recover() -> None:
-            from app.application.agent_orchestrator.verification_recovery import (
-                reconcile_pending_verifications,
-            )
-            from app.application.agent_runtime.goal_verification_task import (
-                enqueue_pending_goal_verifications,
-            )
-            from app.application.ai_chat.queued_chat_delivery import reconcile_pending_chat_replies
-            from app.application.enterprise_cognition.outcomes import reconcile_pending_outcomes
-            from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
+    def _recover_outcome(
+        self,
+        kind: str,
+        module: str,
+        function: str,
+        cursor: dict[str, str] | None,
+        observer: _RecoveryObserver,
+        stopped: threading.Event,
+    ) -> None:
+        outcome, error_type = "stopped", ""
+        try:
+            if not stopped.is_set():
+                # Import failures belong to this observer, not its peers or the
+                # business coordinator. These are fixed host modules, not input.
+                callback = getattr(importlib.import_module(module), function)
+                kwargs: dict[str, object] = {} if cursor is None else {"cursor": cursor}
+                if kind in {"verification", "outcome"}:
+                    kwargs["submit"] = lambda run_id, operation: self._submit_recovery_read(
+                        kind, run_id, operation, stopped
+                    )
+                callback(repository=self._run_repo, stopped=stopped.is_set, **kwargs)
+                outcome = "ok"
+        except BOUNDARY_ERRORS as exc:
+            # Observer isolation only: do not classify a programming defect as
+            # permission to retry a model/tool or change a business task state.
+            outcome, error_type = "error", type(exc).__name__
+            logger.warning("agent recovery observer %s remains pending (%s)", kind, error_type)
+        finally:
+            with self._active_lock:
+                observer.finished_at = time.monotonic()
+                observer.outcome, observer.error_type = outcome, error_type
+            try:
+                from app.infrastructure.observability.metrics import observe_recovery_scan
 
-            try:
-                enqueue_pending_goal_verifications(
-                    repository=self._run_repo,
-                    stopped=self._stop.is_set,
-                    cursor=self._goal_verification_cursor,
+                observe_recovery_scan(
+                    kind=kind,
+                    outcome=outcome,
+                    duration_ms=(observer.finished_at - observer.started_at) * 1000,
                 )
-            except RECOVERABLE_ERRORS:
-                logger.warning("independent goal verification remains pending", exc_info=True)
-            try:
-                reconcile_pending_verifications(
-                    repository=self._run_repo, stopped=self._stop.is_set
-                )
-            except RECOVERABLE_ERRORS:
-                logger.warning("original result verification remains pending", exc_info=True)
-            try:
-                reconcile_pending_outcomes(repository=self._run_repo, stopped=self._stop.is_set)
-            except RECOVERABLE_ERRORS:
-                logger.warning("enterprise outcome reconciliation remains pending", exc_info=True)
-            try:
-                resume_ready_xiaox_runs(
-                    repository=self._run_repo,
-                    stopped=self._stop.is_set,
-                    cursor=self._xiaox_resume_cursor,
-                )
-            except RECOVERABLE_ERRORS:
-                logger.warning("original Xiaox continuation remains pending", exc_info=True)
-            try:
-                reconcile_pending_chat_replies(
-                    repository=self._run_repo,
-                    stopped=self._stop.is_set,
-                    cursor=self._chat_delivery_cursor,
-                )
-            except RECOVERABLE_ERRORS:
-                logger.warning("original chat delivery remains pending", exc_info=True)
+            except BOUNDARY_ERRORS:
+                logger.warning("agent recovery observer metric unavailable")
             self._wake.set()
 
-        self._outcome_worker = threading.Thread(
-            target=recover, name=f"{self._instance_id}-outcomes", daemon=True
-        )
-        self._outcome_worker.start()
+    def _submit_recovery_read(
+        self,
+        kind: str,
+        run_id: str,
+        operation: Callable[[], object],
+        stopped: threading.Event,
+    ) -> bool:
+        """Bound readback concurrency inside this dispatcher, using original SQL claims.
+
+        A live thread keeps its slot even if the readback stalls. The local map
+        records only thread lifetime; the original run/queue CAS and observation
+        lease still decide whether a result may be accepted across processes.
+        """
+        key = (kind, run_id)
+
+        def read() -> None:
+            try:
+                if not stopped.is_set():
+                    operation()
+            except BOUNDARY_ERRORS as exc:
+                logger.warning(
+                    "agent %s original readback remains pending (%s)", kind, type(exc).__name__
+                )
+            finally:
+                with self._active_lock:
+                    self._recovery_reads.pop(key, None)
+                self._wake.set()
+
+        with self._active_lock:
+            if (
+                stopped.is_set()
+                or key in self._recovery_reads
+                or sum(label == kind for label, _ in self._recovery_reads)
+                >= max(2, min(self._max_workers, 4))
+            ):
+                return False
+            worker = threading.Thread(
+                target=read, name=f"{self._instance_id}-read-{kind}", daemon=True
+            )
+            self._recovery_reads[key] = worker
+            try:
+                worker.start()
+            except BOUNDARY_ERRORS as exc:
+                self._recovery_reads.pop(key, None)
+                logger.warning(
+                    "agent %s readback worker unavailable (%s)", kind, type(exc).__name__
+                )
+                return False
+        return True
 
     def _active_count(self) -> int:
         with self._active_lock:

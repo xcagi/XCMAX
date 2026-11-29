@@ -6,6 +6,8 @@ import copy
 import logging
 import time
 import uuid
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from app.application.agent_orchestrator.result_verification import (
@@ -687,15 +689,30 @@ def recover_stopped_verification(
 
 
 def reconcile_pending_verifications(
-    *, repository=None, limit: int = 10, now=None, stopped=None
+    *,
+    repository=None,
+    limit: int = 10,
+    now=None,
+    stopped=None,
+    submit: Callable[[str, Callable[[], object]], bool] | None = None,
 ) -> int:
-    """One bounded read batch on the existing dispatcher recovery worker."""
+    """One bounded original-receipt batch; the dispatcher may isolate slow reads."""
     repository = repository or get_agent_run_repository()
     current_time = time.time() if now is None else float(now)
     attempted = 0
     for run in _candidates(repository, current_time, max(1, min(int(limit), 100))):
         if stopped is not None and stopped():
             break
+        if submit is not None:
+            attempted += int(
+                submit(
+                    run.run_id,
+                    partial(
+                        recover_stopped_verification, run.run_id, repository=repository, now=now
+                    ),
+                )
+            )
+            continue
         if recover_stopped_verification(run.run_id, repository=repository, now=now) is not None:
             attempted += 1
     return attempted

@@ -30,8 +30,9 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 logger = logging.getLogger(__name__)
 _WAITING = {"waiting_user", "waiting_input", "waiting_approval", "waiting_auth", "paused"}
 _ACTIVE = {"queued", "claimed", "planning", "running", "retrying", "submitted", "accepted"}
+_TERMINAL = {"completed", "succeeded", "failed", "timed_out", "cancelled", "rejected"}
 # Explicit human/control waits always return None and need no payload hydration.
-_CANDIDATES = _ACTIVE | {"blocked", "unknown", "failed", "timed_out"}
+_CANDIDATES = _ACTIVE | {"blocked", "unknown"} | _TERMINAL
 _LAYERS = {
     "model": "model",
     "planning": "planning",
@@ -117,9 +118,29 @@ def diagnose_run(
     missing_child_refs: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Classify structured evidence; a timeout finding is suspicion, not a verdict."""
+    queue_state = str(getattr(execution, "state", ""))
+    if run.status in _TERMINAL and queue_state in _TERMINAL:
+        from app.domain.task_lifecycle.adapters import canonical_execution_state
+
+        updated = _timestamp(run.updated_at)
+        queue_updated = _timestamp(getattr(execution, "updated_at", None))
+        lease = _timestamp(getattr(execution, "lease_expires_at", None))
+        if (
+            updated is not None
+            and queue_updated is not None
+            and now - max(updated, queue_updated) > max(30.0, stale_after_seconds)
+            and (lease is None or lease <= now)
+            and canonical_execution_state(run.status) != canonical_execution_state(queue_state)
+        ):
+            # Observe a stable contradiction. Never choose a winner, overwrite a
+            # receipt or reopen the task on the strength of a diagnostic alone.
+            return {
+                "layer": "runtime",
+                "kind": "state_conflict",
+                "code": "run_queue_state_conflict",
+            }
     if run.status in {"completed", "succeeded", "cancelled", "rejected"}:
         return None
-    queue_state = str(getattr(execution, "state", ""))
     if run.status in _WAITING or queue_state in _WAITING:
         return None
     result = _dict(run.final_output.get("xiaox_result")) or run.final_output
@@ -201,8 +222,8 @@ def _eligible(record, cutoff):
     from sqlalchemy import and_, or_
 
     return or_(
-        record.status.in_(_CANDIDATES - {"failed", "timed_out"}),
-        and_(record.status.in_(("failed", "timed_out")), record.updated_at >= cutoff),
+        record.status.in_(_CANDIDATES - _TERMINAL),
+        and_(record.status.in_(_TERMINAL), record.updated_at >= cutoff),
     )
 
 

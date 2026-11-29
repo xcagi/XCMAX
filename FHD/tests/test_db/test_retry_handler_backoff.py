@@ -31,13 +31,13 @@ class TestIsDatabaseLockedError:
         err = sqlite3.OperationalError("database is locked")
         assert is_database_locked_error(err) is True
 
-    def test_message_database_locked(self) -> None:
+    def test_untyped_message_does_not_authorize_database_retry(self) -> None:
         err = RuntimeError("database locked for write")
-        assert is_database_locked_error(err) is True
+        assert is_database_locked_error(err) is False
 
-    def test_type_name_contains_operationalerror(self) -> None:
+    def test_operationalerror_type_is_not_proof_of_lock_contention(self) -> None:
         err = sqlite3.OperationalError("some unrelated message")
-        assert is_database_locked_error(err) is True
+        assert is_database_locked_error(err) is False
 
     def test_unrelated_error_returns_false(self) -> None:
         err = ValueError("not a db error")
@@ -45,11 +45,11 @@ class TestIsDatabaseLockedError:
 
     def test_indicator_in_message(self) -> None:
         err = RuntimeError("connection locked by another tx")
-        assert is_database_locked_error(err) is True
+        assert is_database_locked_error(err) is False
 
     def test_str_with_locked_keyword(self) -> None:
         err = RuntimeError("table is locked")
-        assert is_database_locked_error(err) is True
+        assert is_database_locked_error(err) is False
 
 
 class TestWithSqliteRetry:
@@ -185,7 +185,7 @@ class TestExecuteWithRetry:
 
     def test_locked_retries_with_backoff(self) -> None:
         sleeps: list[float] = []
-        op = MagicMock(side_effect=[sqlite3.OperationalError("locked"), "ok"])
+        op = MagicMock(side_effect=[sqlite3.OperationalError("database is locked"), "ok"])
         with patch("app.db.retry_handler.time.sleep", side_effect=lambda s: sleeps.append(s)):
             assert execute_with_retry(op, max_attempts=3, base_delay=0.5, backoff=2.0) == "ok"
         assert sleeps == [0.5]
@@ -198,7 +198,7 @@ class TestExecuteWithRetry:
         mock_sleep.assert_not_called()
 
     def test_exhausted_raises_runtime(self) -> None:
-        op = MagicMock(side_effect=sqlite3.OperationalError("locked"))
+        op = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
         with patch("app.db.retry_handler.time.sleep"):
             with pytest.raises(RuntimeError, match="Database is locked after 1 retry attempts"):
                 execute_with_retry(op, max_attempts=1)
@@ -229,3 +229,37 @@ class TestSafeCommit:
         session.commit.side_effect = sqlite3.OperationalError("database is locked")
         with patch("app.db.retry_handler.time.sleep"), pytest.raises(RuntimeError):
             safe_commit(session, max_attempts=2)
+
+
+@pytest.mark.parametrize("wrapper", [with_sqlite_retry, execute_with_retry])
+@pytest.mark.parametrize("statement", ["select * from missing_table", "invalid sql locked"])
+def test_real_sqlite_schema_errors_are_not_retried(wrapper, statement):
+    attempts = []
+    with sqlite3.connect(":memory:") as database:
+
+        def operation():
+            attempts.append(True)
+            return database.execute(statement)
+
+        with patch("app.db.retry_handler.time.sleep") as sleep:
+            with pytest.raises(sqlite3.OperationalError):
+                if wrapper is with_sqlite_retry:
+                    wrapper()(operation)()
+                else:
+                    wrapper(operation)
+        assert attempts == [True]
+        sleep.assert_not_called()
+
+
+def test_real_sqlite_lock_and_sqlalchemy_original_are_recognized(tmp_path):
+    from sqlalchemy.exc import OperationalError
+
+    path = tmp_path / "contention.sqlite"
+    with sqlite3.connect(path) as owner, sqlite3.connect(path, timeout=0) as contender:
+        owner.execute("create table data(value integer)")
+        owner.execute("insert into data values (1)")
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            contender.execute("insert into data values (2)")
+        assert is_database_locked_error(caught.value)
+        wrapped = OperationalError("insert into data values (?)", (2,), caught.value)
+        assert is_database_locked_error(wrapped)

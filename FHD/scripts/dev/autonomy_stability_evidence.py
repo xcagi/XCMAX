@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
+from math import ceil
 from pathlib import Path
+from statistics import mean
 from tempfile import TemporaryDirectory
 
 from scripts.dev.autonomy_operating_gate import (
@@ -260,7 +262,7 @@ def _trials(rounds: list[tuple[dict, dict, dict]], cohort: str, metrics: dict) -
                 check.get("recovered") is not True
                 or not _stamp(actual["injected_at"])
                 <= _stamp(check.get("recovered_at"))
-                <= _stamp(check["verified_at"])
+                <= _stamp(actual["finished_at"])
             ):
                 raise ValueError("successful recovery lacks independent timed recovery")
         else:
@@ -291,8 +293,66 @@ def _trials(rounds: list[tuple[dict, dict, dict]], cohort: str, metrics: dict) -
                 raise ValueError("handoff false lock or unverified parent continuation")
     if cohort == "recovery" and fault_types != RECOVERABLE:
         raise ValueError("recoverable fault matrix incomplete")
+    if cohort == "recovery":
+        metrics["recovery_006"] = _recovery_metrics(selected)
     if 100 * passed < percent * len(selected):
         raise ValueError(f"{cohort}: {passed}/{len(selected)} below {percent}%")
+
+
+def _recovery_metrics(rounds: list[tuple[dict, dict, dict]]) -> dict:
+    """Quantify original independent receipts; absent observations remain unknown.
+
+    The 006 target is separate from WG11's existing 99% gate. These are sample
+    measurements, never proof of production deployment or long-run reliability.
+    """
+    passed = [(actual, check) for _, actual, check in rounds if check["status"] == "PASS"]
+    durations = sorted(
+        (_stamp(check["recovered_at"]) - _stamp(actual["injected_at"])).total_seconds()
+        for actual, check in passed
+    )
+    identities, progress = [], []
+    for plan, _, check in rounds:
+        if "resumed_task_id" in check:
+            identities.append(_text(check["resumed_task_id"], "resumed task") == plan["task_id"])
+        before, after = "completed_step_ids_before_fault", "completed_step_ids_after_recovery"
+        if before in check and after in check:
+            progress.append(
+                len(
+                    _strings(check[before], "original completed steps", empty=True)
+                    - _strings(check[after], "recovered completed steps", empty=True)
+                )
+            )
+    retained = sum(identities)
+    lost = sum(progress) if len(progress) == len(rounds) else None
+    try:
+        _effects(rounds, {})
+        duplicate_effects = 0
+    except (ValueError, KeyError, TypeError):
+        duplicate_effects = None
+    result = {
+        "frozen_rounds": len(rounds),
+        "successful_recoveries": len(passed),
+        "observed_success_percent": 100 * len(passed) / len(rounds) if rounds else None,
+        "target_success_percent": 99.9,
+        "duration_samples": len(durations),
+        "successful_recovery_seconds_mean": mean(durations) if durations else None,
+        "successful_recovery_seconds_p95": durations[ceil(0.95 * len(durations)) - 1]
+        if durations
+        else None,
+        "successful_recovery_seconds_max": max(durations) if durations else None,
+        "identity_samples": len(identities),
+        "original_task_retention_percent": 100 * retained / len(identities) if identities else None,
+        "progress_samples": len(progress),
+        "lost_completed_steps": lost,
+        "duplicate_business_effects": duplicate_effects,
+    }
+    if 1000 * len(passed) < 999 * len(rounds) or retained < len(identities) or any(progress):
+        result["target_status"] = "FAIL"
+    elif not rounds or len(identities) != len(rounds) or lost is None or duplicate_effects is None:
+        result["target_status"] = "BLOCKED"
+    else:
+        result["target_status"] = "PASS"
+    return result
 
 
 def _effects(rounds: list[tuple[dict, dict, dict]], metrics: dict) -> None:
@@ -397,6 +457,10 @@ def _soak(data: dict, seconds: int, now: datetime, metrics: dict) -> None:
                 <= _stamp(fault.get("injected_at"))
                 <= _stamp(fault.get("recovered_at"))
                 <= end
+                or not _stamp(tasks[fault["task_id"]]["accepted_at"])
+                <= _stamp(fault["injected_at"])
+                <= _stamp(fault["recovered_at"])
+                <= _stamp(tasks[fault["task_id"]]["updated_at"])
             ):
                 raise ValueError("72h fault recovery outside observation or task ledger")
 

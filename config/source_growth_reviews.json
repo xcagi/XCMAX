@@ -15,14 +15,14 @@
     },
     "FHD/app/application/agent_orchestrator/orchestrator.py": {
       "base_file": "FHD/app/application/agent_orchestrator/orchestrator.py",
-      "base_blob": "9ac7c2aef4554e6c357fbd88f12559b9d68e93da",
-      "head_blob": "f3045779e77df06af1ad0cde0c78ca722bd20446",
-      "before_lines": 1847,
-      "after_lines": 1851,
-      "reason": "将规划就绪、审批与补答接回共享状态图：先保存queued，再以原快照CAS领取执行；拒绝终态或未知结果重开。仅登记本次增长，人工架构评审尚未完成。",
-      "boundary": "修改原编排入口的状态与快照比较，不引入新调度器、引擎、HTTP接口或新的业务执行通道。",
-      "validation": "原状态、审批、澄清、暂停与并发取消专项保留；CI差异已补跨模块执行检查点。最终冻结提交的专项与CI结果见本PR，不把重叠批次累计成一次通过。",
-      "follow_up": "请原负责人按精确base/head blob复核本次状态、授权和证据边界并完成原人工架构评审。此记录仅是评审请求，不能替代人工批准、最终CI或主线交付。",
+      "base_blob": "f3045779e77df06af1ad0cde0c78ca722bd20446",
+      "head_blob": "c3545028735132bba6ae0df1f3222c1fe74b5057",
+      "before_lines": 1851,
+      "after_lines": 1860,
+      "reason": "006按用户授权接通原任务恢复，退避后重读暂停/取消，并让WorkerLeaseLost继续进入原租约处理。生产代码仅增加9行，本登记只请求原负责人架构复核，不表示批准。 本次已对齐main cb57065b，含已合入#3804、#3797与#3798，保留统一状态、原身份和CAS边界。",
+      "boundary": "沿原Orchestrator与RunRepair，不增加Runtime、调度器或账本；授权及预算仍在原派发链检查，恢复前后的控制请求不得丢失。",
+      "validation": "053候选80b0d5a871七个执行模块293 passed；cb候选与其产品、依赖、夹具及七模块逐blob一致。cb合并后的三个验收脚本模块186 passed。其余36模块尝试被SIGKILL终止，完整受影响范围未通过；19模块类型检查调用退出247且未形成有效结果。旧基线与负控证据单列，不累计为完整验收。",
+      "follow_up": "请按本条精确base/head blob复核职责及权限/租约边界；该登记不表示人工架构批准。新main完整范围回归、必需CI、真实部署与长期独立证据仍分别待完成。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
@@ -51,14 +51,14 @@
     },
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_executor.py",
-      "base_blob": "955441adecd495f0f616177133925c07623b3b8f",
-      "head_blob": "fa54f3f27b324573e5db121dfe886e3501e57fce",
-      "before_lines": 1135,
-      "after_lines": 1177,
-      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；规范参数共用审批与执行入口，并在原派发链上记录跨节点副作用，未知结果保留待核对。 本登记不是人工架构批准。",
-      "boundary": "执行器只接管ToolValidationResult返回的独立规范参数，权限检查和实际dispatch消费同一份；catalog私有分派显式传入该副本，原step参数与审批指纹保持。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
-      "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "base_blob": "fa54f3f27b324573e5db121dfe886e3501e57fce",
+      "head_blob": "2d59785c9ad37911bfa54b1bd85ddae6ebc16385",
+      "before_lines": 1177,
+      "after_lines": 1197,
+      "reason": "006沿原工具回执记录分类、确定性恢复策略和Retry-After，并把物理执行期限约束在原持久化自动重试时限。仅净增20行，未增加执行入口。 本次已对齐main cb57065b，含已合入#3804、#3797与#3798，保留统一状态、原身份和CAS边界。",
+      "boundary": "写入超时仍为未知副作用并先对账；只读自动重试资格由宿主登记、原参数/调用身份和授权决定，不能从捕获异常本身获得重放权。",
+      "validation": "053候选80b0d5a871七个执行模块293 passed；cb候选与其产品、依赖、夹具及七模块逐blob一致。cb合并后的三个验收脚本模块186 passed。其余36模块尝试被SIGKILL终止，完整受影响范围未通过；19模块类型检查调用退出247且未形成有效结果。旧基线与负控证据单列，不累计为完整验收。",
+      "follow_up": "请按本条精确base/head blob复核职责及权限/租约边界；该登记不表示人工架构批准。新main完整范围回归、必需CI、真实部署与长期独立证据仍分别待完成。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
@@ -1211,6 +1211,18 @@
       "boundary": "仅扩展既有事务内状态与事件写入，不新增并行存储或放宽原 claim/租约校验；未绑定候选的 life 状态变更不得替代已批准执行的 portfolio 停止。",
       "validation": "覆盖原状态 CAS、重复事件幂等、授权过期与跨进程恢复回归，并在原生 PostgreSQL 工作流中执行；全仓原生测试与客户签收仍待完成。",
       "follow_up": "请 @42433422 复核 revision 比较、事件不可变性与 SLO 证据回读的边界；后续评估状态存取与治理职责拆分；本记录是评审请求，不代表人工审批。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/application/enterprise_cognition/outcomes.py": {
+      "base_file": "FHD/app/application/enterprise_cognition/outcomes.py",
+      "base_blob": "567b2ded04c7232a59090dd4d940bb026517603a",
+      "head_blob": "fc87f3680cc3e1edbd43f94d48ab2a6efccdfab4",
+      "before_lines": 787,
+      "after_lines": 808,
+      "reason": "006为现有经营结果扫描增加可选原任务读回提交回调，解决一个独立读回卡住拖停同类任务；净增21行后808行，显式提出超建议阈值复核。 本次已对齐main cb57065b，含已合入#3804、#3797与#3798，保留统一状态、原身份和CAS边界。",
+      "boundary": "复用Dispatcher最多2至4个读回名额和原SQL观察令牌/CAS；默认同步API兼容，线程不创建任务事实源、不重复替代仍存活的原操作。",
+      "validation": "053候选80b0d5a871七个执行模块293 passed；cb候选与其产品、依赖、夹具及七模块逐blob一致。cb合并后的三个验收脚本模块186 passed。其余36模块尝试被SIGKILL终止，完整受影响范围未通过；19模块类型检查调用退出247且未形成有效结果。旧基线与负控证据单列，不累计为完整验收。",
+      "follow_up": "请按本条精确base/head blob复核职责及权限/租约边界；该登记不表示人工架构批准。新main完整范围回归、必需CI、真实部署与长期独立证据仍分别待完成。",
       "review_owner": "@42433422"
     }
   }

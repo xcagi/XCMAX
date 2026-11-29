@@ -136,6 +136,7 @@ _DIAGNOSTIC_KINDS = frozenset(
         "delivery_failed",
         "runtime_failed",
         "unclassified_failure",
+        "state_conflict",
     }
 )
 _DIAGNOSTIC_SCANS = Counter(
@@ -153,6 +154,22 @@ _DIAGNOSTIC_FINDINGS = Gauge(
 _DIAGNOSTIC_SCAN_TIME = Gauge(
     "xcagi_agent_diagnostic_last_complete_scan_timestamp_seconds",
     "最近一次完整扫描完成的Unix时间；未完成扫描不更新",
+    registry=_REGISTRY,
+)
+_RECOVERY_KINDS = frozenset(
+    {"goal_verification", "verification", "outcome", "continuation", "delivery"}
+)
+_RECOVERY_SCANS = Counter(
+    "xcagi_agent_recovery_scans_total",
+    "原回执恢复扫描结果，不代表业务恢复成功",
+    ("kind", "outcome"),
+    registry=_REGISTRY,
+)
+_RECOVERY_SCAN_MS = Histogram(
+    "xcagi_agent_recovery_scan_duration_ms",
+    "原回执恢复扫描耗时",
+    ("kind",),
+    buckets=(10, 100, 1000, 5000, 30000, 120000, 300000),
     registry=_REGISTRY,
 )
 _diagnostic_finding_labels: set[tuple[str, str]] = set()
@@ -261,6 +278,18 @@ def observe_diagnostic_scan(*, outcome: str) -> None:
         _DIAGNOSTIC_SCANS.labels(outcome="ok" if outcome == "ok" else "error").inc()
 
 
+def observe_recovery_scan(*, kind: str, outcome: str, duration_ms: float) -> None:
+    """Measure observer health only; business outcomes require independent evidence."""
+    if not _guard():
+        return
+    label = kind if kind in _RECOVERY_KINDS else "unknown"
+    _RECOVERY_SCANS.labels(
+        label, outcome if outcome in {"ok", "stopped", "error"} else "error"
+    ).inc()
+    if isfinite(duration_ms) and duration_ms >= 0:
+        _RECOVERY_SCAN_MS.labels(label).observe(duration_ms)
+
+
 def observe_diagnostic_fault(*, layer: str, kind: str) -> None:
     if _guard():
         _DIAGNOSTIC_FAULTS.labels(*_diagnostic_labels(layer, kind)).inc()
@@ -314,6 +343,7 @@ __all__ = [
     "observe_memory_recall",
     "observe_model_call",
     "observe_plan_stage",
+    "observe_recovery_scan",
     "observe_run_terminal",
     "observe_tool_call",
     "render",

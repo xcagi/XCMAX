@@ -213,10 +213,15 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             execution_repository=state.queue, run_repository=state.repository
         )
         dispatcher._recover_outcomes()
-        worker = dispatcher._outcome_worker
-        assert worker is not None
-        worker.join(timeout=10)
-        assert not worker.is_alive(), "receipt recovery exceeded the fixture deadline"
+        for observer in dispatcher._outcome_workers.values():
+            assert observer.thread is not None
+            observer.thread.join(timeout=10)
+            assert not observer.thread.is_alive(), "receipt recovery exceeded the fixture deadline"
+        with dispatcher._active_lock:
+            readers = tuple(dispatcher._recovery_reads.values())
+        for reader in readers:
+            reader.join(timeout=10)
+            assert not reader.is_alive(), "original readback exceeded the fixture deadline"
         return drain_claim(run_id)
 
     state.drain = drain

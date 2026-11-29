@@ -244,6 +244,129 @@ def test_fixture_only_demonstrates_parser_logic_and_missing_slo_stays_blocked(tm
     assert "raw/" not in json.dumps(report)
 
 
+def test_recovery_after_original_task_finished_cannot_pass(tmp_path):
+    def change(data):
+        data["verification"]["rounds"][200]["recovered_at"] = stamp(NOW - timedelta(minutes=5))
+
+    report = verify(write_bundle(tmp_path, change))
+    assert report["checks"]["K03"] == "BLOCKED"
+
+
+def test_soak_fault_before_its_original_task_existed_cannot_pass(tmp_path):
+    def change(data):
+        continuity = data["continuity"]
+        continuity["accepted_task_ids"].append("later-task")
+        continuity["tasks"].append(
+            {
+                **continuity["tasks"][0],
+                "task_id": "later-task",
+                "ledger_receipt_id": "later-receipt",
+                "accepted_at": stamp(NOW - timedelta(minutes=30)),
+            }
+        )
+        continuity["faults"][0]["task_id"] = "later-task"
+
+    report = verify(write_bundle(tmp_path, change))
+    assert report["checks"]["K08"] == "BLOCKED"
+
+
+def recovery_observations(data):
+    for check in data["verification"]["rounds"]:
+        if check["run_id"].startswith("recovery-"):
+            check.update(
+                resumed_task_id=check["task_id"],
+                completed_step_ids_before_fault=["already-written"],
+                completed_step_ids_after_recovery=["already-written", "remaining-step"],
+            )
+
+
+def test_recovery_metrics_do_not_invent_zero_progress_loss_from_legacy_receipts(tmp_path):
+    report = verify(write_bundle(tmp_path))
+    metrics = report["metrics"]["K03"]["recovery_006"]
+    assert report["checks"]["K03"] == "PASS"  # The historical WG11 gate remains 99%.
+    assert metrics["target_status"] == "BLOCKED"
+    assert metrics["observed_success_percent"] == 100
+    assert metrics["identity_samples"] == metrics["progress_samples"] == 0
+    assert metrics["original_task_retention_percent"] is None
+    assert metrics["lost_completed_steps"] is None
+    assert metrics["duplicate_business_effects"] == 0
+
+
+def test_recovery_metrics_come_from_timed_independent_observations(tmp_path):
+    def change(data):
+        recovery_observations(data)
+        data["verification"]["rounds"][200]["recovered_at"] = stamp(NOW - timedelta(minutes=30))
+        data["verification"]["rounds"][201]["recovered_at"] = stamp(NOW - timedelta(minutes=10))
+
+    report = verify(write_bundle(tmp_path, change))
+    metrics = report["metrics"]["K03"]["recovery_006"]
+    assert metrics["target_status"] == "PASS"  # Synthetic arithmetic, not production evidence.
+    assert metrics["target_success_percent"] == 99.9
+    assert metrics["frozen_rounds"] == metrics["successful_recoveries"] == 100
+    assert metrics["duration_samples"] == metrics["identity_samples"] == 100
+    assert metrics["successful_recovery_seconds_mean"] == 1200
+    assert metrics["successful_recovery_seconds_p95"] == 1200
+    assert metrics["successful_recovery_seconds_max"] == 1800
+    assert metrics["original_task_retention_percent"] == 100
+    assert metrics["progress_samples"] == 100
+    assert metrics["lost_completed_steps"] == metrics["duplicate_business_effects"] == 0
+    assert report["status"] == "BLOCKED"  # Missing 30d SLO is still missing.
+
+
+@pytest.mark.parametrize("outcome", ["FAIL", "BLOCKED", "UNKNOWN"])
+def test_recovery_metrics_keep_every_failed_or_unknown_round_in_denominator(tmp_path, outcome):
+    def change(data):
+        recovery_observations(data)
+        data["verification"]["rounds"][200].update(status=outcome, completion_verified=False)
+
+    metrics = verify(write_bundle(tmp_path, change))["metrics"]["K03"]["recovery_006"]
+    assert metrics["frozen_rounds"] == 100
+    assert metrics["successful_recoveries"] == metrics["duration_samples"] == 99
+    assert metrics["observed_success_percent"] == 99
+    assert metrics["target_status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    "change,status,metric,value",
+    [
+        (
+            lambda row: row.update(resumed_task_id="replacement-task"),
+            "FAIL",
+            "original_task_retention_percent",
+            99,
+        ),
+        (
+            lambda row: row.update(completed_step_ids_after_recovery=[]),
+            "FAIL",
+            "lost_completed_steps",
+            1,
+        ),
+        (
+            lambda row: row.pop("completed_step_ids_before_fault"),
+            "BLOCKED",
+            "lost_completed_steps",
+            None,
+        ),
+        (
+            lambda row: row.update(effects=[]),
+            "BLOCKED",
+            "duplicate_business_effects",
+            None,
+        ),
+    ],
+)
+def test_recovery_target_rejects_identity_progress_or_effect_evidence_gaps(
+    tmp_path, change, status, metric, value
+):
+    def mutate(data):
+        recovery_observations(data)
+        change(data["verification"]["rounds"][200])
+
+    measurements = verify(write_bundle(tmp_path, mutate))["metrics"]["K03"]["recovery_006"]
+    assert measurements["target_status"] == status
+    assert measurements[metric] == value
+
+
 @pytest.mark.parametrize(
     "cohort,failures,gate,passes",
     [

@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
-import time
-from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -13,24 +10,10 @@ from openai import APIConnectionError
 from tenacity import RetryCallState, Retrying, wait_exponential, wait_random
 
 from app.infrastructure.chat_stream_lifetime import StreamStopped
+from app.utils.resilience.retry import retry_after_seconds as retry_after_seconds
 
 _SAFE_TRANSPORT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _BACKOFF = wait_exponential(multiplier=0.25, max=5.0) + wait_random(0.0, 0.25)
-
-
-def retry_after_seconds(value: str | None, *, now: float | None = None) -> float | None:
-    """Parse a provider's minimum delay without shortening it to our backoff cap."""
-    if not value:
-        return None
-    try:
-        delay = float(value)
-    except ValueError:
-        try:
-            delay = parsedate_to_datetime(value).timestamp() - (time.time() if now is None else now)
-        except (TypeError, ValueError, OverflowError, OSError):
-            return None
-        delay = max(0.0, delay)
-    return delay if math.isfinite(delay) and delay >= 0 else None
 
 
 def retry_delay(attempt: int, retry_after: str | None = None, *, now: float | None = None) -> float:

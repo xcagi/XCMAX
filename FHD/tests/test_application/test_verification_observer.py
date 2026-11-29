@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -83,11 +84,86 @@ def test_dispatcher_observer_discovers_original_pending_receipt(pending_receipt)
         run_repository=runtime.repo, execution_repository=runtime.queue
     )
     dispatcher._recover_outcomes()
-    dispatcher._outcome_worker.join(timeout=10)
-    assert not dispatcher._outcome_worker.is_alive()
+    for observer in dispatcher._outcome_workers.values():
+        assert observer.thread is not None
+        observer.thread.join(timeout=10)
+        assert not observer.thread.is_alive()
+    with dispatcher._active_lock:
+        readers = tuple(dispatcher._recovery_reads.values())
+    for reader in readers:
+        reader.join(timeout=10)
+        assert not reader.is_alive()
     assert len(runtime.observed) == 1
     assert runtime.repo.get(runtime.run.run_id).status == "queued"
     assert runtime.queue.get(runtime.run.run_id).state == "queued"
+
+
+def test_slow_sql_original_receipt_does_not_block_a_second_verification(
+    pending_receipt, monkeypatch
+):
+    runtime = pending_receipt
+    second = _run()
+    second.run_id = "run_" + uuid.uuid4().hex
+    second.metadata["runtime_context"] = copy.deepcopy(runtime.actor.context)
+    step, call = second.steps[0], second.tool_calls[0]
+    freeze_verification_contract(
+        second,
+        step,
+        call,
+        ToolActionSpecV2(
+            tool_id=step.tool_id,
+            action=step.action,
+            read_only=True,
+            idempotent=True,
+            output_schema=call.metadata["verification_contract"]["output_schema"],
+        ),
+        runtime.actor.context,
+    )
+    bind_execution_receipt(call)
+    project_verification(second)
+    runtime.repo.save(second)
+    runtime.queue.enqueue(second)
+    claim = runtime.queue.claim("second-original", lease_seconds=60)
+    assert claim.run_id == second.run_id
+    runtime.queue.finish(
+        second.run_id, "second-original", "blocked", execution_count=claim.execution_count
+    )
+    entered, release, observed_second = threading.Event(), threading.Event(), threading.Event()
+
+    def read(**kwargs):
+        if kwargs["run"].run_id == runtime.run.run_id:
+            entered.set()
+            release.wait(timeout=5)
+        else:
+            observed_second.set()
+        return _verified(**kwargs)
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result", read
+    )
+    dispatcher = AgentTaskDispatcher(
+        run_repository=runtime.repo, execution_repository=runtime.queue, max_workers=1
+    )
+    original_calls = [item.to_dict() for item in second.tool_calls]
+    try:
+        dispatcher._recover_outcomes()
+        assert entered.wait(timeout=2) and observed_second.wait(timeout=2)
+        deadline = time.monotonic() + 3
+        while runtime.repo.get(second.run_id).status != "queued" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert runtime.repo.get(second.run_id).status == "queued"
+        assert runtime.queue.get(second.run_id).state == "queued"
+        assert runtime.repo.get(runtime.run.run_id).metadata[KEY]["status"] == "observing"
+        saved = runtime.repo.get(second.run_id)
+        assert [item.call_id for item in saved.tool_calls] == [
+            item["call_id"] for item in original_calls
+        ]
+        assert sum(item.cost_units for item in saved.tool_calls) == sum(
+            item["cost_units"] for item in original_calls
+        )
+    finally:
+        release.set()
+        dispatcher.stop(timeout=5)
 
 
 def _recover(runtime, *, now=1000, repository=None, limit=10):

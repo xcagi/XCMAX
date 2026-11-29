@@ -228,6 +228,10 @@ def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
             or "runtime_failed"
         )
         reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+        if kind == "model_call_budget_exhausted":
+            stage = "model"
+        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
+            stage = "planning"
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
