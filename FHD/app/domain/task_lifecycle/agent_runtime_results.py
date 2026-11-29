@@ -9,6 +9,7 @@ from typing import Any, Literal
 from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
     goal_answers,
+    goal_evidence_snapshot,
     goal_report_coverage,
 )
 from app.domain.task_lifecycle.results import (
@@ -264,6 +265,57 @@ def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
     return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
+def _pending_verification_reply(
+    output: str,
+    rows: list[dict[str, Any]],
+    metadata: dict[str, Any],
+    report: dict[str, Any],
+) -> dict[str, str] | None:
+    """Allow text from a settled read-only round with a broken verifier."""
+    if (
+        not output.strip()
+        or report.get("status") != "unavailable"
+        or any(row.get("read_only") is not True or not receipt_verified(row) for row in rows)
+    ):
+        return None
+    review = report.get("review") or {}
+    if (
+        review.get("violations")
+        or review.get("uncovered_sources")
+        or any(goal.get("status") == "unmet" for goal in review.get("goals") or ())
+    ):
+        return None
+    reason = {
+        "goal_verification_schema_rejected": "核验服务未接受核验格式。",
+        "goal_verification_output_incomplete": "核验服务返回的报告不完整。",
+        "goal_verification_format_invalid": "核验服务返回的报告格式无效。",
+    }.get(report.get("error_code"))
+    if report.get("error_code") == "goal_verification_invalid_gap" and any(
+        isinstance(attempt, dict) and attempt.get("state") == "invalid_provenance"
+        for attempt in report.get("attempts") or ()
+    ):
+        reason = "独立核验的引用与原始证据不一致，尚无有效核验结论。"
+    if not reason:
+        return None
+    contract = metadata.get("goal_contract")
+    try:
+        snapshot = goal_evidence_snapshot(contract, rows, output, metadata.get("goal_answers"))
+        if (
+            snapshot["conflicts"]
+            or report.get("goal_digest") != snapshot["goal_digest"]
+            or report.get("evidence_digest") != snapshot["digest"]
+            or report.get("response_digest") != snapshot["response_digest"]
+            or report.get("report_digest")
+            != canonical_digest(
+                {key: value for key, value in report.items() if key != "report_digest"}
+            )
+        ):
+            return None
+    except (TypeError, ValueError, KeyError):
+        return None
+    return {"text": output, "reason": reason}
+
+
 def classify_runtime_result(
     result: dict[str, Any],
     rows: list[dict[str, Any]],
@@ -272,6 +324,7 @@ def classify_runtime_result(
     runtime_status: str,
 ) -> ClassifiedRunStatus:
     """Return the parent state using durable receipts, not model wording."""
+    result.pop("pending_verification_reply", None)
     result.update(
         ok=False, business_completed=False, verified_operations=False, reply_completed=False
     )
@@ -421,7 +474,9 @@ def classify_runtime_result(
         )
         return "failed"
     if not coverage["completed"]:
-        feedback = str((report or {}).get("feedback") or "原始目标仍需逐项核对。")
+        if candidate := _pending_verification_reply(reviewed_output, rows, metadata, report):
+            result["pending_verification_reply"] = candidate
+        feedback = str(report.get("feedback") or "原始目标仍需逐项核对。")
         failure_output = {
             "goal_verification_schema_rejected": "所选模型未接受核验格式，核验已停止。原任务和操作回执已保留。",
             "goal_verification_output_incomplete": "核验输出未完整结束。原任务和操作回执已保留。",

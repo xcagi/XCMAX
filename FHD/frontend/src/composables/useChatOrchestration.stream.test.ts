@@ -405,6 +405,21 @@ describe('useChatOrchestration stream', () => {
     expect(api.isLoading.value).toBe(false)
   })
 
+  it('keeps the full Xiaox answer when verification cannot finish', async () => {
+    const response = '当前欠款 1,147.00 元。\n\n往年尾款 963,427.00 元。\n\n> **答复待核验**　核验引用无效。'
+    readPlannerSseResponse.mockImplementationOnce(async (_response, onEvent) => {
+      onEvent({ type: 'done', result: { success: false, response, runtime: 'xiaox',
+        execution_state: 'blocked', verification_pending: true } })
+    })
+    const api = useChatOrchestration({ sessionId: ref('s') })
+    api.messages.value = [{ role: 'ai', content: '', time: '', streamingShell: true }]
+    await api.sendMessage('汇总欠款')
+    expect(applyPlainTextToMessageIndex).toHaveBeenLastCalledWith(0, response, expect.objectContaining({
+      workflowAction: 'blocked',
+    }))
+    expect(api.isLoading.value).toBe(false)
+  })
+
   it('sends an answer to a waiting runtime without taking the product fast path', async () => {
     vi.mocked(extractLikelyProductQueryKeyword).mockReturnValue('customer-supplied-model')
     const api = useChatOrchestration({ sessionId: ref('s') })

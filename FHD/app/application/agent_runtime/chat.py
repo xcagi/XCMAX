@@ -105,6 +105,19 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
         )
     )
     text = str(result.get("output") or result.get("error") or "本轮执行未完成")
+    pending_reply = result.get("pending_verification_reply")
+    verification_pending = (
+        state == "blocked"
+        and result.get("ok") is False
+        and not reconciling
+        and not result.get("pending_approval")
+        and result.get("exit_status")
+        in {"goal_verification_invalid_gap", "goal_verification_required"}
+        and isinstance(pending_reply, dict)
+        and bool(pending_reply.get("text") and pending_reply.get("reason"))
+    )
+    if verification_pending:
+        text = f"{pending_reply['text']}\n\n> **答复待核验**　{pending_reply['reason']}"
     qualification_blocked = (
         result.get("ok") is False
         and state == "blocked"
@@ -168,6 +181,7 @@ def runtime_chat_payload(result: dict[str, Any], *, conversation_id: str = "") -
         "response": text,
         "message": text,
         "runtime": _RUNTIME_KIND,
+        **({"verification_pending": True} if verification_pending else {}),
         "run_id": result.get("run_id"),
         "agent_run_id": result.get("run_id"),
         "execution_state": state,

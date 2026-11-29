@@ -74,6 +74,7 @@ export interface ChatAutoAction extends Record<string, unknown> {
 
 export interface ChatPlannerPayload extends Record<string, unknown> {
   success?: boolean
+  verification_pending?: boolean
   response?: string
   message?: string
   task?: Record<string, unknown>

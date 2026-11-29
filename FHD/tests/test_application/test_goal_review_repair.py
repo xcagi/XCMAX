@@ -8,6 +8,8 @@ import json
 import pytest
 from jsonschema import Draft202012Validator
 
+from app.application.agent_runtime.chat import runtime_chat_payload
+from app.application.agent_runtime.gateway import public_runtime_result
 from app.application.agent_runtime.goal_verifier import verify_runtime_goal
 from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -385,7 +387,40 @@ def test_repair_cannot_change_substantive_judgments(verifier, mutation):
     assert len(verifier.requests) == 2
     assert report["status"] == "unavailable" and not report["accepted"]
     assert report["error_code"] == "goal_verification_invalid_gap"
-    assert verifier.classify(report)[0] == "blocked"
+    status, result = verifier.classify(report)
+    assert status == "blocked" and "pending_verification_reply" not in result
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_verification_failure_keeps_a_settled_read_only_answer_visible(verifier, read_only):
+    question = "请汇总当前欠款和往年尾款"
+    write = [] if read_only else [goal("确认订单", kind="write")]
+    verifier.run.message = question if read_only else "确认订单，" + question
+    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.rows = [receipt(read_only=read_only)]
+    verifier.output = "当前欠款 1,147.00 元。\n\n往年尾款 963,427.00 元。"
+    rejected = goal("将总额按年份划分", goal_id="amount", kind="reply", evidence_ids=["response"])
+    changed = {**rejected, "source": question, "reason": "改变原判断"}
+    verifier.replies = [response(review(*write, rejected)), response(review(*write, changed))]
+
+    report = verifier.verify()
+    status, result = verifier.classify(report)
+    payload = runtime_chat_payload(public_runtime_result(result))
+
+    assert [item["state"] for item in report["attempts"]] == [
+        "invalid_provenance",
+        "repair_changed_judgment",
+    ]
+    assert status == payload["execution_state"] == "blocked"
+    assert not payload["success"] and not payload["business_completed"]
+    assert "output_artifacts" not in payload["data"]
+    assert "goal_response" not in public_runtime_result(result)
+    if read_only:
+        assert payload["verification_pending"] is True
+        assert payload["response"].startswith(verifier.output + "\n\n> **答复待核验**")
+    else:
+        assert "verification_pending" not in payload
+        assert verifier.output not in payload["response"]
 
 
 @pytest.mark.parametrize("retry_reserved", [False, True])

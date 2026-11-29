@@ -171,6 +171,7 @@ export function useChatOrchestrationRemoteRound(deps: ChatOrchestrationRemoteRou
 
   function isUnfinishedResponse(value: unknown): boolean {
     const payload = asPlannerPayload(value)
+    if (isFixedRuntimePayload(payload) && payload.verification_pending === true && plannerExecutionState(payload) === 'blocked') return true
     // A rejected runtime admission is terminal for this round, even when its parent is retained.
     // Canonical state keeps reconciliation and authorization waits ahead of the runtime envelope.
     if (isFixedRuntimePayload(payload) && ['blocked', 'reply_completed'].includes(plannerExecutionState(payload))) return false
