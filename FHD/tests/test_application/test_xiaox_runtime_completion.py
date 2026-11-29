@@ -126,18 +126,26 @@ def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(
     invoke, _ = setup_runtime
     now = [100.0]
     monkeypatch.setattr(runtime.time, "time", lambda: now[0])
-    store = Store()
+    store = Store(rows=[receipt(status="waiting_approval", verified=False, success=False)])
 
     def elapsed(event):
         if event["method"] == "turn/completed":
             now[0] += 7
 
-    asyncio.run(invoke(store, Transport(store), completion_mode="reply", on_event=elapsed))
+    first = Transport(store)
+    result = asyncio.run(invoke(store, first, completion_mode="reply", on_event=elapsed))
+    assert result["execution_state"] == store.run.status == "waiting_user"
+    assert len(first.inputs) == 1
     assert store.run.metadata["xiaox_runtime"]["active_seconds"] == 7
-    store.run.status = "waiting_user"
     now[0] += 1000  # Time spent waiting for a user does not consume active time.
+    # The original approved call settles under its original identity. A
+    # completed task is not artificially reopened as a new approval wait.
+    original_identity = store.rows[0]["call_id"]
+    store.rows = [receipt()]
+    assert store.rows[0]["call_id"] == original_identity
     resumed = Transport(store)
-    asyncio.run(invoke(store, resumed, completion_mode="reply", on_event=elapsed))
+    result = asyncio.run(invoke(store, resumed, completion_mode="reply", on_event=elapsed))
+    assert result["ok"] and len(resumed.inputs) == 1
     assert resumed.config.turn_timeout_seconds == 23
     assert store.run.metadata["xiaox_runtime"]["active_seconds"] == 14
     store.run.metadata["xiaox_runtime"]["active_seconds"] = 30
@@ -274,22 +282,45 @@ def test_history_import_is_once_and_cannot_become_instructions(setup_runtime):
         {"role": "assistant", "content": "未经核验的历史描述"},
     ]
     store.run.metadata["_xiaox_input_data"] = {"original_reference": "原查询范围"}
+    # Match admission's persisted original source, so the immutable contract
+    # can be revalidated before the native turn is dispatched.
     store.run.metadata["_xiaox_history"] = copy.deepcopy(history)
     contract = build_goal_contract(store.run, history=history)
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+
+    def request_original_input(notification):
+        if notification["method"] == "turn/completed":
+            store.run.metadata["xiaox_runtime"]["waiting_input"] = {"question": "继续哪一部分？"}
+
     # A staged task may begin after a process restart with no caller history.
-    asyncio.run(invoke(store, transport, completion_mode="reply"))
+    result = asyncio.run(
+        invoke(store, transport, completion_mode="reply", on_event=request_original_input)
+    )
+    assert result["needs_user_input"] and store.run.status == "waiting_user"
     assert transport.started == ["可信员工说明"]
     assert "原用户内容" in transport.inputs[0]
     assert "原查询范围" in transport.inputs[0]
     assert "SECRET_" not in transport.inputs[0]
-    store.run.status = "waiting_user"  # A subsequent user turn on this same task.
     later = Transport(store)
-    asyncio.run(invoke(store, later, completion_mode="reply", history=history))
+    result = asyncio.run(
+        invoke(
+            store,
+            later,
+            completion_mode="reply",
+            history=history,
+            answer_to_waiting_input=True,
+        )
+    )
+    assert result["ok"], result
     assert later.resumed == ["thread-one"] and later.started == []
     assert "原用户内容" not in later.inputs[0]
+    turns = store.run.metadata["xiaox_runtime"]["lifecycle"]["turns"]
+    assert len(turns) == 2
+    started = [item for item in store.run.events if item.event_type == "runtime.xiaox.turn.started"]
+    assert len(started) == 2 and len({item.data["turn_id"] for item in started}) == 2
+    assert len({item.event_id for item in store.run.events}) == len(store.run.events)
 
 
 def test_business_unknown_is_not_classified_as_a_recovered_model_failure(setup_runtime):

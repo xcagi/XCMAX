@@ -4,6 +4,8 @@ import copy
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Event
 
 import pytest
 
@@ -614,3 +616,189 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
     with pytest.raises(XiaoxBindingError) as error:
         store.create(run.run_id)
     assert error.value.code == "owner_changed"
+
+
+@pytest.mark.parametrize(
+    "change", ["session_deleted", "session_expired", "tenant_changed", "conversation_changed"]
+)
+def test_publication_guard_rechecks_original_authority_in_run_transaction(trusted_actor, change):
+    from app.db.models.ai import AIConversationSession
+    from app.db.models.user import Session as UserSession
+    from app.db.models.user import User
+    from app.domain.shared_services.conversation_service import lock_conversation_session
+    from app.utils.time import utc_now_naive
+
+    actor = trusted_actor()
+    context = {}
+    if change == "conversation_changed":
+        with actor.factory.begin() as db:
+            lock_conversation_session(
+                db, session_id="publication-chat", user_id=actor.user_id, create=True
+            )
+        context = {"conversation_id": "publication-chat", "_conversation_revision": 0}
+    store, run, grant = make_binding(actor, **context)
+    store.close(run.run_id, "finalizing", release_coordinator=False)
+    before = store.get(run.run_id)
+    with actor.factory.begin() as db:
+        if change == "session_deleted":
+            db.delete(db.get(UserSession, actor.session_row_id))
+        elif change == "session_expired":
+            db.get(UserSession, actor.session_row_id).expires_at = utc_now_naive() - timedelta(
+                seconds=1
+            )
+        elif change == "tenant_changed":
+            db.get(User, actor.user_id).tenant_id = actor.tenant_id + 1
+        else:
+            db.query(AIConversationSession).filter_by(
+                session_id="publication-chat"
+            ).one().revision += 1
+
+    def guard(db, current, metadata, credential_current):
+        denied = store.publication_error_in_session(
+            db,
+            current,
+            metadata,
+            generation=grant.binding.metadata["generation"],
+            credential_current=credential_current,
+        )
+        assert denied is not None
+        metadata["publication_denied"] = denied.code
+
+    after = store.update(run.run_id, lambda _run, metadata: None, guard=guard)
+    assert after.metadata["publication_denied"] == (
+        "conversation_changed" if change == "conversation_changed" else "owner_changed"
+    )
+    assert after.run.events == before.run.events
+    assert after.metadata["token_hashes"] == before.metadata["token_hashes"] == {}
+    assert after.metadata["generation"] == before.metadata["generation"]
+
+
+def test_publication_authority_uses_same_session_without_writing_expiry_projection(
+    trusted_actor, monkeypatch
+):
+    from app import db as host_db
+    from app.db.models.user import Session as UserSession
+    from app.utils.time import utc_now_naive
+
+    actor = trusted_actor()
+    store, run, grant = make_binding(actor)
+    store.close(run.run_id, "finalizing", release_coordinator=False)
+    with actor.factory.begin() as db:
+        session = db.get(UserSession, actor.session_row_id)
+        original_expiry = session.expires_at
+        session.verified_trial_expires_at = utc_now_naive() + timedelta(minutes=10)
+        assert session.verified_trial_expires_at < original_expiry
+
+    def forbidden_nested_session():
+        raise AssertionError("publication must reuse its already locked SQL transaction")
+
+    monkeypatch.setattr(host_db, "HostSessionLocal", forbidden_nested_session)
+
+    def guard(db, current, metadata, credential_current):
+        assert (
+            store.publication_error_in_session(
+                db,
+                current,
+                metadata,
+                generation=grant.binding.metadata["generation"],
+                credential_current=credential_current,
+            )
+            is None
+        )
+
+    store.update(
+        run.run_id, lambda _run, metadata: metadata.update(publication_checked=True), guard=guard
+    )
+    assert store.get(run.run_id).metadata["publication_checked"]
+    with actor.factory() as db:
+        assert db.get(UserSession, actor.session_row_id).expires_at == original_expiry
+
+
+@pytest.mark.parametrize("change", ["actor", "session", "command"])
+def test_publication_fence_holds_authority_until_sql_commit(trusted_actor, change):
+    from app.db.models.user import Session as UserSession
+    from app.db.models.user import User
+
+    actor = trusted_actor()
+    store, run, grant = make_binding(actor)
+    started = Event()
+    futures = []
+
+    def revoke():
+        started.set()
+        if change == "command":
+            store.repository.request_task_control(run.run_id, "cancel", requested_by=run.user_id)
+        else:
+            with actor.factory.begin() as db:
+                if change == "actor":
+                    db.query(User).filter_by(id=actor.user_id).update({"is_active": False})
+                else:
+                    db.query(UserSession).filter_by(id=actor.session_row_id).delete()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def guard(db, current, metadata, credential_current):
+            assert (
+                store.publication_error_in_session(
+                    db,
+                    current,
+                    metadata,
+                    generation=grant.binding.metadata["generation"],
+                    credential_current=credential_current,
+                )
+                is None
+            )
+            future = pool.submit(revoke)
+            futures.append(future)
+            assert started.wait(5)
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.1)
+
+        store.update(
+            run.run_id,
+            lambda _run, metadata: metadata.update(publication_checked=True),
+            guard=guard,
+        )
+        futures[0].result(timeout=5)
+    assert store.get(run.run_id).metadata["publication_checked"]
+
+    def recheck(db, current, metadata, credential_current):
+        denied = store.publication_error_in_session(
+            db, current, metadata, credential_current=credential_current
+        )
+        assert denied is not None
+        assert denied.code == ("cancelled" if change == "command" else "owner_changed")
+
+    store.update(run.run_id, lambda _run, metadata: None, guard=recheck)
+
+
+def test_guarded_publication_rolls_back_after_sql_cas_write(trusted_actor, monkeypatch):
+    store, run, grant = make_binding(trusted_actor())
+    before = store.get(run.run_id).run.to_dict()
+    save = store.repository.save_if_unchanged_in_session
+
+    def fail_after_write(db, current, previous, **options):
+        assert save(db, current, previous, **options)
+        raise RuntimeError("injected failure after original SQL CAS")
+
+    monkeypatch.setattr(store.repository, "save_if_unchanged_in_session", fail_after_write)
+
+    def guard(db, current, metadata, credential_current):
+        assert (
+            store.publication_error_in_session(
+                db,
+                current,
+                metadata,
+                generation=grant.binding.metadata["generation"],
+                credential_current=credential_current,
+            )
+            is None
+        )
+
+    with pytest.raises(RuntimeError, match="injected failure"):
+        store.update(
+            run.run_id,
+            lambda _run, metadata: metadata.update(publication_checked=True),
+            guard=guard,
+        )
+    assert store.get(run.run_id).run.to_dict() == before

@@ -604,6 +604,7 @@ class TaskContinuityRuntime:
 def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 
     if run is None:
         return _failure("continuity_run_unavailable", "原任务已不可用")
@@ -622,6 +623,7 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
         "agent_run_id": run.run_id,
         "plan_id": run.plan_id,
         "status": run.status,
+        "state_dimensions": run_state_dimensions(run),
         "execution_state": state,
         "pending_approval": state == "waiting_approval",
         "success": completed or run.status in {"running", "queued", "paused"} | _WAIT_STATES,

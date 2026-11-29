@@ -457,8 +457,8 @@ def test_dispatcher_timeout_requeues_the_same_execution() -> None:
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 
-    repo = InMemoryTaskExecutionRepository(jitter_ratio=0.0)
     runs = InMemoryAgentRunRepository()
+    repo = InMemoryTaskExecutionRepository(jitter_ratio=0.0)
     run = _run("dispatcher-timeout")
     runs.save(run)
     repo.enqueue(run)

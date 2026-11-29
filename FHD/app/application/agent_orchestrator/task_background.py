@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, cast
 from app.application.agent_orchestrator.artifact_attachment import (
     ArtifactAttachmentMixin,
 )
-from app.application.agent_orchestrator.budget import apply_ai_budget_metadata
 from app.application.agent_orchestrator.run_lifecycle import (
     RunLifecycleMixin,
     requires_retry_reconciliation,
@@ -16,6 +15,7 @@ from app.application.agent_orchestrator.run_lifecycle import (
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
+from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
 
 _WORKER_EXECUTION_FAILED = "worker_execution_failed"
 _WORKER_LEASE_EXPIRED = "worker_lease_expired"

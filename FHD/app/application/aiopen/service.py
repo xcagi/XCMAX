@@ -265,6 +265,10 @@ def api_key_execution_context_current(context: dict[str, Any]) -> bool:
     return _keys.execution_context_current(context)
 
 
+def api_key_execution_publication_scope(context: dict[str, Any]) -> AbstractContextManager[bool]:
+    return _keys.execution_publication_scope(context)
+
+
 def api_key_permits_execution(context: dict[str, Any], tool_id: str, action: str) -> bool:
     return _keys.permits_execution(context, tool_id, action)
 

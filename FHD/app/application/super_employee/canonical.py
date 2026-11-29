@@ -147,6 +147,7 @@ def submit(
     from app.application.agent_orchestrator.approval_grant import issue_approval_grant
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
     raw = dict(context or {})
@@ -252,6 +253,7 @@ def submit(
         task_id=task_id,
         agent_status=run.status,
         execution_state=state,
+        state_dimensions=run_state_dimensions(run),
         success=run.status == "completed",
         retryable=False,
     )

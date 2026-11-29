@@ -515,6 +515,11 @@ def _route_auth_fixture(client, repository, **kwargs):
 
 
 def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
+    if "employee_pack" in task and (
+        type(task["employee_pack"]) is not str or task["employee_pack"] != "approval_clerk"
+    ):
+        raise ValueError("unknown employee pack fixture")
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from starlette.requests import Request
@@ -593,8 +598,6 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
                 "MODEL_USAGE_WALLET_REQUIRED": "1" if task.get("wallet_required") else "",
             }
             if "employee_pack" in task:
-                if task["employee_pack"] != "approval_clerk":
-                    raise ValueError("unknown employee pack fixture")
                 # The task selects synthetic fixture data; arbitrary employee
                 # configuration must never be copied into the fixture store.
                 manifest = {

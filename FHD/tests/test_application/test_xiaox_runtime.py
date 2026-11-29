@@ -129,6 +129,7 @@ def test_reply_delivers_final_answer_without_commentary(setup_runtime):
                 "item": {
                     "id": "tool-progress",
                     "type": "mcpToolCall",
+                    "status": "inProgress",
                     "server": "excel_analysis",
                     "tool": "read",
                     "arguments": {"secret": "must-stay-private"},
@@ -396,7 +397,17 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
         reserved.append(saved.metadata["xiaox_runtime"].get("goal_format_retry_used", False))
 
     verifier.observe_request = observe
-    trace = SimpleNamespace(log=[], run=parent)
+
+    class PersistedTrace:
+        log = []
+
+        @property
+        def run(self):
+            # The SDK fixture observes the current SQL binding, just as its
+            # coordinator does; the pre-admission parent is a stale snapshot.
+            return repository.get(parent.run_id)
+
+    trace = PersistedTrace()
     first = CandidateTransport(trace)
     result = asyncio.run(invoke(XiaoxBindingStore(repository), first))
     assert result["ok"] is False and len(first.inputs) == 3

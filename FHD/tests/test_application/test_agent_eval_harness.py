@@ -74,11 +74,15 @@ def test_agent_eval_harness_baseline_passes(monkeypatch) -> None:
 
 
 def test_employee_eval_admits_original_sql_plan_without_business_completion(monkeypatch):
+    import os
+    from pathlib import Path
+
     from app import db as host_db
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.task_execution_repository import (
         get_task_execution_repository,
     )
+    from app.application.employee_runtime.loader import load_employee_pack_from_disk
     from app.application.employee_runtime.task_continuity import ledger_path
     from app.db.models.sales import SalesOrder
     from app.infrastructure.workspace import workspace_root
@@ -86,10 +90,25 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
     task = next(
         row for row in eval_module.load_tasks() if row["id"] == "employee_execute_requires_approval"
     )
+    assert task["employee_pack"] == "approval_clerk"
+    expected_manifest = {
+        "artifact": "employee_pack",
+        "id": "clerk",
+        "scope": "global",
+        "name": "Fixture quotation clerk",
+        "version": "1.0.0",
+        "employee_config_v2": {"tools": ["sales.quote"], "actions": {"handlers": ["agent"]}},
+    }
     review = eval_module._review_fixture_run
     observed = {}
 
     def inspect_admission(client, run, repository, checks, expected):
+        installed = load_employee_pack_from_disk("clerk")
+        pack_dir = Path(installed["pack_dir"])
+        assert pack_dir == Path(os.environ["XCAGI_MODS_ROOT"]).resolve() / "_employees" / "clerk"
+        assert installed["manifest"] == expected_manifest
+        assert json.loads((pack_dir / "manifest.json").read_text()) == expected_manifest
+        observed["pack_read"] = True
         parent_grant = client.get(f"/api/agent/runs/{run.run_id}").json()["approval"]["grant"]
         run = review(client, run, repository, checks, expected)
         assert run.status == "completed", (
@@ -141,6 +160,77 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
     assert result["coverage"]["task_admission_verified"] == 1
     assert result["coverage"]["business_effect_verified"] == 0
     assert observed["child_id"]
+    assert observed["pack_read"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "top_level_credential",
+        "private_extension",
+        "nested_credential",
+        "credential_in_label",
+        "path_selector",
+        "integer_selector",
+        "list_selector",
+        "boolean_selector",
+        "unknown_selector",
+        "null_selector",
+        "empty_manifest",
+    ],
+)
+def test_employee_eval_rejects_nonpublic_manifest_before_writing(monkeypatch, fault):
+    import copy
+    from pathlib import Path
+
+    task = copy.deepcopy(
+        next(
+            row
+            for row in eval_module.load_tasks()
+            if row["id"] == "employee_execute_requires_approval"
+        )
+    )
+    sentinel = "eval-payload-must-not-be-persisted"
+    if fault == "top_level_credential":
+        task["employee_pack"] = {"id": "clerk", "api_key": sentinel}
+    elif fault == "private_extension":
+        task["employee_pack"] = {"id": "clerk", "private": False}
+    elif fault == "nested_credential":
+        task["employee_pack"] = {
+            "employee_config_v2": {"cognition": {"agent": {"model": {"api_key": sentinel}}}}
+        }
+    elif fault == "credential_in_label":
+        task["employee_pack"] = {"name": sentinel}
+    elif fault == "path_selector":
+        task["employee_pack"] = "../" + sentinel
+    elif fault == "integer_selector":
+        task["employee_pack"] = 1
+    elif fault == "list_selector":
+        task["employee_pack"] = ["approval_clerk"]
+    elif fault == "boolean_selector":
+        task["employee_pack"] = True
+    elif fault == "unknown_selector":
+        task["employee_pack"] = sentinel
+    elif fault == "null_selector":
+        task["employee_pack"] = None
+    else:
+        task["employee_pack"] = {}
+    written = []
+    write_text = Path.write_text
+
+    def observe_write(path, text, *args, **kwargs):
+        result = write_text(path, text, *args, **kwargs)
+        if path.name == "manifest.json":
+            written.append(path)
+        return result
+
+    monkeypatch.setattr(Path, "write_text", observe_write)
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [task])
+    with pytest.raises(ValueError) as raised:
+        run_eval()
+    assert str(raised.value) == "unknown employee pack fixture"
+    assert sentinel not in str(raised.value)
+    assert written == []
 
 
 @pytest.mark.parametrize("pack", [{}, {"id": "clerk", "private": "not-a-fixture"}])

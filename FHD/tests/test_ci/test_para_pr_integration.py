@@ -37,17 +37,37 @@ def _pull(number, *, head=SHA, labels=(), merged=False):
     return {
         "number": number,
         "title": f"PR {number}",
-        "html_url": f"https://github.com/{integration.REPOSITORY}/pull/{number}",
+        "html_url": f"https://github.com/xcagi/XCMAX/pull/{number}",
         "created_at": "2026-11-19T00:00:00Z",
         "state": "closed" if merged else "open",
         "draft": False,
         "merged": merged,
         "merge_commit_sha": "e" * 40 if merged else None,
         "user": {"login": "maintainer"},
-        "base": {"ref": "main", "repo": {"full_name": integration.REPOSITORY}},
+        "base": {"ref": "main", "repo": {"full_name": "xcagi/XCMAX"}},
         "head": {"sha": head, "ref": f"feature/{number}"},
         "labels": [{"name": label} for label in labels],
     }
+
+
+@pytest.mark.parametrize("repository", ["xcagi/XCMAX", "42433422/XCMAX", "foreign/XCMAX"])
+def test_queue_targets_only_the_canonical_repository(monkeypatch, repository):
+    monkeypatch.setattr(integration, "integration_window_open", lambda: True)
+    pull = _pull(9)
+    pull["base"]["repo"]["full_name"] = repository
+    handler = MagicMock(return_value="auto_merged")
+    assert integration.process_integration_queue({9: SHA}, lambda _: pull, handler, dry_run=False)
+    assert handler.call_count == int(repository == "xcagi/XCMAX")
+
+
+@pytest.mark.parametrize("repository", ["xcagi/XCMAX", "42433422/XCMAX", "foreign/XCMAX"])
+def test_inventory_uses_current_canonical_repository(repository):
+    pull = _pull(9)
+    pull["base"]["repo"]["full_name"] = repository
+    observed = integration.yesterday_main_pulls(
+        datetime.fromisoformat("2026-11-20T04:00:00+00:00"), lambda _: [pull]
+    )
+    assert observed == ({9: pull} if repository == "xcagi/XCMAX" else {})
 
 
 @pytest.mark.parametrize("head", [SHA, "f" * 40])
@@ -63,7 +83,7 @@ def test_queue_cannot_skip_an_unready_or_changed_head(monkeypatch, head):
 
 
 def test_merge_request_is_suppressed_at_cutoff(monkeypatch):
-    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    client = sla.GitHubClient("xcagi/XCMAX", "fake")
     http = MagicMock()
     monkeypatch.setattr(client, "client", http)
     monkeypatch.setattr(sla, "integration_window_open", lambda: False)
@@ -76,7 +96,7 @@ def test_merge_request_is_suppressed_at_cutoff(monkeypatch):
 
 
 def test_integration_respects_unresolved_review_veto(monkeypatch):
-    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    client = sla.GitHubClient("xcagi/XCMAX", "fake")
     pr = client._pr_info(_pull(2), "regular")
     reviews = [
         {
@@ -109,7 +129,7 @@ def test_scheduled_workflow_uses_only_the_ordered_queue(
     monkeypatch, window_open, hold_first, behind_second, merge_order
 ):
     monkeypatch.setenv("GITHUB_TOKEN", "fake")
-    monkeypatch.setenv("GITHUB_REPOSITORY", integration.REPOSITORY)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "xcagi/XCMAX")
     monkeypatch.setenv(
         integration.QUEUE_VARIABLE,
         json.dumps([{"pr": number, "head_sha": SHA} for number in (9, 1, 2)]),
@@ -119,7 +139,7 @@ def test_scheduled_workflow_uses_only_the_ordered_queue(
     monkeypatch.setattr(sla, "load_trusted_authors", lambda _: ["maintainer"])
     monkeypatch.setattr(sla, "_append_stale", MagicMock())
     client = MagicMock(spec=sla.GitHubClient)
-    client.repo = integration.REPOSITORY
+    client.repo = "xcagi/XCMAX"
     client.get_pr.side_effect = lambda number: _pull(
         number, labels=["hold-merge"] if hold_first and number == 9 else []
     )

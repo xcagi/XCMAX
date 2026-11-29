@@ -275,41 +275,55 @@ class SQLAlchemyTaskExecutionRepository:
         history still records ``queued → waiting_approval``.
         """
         self._ensure_schema()
-        now = utc_now_iso()
         with self._session_scope() as db:
-            self.enqueue_in_session(db, run, requested_by=requested_by, priority=priority)
-            db.flush()
-            from app.db.models.agent import AgentTaskExecutionRecord
-            from app.domain.task_lifecycle.adapters import execution_transition_allowed
-            from app.domain.task_lifecycle.control import SessionBook, remember
-
-            record = db.get(AgentTaskExecutionRecord, run.run_id)
-            if record is not None and str(record.state) == "queued":
-                if not execution_transition_allowed("queued", "waiting_approval"):
-                    raise RuntimeError("队列不能从 queued 进入 waiting_approval")
-                book = SessionBook(db)
-                tenant = str(record.tenant_id or "")
-                body = book.get("agent", tenant, run.run_id)
-                body["approver"] = str(approver or record.user_id or "")
-                body["approval_requested_at"] = now
-                remember(
-                    body,
-                    at=now,
-                    source="queued",
-                    target="waiting_approval",
-                    code="approval_required",
-                    actor=str(approver or ""),
-                )
-                book.put("agent", tenant, run.run_id, body)
-                record.state = "waiting_approval"
-                record.lease_owner = None
-                record.lease_expires_at = None
-                record.heartbeat_at = None
-                record.updated_at = now
+            self.enqueue_waiting_approval_in_session(
+                db, run, requested_by=requested_by, priority=priority, approver=approver
+            )
         stored = self.get(run.run_id)
         if stored is None:
             raise RuntimeError("审批队列行未能持久化")
         return stored
+
+    def enqueue_waiting_approval_in_session(
+        self,
+        db: Session,
+        run: AgentRun,
+        *,
+        requested_by: str = "",
+        priority: int = 100,
+        approver: str = "",
+    ) -> None:
+        """Park the original run in the caller's admission transaction."""
+        now = utc_now_iso()
+        self.enqueue_in_session(db, run, requested_by=requested_by, priority=priority)
+        db.flush()
+        from app.db.models.agent import AgentTaskExecutionRecord
+        from app.domain.task_lifecycle.adapters import execution_transition_allowed
+        from app.domain.task_lifecycle.control import SessionBook, remember
+
+        record = db.get(AgentTaskExecutionRecord, run.run_id)
+        if record is not None and str(record.state) == "queued":
+            if not execution_transition_allowed("queued", "waiting_approval"):
+                raise RuntimeError("队列不能从 queued 进入 waiting_approval")
+            book = SessionBook(db)
+            tenant = str(record.tenant_id or "")
+            body = book.get("agent", tenant, run.run_id)
+            body["approver"] = str(approver or record.user_id or "")
+            body["approval_requested_at"] = now
+            remember(
+                body,
+                at=now,
+                source="queued",
+                target="waiting_approval",
+                code="approval_required",
+                actor=str(approver or ""),
+            )
+            book.put("agent", tenant, run.run_id, body)
+            record.state = "waiting_approval"
+            record.lease_owner = None
+            record.lease_expires_at = None
+            record.heartbeat_at = None
+            record.updated_at = now
 
     def claim(
         self,

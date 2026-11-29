@@ -267,6 +267,20 @@
             "max_attempts": 1
           },
           "timeout_seconds": 1800,
+          "contract_samples": [
+            {
+              "name": "super_employee.execute.dispatch",
+              "input": {
+                "tool": "codex",
+                "message": "Inspect the current workspace",
+                "request_id": "contract-super-employee-dispatch",
+                "scope": "product",
+                "transport": "dispatch",
+                "options": {}
+              },
+              "output": {"success": true, "execution_state": "queued"}
+            }
+          ],
           "required_params": [
             "tool",
             "message",

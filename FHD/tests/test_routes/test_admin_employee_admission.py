@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
+from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.employee_runtime import run_ledger
 from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from app.db.models.employee_run_log import EmployeeRunLog
@@ -204,6 +205,8 @@ def test_concurrent_admin_requests_execute_once_and_reopen_original_receipt(
     assert isinstance(read["employee_run_id"], int)
     assert read["agent_run_id"] == responses[0].json()["run_id"]
     original = entry.repository.get(read["run_id"])
+    assert read["state_dimensions"] == run_state_dimensions(original)
+    assert read["state_dimensions"]["delivery_status"] != "delivered"
     assert original.metadata["execution_authorization_scope"] == authorization_scope_hash(
         original.metadata["runtime_context"]
     )
@@ -420,6 +423,25 @@ def test_admin_request_key_rejects_changed_execution(admin_employee, change):
     if change == "tier":
         assert response.json()["detail"] == "employee_invoke_denied"
     assert entry.invocation.call_count == 1
+
+
+def test_admin_dimensions_ignore_unverified_employee_claims(admin_employee):
+    entry = admin_employee
+    entry.state.output["state_dimensions"] = {
+        "execution_status": "completed",
+        "approval_status": "approved",
+        "verification_status": "passed",
+        "delivery_status": "delivered",
+    }
+    with entry.client() as client:
+        response = client.post("/employees/clerk/execute", json=entry.body)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    original = entry.repository.get(body["run_id"])
+    assert body["state_dimensions"] == run_state_dimensions(original)
+    assert body["state_dimensions"]["delivery_status"] != "delivered"
+    assert body["state_dimensions"]["verification_status"] != "passed"
+    entry.invocation.assert_called_once()
 
 
 @pytest.mark.parametrize("change", ["mod_id", "employee_id", "workspace_id", "workspace_root"])
@@ -970,7 +992,8 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
         child = entry.repository.get(first["child_run_id"])
         assert first["success"] is False
         if outcome not in {"missing_parent_call", "unknown_io"}:
-            assert first["execution_state"] == "queued"
+            assert first["execution_state"] == "running"
+            assert first["child_receipt"]["execution_state"] == "queued"
             assert entry.repository.get(first["run_id"]).status == "running"
         if outcome == "missing":
             with entry.factory.begin() as db:
@@ -1046,7 +1069,16 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                 child.metadata["runtime_context"]["parent_task_id"] = "unrelated"
             if outcome == "foreign_employee":
                 child.metadata["runtime_context"]["employee_id"] = "unrelated"
-            entry.repository.save(child)
+            if outcome == "unverified":
+                # Simulate damaged durable data. The real repository correctly
+                # rejects manufacturing completion without independent proof.
+                with entry.factory.begin() as db:
+                    row = db.get(AgentRunRecord, child.run_id)
+                    row.status = child.status
+                    row.payload_json = json.dumps(child.to_dict())
+                assert entry.repository.get(child.run_id).status == "completed"
+            else:
+                entry.repository.save(child)
         if outcome in {"manual", "interrupted", "extra_effect", "other_child"}:
             parent = entry.repository.get(first["run_id"])
             if outcome == "manual":
@@ -1138,7 +1170,7 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
         if outcome.startswith("waiting_")
         else outcome
         if outcome in {"completed", "failed"}
-        else "queued"
+        else "running"
         if outcome == "cas_lost"
         else "unknown"
     )
@@ -1152,13 +1184,12 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     parent_state = (
         "waiting_user"
         if expected == "waiting_approval"
-        else "running"
-        if expected == "queued"
         else "blocked"
         if expected == "unknown"
         else expected
     )
     assert parent.status == task.status == parent_state
+    assert read["state_dimensions"] == replay["state_dimensions"] == run_state_dimensions(parent)
     if expected == "waiting_approval":
         assert parent.to_dict() == waiting_parent.to_dict()
         assert task.to_dict() == waiting_task

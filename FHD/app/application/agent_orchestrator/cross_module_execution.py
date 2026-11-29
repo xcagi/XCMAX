@@ -318,6 +318,8 @@ def _execute_claimed_cross_module(
     if run.status == "queued":
         run.status = "running"
         run.add_event("run.started", "原跨模块任务开始执行", {"execution_count": execution_count})
+    # Fence the original snapshot even for an already running recovery, before
+    # opening a business writer (which may use a separate Mod database).
     if not orchestrator._repo.save_if_unchanged(run, previous):
         raise WorkerLeaseLost("cross-module run changed before its claimed execution")
     products = list(checkpoint.get("qualifying") or [])

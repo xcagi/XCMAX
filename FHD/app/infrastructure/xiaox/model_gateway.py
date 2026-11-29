@@ -382,8 +382,8 @@ def _claim(
     observation: dict[str, Any] | None = None,
     verification_job: str = "",
 ) -> tuple[Any, int]:
-    from app.application.agent_orchestrator.budget import budget_exceeded_payload
     from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.domain.task_lifecycle.budget import budget_exceeded_payload
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
     from app.infrastructure.llm.model_admission import admit_model_call
 
@@ -509,8 +509,8 @@ def _finish(
     observation: dict[str, Any] | None = None,
     verification_response: dict[str, Any] | None = None,
 ) -> None:
-    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.run_models import LLMCall
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.infrastructure.billing.model_reservation import settle_model_usage
 
     settled: dict[str, Any] | None

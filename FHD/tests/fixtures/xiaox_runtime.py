@@ -25,6 +25,7 @@ from app.infrastructure.xiaox import XiaoxTransportConfig
 from app.infrastructure.xiaox.binding import (
     XiaoxBinding,
     XiaoxBindingError,
+    XiaoxBindingStore,
     XiaoxGrant,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
@@ -90,7 +91,8 @@ class Store:
         return self.get(run_id)
 
     def _validate_current(self, run, metadata, generation):
-        assert metadata["generation"] == generation
+        if metadata["generation"] != generation:
+            raise XiaoxBindingError("token_invalid", "原运行授权已被更新")
         # Match the host's first-admission exception; existing evidence still
         # requires its original goal, including after that goal was removed.
         if (
@@ -102,11 +104,27 @@ class Store:
         if self.auth_error:
             raise XiaoxBindingError(self.auth_error, "authority revoked")
 
-    def update(self, run_id, fn):
+    record_runtime_event = XiaoxBindingStore.record_runtime_event
+    begin_runtime_attempt = XiaoxBindingStore.begin_runtime_attempt
+
+    def update(self, run_id, fn, *, generation=None, guard=None):
         current = copy.deepcopy(self.run)
+        if generation is not None:
+            self._validate_current(current, current.metadata["xiaox_runtime"], generation)
+        if guard is not None:
+            guard(None, current, current.metadata["xiaox_runtime"], True)
         fn(current, current.metadata["xiaox_runtime"])
         self.run = current
         return self.get(run_id)
+
+    def publication_error_in_session(
+        self, _db, run, metadata, *, generation=None, credential_current=None
+    ):
+        try:
+            self._validate_current(run, metadata, generation)
+        except XiaoxBindingError as exc:
+            return exc
+        return None
 
     def receipt_snapshot(self, _run_id):
         rows = copy.deepcopy(self.rows)
@@ -185,7 +203,20 @@ class Transport:
         self.inputs.append(text if goal_feedback is None else goal_feedback)
         self.schemas.append(output_schema)
         self.active.set()
-        for item in self.events:
+        # Native turn/start returns a fresh identity for each host feedback turn.
+        # Preserve deliberately foreign identities used by negative tests.
+        prior_turns = self.store.run.metadata["xiaox_runtime"].get("lifecycle", {}).get("turns", {})
+        sequence = len(prior_turns) + 1
+        turn_id = "turn-one" if sequence == 1 else f"turn-{sequence}"
+        for original in self.events:
+            item = copy.deepcopy(original)
+            if item.get("turn_id") == "turn-one":
+                item["turn_id"] = turn_id
+                payload = item.get("payload") or {}
+                if payload.get("turnId") == "turn-one":
+                    payload["turnId"] = turn_id
+                if (payload.get("turn") or {}).get("id") == "turn-one":
+                    payload["turn"]["id"] = turn_id
             yield item
         if self.error:
             raise self.error

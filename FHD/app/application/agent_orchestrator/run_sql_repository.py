@@ -250,11 +250,11 @@ def _valid_planning_replacement(run: AgentRun, previous: AgentRun) -> bool:
 
 
 def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
-    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.run_model_support import (
         merge_llm_call,
         refresh_llm_totals,
     )
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
 
     snapshots = [run, *([previous] if previous else [])]
     total_floor = max(
@@ -365,6 +365,9 @@ def preserve_run_evidence(
     preserve_phase_evidence(
         run, previous, cas=allow_planning_replacement or allow_verified_xiaox_recovery
     )
+    from app.infrastructure.xiaox.lifecycle import preserve_lifecycle_evidence
+
+    preserve_lifecycle_evidence(run, previous, cas=allow_planning_replacement)
     generation, prior_generation = _planning_generation(run), _planning_generation(previous)
     if generation or prior_generation:
         if generation != prior_generation:

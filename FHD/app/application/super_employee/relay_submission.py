@@ -64,6 +64,7 @@ def _owned_run(repository, *, run_id, user_id, context, encrypted_only=True):
 
 def project(run, *, relay_service) -> dict[str, Any]:
     from app.application.agent_orchestrator.approval_grant import issue_approval_grant
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 
     step = run.steps[0]
     relay = step.params["relay"]
@@ -92,6 +93,7 @@ def project(run, *, relay_service) -> dict[str, Any]:
         client_request_id=relay["client_request_id"],
         relay_id=relay["relay_id"],
         kind=PROFILE_RELAY_KINDS[step.params["tool"]],
+        state_dimensions=run_state_dimensions(run),
     )
     if run.status == "waiting_user":
         task.update(

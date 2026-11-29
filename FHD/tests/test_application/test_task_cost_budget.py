@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app.application.agent_orchestrator.budget import (
+from app.domain.task_lifecycle.budget import (
     apply_ai_budget_metadata,
     budget_exceeded_payload,
     extract_ai_cost_budget_units,

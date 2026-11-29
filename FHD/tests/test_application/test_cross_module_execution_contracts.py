@@ -74,9 +74,24 @@ def _reopen(env):
     set_task_execution_repository_for_tests(env["queue"])
 
 
-def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client):
+def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client, monkeypatch):
+    from app.application.agent_orchestrator import cross_module_chain as chain
+    from app.application.agent_orchestrator.business_write_guard import capture_worker_claim
+    from app.db.models.agent import AgentRunRecord
+
     env = contract_client
     task_id = "contract-bound-import"
+    import_products = chain.import_products
+    writes = []
+
+    def import_after_durable_start(db, rows):
+        claim = capture_worker_claim()
+        assert claim is not None
+        assert db.get(AgentRunRecord, claim[0]).status == "running"
+        writes.append(claim[0])
+        return import_products(db, rows)
+
+    monkeypatch.setattr(chain, "import_products", import_after_durable_start)
     created, original = _completed(env, task_id)
     checkpoint = original.metadata["runtime_context"]["cross_module_checkpoint"]
     _reopen(env)
@@ -139,6 +154,7 @@ def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client
     with env["factory"]() as db:
         assert db.query(env["approval_model"]).count() == 1
         assert db.get(env["approval_model"], _approval_id(created)).status == "approved"
+    assert writes == [original.run_id]
 
 
 @pytest.mark.parametrize("fault", ["deleted", "corrupted"])

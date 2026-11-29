@@ -219,6 +219,9 @@ def _settle_receipt(run: AgentRun, result: dict[str, Any]) -> None:
 def _delegated_result(
     stored: dict[str, Any], child_id: str, child: dict[str, Any]
 ) -> dict[str, Any]:
+    # This wrapper has already delegated once. A queued child does not put the
+    # parent back in an executable queue; retain the child's own state below.
+    state = "running" if child["execution_state"] == "queued" else child["execution_state"]
     return {
         "employee_run_id": stored.get("employee_run_id"),
         "attempts": stored.get("attempts", 1),
@@ -226,8 +229,8 @@ def _delegated_result(
         "agent_run_id": child_id,
         "child_receipt": child,
         "data": child.get("final_output", {}),
-        "execution_state": child["execution_state"],
-        "success": child["execution_state"] == "completed",
+        "execution_state": state,
+        "success": state == "completed",
         **({"requires_reconciliation": True} if child["execution_state"] == "unknown" else {}),
     }
 
@@ -421,6 +424,8 @@ def _save_child_receipt(service: AgentOrchestrator, run: AgentRun, previous: Age
 
 
 def _receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
     stored = run.final_output.get("admin_employee_receipt")
     result = copy.deepcopy(stored) if isinstance(stored, dict) else {}
     state = execution_result_pending_state(result) or _payload_status(
@@ -440,6 +445,7 @@ def _receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
         idempotency_key=run.metadata["admin_employee_key"],
         turn_id=run.metadata["admin_employee_key"],
         execution_state=state,
+        state_dimensions=run_state_dimensions(run),
         success=state == "completed",
         deduplicated=replay,
         execution_accepted=state not in {"completed", "failed", "cancelled", "rejected"},

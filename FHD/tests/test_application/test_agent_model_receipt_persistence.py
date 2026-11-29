@@ -148,12 +148,12 @@ def test_sql_model_receipts_survive_legal_context_updates(tmp_path, context_chan
 
 
 def test_sql_redecoded_model_receipt_reuses_original_observation(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.trace_model_usage import (
         ModelUsageRecorder,
         _extract_llm_calls,
         _record_llm_usage_entry,
     )
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
@@ -194,12 +194,12 @@ def test_sql_redecoded_model_receipt_reuses_original_observation(tmp_path, monke
 
 
 def test_sql_late_model_ledger_receipt_completes_original_observation(tmp_path, monkeypatch):
-    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.trace_model_usage import (
         ModelUsageRecorder,
         _extract_llm_calls,
         _record_llm_usage_entry,
     )
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.infrastructure.billing import model_usage
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
@@ -290,8 +290,8 @@ def test_sql_recorded_model_ledger_identity_cannot_change(tmp_path, field):
 @pytest.mark.parametrize("terminal", [False, True])
 @pytest.mark.parametrize("stale_output", [False, True])
 def test_sql_model_final_output_projects_all_retained_receipts(tmp_path, terminal, stale_output):
-    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.trace_model_usage import ModelUsageRecorder
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.fastapi_routes.domains.agent.route_support import public_run_dict
 
     engine = create_engine(f"sqlite:///{tmp_path / 'model-output.db'}")

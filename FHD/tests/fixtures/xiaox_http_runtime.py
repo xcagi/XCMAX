@@ -319,6 +319,12 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             bridge = state.servers[-1].state.xiaox_tool_bridge
             binding = bridge.store.authenticate(self.config.mcp_token)
             state.bridge, state.token = bridge, self.config.mcp_token
+            # Native SDK identities are fresh for each attempt, including after
+            # a SQL-only restart. Deliberately keep business callbacks before
+            # turn/started to exercise the persisted dispatch-intent race.
+            turn_number = len((binding.metadata.get("lifecycle") or {}).get("turns", {})) + 1
+            turn_id = f"dynamic-fixture-turn-{turn_number}"
+            item_id = f"dynamic-fixture-message-{turn_number}"
 
             def execute(tool_id, action, params, call_id):
                 described = bridge.invoke(
@@ -360,15 +366,19 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                         break
                 reply = state.reply
             for method, payload in (
-                ("turn/started", {"turn": {"status": "inProgress"}}),
-                ("item/completed", {"item": {"type": "agentMessage", "text": reply}}),
-                ("turn/completed", {"turn": {"status": "completed"}}),
+                ("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}}),
+                (
+                    "item/completed",
+                    {"item": {"id": item_id, "type": "agentMessage", "text": reply}},
+                ),
+                ("turn/completed", {"turn": {"id": turn_id, "status": "completed"}}),
             ):
                 yield {
                     "method": method,
                     "payload": payload,
                     "thread_id": "dynamic-chat-fixture",
-                    "turn_id": "dynamic-fixture-turn",
+                    "turn_id": turn_id,
+                    "item_id": item_id if method.startswith("item/") else None,
                 }
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")

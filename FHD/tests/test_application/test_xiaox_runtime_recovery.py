@@ -346,12 +346,12 @@ def test_finalization_storage_failure_still_releases_owned_coordinator(
             raise failure
         return snapshot(run_id)
 
-    def update_with_failure(run_id, mutation):
+    def update_with_failure(run_id, mutation, **options):
         candidate = copy.deepcopy(store.run)
         mutation(candidate, candidate.metadata["xiaox_runtime"])
         if failure_stage == "terminal_write" and "xiaox_result" in candidate.final_output:
             raise failure
-        return update(run_id, mutation)
+        return update(run_id, mutation, **options)
 
     monkeypatch.setattr(store, "close", close_with_failure)
     monkeypatch.setattr(store, "receipt_snapshot", snapshot_with_failure)
@@ -397,12 +397,12 @@ def test_original_callback_error_survives_finalization_storage_failure(
     else:
         update = store.update
 
-        def terminal_unavailable(run_id, mutation):
+        def terminal_unavailable(run_id, mutation, **options):
             candidate = copy.deepcopy(store.run)
             mutation(candidate, candidate.metadata["xiaox_runtime"])
             if "xiaox_result" in candidate.final_output:
                 unavailable()
-            return update(run_id, mutation)
+            return update(run_id, mutation, **options)
 
         monkeypatch.setattr(store, "update", terminal_unavailable)
 
@@ -542,12 +542,12 @@ def test_cancellation_survives_revocation_and_terminal_write_failure(
     if fail_terminal_write:
         update = store.update
 
-        def terminal_unavailable(run_id, mutation):
+        def terminal_unavailable(run_id, mutation, **options):
             candidate = copy.deepcopy(store.run)
             mutation(candidate, candidate.metadata["xiaox_runtime"])
             if "xiaox_result" in candidate.final_output:
                 raise RuntimeError("injected terminal-write outage")
-            return update(run_id, mutation)
+            return update(run_id, mutation, **options)
 
         monkeypatch.setattr(store, "update", terminal_unavailable)
 

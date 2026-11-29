@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
+from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.desktop_relay import e2ee
 from app.application.desktop_relay.execution import ExecutionPorts, RelayTaskExecutor
 from app.application.desktop_relay.polling import PollingPorts, RelayTaskDelivery
@@ -456,6 +457,10 @@ def test_mobile_original_ciphertext_waits_for_core_approval_then_recovers_same_r
         waiting = response.json()["data"]["task"]
         assert waiting["canonical"] is True and waiting["status"] == "waiting_approval"
         assert waiting["task_id"] == waiting["agent_run_id"]
+        assert waiting["state_dimensions"] == run_state_dimensions(
+            relay.core.repo.get(waiting["agent_run_id"])
+        )
+        assert waiting["state_dimensions"]["approval_status"] == "pending"
         assert (
             waiting["payload"] == envelope
             and waiting["client_request_id"] == body["client_request_id"]
@@ -489,6 +494,7 @@ def test_mobile_original_ciphertext_waits_for_core_approval_then_recovers_same_r
         task = client.get("/relay/tasks/" + waiting["task_id"]).json()["data"]["task"]
         assert task["canonical"] is True and task["agent_run_id"] == waiting["agent_run_id"]
         assert task["task_id"] != waiting["task_id"] and task["status"] == "queued"
+        assert task["state_dimensions"] == run_state_dimensions(run)
         assert {key: task["payload"][key] for key in envelope} == envelope
         assert (
             client.get("/relay/tasks", params=lookup).json()["data"]["task"]["task_id"]

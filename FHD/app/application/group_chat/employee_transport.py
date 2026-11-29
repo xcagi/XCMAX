@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from app.application.group_chat.constants import _SUPER_EMPLOYEE_RELAY_KINDS
@@ -88,6 +89,7 @@ class EmployeeTransport:
             "agent_run_id": str(result.get("agent_run_id") or ""),
             "agent_task_id": str(result.get("task_id") or ""),
             "approval": result.get("approval"),
+            "state_dimensions": copy.deepcopy(result.get("state_dimensions") or {}),
             "branch_context": branch_context,
             "reconciliation_required": uncertain,
         }

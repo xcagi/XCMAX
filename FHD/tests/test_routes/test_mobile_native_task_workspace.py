@@ -31,8 +31,8 @@ def native():
         user_id="owner", tenant_id="tenant"
     )
     yield TestClient(app), repo
-    set_agent_run_repository_for_tests(None)
     set_task_execution_repository_for_tests(None)
+    set_agent_run_repository_for_tests(None)
 
 
 def test_mobile_reads_the_original_desktop_task_and_later_execution_receipt(native):
@@ -84,9 +84,9 @@ def test_mobile_reads_the_original_desktop_task_and_later_execution_receipt(nati
     # The original runtime changes state, then both client surfaces read the
     # same persisted identity and result. No mobile task mirror is created.
     apply_approved_step(original, step, approved_by="owner")
-    for status in ("queued", "running"):
-        original.status = status
-        repo.save(original)
+    repo.save(original)
+    step.status = original.status = "running"
+    repo.save(original)
     receipt = {"success": True, "execution_status": "committed", "receipt_id": "inventory-1"}
     step.status = original.status = "completed"
     step.output = dict(receipt)

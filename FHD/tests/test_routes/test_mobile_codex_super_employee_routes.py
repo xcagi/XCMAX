@@ -79,10 +79,11 @@ async def test_mobile_admin_codex_messages_uses_bearer_user_id_when_user_is_deta
 
 
 @pytest.mark.asyncio
-async def test_mobile_admin_codex_invoke_passes_mobile_context(ext_mod, trusted_actor):
+async def test_mobile_admin_codex_invoke_passes_mobile_context(ext_mod, trusted_actor, monkeypatch):
     actor = trusted_actor(user_id=8, role="admin")
     with actor.factory.begin() as db:
         db.get(HostSession, actor.session_row_id).account_kind = "admin"
+    monkeypatch.delenv("XCMAX_FACTORY_CAPABILITY_TOKEN", raising=False)
     expected_context = request_runtime_context(actor.request)
     seen: dict[str, object] = {}
 

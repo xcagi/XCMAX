@@ -130,6 +130,51 @@ def _deny_runtime_approval(method: str, _params: dict | None) -> dict:
     return {}  # No affirmative authorization for an unknown server request.
 
 
+def _event_turn(payload: dict[str, Any], thread_id: str, turn_id: str = "") -> str:
+    """Validate every declared identity before attaching the host's scope.
+
+    SDK 0.171 routes known and unknown notices by one selected turn identity.
+    Product adapters must reject conflicting fields instead of masking them
+    with the currently selected thread/turn. This never schedules or retries.
+    """
+    if payload.get("threadId") != thread_id:
+        raise XiaoxTransportError(
+            "xiaox_scope_mismatch",
+            "Runtime event belongs to a different thread",
+            outcome_unknown=True,
+        )
+    identities = [payload["turnId"]] if "turnId" in payload else []
+    if "turn" in payload:
+        turn = payload["turn"]
+        identities.append(turn.get("id") if isinstance(turn, dict) else None)
+    if not identities or any(
+        not isinstance(value, str) or not value.strip() for value in identities
+    ):
+        raise XiaoxTransportError(
+            "xiaox_invalid_event", "Runtime event has no valid turn identity", outcome_unknown=True
+        )
+    if any(value != (turn_id or identities[0]) for value in identities):
+        raise XiaoxTransportError(
+            "xiaox_scope_mismatch",
+            "Runtime event belongs to a different turn",
+            outcome_unknown=True,
+        )
+    item_ids = [payload["itemId"]] if "itemId" in payload else []
+    if "item" in payload:
+        item = payload["item"]
+        item_ids.append(item.get("id") if isinstance(item, dict) else None)
+    if item_ids and (
+        any(not isinstance(value, str) or not value.strip() for value in item_ids)
+        or any(value != item_ids[0] for value in item_ids)
+    ):
+        raise XiaoxTransportError(
+            "xiaox_invalid_event",
+            "Runtime event has conflicting item identity",
+            outcome_unknown=True,
+        )
+    return str(identities[0])
+
+
 def _close_sdk_client(client: Any, job: WindowsRuntimeJob | None = None) -> None:
     # SDK 0.171.0 waits indefinitely for a reader response, and close() does not
     # wake those waiters. Release callers before terminating owned processes.
@@ -550,6 +595,12 @@ class XiaoxTransport:
                         client.turn_start, self.thread_id, [], params, outcome_unknown=True
                     )
                 self.turn_id = result.turn.id
+                if not isinstance(self.turn_id, str) or not self.turn_id.strip():
+                    raise XiaoxTransportError(
+                        "xiaox_invalid_event",
+                        "Runtime started an invalid turn",
+                        outcome_unknown=True,
+                    )
                 yield {
                     "method": "turn/started",
                     "thread_id": self.thread_id,
@@ -576,12 +627,7 @@ class XiaoxTransport:
                         payload = payload.model_dump(by_alias=True, mode="json", exclude_unset=True)
                     else:
                         payload = dict(payload.params)
-                    if payload.get("threadId", self.thread_id) != self.thread_id:
-                        raise XiaoxTransportError(
-                            "xiaox_scope_mismatch",
-                            "Runtime event belongs to a different thread",
-                            outcome_unknown=True,
-                        )
+                    _event_turn(payload, self.thread_id, self.turn_id)
                     if notice.method == "turn/started":
                         continue
                     event = {
@@ -592,6 +638,8 @@ class XiaoxTransport:
                     }
                     if isinstance(payload.get("item"), dict):
                         event["item_id"] = payload["item"].get("id")
+                    elif "itemId" in payload:
+                        event["item_id"] = payload["itemId"]
                     if notice.method == "turn/completed":
                         turn = payload.get("turn", {})
                         if turn.get("id") != self.turn_id or turn.get("status") not in {
@@ -637,6 +685,7 @@ class XiaoxTransport:
             raise XiaoxTransportError("xiaox_session_invalid", "No idle scoped thread")
         self._streaming = True
         compact_turn = ""
+        compact_item_seen = False
         client = self._client
         completed = False
         # 0.171 routes every turn-scoped notice away from next_notification().
@@ -646,37 +695,40 @@ class XiaoxTransport:
         subscription = client.register_goal_operation(self.thread_id)
         try:
             async with asyncio.timeout(self.config.turn_timeout_seconds):
-                await self._call(client.thread_compact, self.thread_id)
+                await self._call(client.thread_compact, self.thread_id, outcome_unknown=True)
                 while True:
                     notice = await self._call(
                         client.next_goal_notification,
                         subscription,
                         timeout=self.config.turn_timeout_seconds,
+                        outcome_unknown=True,
                     )
                     payload = notice.payload
                     if hasattr(payload, "model_dump"):
                         payload = payload.model_dump(by_alias=True, mode="json")
                     else:
                         payload = dict(payload.params)
-                    if payload.get("threadId") != self.thread_id:
-                        continue
+                    compact_turn = _event_turn(payload, self.thread_id, compact_turn)
                     if (
                         notice.method == "item/completed"
                         and payload.get("item", {}).get("type") == "contextCompaction"
                     ):
-                        compact_turn = payload.get("turnId", "")
+                        compact_item_seen = True
                     if notice.method == "turn/completed":
                         turn = payload.get("turn", {})
-                        if turn.get("status") != "completed":
+                        if turn.get("status") != "completed" or not compact_item_seen:
                             raise XiaoxTransportError(
-                                "xiaox_compaction_failed", "Runtime compaction did not complete"
+                                "xiaox_compaction_failed",
+                                "Runtime compaction did not complete",
+                                outcome_unknown=True,
                             )
-                        if compact_turn and turn.get("id") == compact_turn:
-                            completed = True
-                            return {"thread_id": self.thread_id, "turn_id": compact_turn}
+                        completed = True
+                        return {"thread_id": self.thread_id, "turn_id": compact_turn}
         except TimeoutError:
             raise XiaoxTransportError(
-                "xiaox_timeout", "Runtime compaction completion was not observed"
+                "xiaox_timeout",
+                "Runtime compaction completion was not observed",
+                outcome_unknown=True,
             ) from None
         finally:
             self._streaming = False

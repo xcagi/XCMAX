@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.employee_runtime.task_continuity import (
     TaskContinuityRuntime,
     audit_employee_task_ledger,
@@ -140,6 +141,9 @@ def test_registered_plan_persists_one_original_run_without_json_ledger(continuit
     assert original is not None and original.metadata["persistence"]["durable"] is True
     assert original.steps[0].node_id == "original-read"
     assert len(original.tool_calls) == 1
+    assert first["state_dimensions"] == run_state_dimensions(original)
+    assert first["state_dimensions"]["execution_status"] == "completed"
+    assert first["state_dimensions"]["verification_status"] == "not_required"
     assert not ledger_path(case.workspace).exists()
     replay = case.invoke(steps=_steps())
     read = case.invoke("read", task_id=first["task_id"])
@@ -151,6 +155,7 @@ def test_registered_plan_persists_one_original_run_without_json_ledger(continuit
         == first["agent_run_id"]
     )
     assert len(case.calls) == 1
+    assert replay["state_dimensions"] == read["state_dimensions"] == resumed["state_dimensions"]
 
 
 def test_employee_entry_uses_the_same_authorized_fixed_plan(continuity_case):

@@ -15,7 +15,6 @@ from typing import Any, Literal
 
 from sqlalchemy.exc import IntegrityError
 
-from app.application.agent_orchestrator.budget import apply_ai_budget_metadata
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
@@ -33,6 +32,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
 )
 from app.domain.task_lifecycle.agent_runtime_results import base_runtime_result
+from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,

@@ -11,6 +11,7 @@ import pytest
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import consume_approval_grant
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.super_employee import canonical
 from app.application.super_employee.profiles import CODEX_PROFILE
 from app.application.super_employee_service import SuperEmployeeService
@@ -99,6 +100,13 @@ def test_public_sync_and_stream_share_waiting_sql_run_without_native_execution(c
     assert run.metadata["persistence"]["durable"] is True
     assert run.steps[0].risk == "high" and run.steps[0].idempotent is False
     assert run.steps[0].attempt_count == 0 and run.tool_calls == []
+    assert (
+        first["state_dimensions"]
+        == events[-1]["result"]["state_dimensions"]
+        == (run_state_dimensions(run))
+    )
+    assert first["state_dimensions"]["approval_status"] == "pending"
+    assert first["state_dimensions"]["execution_status"] == "not_started"
     assert "factory-secret-canary" not in json.dumps(run.to_dict())
     assert len(core.repo.list_recent()) == 1
     assert (
@@ -114,6 +122,14 @@ def test_real_approval_dispatches_once_through_default_executor_and_verifies_out
     core, monkeypatch
 ):
     calls = []
+    native = core.service._invoke_native
+
+    def claimed_dimensions(**kwargs):
+        result = native(**kwargs)
+        result["state_dimensions"] = {"delivery_status": "delivered", "execution_status": "failed"}
+        return result
+
+    monkeypatch.setattr(core.service, "_invoke_native", claimed_dimensions)
     monkeypatch.setattr(
         core.service,
         "_compose_direct_chat_reply",
@@ -133,10 +149,38 @@ def test_real_approval_dispatches_once_through_default_executor_and_verifies_out
     replay = core.service.invoke(user_id=core.actor.user_id, message="task", context=core.context)
     assert replay["run_id"] == completed.run_id and replay["success"] is True
     assert replay["assistant_message"]["body"] == "original output"
+    assert replay["state_dimensions"] == run_state_dimensions(completed)
+    assert replay["state_dimensions"]["execution_status"] == "completed"
+    assert replay["state_dimensions"]["delivery_status"] == "ready"
     assert len(calls) == 1
     request = core.service._messages.read_dispatch_request(core.actor.user_id, "original-request")
     assert request["raw_context"]["agent_run_id"] == completed.run_id
     assert "_actor_authorization" not in request["raw_context"]
+
+
+def test_group_adapter_preserves_core_approval_dimensions_without_using_input_claims(
+    core, monkeypatch
+):
+    from app.application.group_chat.employee_transport import EmployeeTransport
+    from app.application.group_chat.protocols import EmployeeProviders
+
+    monkeypatch.setattr(core.service, "_invoke_native", lambda **kw: pytest.fail("native bypass"))
+    adapter = EmployeeTransport(
+        EmployeeProviders(relay=lambda: None, super_employee=lambda employee: core.service),
+        lambda **kwargs: pytest.fail("direct relay bypass"),
+        runtime_context=core.context,
+    )
+    response = adapter.invoke_super_employee_task(
+        employee_id=CODEX_PROFILE.employee_id,
+        task="original group task",
+        input_data={"state_dimensions": {"approval_status": "approved"}},
+        user_id=core.actor.user_id,
+    )
+    run = core.repo.get(response["agent_run_id"])
+    assert response["status"] == "waiting_approval" and response["success"] is False
+    assert response["state_dimensions"] == run_state_dimensions(run)
+    assert response["state_dimensions"]["approval_status"] == "pending"
+    assert run.tool_calls == []
 
 
 def test_accepted_para_receipt_never_becomes_completed(core, monkeypatch):

@@ -213,7 +213,7 @@ class StepExecution:
         # Reserve each in-flight call in the ordinary ledger before releasing
         # admission; the slow tool execution remains genuinely concurrent.
         with self._admission_lock:
-            from app.application.agent_orchestrator.budget import budget_exceeded_payload
+            from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
             self.usage.refresh_run_cost_metadata(run)
             denial = budget_exceeded_payload(

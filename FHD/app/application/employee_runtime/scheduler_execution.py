@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_pending_state,
-    execution_result_proven_not_executed,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -34,58 +33,77 @@ def _execute_job_task(
     workspace_root: str | None,
     session_id: str | None,
     source: str,
+    runtime_context: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], str]:
-    """执行单个 job 的任务，返回 (ok, result, error)。"""
-    try:
-        from app.application.employee_runtime.executor import execute_employee_task_local
-    except ImportError:
-        logger.exception("employee cron runtime unavailable before execution")
-        error = "宿主未配置员工运行时，任务尚未执行"
+    """Admit the frozen occurrence; only the shared dispatcher executes tools."""
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_repository import (
+        get_task_execution_repository,
+    )
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
+    from app.application.employee_runtime.scheduler_canonical import submit_occurrence
+
+    context = dict(runtime_context or {})
+    if str(context.get("user_id") or "") != str(user_id) or not context.get("tenant_id"):
+        error = "定时任务缺少可信账号与租户绑定，任务尚未执行"
         return (
             False,
             {
                 "success": False,
                 "error": error,
+                "error_code": "employee_cron_identity_required",
+                "execution_state": "blocked",
+                "retryable": False,
                 "execution": {"outcome": "not_executed", "committed": False},
             },
             error,
         )
-
     try:
-        payload = dict(input_data or {})
-        payload.setdefault("trigger", source)
-        payload.setdefault("cron_job_id", job.job_id)
-        payload.setdefault("approved_write", False)
-        payload.setdefault("allow_write", False)
-        result = execute_employee_task_local(
-            job.employee_id,
-            task or job.task,
-            payload,
-            user_id=user_id,
-            workspace_root=workspace_root,
-            session_id=session_id,
-        )
-        ok = bool(result.get("success")) and not execution_result_pending_state(result)
-        error = "" if ok else _facade()._result_error(result)
-        if (
-            not ok
-            and not execution_result_pending_state(result)
-            and not execution_result_proven_not_executed(result)
+        if workspace_root:
+            if context.get("workspace_root") not in {None, "", workspace_root}:
+                raise UnifiedTaskConflictError("定时任务的工作区与可信绑定不一致")
+            context["workspace_root"] = workspace_root
+        repository, queue = get_agent_run_repository(), get_task_execution_repository()
+        if not isinstance(repository, SQLAlchemyAgentRunRepository) or not isinstance(
+            queue, SQLAlchemyTaskExecutionRepository
         ):
-            # Upstream employees may catch an exception after an effect and
-            # return only success=False. Failure alone never authorizes replay.
-            result = {
-                **result,
-                "execution_state": "unknown",
-                "reconciliation_required": True,
+            raise UnifiedTaskConflictError("定时任务需要统一的 SQL 任务与执行队列")
+        if job.next_run_at is None:
+            raise UnifiedTaskConflictError("定时任务缺少冻结的计划时间")
+        result = submit_occurrence(
+            job,
+            task=task or job.task,
+            payload=dict(input_data or {}),
+            context=context,
+            scheduled_for=job.next_run_at,
+            repository=repository,
+            queue=queue,
+        )
+        return (
+            bool(result["success"]),
+            result,
+            "" if result["success"] else "请读取或处理原定时任务",
+        )
+    except UnifiedTaskConflictError as exc:
+        return (
+            False,
+            {
+                "success": False,
+                "error": str(exc),
+                "error_code": "employee_cron_scope_conflict",
+                "execution_state": "blocked",
                 "retryable": False,
-            }
-        if not error:
-            error = "employee task failed"
-        return (ok, result, error)
+                "execution": {"outcome": "not_executed", "committed": False},
+            },
+            str(exc),
+        )
     except RECOVERABLE_ERRORS:
-        logger.exception("run employee cron job failed")
-        error = "员工定时任务执行结果待核对"
+        logger.exception("employee cron admission unavailable")
+        error = "定时任务状态暂不可核对，请读取原任务，勿重新派发"
         return (
             False,
             {
@@ -108,14 +126,13 @@ def _apply_job_outcome(
     finished: datetime,
     result: dict[str, Any] | None = None,
 ) -> None:
-    """根据执行结果更新 job 状态（含重试调度与告警）。必须在 _facade()._lock 内调用。"""
+    """Project one scoped receipt onto a response copy; never schedule retries."""
     job.running = False
     job.runs_total += 1
     job.last_run_at = finished
     job.last_duration_ms = duration_ms
     pending = execution_result_pending_state(result or {})
-    if not ok and not pending and not execution_result_proven_not_executed(result or {}):
-        pending = "unknown"
+    job.pending_execution = {}
     if pending:
         job.last_status = pending
         job.last_error = "原任务尚未完成或结果待核对，请处理原任务，不可重新派发。"
@@ -143,18 +160,6 @@ def _apply_job_outcome(
             job.retry_count = 0
             job.next_retry_at = None
             logger.warning("employee cron job blocked by configuration job_id=%s", job.job_id)
-        elif job.max_retries > 0 and job.retry_count < job.max_retries:
-            job.retry_count += 1
-            job.last_status = "retrying"
-            backoff = _facade()._retry_backoff_seconds(job.retry_count)
-            job.next_retry_at = finished + timedelta(seconds=backoff)
-            logger.info(
-                "employee cron job retry scheduled job_id=%s retry=%d/%d backoff=%.0fs",
-                job.job_id,
-                job.retry_count,
-                job.max_retries,
-                backoff,
-            )
         else:
             job.last_status = "failed"
             job.retry_count = 0
@@ -180,38 +185,58 @@ def run_employee_cron_job(
     workspace_root: str | None = None,
     session_id: str | None = None,
     source: str = "manual",
+    runtime_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run a configured employee cron job immediately.
+    """Submit one configured occurrence under the original SQL task identity.
 
-    仅证明未发生副作用的失败可有限退避重试；未决结果保留原执行并阻止重发。
+    In-memory jobs contain schedule configuration only. Restart, parallel callers
+    and a different tenant must all consult their own canonical task/run.
     """
+    import copy
+
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.employee_runtime.scheduler_canonical import registered_contexts
+
     jid = str(job_id or "").strip()
     with _facade()._lock:
         _facade()._ensure_jobs_locked()
-        job = _facade()._jobs.get(jid)
-        if job is None:
+        configured = _facade()._jobs.get(jid)
+        if configured is None:
             return {"success": False, "error": f"unknown employee cron job: {jid}"}
-        if job.pending_execution:
-            return {
-                "success": False,
-                "error_code": "employee_cron_pending_execution",
-                "error": job.last_error,
-                "job": job.to_dict(),
-                "result": dict(job.pending_execution),
-            }
-        if job.running:
-            return {
-                "success": False,
-                "error": f"employee cron job already running: {jid}",
-                "job": job.to_dict(),
-            }
-        job.running = True
-        job.last_status = "running"
-        if source == "manual":
-            job.retry_count = 0
-            job.next_retry_at = None
+        job = copy.deepcopy(configured)
+        if job.next_run_at is None:
+            job.next_run_at = _facade()._next_daily_run(
+                datetime.now(ZoneInfo(job.timezone or "UTC")), job.hour, job.minute
+            )
+    if source == "cron" and runtime_context is None:
+        repository = get_agent_run_repository()
+        contexts = (
+            registered_contexts(job, repository)
+            if isinstance(repository, SQLAlchemyAgentRunRepository)
+            else []
+        )
+        results = [
+            run_employee_cron_job(
+                jid,
+                source="cron",
+                user_id=int(context["user_id"]),
+                runtime_context=context,
+                workspace_root=context.get("workspace_root"),
+            )
+            for context in contexts
+        ]
+        with _facade()._lock:
+            configured.next_run_at = _facade()._next_daily_run(
+                datetime.now(ZoneInfo(job.timezone or "UTC")), job.hour, job.minute
+            )
+        return {
+            "success": bool(results) and all(row["success"] for row in results),
+            "job": configured.to_dict(),
+            "registered_scopes": len(results),
+        }
     started = datetime.now(UTC)
-    (ok, result, error) = _facade()._execute_job_task(
+    ok, result, error = _facade()._execute_job_task(
         job,
         task=task,
         input_data=input_data,
@@ -219,13 +244,18 @@ def run_employee_cron_job(
         workspace_root=workspace_root,
         session_id=session_id,
         source=source,
+        runtime_context=runtime_context,
     )
     finished = datetime.now(UTC)
-    duration_ms = round((finished - started).total_seconds() * 1000, 1)
-    with _facade()._lock:
-        job = _facade()._jobs[jid]
-        _facade()._apply_job_outcome(
-            job, ok=ok, error=error, duration_ms=duration_ms, finished=finished, result=result
-        )
-        job_dict = job.to_dict()
-    return {"success": ok, "job": job_dict, "result": result}
+    _facade()._apply_job_outcome(
+        job,
+        ok=ok,
+        error=error,
+        duration_ms=round((finished - started).total_seconds() * 1000, 1),
+        finished=finished,
+        result=result,
+    )
+    output = {"success": ok, "job": job.to_dict(), "result": result}
+    if execution_result_pending_state(result):
+        output["error_code"] = "employee_cron_pending_execution"
+    return output

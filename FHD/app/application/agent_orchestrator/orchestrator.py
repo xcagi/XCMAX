@@ -9,11 +9,6 @@ from typing import Any, cast
 from uuid import UUID
 
 from app.application.agent_orchestrator.artifact_ingestion import ingest_artifact_to_dataset
-from app.application.agent_orchestrator.budget import (
-    apply_ai_budget_metadata,
-    budget_exceeded_payload,
-    refresh_ai_budget_metadata,
-)
 from app.application.agent_orchestrator.clarification import (
     apply_clarification_answer,
     apply_plan_confirmation,
@@ -53,6 +48,11 @@ from app.application.workflow.workflow_types import (
 )
 from app.di.registry import get_service_registry
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+from app.domain.task_lifecycle.budget import (
+    apply_ai_budget_metadata,
+    budget_exceeded_payload,
+    refresh_ai_budget_metadata,
+)
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)

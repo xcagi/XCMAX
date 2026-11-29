@@ -302,10 +302,10 @@ def execute_authorized_compensation(
     runtime_context: dict[str, Any],
 ) -> dict[str, Any]:
     """Undo is a new action, not authority inherited from an approved create."""
-    from app.application.agent_orchestrator.budget import budget_exceeded_payload
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.agent_orchestrator.tool_spec import validate_tool_call
+    from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
     concrete = dict(params)
     concrete.pop("_runtime_context", None)
