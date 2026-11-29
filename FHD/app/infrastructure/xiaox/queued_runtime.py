@@ -478,7 +478,8 @@ def enqueue_resume(
     with repository.transaction() as db:
         execution = db.get(AgentTaskExecutionRecord, parent.run_id)
         if recovery_receipt and (
-            execution is None or execution.state != "unknown"
+            execution is None
+            or execution.state != "unknown"
             or execution.last_error_code != "needs_verification"
         ):
             raise XiaoxBindingError("binding_conflict", "原队列不存在待核对的模型请求")
@@ -493,7 +494,9 @@ def enqueue_resume(
                 or control.get("effects")
             ):
                 raise XiaoxBindingError("reconciliation_required", "原执行权或业务效果尚未核对")
-            if not recovery_receipt and not execution_requeue_allowed(str(execution.state), retryable=True):
+            if not recovery_receipt and not execution_requeue_allowed(
+                str(execution.state), retryable=True
+            ):
                 raise XiaoxBindingError("binding_conflict", "原任务仍有执行权或已经结束")
             matched = (
                 db.query(AgentTaskExecutionRecord)
@@ -522,8 +525,14 @@ def enqueue_resume(
                 else "原模型回执已核对，继续原任务",
                 {"model_request_id": recovery_receipt[1], "request_key": recovery_receipt[0]},
             )
-            remember(control, at=utc_now_iso(), source="unknown", target="blocked",
-                     code="xiaox_model_receipt_recovered", actor="")
+            remember(
+                control,
+                at=utc_now_iso(),
+                source="unknown",
+                target="blocked",
+                code="xiaox_model_receipt_recovered",
+                actor="",
+            )
             book.put("agent", tenant, current.run_id, control)
             execution.state = "blocked"
         elif prepare is not None:
@@ -593,7 +602,10 @@ def enqueue_resume(
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚未确定，不能重放")
         mutation(current, metadata)
         if not repository.save_if_unchanged_in_session(
-            db, current, parent, allow_verified_xiaox_recovery=bool(recovery_receipt) or setup_retry or legacy_pause
+            db,
+            current,
+            parent,
+            allow_verified_xiaox_recovery=bool(recovery_receipt) or setup_retry or legacy_pause,
         ):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
         queue.enqueue_in_session(db, current, requested_by=current.user_id, retryable=True)

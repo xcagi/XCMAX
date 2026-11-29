@@ -469,8 +469,9 @@ def test_owned_docx_preview_uses_only_verified_upload(monkeypatch, scenario):
     opened.assert_called_once_with(row.storage_path, owner_user_id=7)
 
 
-
-def test_chat_text_upload_resolves_only_in_its_bound_conversation(trusted_actor, monkeypatch, tmp_path):
+def test_chat_text_upload_resolves_only_in_its_bound_conversation(
+    trusted_actor, monkeypatch, tmp_path
+):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -486,7 +487,9 @@ def test_chat_text_upload_resolves_only_in_its_bound_conversation(trusted_actor,
     app.include_router(router)
     path = "/api/platform-shell/chat-office-file-upload?attachment_only=true&chat_session_id=chat-a"
     with TestClient(app, headers=owner.headers) as client:
-        result = client.post(path, files={"file": ("fixture.txt", b"batch: RIVER-417", "text/plain")})
+        result = client.post(
+            path, files={"file": ("fixture.txt", b"batch: RIVER-417", "text/plain")}
+        )
     assert result.status_code == 200, result.text
     ids = [result.json()["data"]["upload_id"]]
     context = {**owner.context, "attachment_upload_ids": ids}

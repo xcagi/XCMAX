@@ -33,8 +33,12 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
-@pytest.mark.parametrize("scenario", ["ready", "no_terminal", "cancelled", "claimed_write", "no_budget"])
-def test_late_model_receipt_recovers_only_the_original_unleased_task(runtime_entry, scenario, monkeypatch):
+@pytest.mark.parametrize(
+    "scenario", ["ready", "no_terminal", "cancelled", "claimed_write", "no_budget"]
+)
+def test_late_model_receipt_recovers_only_the_original_unleased_task(
+    runtime_entry, scenario, monkeypatch
+):
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
 
@@ -46,8 +50,12 @@ def test_late_model_receipt_recovers_only_the_original_unleased_task(runtime_ent
     )
 
     state = runtime_entry
-    run = AgentRun(user_id=str(state.actor.user_id), message="完成原表格", status="running",
-                   intent="xiaox.runtime")
+    run = AgentRun(
+        user_id=str(state.actor.user_id),
+        message="完成原表格",
+        status="running",
+        intent="xiaox.runtime",
+    )
     context = {**state.actor.context, "task_id": run.run_id, "source": "xiaox_runtime"}
     route = state.settings.route
     run.metadata.update(
@@ -75,7 +83,9 @@ def test_late_model_receipt_recovers_only_the_original_unleased_task(runtime_ent
             "authorized_model_routes": [route.identity],
         },
     )
-    store.record_thread(run.run_id, "original-thread", generation=grant.binding.metadata["generation"])
+    store.record_thread(
+        run.run_id, "original-thread", generation=grant.binding.metadata["generation"]
+    )
     request_id = "original-model-request"
     proposal = {"type": "function_call", "name": "mcp__xcmax__execute_action", "arguments": "{}"}
 
@@ -85,32 +95,53 @@ def test_late_model_receipt_recovers_only_the_original_unleased_task(runtime_ent
             control["execution_turns"] = control["limits"]["execution"]
         metadata["model_requests"] = {
             request_id: {
-                "purpose": "execution", "gateway_kind": "market", "state": "completed",
+                "purpose": "execution",
+                "gateway_kind": "market",
+                "state": "completed",
                 "started_at": 1.0,
-                "model_identity_verified": True, "gateway_attempts_verified": True,
+                "model_identity_verified": True,
+                "gateway_attempts_verified": True,
                 "diagnostic": {"outcome": "unknown"},
-                **({"reconciled_response": {
-                    "status": "completed", "xcagi": {"client_request_id": request_id},
-                    "output": [{"type": "reasoning"}, proposal],
-                }} if scenario != "no_terminal" else {}),
+                **(
+                    {
+                        "reconciled_response": {
+                            "status": "completed",
+                            "xcagi": {"client_request_id": request_id},
+                            "output": [{"type": "reasoning"}, proposal],
+                        }
+                    }
+                    if scenario != "no_terminal"
+                    else {}
+                ),
             },
         }
         if scenario == "claimed_write":
             metadata["calls"]["old-write"] = {
-                "state": "claimed", "read_only": False, "child_task_id": "pending-child",
+                "state": "claimed",
+                "read_only": False,
+                "child_task_id": "pending-child",
                 "child_run_id": "",
             }
         parent.status = "blocked"
-        parent.metadata.update(non_retryable=True, recovery={"state": "manual_reconciliation_required"})
+        parent.metadata.update(
+            non_retryable=True, recovery={"state": "manual_reconciliation_required"}
+        )
         parent.final_output["xiaox_result"] = {
-            **base_runtime_result(run.run_id), "exit_status": "unknown",
-            "execution_state": "unknown", "reconciliation_required": True,
+            **base_runtime_result(run.run_id),
+            "exit_status": "unknown",
+            "execution_state": "unknown",
+            "reconciliation_required": True,
         }
 
     store.update(run.run_id, record)
     store.close(run.run_id, "cancelled" if scenario == "cancelled" else "reconciliation_required")
-    state.queue.finish(run.run_id, "first-worker", "unknown",
-                       execution_count=claim.execution_count, error_code="needs_verification")
+    state.queue.finish(
+        run.run_id,
+        "first-worker",
+        "unknown",
+        execution_count=claim.execution_count,
+        error_code="needs_verification",
+    )
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
 
     if scenario != "ready":

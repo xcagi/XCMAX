@@ -392,10 +392,12 @@ def test_private_evidence_writer_preserves_digest_on_windows_newline_translation
     # Exercise publication and readback, not real-provider qualification.
     monkeypatch.setattr(qualification, "_run_probe", synthetic_probe)
     monkeypatch.setattr(
-        qualification, "_checks", lambda *_args: {
+        qualification,
+        "_checks",
+        lambda *_args: {
             **dict.fromkeys(QUALIFICATION_CHECKS, "PASS"),
             "attachment_review_schema": attachment_review,
-        }
+        },
     )
     settings = RuntimeSettings(
         route=route(), runtime_root=tmp_path, qualification_file=tmp_path / "qualification.json"

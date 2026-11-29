@@ -531,18 +531,26 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("identity_override", "模型不得提交身份、授权或执行控制字段")
         return params
 
-    def _repair_workbook_formula(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
+    def _repair_workbook_formula(
+        self, binding: XiaoxBinding, args: dict[str, Any]
+    ) -> dict[str, Any]:
         repair_id, formula = args.get("repair_id"), args.get("formula")
         if set(args) != {"repair_id", "formula"} or not (
-            isinstance(repair_id, str) and isinstance(formula, str)
-            and 2 <= len(formula) <= 8192 and formula.startswith("=")
+            isinstance(repair_id, str)
+            and isinstance(formula, str)
+            and 2 <= len(formula) <= 8192
+            and formula.startswith("=")
         ):
             raise XiaoxBindingError("invalid_arguments", "单格修复只接受 repair_id 和公式文本")
 
         def select(run, metadata):
             pending = metadata.get("workbook_formula_repair") or {}
-            if pending.get("id") != repair_id or pending.get("goal") != run.metadata.get("runtime_goal_digest"):
-                raise XiaoxBindingError("formula_repair_stale", "公式修复目标已变化，请核对当前单元格")
+            if pending.get("id") != repair_id or pending.get("goal") != run.metadata.get(
+                "runtime_goal_digest"
+            ):
+                raise XiaoxBindingError(
+                    "formula_repair_stale", "公式修复目标已变化，请核对当前单元格"
+                )
             if pending.setdefault("candidate", formula) != formula:
                 raise XiaoxBindingError("formula_repair_conflict", "该修正正在核验，请保留原修正")
 
@@ -570,14 +578,21 @@ class XiaoxToolBridge:
             key = [exc.phase, exc.index, exc.reason]
             repair_id = canonical_digest([run.run_id, args["call_id"], key, len(pending["errors"])])
             pending.update(
-                id=repair_id, goal=run.metadata.get("runtime_goal_digest"),
+                id=repair_id,
+                goal=run.metadata.get("runtime_goal_digest"),
                 cell_index=[exc.phase, exc.index],
                 result={
-                    "success": False, "verified": False, "status": "not_started",
-                    "error_code": "workbook_formula_syntax_invalid", "message": str(exc),
-                    "field_path": exc.field_path, "sheet": exc.sheet, "cell": exc.cell,
+                    "success": False,
+                    "verified": False,
+                    "status": "not_started",
+                    "error_code": "workbook_formula_syntax_invalid",
+                    "message": str(exc),
+                    "field_path": exc.field_path,
+                    "sheet": exc.sheet,
+                    "cell": exc.cell,
                     "next_call": {
-                        "name": "repair_workbook_formula", "arguments": {"repair_id": repair_id},
+                        "name": "repair_workbook_formula",
+                        "arguments": {"repair_id": repair_id},
                         "invalid_formula": exc.formula,
                     },
                 },
@@ -612,15 +627,21 @@ class XiaoxToolBridge:
             from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
 
             params = dict(params)
-            if "header_row" not in params and params.get("sheet_name") and any(
-                item.upload_id == params.get("file_path")
-                for item in original_conversation_uploads(binding.run)
+            if (
+                "header_row" not in params
+                and params.get("sheet_name")
+                and any(
+                    item.upload_id == params.get("file_path")
+                    for item in original_conversation_uploads(binding.run)
+                )
             ):
                 headers = {
                     previous["header_row"]
                     for row in (binding.metadata.get("calls") or {}).values()
-                    if row.get("tool_id") == spec.tool_id and row.get("action") == "read"
-                    and (previous := row.get("params") or {}).get("file_path") == params["file_path"]
+                    if row.get("tool_id") == spec.tool_id
+                    and row.get("action") == "read"
+                    and (previous := row.get("params") or {}).get("file_path")
+                    == params["file_path"]
                     and previous.get("sheet_name") == params["sheet_name"]
                     and type(previous.get("header_row")) is int
                     and receipt_verified(row)
@@ -701,7 +722,8 @@ class XiaoxToolBridge:
             workbook_employee = scoped_workbook_employee(params)
             pending = binding.metadata.get("workbook_formula_repair")
             if (
-                workbook_employee == WORKBOOK_WRITER and pending
+                workbook_employee == WORKBOOK_WRITER
+                and pending
                 and pending["base"]["call_id"] not in binding.metadata.get("calls", {})
                 and pending["id"] != formula_repair_id
             ):

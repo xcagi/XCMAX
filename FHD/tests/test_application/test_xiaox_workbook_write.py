@@ -165,7 +165,8 @@ def test_invalid_formula_repairs_only_the_frozen_cell(workbook_runtime, repeat):
     assert state.invoke("replace-plan", altered)["next_call"] == result["next_call"]
     repair = result["next_call"]
     repaired = state.bridge.invoke(
-        state.grant.mcp_token, repair["name"],
+        state.grant.mcp_token,
+        repair["name"],
         {**repair["arguments"], "formula": "=SUM(A2;B2)" if repeat else "=B2*3"},
     )
     if repeat:
@@ -181,7 +182,12 @@ def test_invalid_formula_repairs_only_the_frozen_cell(workbook_runtime, repeat):
         expected = copy.deepcopy(params)
         expected["input"]["plan"]["phases"][1]["writes"][0]["formula"] = "=B2*3"
         assert child.steps[0].params["input"] == expected["input"]
-        assert state.store.get(state.parent.run_id).metadata["workbook_formula_repair"]["base"]["params"] == params
+        assert (
+            state.store.get(state.parent.run_id).metadata["workbook_formula_repair"]["base"][
+                "params"
+            ]
+            == params
+        )
     assert state.workspace_copy.read_bytes() == state.original
 
 
@@ -261,7 +267,12 @@ def test_chat_upload_id_flows_through_reader_writer_and_independent_qc(workbook_
     assert quality["sections"]["conformance"] == quality["sections"]["protection"] == "pass"
     next_action = state.invoke(
         "read-written",
-        {"file_path": artifact["uri"], "view": "cells", "sheet_name": "Data", "cell_range": "A1:D2"},
+        {
+            "file_path": artifact["uri"],
+            "view": "cells",
+            "sheet_name": "Data",
+            "cell_range": "A1:D2",
+        },
         "excel_analysis",
         "read",
     )
@@ -690,10 +701,17 @@ def test_workbook_mcp_normalizes_transport_before_review_and_approval(workbook_r
     app.state.xiaox_binding_store = state.store
     app.state.xiaox_tool_bridge = state.bridge
     with TestClient(app) as client:
+
         def invoke():
-            payload = params if name == "execute_employee" else {
-                "tool_id": "employee", "action": "execute", "params": params,
-            }
+            payload = (
+                params
+                if name == "execute_employee"
+                else {
+                    "tool_id": "employee",
+                    "action": "execute",
+                    "params": params,
+                }
+            )
             response = client.post(
                 MCP_PATH,
                 headers={
@@ -701,7 +719,9 @@ def test_workbook_mcp_normalizes_transport_before_review_and_approval(workbook_r
                     "Accept": "application/json, text/event-stream",
                 },
                 json={
-                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
                     "params": {"name": name, "arguments": {**payload, **control}},
                 },
             )
@@ -723,7 +743,10 @@ def test_workbook_mcp_normalizes_transport_before_review_and_approval(workbook_r
     assert normalized["template_path"] == state.upload["upload_id"]
     assert normalized["plan"]["plan_version"] == 1
     assert normalized["plan"]["phases"][0]["writes"][0] == {
-        "sheet": "Data", "row": 2, "col": 1, "value": "001",
+        "sheet": "Data",
+        "row": 2,
+        "col": 1,
+        "value": "001",
     }
 
 
@@ -764,22 +787,36 @@ def test_native_pivot_preserves_verified_source_sort_and_total_share(workbook_ru
     state = workbook_runtime
     params = copy.deepcopy(state.params)
     pivot = {
-        "phase": "create_pivot_table", "name": "SummaryPivot", "sheet": "Summary",
-        "source_sheet": "Data", "source_range": "A1:C2", "range": "A1:C4",
-        "row_field": "name", "sort_by": "Amount total",
+        "phase": "create_pivot_table",
+        "name": "SummaryPivot",
+        "sheet": "Summary",
+        "source_sheet": "Data",
+        "source_range": "A1:C2",
+        "range": "A1:C4",
+        "row_field": "name",
+        "sort_by": "Amount total",
         "values": [
             {"field": "formula", "name": "Amount total", "display": "sum"},
             {"field": "formula", "name": "Share", "display": "percent_of_total"},
         ],
     }
-    params["input"]["plan"]["phases"].extend([
-        {"phase": "create_sheet", "sheet": "Summary"}, pivot,
-        {
-            "phase": "create_combo_chart", "sheet": "Summary Chart", "source_sheet": "Summary",
-            "categories": "A3:A3", "bar_values": "B3:B3", "line_values": "C3:C3",
-            "title": "Summary", "bar_title": "Amount total", "line_title": "Share",
-        },
-    ])
+    params["input"]["plan"]["phases"].extend(
+        [
+            {"phase": "create_sheet", "sheet": "Summary"},
+            pivot,
+            {
+                "phase": "create_combo_chart",
+                "sheet": "Summary Chart",
+                "source_sheet": "Summary",
+                "categories": "A3:A3",
+                "bar_values": "B3:B3",
+                "line_values": "C3:C3",
+                "title": "Summary",
+                "bar_title": "Amount total",
+                "line_title": "Share",
+            },
+        ]
+    )
     proposed = state.invoke("native-pivot", params)
     assert proposed["pending_approval"] is True, proposed
     finished = state.approve(proposed)

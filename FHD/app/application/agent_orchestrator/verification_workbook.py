@@ -182,9 +182,13 @@ def _validate_formula_tokens(plan: dict) -> None:
                 reason = str(exc).split(" in ", 1)[0]
                 raise WorkbookFormulaSyntaxError(phase_index, write_index, write, reason) from exc
             except IndexError as exc:
-                raise WorkbookFormulaSyntaxError(phase_index, write_index, write, "多余的右括号") from exc
+                raise WorkbookFormulaSyntaxError(
+                    phase_index, write_index, write, "多余的右括号"
+                ) from exc
             if parsed.token_stack or not parsed.items:
-                raise WorkbookFormulaSyntaxError(phase_index, write_index, write, "括号未闭合或公式为空")
+                raise WorkbookFormulaSyntaxError(
+                    phase_index, write_index, write, "括号未闭合或公式为空"
+                )
             array_depth = 0
             for token in parsed.items:
                 if token.type == "ARRAY":

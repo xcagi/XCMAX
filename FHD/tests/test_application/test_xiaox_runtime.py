@@ -126,9 +126,11 @@ def test_verifier_failure_preserves_chat_reply_without_approving_effect(
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     invoke, _ = setup_runtime
-    rows = [] if effect == "text" else [
-        {**receipt(verified=effect != "unconfirmed_read"), "read_only": effect != "write"}
-    ]
+    rows = (
+        []
+        if effect == "text"
+        else [{**receipt(verified=effect != "unconfirmed_read"), "read_only": effect != "write"}]
+    )
     store = Store(rows=rows)
     store.run.metadata["runtime_direct_chat_delivery"] = True
     original = goal_verifier.verify_runtime_goal
@@ -136,7 +138,9 @@ def test_verifier_failure_preserves_chat_reply_without_approving_effect(
     def unavailable(*args, **kwargs):
         report = original(*args, **kwargs)
         report.update(
-            status="unavailable", accepted=False, review=None,
+            status="unavailable",
+            accepted=False,
+            review=None,
             error_code="goal_verification_timeout",
         )
         report["report_digest"] = canonical_digest(
@@ -145,7 +149,9 @@ def test_verifier_failure_preserves_chat_reply_without_approving_effect(
         return report
 
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", unavailable)
-    result = asyncio.run(invoke(store, Transport(store, completed("原答复")), completion_mode="auto"))
+    result = asyncio.run(
+        invoke(store, Transport(store, completed("原答复")), completion_mode="auto")
+    )
     assert "runtime_goal_verification_task" in store.run.metadata
     assert result["business_completed"] is False
     if effect in {"text", "read"}:
@@ -163,11 +169,16 @@ def test_chat_preserves_only_ready_answer_when_model_charge_is_unknown(purpose):
 
     result = {"output": "原答复"}
     status = classify_runtime_result(
-        result, [],
-        {"direct_chat_delivery": True, "model_requests": {
-            "pending": {"state": "unknown", "purpose": purpose},
-        }},
-        "auto", "completed",
+        result,
+        [],
+        {
+            "direct_chat_delivery": True,
+            "model_requests": {
+                "pending": {"state": "unknown", "purpose": purpose},
+            },
+        },
+        "auto",
+        "completed",
     )
     payload = runtime_chat_payload(result)
     assert status == "blocked" and payload["requires_reconciliation"] is True
@@ -246,7 +257,9 @@ def test_unphased_progress_does_not_join_the_final_answer(setup_runtime, final_p
     if final_phase:
         events.insert(
             -1,
-            event("item/completed", {"item": {"id": "late", "type": "agentMessage", "text": "进度"}}),
+            event(
+                "item/completed", {"item": {"id": "late", "type": "agentMessage", "text": "进度"}}
+            ),
         )
     result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
     assert result["output"] == "已核对最后的结论。"

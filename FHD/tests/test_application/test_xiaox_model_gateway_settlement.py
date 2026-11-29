@@ -378,7 +378,9 @@ def test_account_backup_uses_own_signed_route_only_after_definite_rejection(
         request_id = request.headers["idempotency-key"]
         if len(calls) == 1:
             assert request.headers["x-xcmax-route-token"] == "snapshot-secret"
-            return httpx.Response(status, json={"detail": {"code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED"}})
+            return httpx.Response(
+                status, json={"detail": {"code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED"}}
+            )
         assert request.headers["x-xcmax-route-token"] == "backup-token"
         return httpx.Response(
             200,

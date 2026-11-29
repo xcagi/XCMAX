@@ -307,7 +307,8 @@ async def collect_evidence(
     names = {brief["id"]: str(brief.get("name") or brief["id"]) for brief in briefs}
     workbooks = {
         brief["id"]: next((sheet["name"] for sheet in brief["sheets"]), "")
-        for brief in briefs if brief["suffix"] in {".xlsx", ".xlsm"}
+        for brief in briefs
+        if brief["suffix"] in {".xlsx", ".xlsm"}
     }
 
     for call in calls[: max(1, limit_calls)]:

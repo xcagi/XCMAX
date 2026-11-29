@@ -433,7 +433,9 @@ async def platform_shell_chat_office_file_upload(
         if suffix not in {".docx", ".txt"}:
             raise HTTPException(status_code=400, detail="此入口仅接收 DOCX 或 TXT 对话附件")
         if suffix == ".txt" and (
-            not chat_session_id or len(chat_session_id) > 128 or chat_session_id.strip() != chat_session_id
+            not chat_session_id
+            or len(chat_session_id) > 128
+            or chat_session_id.strip() != chat_session_id
         ):
             raise HTTPException(status_code=400, detail="TXT 附件需要当前会话")
         raw = await file.read(MAX_ATTACHMENT_BYTES + 1)
@@ -441,7 +443,10 @@ async def platform_shell_chat_office_file_upload(
             raise HTTPException(status_code=413, detail="附件过大，请上传较小的文件")
         try:
             receipt = register_chat_upload(
-                user, name, file.content_type, BytesIO(raw),
+                user,
+                name,
+                file.content_type,
+                BytesIO(raw),
                 **({"chat_session_id": chat_session_id} if suffix == ".txt" else {}),
             )
         except EltError as exc:

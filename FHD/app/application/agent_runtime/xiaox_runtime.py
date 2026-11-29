@@ -1006,8 +1006,9 @@ async def run_xiaox_agent(
         mutate(begin_active)
         evidence_analysis = grant.binding.metadata.get("receipt_only_analysis")
         scope = (
-            f'{run_id}:receipt-only:{evidence_analysis["previous_thread_id"]}'
-            if evidence_analysis else run_id
+            f"{run_id}:receipt-only:{evidence_analysis['previous_thread_id']}"
+            if evidence_analysis
+            else run_id
         )
         actual_config = replace(
             config,
@@ -1180,7 +1181,9 @@ async def run_xiaox_agent(
                             {
                                 "instruction": "仅用以下已核验的原读取回执补齐分析并交付原目标。"
                                 "不得打开附件、重读工具或补造数据。预览行与原始读取冲突时，以原始读取为准。",
-                                "original_request": binding.run.metadata["runtime_goal_contract"]["request"]["text"],
+                                "original_request": binding.run.metadata["runtime_goal_contract"][
+                                    "request"
+                                ]["text"],
                                 "verified_reads": frozen_analysis_receipts(binding.metadata),
                             },
                             ensure_ascii=False,

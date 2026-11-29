@@ -60,7 +60,10 @@ def test_file_review_schema_accepts_structured_read_when_no_text_citation_blocks
     message = "读取表格"
     contract = build_goal_contract(AgentRun(user_id="71", message=message))
     schema = review_schema(
-        contract, receipt_ids=("read-child",), verified_receipt_ids=("read-child",), file_evidence={}
+        contract,
+        receipt_ids=("read-child",),
+        verified_receipt_ids=("read-child",),
+        file_evidence={},
     )
     validator = Draft202012Validator(schema)
     goal = _write_goal("read", message, "read-child")

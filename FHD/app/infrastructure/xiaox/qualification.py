@@ -384,7 +384,8 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                 except (ValueError, AttributeError):
                     detail = {}
                 if isinstance(detail, dict) and detail.get("code") in {
-                    "CODEX_RESPONSE_SCHEMA_REJECTED", "invalid_json_schema"
+                    "CODEX_RESPONSE_SCHEMA_REJECTED",
+                    "invalid_json_schema",
                 }:
                     raise _QualificationError("runtime_attachment_review_schema_failed")
             upstream.raise_for_status()
@@ -553,7 +554,7 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
                     "Independently verify the reply against the fixture. Return only JSON "
                     "matching output_schema. Quote original_request verbatim as the goal source "
                     "and cite the supplied source and response block IDs. For the grounded reply, "
-                    "set file_basis to passages, evidence_ids to the array [\"response\"], and "
+                    'set file_basis to passages, evidence_ids to the array ["response"], and '
                     "file_citations to an array of citation objects, never null or a single object."
                 ),
                 "input": json.dumps(
@@ -591,9 +592,7 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
         result = protocol.normalize_review_provenance(result, contract)
         defects = protocol.review_schema_defects(
             Draft202012Validator(wire_schema).iter_errors(result)
-        ) or protocol.review_schema_defects(
-            Draft202012Validator(schema).iter_errors(result)
-        )
+        ) or protocol.review_schema_defects(Draft202012Validator(schema).iter_errors(result))
         if defects:
             probe.recovery["attachment_review_defects"] = defects
             raise ValueError("Invalid review schema")
@@ -615,9 +614,7 @@ async def _probe_attachment_review(config: XiaoxTransportConfig, probe: _Probe) 
             probe.recovery["attachment_review_defects"] = [{"rule": "grounded_reply"}]
             raise ValueError("Missing grounded reply")
     except (TypeError, ValueError) as exc:
-        probe.recovery.setdefault(
-            "attachment_review_defects", [{"rule": "invalid_json"}]
-        )
+        probe.recovery.setdefault("attachment_review_defects", [{"rule": "invalid_json"}])
         raise _QualificationError("runtime_attachment_review_schema_failed") from exc
     probe.recovery["attachment_review_schema"] = True
 

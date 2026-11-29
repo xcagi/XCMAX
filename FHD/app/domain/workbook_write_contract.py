@@ -221,7 +221,9 @@ _PRINT_LAYOUT = _flat_phase(
 )
 WORKBOOK_CONTROL_PHASES = frozenset({"conditional_format", "data_validation", "print_layout"})
 WORKBOOK_NATIVE_PHASES = WORKBOOK_CONTROL_PHASES | {
-    "create_table", "create_combo_chart", "create_pivot_table",
+    "create_table",
+    "create_combo_chart",
+    "create_pivot_table",
 }
 WORKBOOK_STRUCTURAL_PHASES = frozenset(
     {

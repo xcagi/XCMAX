@@ -300,7 +300,9 @@ def resolve_conversation_upload(value: str, context: dict[str, Any]) -> Conversa
     explicit = value.startswith(REFERENCE_PREFIX)
     if not explicit and not (
         context.get("source") == "xiaox_runtime"
-        and context.get("run_id") and "/" not in value and "\\" not in value
+        and context.get("run_id")
+        and "/" not in value
+        and "\\" not in value
     ):
         return None
     from app.infrastructure.xiaox.receipts import action_parent

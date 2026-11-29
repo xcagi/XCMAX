@@ -61,7 +61,8 @@ def missing_model_read_evidence(run: AgentRun) -> tuple[str, dict[str, str]] | N
     ):
         return None
     unsettled = [
-        (key, call) for key, call in (metadata.get("model_requests") or {}).items()
+        (key, call)
+        for key, call in (metadata.get("model_requests") or {}).items()
         if call.get("state") in {"reserved", "unknown"}
     ]
     if len(unsettled) != 1:
@@ -85,7 +86,11 @@ def missing_model_read_evidence(run: AgentRun) -> tuple[str, dict[str, str]] | N
         scopes.add(scope)
         if row.get("action") == "read" and receipt_verified(row):
             reads[call_id] = canonical_digest(row["receipt"])
-        elif row.get("action") not in {"query", "aggregate", "statistics"} or not receipt_settled_failure(row):
+        elif row.get("action") not in {
+            "query",
+            "aggregate",
+            "statistics",
+        } or not receipt_settled_failure(row):
             return None
     return (key, reads) if reads and len(scopes) == 1 else None
 
@@ -202,13 +207,15 @@ def resumed_model_output(run: AgentRun) -> dict[str, Any] | None:
         call.get("state") != "completed"
         or model_unsettled(metadata)
         or not isinstance(terminal, dict)
-        or key != "model_receipt_" + canonical_digest([run.run_id, model_id, canonical_digest(terminal)])
+        or key
+        != "model_receipt_" + canonical_digest([run.run_id, model_id, canonical_digest(terminal)])
     ):
         raise XiaoxBindingError("evidence_mismatch", "原模型恢复回执与队列不一致")
     return {
         "model_request_id": model_id,
         "output": [
-            item for item in terminal.get("output", [])
+            item
+            for item in terminal.get("output", [])
             if item.get("type") in {"message", "function_call"}
         ],
     }
@@ -298,7 +305,14 @@ def reconcile_model_receipts(store: XiaoxBindingStore, run: AgentRun) -> AgentRu
                 continue
             gateway_state = payload.get("state")
             if gateway_state != "completed":
-                if gateway_state in ("processing", "settling", "failed", "not_found", "receipt_missing"):
+                if gateway_state in (
+                    "processing",
+                    "settling",
+                    "failed",
+                    "not_found",
+                    "receipt_missing",
+                ):
+
                     def record_pending(parent: AgentRun, current: dict[str, Any]) -> None:
                         pending = (current.get("model_requests") or {}).get(key) or {}
                         if (
@@ -627,16 +641,25 @@ def resume_ready_xiaox_runs(
             current = refresh_xiaox_receipts(candidate, repository=repository)
             binding = store.get(current.run_id)
             metadata = binding.metadata
-            if (not model_receipt and not projection_allowed(current)) or metadata.get("waiting_input"):
+            if (not model_receipt and not projection_allowed(current)) or metadata.get(
+                "waiting_input"
+            ):
                 continue
             rows = store.receipt_snapshot(current.run_id)
             binding = store.get(current.run_id)
-            if resume_error(store, binding, rows) or (
-                not model_receipt and not _continuation_ready(binding.run, rows)
-            ) or (model_receipt and any(not receipt_verified(row) for row in rows)):
+            if (
+                resume_error(store, binding, rows)
+                or (not model_receipt and not _continuation_ready(binding.run, rows))
+                or (model_receipt and any(not receipt_verified(row) for row in rows))
+            ):
                 continue
-            key = model_receipt[0] if model_receipt else "receipt_" + canonical_digest(
-                {"goal": binding.run.metadata.get("runtime_goal_digest"), "receipts": rows}
+            key = (
+                model_receipt[0]
+                if model_receipt
+                else "receipt_"
+                + canonical_digest(
+                    {"goal": binding.run.metadata.get("runtime_goal_digest"), "receipts": rows}
+                )
             )
             if key in (binding.run.metadata.get("runtime_requests") or {}):
                 continue

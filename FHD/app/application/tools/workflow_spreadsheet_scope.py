@@ -271,7 +271,11 @@ def workflow_file_snapshot(file_path: str, context: dict[str, Any]) -> Iterator[
         content, suffix = prior
     else:
         with get_db() as db:
-            lookup = {**context, "attachment_upload_ids": [reference.upload_id]} if reference else context
+            lookup = (
+                {**context, "attachment_upload_ids": [reference.upload_id]}
+                if reference
+                else context
+            )
             selected = _resolve_owned_upload(
                 db, reference.upload_id if reference else file_path, lookup, actor.id
             )

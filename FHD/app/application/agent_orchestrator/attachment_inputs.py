@@ -319,15 +319,18 @@ def resolve_attachment_inputs(
             ):
                 raise AttachmentInputError("附件内容校验失败，请重新上传")
             spreadsheet = row.suffix in _SPREADSHEET_SUFFIXES
-            if large_manifest and (spreadsheet or (
-                inline_count >= 4 and row.suffix in _DOCUMENT_SUFFIXES
-            )):
+            if large_manifest and (
+                spreadsheet or (inline_count >= 4 and row.suffix in _DOCUMENT_SUFFIXES)
+            ):
                 reader = "表格读取工具" if spreadsheet else "conversation_history.read_attachment"
-                text, coverage = "", {
-                    "truncated": True,
-                    "method": "deferred",
-                    "notice": f"已核对原文件，尚未读取内容。请按 upload_id 使用 {reader}。",
-                }
+                text, coverage = (
+                    "",
+                    {
+                        "truncated": True,
+                        "method": "deferred",
+                        "notice": f"已核对原文件，尚未读取内容。请按 upload_id 使用 {reader}。",
+                    },
+                )
             else:
                 inline_count += 1
                 try:

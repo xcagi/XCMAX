@@ -30,6 +30,7 @@ def raw_goal(monkeypatch):
 
     monkeypatch.setattr(openai, "OpenAI", no_effect)
     monkeypatch.setattr(AgentToolExecutor, "execute", no_effect)
+
     def resolve_no_uploads(context, *, batch_manifest):
         assert batch_manifest is True
         return context, []

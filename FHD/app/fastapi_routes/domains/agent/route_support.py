@@ -533,7 +533,9 @@ def control_xiaox_run(
         )
         analysis = (
             missing_model_read_evidence(run)
-            if missing and action == "resume" and not ({"message", "attachment_upload_ids"} & data.keys())
+            if missing
+            and action == "resume"
+            and not ({"message", "attachment_upload_ids"} & data.keys())
             else None
         )
         if missing and analysis is None:
@@ -558,7 +560,9 @@ def control_xiaox_run(
                 },
                 status_code=409,
             )
-        if requires_retry_reconciliation(run) or (model_unsettled(binding.metadata) and analysis is None):
+        if requires_retry_reconciliation(run) or (
+            model_unsettled(binding.metadata) and analysis is None
+        ):
             raise XiaoxBindingError("reconciliation_required", "原任务结果尚需核对，不能续跑")
         rows = store.receipt_snapshot(run.run_id)
         if any(row.get("state") in {"unknown", "claimed"} for row in rows):
@@ -692,7 +696,9 @@ def control_xiaox_run(
                     parent.metadata[JOB_KEY].update(
                         state="pending", next_attempt_at=0, replay_contract_review=True
                     )
-                    parent.add_event("runtime.goal.verification.requeued", "仅重新校验已保存的核验响应")
+                    parent.add_event(
+                        "runtime.goal.verification.requeued", "仅重新校验已保存的核验响应"
+                    )
                 if restart_review:
                     if not restart_invalid_provenance_review(parent, rows):
                         raise XiaoxBindingError("evidence_mismatch", "原核验检查点已变化")
@@ -716,7 +722,9 @@ def control_xiaox_run(
                         "original_progress": job.pop("progress"),
                     }
                     job.update(state="pending", next_attempt_at=0)
-                    parent.add_event("runtime.goal.verification.requeued", "仅续跑原候选答案的独立核验")
+                    parent.add_event(
+                        "runtime.goal.verification.requeued", "仅续跑原候选答案的独立核验"
+                    )
                 if analysis:
                     if missing_model_read_evidence(parent) != analysis:
                         raise XiaoxBindingError("evidence_mismatch", "原回执已变化，不能恢复")
@@ -726,7 +734,8 @@ def control_xiaox_run(
                     metadata["model_requests"][model_key]["state"] = "receipt_missing"
                     metadata["model_reconciliation_required"] = False
                     metadata["receipt_only_analysis"] = {
-                        "reads": reads, "previous_thread_id": metadata.pop("thread_id", None),
+                        "reads": reads,
+                        "previous_thread_id": metadata.pop("thread_id", None),
                     }
                     parent.add_event(
                         "runtime.model.receipt_only_resume",
@@ -783,7 +792,8 @@ def control_xiaox_run(
         if command is not None:
             store.repository.mark_task_control(
                 command.command_id,
-                "applied" if result.get("execution_state") in {"queued", "running", "waiting_user"}
+                "applied"
+                if result.get("execution_state") in {"queued", "running", "waiting_user"}
                 else "rejected",
                 applied_at=utc_now_iso(),
             )

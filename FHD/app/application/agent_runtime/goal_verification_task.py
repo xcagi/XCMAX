@@ -269,7 +269,9 @@ def settled_output_limit(run: Any, rows: list[dict]) -> int:
     return limit if type(limit) is int and limit >= 512 else 0
 
 
-def interrupted_chat_reply(run: Any, metadata: dict[str, Any], rows: list[dict]) -> dict[str, str] | None:
+def interrupted_chat_reply(
+    run: Any, metadata: dict[str, Any], rows: list[dict]
+) -> dict[str, str] | None:
     """Recover the frozen reply at the existing verifier checkpoint."""
     from app.domain.task_lifecycle.react_progress import (
         CONTROL_KEY,
@@ -346,7 +348,9 @@ def can_replay_normalized_review(run: Any, rows: list[dict]) -> bool:
         copy.deepcopy(review), run.metadata["runtime_goal_contract"], goal_answers(run)
     )
     goals = review.get("goals") or []
-    if [goal["source"] for goal in goals] != [goal["source"] for goal in normalized.get("goals", [])]:
+    if [goal["source"] for goal in goals] != [
+        goal["source"] for goal in normalized.get("goals", [])
+    ]:
         return True
     return any(
         is_reply_amount_format(goal)

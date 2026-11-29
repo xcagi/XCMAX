@@ -365,6 +365,7 @@ def test_resume_revoked_worker_updates_parent_and_queue_together(
 
     store.update(run_id, stopped_worker)
     if queue_failure:
+
         def reject_enqueue(*_args, **_kwargs):
             raise ValueError("test queue failure")
 
@@ -738,8 +739,11 @@ def test_missing_model_terminal_freezes_only_verified_read_receipts():
         child_run_id="child",
         child_task_id="task",
         receipt={
-            "success": True, "verified": True, "status": "completed",
-            "run_id": "child", "task_id": "task",
+            "success": True,
+            "verified": True,
+            "status": "completed",
+            "run_id": "child",
+            "task_id": "task",
         },
     )
     metadata = {
@@ -747,14 +751,17 @@ def test_missing_model_terminal_freezes_only_verified_read_receipts():
         "calls": {"read": call},
         "model_requests": {
             "model-original": {
-                "state": "reserved", "gateway_kind": "market", "purpose": "execution",
+                "state": "reserved",
+                "gateway_kind": "market",
+                "purpose": "execution",
                 "gateway_receipt_state": "receipt_missing",
             },
         },
     }
     parent.metadata["xiaox_runtime"] = metadata
     assert missing_model_read_evidence(parent) == (
-        "model-original", {"read": canonical_digest(call["receipt"])}
+        "model-original",
+        {"read": canonical_digest(call["receipt"])},
     )
     call["read_only"] = False
     assert missing_model_read_evidence(parent) is None

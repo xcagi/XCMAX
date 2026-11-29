@@ -19,9 +19,7 @@ from tests.test_application.test_xiaox_runtime import setup_runtime as setup_run
 
 
 @pytest.mark.parametrize("citation", ["s1", "unknown", "scalar"])
-def test_attachment_qualification_reuses_live_review_contract(
-    tmp_path, monkeypatch, citation
-):
+def test_attachment_qualification_reuses_live_review_contract(tmp_path, monkeypatch, citation):
     from types import SimpleNamespace
 
     import httpx
@@ -43,9 +41,7 @@ def test_attachment_qualification_reuses_live_review_contract(
                     "evidence_ids": ["response"],
                     "reason": "The reply matches the worksheet name.",
                     "file_basis": "passages",
-                    "file_citations": [
-                        {"source_block_id": citation, "response_block_id": "r1"}
-                    ],
+                    "file_citations": [{"source_block_id": citation, "response_block_id": "r1"}],
                 }
             ],
             "violations": [],
@@ -99,15 +95,19 @@ def test_attachment_qualification_reuses_live_review_contract(
             match="runtime_attachment_review_schema_failed",
         ):
             asyncio.run(qualification._probe_attachment_review(config, probe))
-        assert probe.recovery["attachment_review_defects"] == ([
-            {"path": ["goals", 0, field], "rule": "type"}
-            for field in ("evidence_ids", "file_citations")
-        ] if citation == "scalar" else [
-            {
-                "path": ["goals", 0, "file_citations", 0, "source_block_id"],
-                "rule": "enum",
-            }
-        ])
+        assert probe.recovery["attachment_review_defects"] == (
+            [
+                {"path": ["goals", 0, field], "rule": "type"}
+                for field in ("evidence_ids", "file_citations")
+            ]
+            if citation == "scalar"
+            else [
+                {
+                    "path": ["goals", 0, "file_citations", 0, "source_block_id"],
+                    "rule": "enum",
+                }
+            ]
+        )
 
 
 class ShutdownTransport(Transport):
@@ -142,7 +142,8 @@ def test_owned_deadline_interrupts_verification_without_cancelling_worker(
         try:
             with invocation_deadline(time.monotonic() + 0.5):
                 return await invoke(
-                    store, ShutdownTransport(store),
+                    store,
+                    ShutdownTransport(store),
                     completion_mode="auto" if chat_delivery else "business",
                 )
         finally:

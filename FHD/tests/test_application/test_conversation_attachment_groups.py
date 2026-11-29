@@ -217,7 +217,9 @@ def test_large_mixed_selection_remains_readable_by_reference_across_turns(select
         entry = directory["entries"][index]
         binding = bound_conversation_upload(entry["upload_id"], followup, context)
         assert binding is not None and binding.upload_id == ids[index]
-        [artifact] = inputs.resolve_attachment_inputs({**context, "attachment_upload_ids": [binding.upload_id]})
+        [artifact] = inputs.resolve_attachment_inputs(
+            {**context, "attachment_upload_ids": [binding.upload_id]}
+        )
         assert artifact["metadata"]["sha256"] == binding.sha256
         assert artifact["preview"]["coverage"]["truncated"] is False
     assert "ALPHA-TABLE" not in _input_text(followup.message, [], None, goal=followup_goal)
@@ -233,9 +235,15 @@ def test_current_upload_keeps_old_batch_references_without_inlining(selection, m
     reused = upload("继续使用.csv", b"name,count\nsample,2\n")
     new = upload("当期.csv", b"name,count\nsample,3\n")
     original = current("first-batch")
-    freeze(original, attachments=inputs.resolve_attachment_inputs({
-        **context, "attachment_upload_ids": [old, old_sheet, reused],
-    }))
+    freeze(
+        original,
+        attachments=inputs.resolve_attachment_inputs(
+            {
+                **context,
+                "attachment_upload_ids": [old, old_sheet, reused],
+            }
+        ),
+    )
     record(original)
 
     run = next_turn()
@@ -243,20 +251,26 @@ def test_current_upload_keeps_old_batch_references_without_inlining(selection, m
     goal = goal_admission.prepare_runtime_goal(XiaoxBinding(run)).contract
     request = goal["request"]
     freeze(run, attachments=request["attachments"], context_evidence=request["context_evidence"])
-    assert [artifact["metadata"]["upload_id"] for artifact in request["attachments"]] == [new, reused]
+    assert [artifact["metadata"]["upload_id"] for artifact in request["attachments"]] == [
+        new,
+        reused,
+    ]
     [directory] = request["context_evidence"]
     entry, sheet_entry = directory["entries"]
     assert entry["name"] == "旧对账单.docx"
     assert set(directory) == {"source", "entries"}
     assert bound_conversation_upload(entry["upload_id"], run, context).upload_id == old
-    assert bound_conversation_upload("继续使用.csv", run, context, explicit=False).upload_id == reused
+    assert (
+        bound_conversation_upload("继续使用.csv", run, context, explicit=False).upload_id == reused
+    )
     monkeypatch.setattr(
         "app.infrastructure.xiaox.receipts.action_parent", lambda _: (None, XiaoxBinding(run), None)
     )
     tool_context = {**context, "attachment_upload_ids": [new, reused]}
-    with tenant_scope(int(context["tenant_id"])), workflow_file_snapshot(
-        sheet_entry["upload_id"], tool_context
-    ) as snapshot:
+    with (
+        tenant_scope(int(context["tenant_id"])),
+        workflow_file_snapshot(sheet_entry["upload_id"], tool_context) as snapshot,
+    ):
         assert snapshot.read_bytes() == old_rows
     model_input = _input_text(run.message, [], None, goal=goal)
     assert entry["upload_id"] in model_input and "当期.csv" in model_input

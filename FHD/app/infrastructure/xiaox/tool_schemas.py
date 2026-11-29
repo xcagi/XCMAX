@@ -30,8 +30,13 @@ def _matching_errors(error: ValidationError) -> Iterator[ValidationError]:
                 for name, field in (branch.get("properties") or {}).items()
                 if isinstance(field, dict) and "const" in field
             }
-            if checks and any(error.instance.get(name) == value for name, value in checks.items()) and all(
-                name not in error.instance or error.instance[name] == value for name, value in checks.items()
+            if (
+                checks
+                and any(error.instance.get(name) == value for name, value in checks.items())
+                and all(
+                    name not in error.instance or error.instance[name] == value
+                    for name, value in checks.items()
+                )
             ):
                 matching.append(index)
         if len(matching) == 1:
@@ -83,15 +88,21 @@ def schema_violation(error: ValidationError) -> dict[str, str | int | float | li
         )
     if error.validator == "const" and (
         type(error.validator_value) in (int, float)
-        or isinstance(error.validator_value, str) and error.validator_value.isidentifier()
+        or isinstance(error.validator_value, str)
+        and error.validator_value.isidentifier()
     ):
         violation["expected"] = error.validator_value
     if error.validator == "oneOf" and isinstance(error.instance, dict):
         variants = [
-            {name: field["const"] for name, field in branch.get("properties", {}).items()
-             if isinstance(field, dict) and isinstance(field.get("const"), str)
-             and field["const"].isidentifier()}
-            for branch in error.validator_value if isinstance(branch, dict)
+            {
+                name: field["const"]
+                for name, field in branch.get("properties", {}).items()
+                if isinstance(field, dict)
+                and isinstance(field.get("const"), str)
+                and field["const"].isidentifier()
+            }
+            for branch in error.validator_value
+            if isinstance(branch, dict)
         ]
         # Show contract discriminants, never copy rejected caller values to diagnostics.
         for field in ("phase", "rule"):
@@ -284,7 +295,9 @@ def mcp_tool_definitions(
         )
         for name in XIAOX_TOOL_NAMES
         if name not in {"execute_employee", *DIRECT_ACTION_TOOLS}
-        if name != "repair_workbook_formula" or visible is None or ("employee", "execute") in visible
+        if name != "repair_workbook_formula"
+        or visible is None
+        or ("employee", "execute") in visible
         if dynamic_discovery
         or visible != []
         or name not in {"capability_describe", "execute_action"}

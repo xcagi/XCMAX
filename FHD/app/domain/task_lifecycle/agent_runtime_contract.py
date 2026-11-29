@@ -563,7 +563,11 @@ def runtime_file_evidence(
         if isinstance(upload_id, str) and upload_id:
             upload_ids.add(upload_id)
             name, sha = item.get("name"), metadata.get("sha256")
-            if isinstance(name, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha):
+            if (
+                isinstance(name, str)
+                and isinstance(sha, str)
+                and re.fullmatch(r"[0-9a-f]{64}", sha)
+            ):
                 workbook_uploads[upload_id] = (name, sha)
             if source := _file_source(
                 {**preview, "name": item.get("name"), "sha256": metadata.get("sha256")},

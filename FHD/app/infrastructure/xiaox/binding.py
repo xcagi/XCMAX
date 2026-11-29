@@ -498,8 +498,11 @@ class XiaoxBindingStore:
                     run.add_event(
                         "runtime.tool.rejected",
                         "工具参数校验失败",
-                        {**rejection["action"], "reason": rejection["diagnostic"]["message"],
-                         "schema_violations": defects},
+                        {
+                            **rejection["action"],
+                            "reason": rejection["diagnostic"]["message"],
+                            "schema_violations": defects,
+                        },
                     )
                 if (
                     defects
@@ -508,7 +511,9 @@ class XiaoxBindingStore:
                     and not metadata.get("tool_call_limit")
                 ):
                     metadata["tool_call_limit"] = {
-                        "reason": "tool_loop_detected", "period": 1, "repetitions": 2,
+                        "reason": "tool_loop_detected",
+                        "period": 1,
+                        "repetitions": 2,
                         "repeat_schema_rejection": True,
                         "used_tool_calls": metadata.get("tool_invocation_count", 0),
                     }
@@ -516,14 +521,18 @@ class XiaoxBindingStore:
                 for row in result.get("tool_calls") or []:
                     output = row.get("output") or {}
                     if not isinstance(output, dict) or output.get("error_code") not in {
-                        "excel_layout_required", "excel_query_plan_required"
+                        "excel_layout_required",
+                        "excel_query_plan_required",
                     }:
                         continue
                     run.add_event(
                         "runtime.tool.rejected",
                         "Excel 计算条件不足",
-                        {"tool_id": row.get("tool_id"), "action": row.get("action"),
-                         "reason": output.get("message", "")[:300]},
+                        {
+                            "tool_id": row.get("tool_id"),
+                            "action": row.get("action"),
+                            "reason": output.get("message", "")[:300],
+                        },
                     )
             history = list(metadata.get("tool_observation_history") or [])
             if metadata.get("tool_observation_answers", answers) != answers:

@@ -68,7 +68,9 @@ def _evaluation_input(
         workbook = etree.fromstring(archive.read(workbook_path), parser)
         if (pivot_caches := workbook.find(f"{_NS}pivotCaches")) is not None:
             workbook.remove(pivot_caches)
-            patches[workbook_path] = etree.tostring(workbook, encoding="utf-8", xml_declaration=True)
+            patches[workbook_path] = etree.tostring(
+                workbook, encoding="utf-8", xml_declaration=True
+            )
             for path in [workbook_path, *(path for _, path in sheets)]:
                 folder, name = posixpath.split(path)
                 rel_path = posixpath.join(folder, "_rels", f"{name}.rels")
@@ -76,7 +78,9 @@ def _evaluation_input(
                     continue
                 rels = etree.fromstring(archive.read(rel_path), parser)
                 removed = [
-                    rel for rel in rels if (rel.get("Type") or "").rsplit("/", 1)[-1]
+                    rel
+                    for rel in rels
+                    if (rel.get("Type") or "").rsplit("/", 1)[-1]
                     in {"pivotCacheDefinition", "pivotTable"}
                 ]
                 for rel in removed:
