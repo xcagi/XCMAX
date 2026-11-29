@@ -27,14 +27,14 @@
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
-      "base_blob": "0ded2ed2e0133c366cb71093e5d3eff48b40ef2d",
-      "head_blob": "1f4b6a75beff509fc9c6de06147502acc3c3040b",
-      "before_lines": 1318,
-      "after_lines": 1343,
-      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；合并串行Schema初始化、保存时状态审计及终止控制回执保留，维持同一事务和CAS。 本登记不是人工架构批准。",
-      "boundary": "仅修改原任务仓储的schema初始化，锁与事务统一委托现有orm_tables辅助函数；运行状态、事件及审批账本仍是原唯一来源。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
-      "validation": "真实PostgreSQL运行test_task_execution_repository与test_agent_schema_concurrency，共74通过、零跳过；test_stale_handoff_recovery原PG用例另1通过。保留SQLite组合回归与原任务事务，最终集成HEAD完整CI仍须核对。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "base_blob": "1f4b6a75beff509fc9c6de06147502acc3c3040b",
+      "head_blob": "88da729efa3c41094df1226d0493e41ae0a744e0",
+      "before_lines": 1343,
+      "after_lines": 1399,
+      "reason": "A03 SQL 持久化事实源评审请求：修复跨 run 的快照 CAS、任务投影另写执行事实及旧快照覆盖模型回执。现有写锁和身份校验内增加必要保护，净增 56 行；本登记不是人工架构批准。",
+      "boundary": "仅收紧原 SQL run 仓储的 CAS、task 保存和既有证据保留边界；调用既有任务投影与模型计量 helper，不新增执行状态机、数据表或另一套持久化账本，不改变核验恢复的审批规则。",
+      "validation": "合入 main 基线 bd5aa784e 后统一定向回归 565 passed / 29 PostgreSQL 条件用例 skipped，含原 SQL 并发、真实 worker、审批、只读快照、切库缓存、模型账本补全及 API 投影；12 个源码文件 mypy、27 个 Python 文件 Ruff 通过。未运行全仓测试，PostgreSQL 未配置；新快照回归已纳入既有 PostgreSQL CI。实际本地 SQLAlchemy 2.0.52 与锁版 2.0.51 的差异、正式 CI 及生产验收分别保留待核。",
+      "follow_up": "请原负责人按所列 base/head blob 复核任务投影、并发写入与模型回执职责；保持原事务边界，后续与 A01 收敛沿现有仓储处理，不以本登记替代架构评审、主序列登记或生产验收。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {

@@ -130,7 +130,6 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     original_owners = tool_permission._LIVE_OWNERS
     original_path = tool_permission._idempotency_path()
     original_queue = queues._task_execution_repository
-    original_open = queues._OPEN_REPOSITORIES
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def run_task(_task):
@@ -170,7 +169,6 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     else:
         assert run_eval()["passed"] == 1
     assert queues._task_execution_repository is original_queue
-    assert queues._OPEN_REPOSITORIES is original_open
     assert tool_permission._IDEMPOTENCY is original_claims
     assert tool_permission._LIVE_OWNERS is original_owners
     assert "evaluation-only" not in original_claims

@@ -16,6 +16,9 @@ from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import issue_approval_grant
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
+from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.state_snapshot import task_state_snapshot
 from app.application.agent_orchestrator.task_dispatcher import notify_agent_task_dispatcher
 from app.application.agent_orchestrator.task_execution_models import AgentTaskExecution
 from app.application.agent_orchestrator.task_execution_repository import (
@@ -286,7 +289,6 @@ def run_response(
     run: Any, *, principal: AgentPrincipal, read_run: Callable[[str], Any] | None = None
 ) -> dict[str, Any]:
     if run_owned_by(run, principal):
-        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
         from app.infrastructure.xiaox.receipt_projection import refresh_xiaox_receipts
 
         parent = run if run.metadata.get("runtime_type") == "xiaox" else None
@@ -301,15 +303,29 @@ def run_response(
             refreshed = refresh_xiaox_receipts(parent)
             if parent.run_id == run.run_id:
                 run = refreshed
-    execution = get_task_execution_repository().get(run.run_id)
-    run = project_execution_failure(run, execution)
-    approval = issue_approval_grant(run, principal_id=principal.user_id)
-    extra: dict[str, Any] = {"capabilities": task_capabilities(run)}
-    if approval:
-        extra["approval"] = approval
-    if execution is not None:
-        extra["execution"] = execution.to_dict()
-    return success(public_run_dict(run, read_run=read_run), **extra)
+    with task_state_snapshot(get_agent_run_repository(), get_task_execution_repository()) as (
+        repository,
+        queue,
+    ):
+        if isinstance(repository, SQLAlchemyAgentRunRepository):
+            run = repository.get(run.run_id)
+            if run is None:
+                raise LookupError("原任务的 SQL 状态不可读")
+            if not run_owned_by(run, principal):
+                raise PermissionError("原任务的主体或授权范围已变化")
+            read_run = repository.get
+        execution = queue.get(run.run_id)
+        run = project_execution_failure(run, execution)
+        approval = issue_approval_grant(run, principal_id=principal.user_id)
+        extra: dict[str, Any] = {"capabilities": task_capabilities(run)}
+        command = repository.latest_task_control(run.run_id)
+        if command is not None:
+            extra["control_command"] = command.to_dict()
+        if approval:
+            extra["approval"] = approval
+        if execution is not None:
+            extra["execution"] = execution.to_dict()
+        return success(public_run_dict(run, read_run=read_run), **extra)
 
 
 def run_reference_response(run: Any) -> dict[str, Any]:

@@ -130,8 +130,6 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
 @contextmanager
 def _isolated_task_execution_queue(root: Path):
     """Keep the production approval lookup inside this evaluation's real database."""
-    import weakref
-
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
@@ -141,12 +139,11 @@ def _isolated_task_execution_queue(root: Path):
     engine = create_engine("sqlite:///" + str(root / "task-execution.sqlite"))
     AgentApprovalConsumption.__table__.create(engine)
     try:
-        with patch.object(queues, "_OPEN_REPOSITORIES", weakref.WeakSet()):
-            repository = queues.SQLAlchemyTaskExecutionRepository(
-                session_factory=sessionmaker(bind=engine)
-            )
-            with patch.object(queues, "_task_execution_repository", repository):
-                yield repository
+        repository = queues.SQLAlchemyTaskExecutionRepository(
+            session_factory=sessionmaker(bind=engine)
+        )
+        with patch.object(queues, "_task_execution_repository", repository):
+            yield repository
     finally:
         engine.dispose()
 

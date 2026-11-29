@@ -23,7 +23,11 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
-from app.application.agent_orchestrator.worker_repository import lock_execution_claim
+from app.application.agent_orchestrator.worker_repository import (
+    TaskStorageMismatch,
+    assert_shared_task_storage,
+    lock_execution_claim,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
@@ -38,11 +42,14 @@ logger = logging.getLogger(__name__)
 
 def durable_queue(repository: SQLAlchemyAgentRunRepository) -> SQLAlchemyTaskExecutionRepository:
     queue = get_task_execution_repository()
-    if not isinstance(queue, SQLAlchemyTaskExecutionRepository):
+    if not isinstance(repository, SQLAlchemyAgentRunRepository) or not isinstance(
+        queue, SQLAlchemyTaskExecutionRepository
+    ):
         raise XiaoxBindingError("durable_storage_required", "后台运行需要持久化任务队列")
-    with repository.transaction(read_only=True) as db, queue.transaction(read_only=True) as queued:
-        if db.get_bind() is not queued.get_bind():
-            raise XiaoxBindingError("durable_storage_required", "任务和队列必须使用同一数据库")
+    try:
+        assert_shared_task_storage(repository, queue)
+    except TaskStorageMismatch as exc:
+        raise XiaoxBindingError("durable_storage_required", "任务和队列必须使用同一数据库") from exc
     return queue
 
 

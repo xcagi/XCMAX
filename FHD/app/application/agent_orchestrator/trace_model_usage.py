@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
@@ -39,7 +40,7 @@ def _iter_llm_trace_payloads(
             yield trace
 
 
-def _llm_call_signature(call: LLMCall) -> tuple[Any, ...]:
+def _llm_call_signature(call: LLMCall, *, include_billing: bool = True) -> tuple[Any, ...]:
     return (
         call.provider_id,
         call.provider,
@@ -49,7 +50,7 @@ def _llm_call_signature(call: LLMCall) -> tuple[Any, ...]:
         call.total_tokens,
         call.cost_units,
         round(float(call.latency_ms or 0), 2),
-        call.billing_status,
+        call.billing_status if include_billing else None,
         call.status,
         call.error,
     )
@@ -175,6 +176,7 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
         "usage_id": entry.get("usage_id"),
         "usage_key": entry.get("usage_key"),
         "status": "recorded",
+        "cost_units": int(entry.get("cost_units") or 0),
     }
     raw_wallet_debit = entry.get("wallet_debit")
     wallet_debit: dict[str, Any] = (
@@ -224,6 +226,108 @@ def _record_llm_usage_entry(run: AgentRun, call: LLMCall) -> dict[str, Any] | No
     return entry
 
 
+def _recorded_llm_usage(call: LLMCall) -> dict[str, Any] | None:
+    ledger = call.metadata.get("usage_ledger")
+    if (
+        isinstance(ledger, dict)
+        and ledger.get("status") == "recorded"
+        and ledger.get("usage_id")
+        and ledger.get("usage_key")
+    ):
+        return ledger
+    return None
+
+
+def refresh_llm_receipt_metadata(run: AgentRun) -> None:
+    """Derive model totals from the stored call receipts, without changing other charges."""
+    run.metadata["llm_call_count"] = len(run.llm_calls)
+    for key, field in (
+        ("llm_prompt_tokens_total", "prompt_tokens"),
+        ("llm_completion_tokens_total", "completion_tokens"),
+        ("llm_token_total", "total_tokens"),
+        ("llm_cost_units_total", "cost_units"),
+    ):
+        run.metadata[key] = sum(int(getattr(call, field) or 0) for call in run.llm_calls)
+    if run.llm_calls:
+        last = run.llm_calls[-1]
+        run.metadata["llm_provider"] = last.provider or last.provider_id
+        run.metadata["llm_model"] = last.model
+    recorded = [
+        (call, ledger)
+        for call in run.llm_calls
+        if (ledger := _recorded_llm_usage(call)) is not None
+    ]
+    if recorded or any(
+        key in run.metadata for key in ("model_usage_entry_count", "model_usage_cost_units_total")
+    ):
+        run.metadata["model_usage_entry_count"] = len(recorded)
+        run.metadata["model_usage_cost_units_total"] = sum(
+            int(ledger.get("cost_units", call.cost_units) or 0) for call, ledger in recorded
+        )
+
+
+def preserve_llm_receipts(run: AgentRun, previous: AgentRun) -> None:
+    """Merge immutable settled model observations inside the run's existing write lock."""
+    receipts: dict[str, LLMCall] = {}
+    costs = []
+    for snapshot in (previous, run):
+        own: dict[str, LLMCall] = {}
+        for call in snapshot.llm_calls:
+            prior = receipts.get(call.call_id)
+            if prior is None:
+                receipts[call.call_id] = copy.deepcopy(call)
+            else:
+                if _llm_call_signature(prior, include_billing=False) != _llm_call_signature(
+                    call, include_billing=False
+                ):
+                    raise ValueError("persisted model call receipt cannot change")
+                old_ledger, ledger = _recorded_llm_usage(prior), _recorded_llm_usage(call)
+                if old_ledger is not None and ledger is not None:
+                    if any(
+                        old_ledger.get(key) != ledger.get(key) for key in ("usage_id", "usage_key")
+                    ) or int(old_ledger.get("cost_units", prior.cost_units) or 0) != int(
+                        ledger.get("cost_units", call.cost_units) or 0
+                    ):
+                        raise ValueError("persisted model usage receipt cannot change")
+                elif ledger is not None:
+                    # A failed ledger write leaves the model observation intact.
+                    # A later receipt may add its original settlement, while the
+                    # first observation's timestamp and raw trace stay unchanged.
+                    prior.billing_status, prior.billing_source = (
+                        call.billing_status,
+                        call.billing_source,
+                    )
+                    prior.metadata["usage_ledger"] = copy.deepcopy(ledger)
+                    if "wallet_debit" in call.metadata:
+                        prior.metadata["wallet_debit"] = copy.deepcopy(
+                            call.metadata["wallet_debit"]
+                        )
+            own[call.call_id] = call
+        costs.append(sum(int(call.cost_units or 0) for call in own.values()))
+    # Xiaox includes settled child costs in this cumulative total. Preserve
+    # that non-model portion while counting each merged model receipt once.
+    # Wallet balances, reservations and other mutable metadata are not totals.
+    totals = [
+        int(snapshot.metadata.get("ai_cost_units_total") or 0) for snapshot in (previous, run)
+    ]
+    other_cost = max(0, *(total - model_cost for total, model_cost in zip(totals, costs)))
+    run.llm_calls = list(receipts.values())
+    refresh_llm_receipt_metadata(run)
+    run.metadata["ai_cost_units_total"] = max(
+        *totals, other_cost + int(run.metadata["llm_cost_units_total"])
+    )
+    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
+
+    refresh_ai_budget_metadata(run)
+    # Finalizers expose these copies through the public run response. Refresh
+    # only projections that already existed, after terminal output preservation.
+    if "llm_calls" in run.final_output or "llm_calls" in previous.final_output:
+        run.final_output["llm_calls"] = [call.to_dict() for call in run.llm_calls]
+    for key in ("llm_token_total", "llm_cost_units_total", "ai_cost_units_total"):
+        if key in run.final_output or key in previous.final_output:
+            run.final_output[key] = run.metadata[key]
+
+
 class ModelUsageRecorder:
     def __init__(
         self,
@@ -240,22 +344,8 @@ class ModelUsageRecorder:
         self.refresh_budget(run)
 
     def refresh(self, run: AgentRun) -> None:
-        run.metadata["llm_call_count"] = len(run.llm_calls)
-        run.metadata["llm_prompt_tokens_total"] = sum(
-            int(call.prompt_tokens or 0) for call in run.llm_calls
-        )
-        run.metadata["llm_completion_tokens_total"] = sum(
-            int(call.completion_tokens or 0) for call in run.llm_calls
-        )
-        run.metadata["llm_token_total"] = sum(int(call.total_tokens or 0) for call in run.llm_calls)
-        run.metadata["llm_cost_units_total"] = sum(
-            int(call.cost_units or 0) for call in run.llm_calls
-        )
+        refresh_llm_receipt_metadata(run)
         self.refresh_cost(run)
-        if run.llm_calls:
-            last_call = run.llm_calls[-1]
-            run.metadata["llm_provider"] = last_call.provider or last_call.provider_id
-            run.metadata["llm_model"] = last_call.model
 
     def append(self, run: AgentRun, calls: list[LLMCall]) -> None:
         existing = {_llm_call_signature(call) for call in run.llm_calls}

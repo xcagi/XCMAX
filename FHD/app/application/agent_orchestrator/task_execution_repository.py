@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import copy
 import logging
-import os
 import random
 import threading
-import weakref
 from datetime import datetime
 from typing import cast
 
@@ -46,7 +44,6 @@ class InMemoryTaskExecutionRepository:
         from app.domain.task_lifecycle.control import MemoryBook
 
         self._book = MemoryBook()
-        remember_open_repository(self)
 
     def enqueue(
         self,
@@ -495,31 +492,23 @@ class InMemoryTaskExecutionRepository:
 
 
 _task_execution_repository: TaskExecutionRepository | None = None
-_OPEN_REPOSITORIES: weakref.WeakSet = weakref.WeakSet()
 
 
-def remember_open_repository(repository: object) -> None:
-    """Keep a live queue visible to the executor without a second state machine."""
-    _OPEN_REPOSITORIES.add(repository)
-
-
-def locate_task_execution(run_id: str, *, fallback_id: str = ""):
-    """Return the open queue row for this task, or nothing when no lifecycle exists."""
+def locate_task_execution(
+    run_id: str, *, fallback_id: str = ""
+) -> tuple[TaskExecutionRepository | None, AgentTaskExecution | None]:
+    """Use the worker's bound queue, or the configured queue outside a worker."""
     wanted = str(run_id or "")
     if not wanted:
         return None, None
     candidates = tuple(dict.fromkeys(item for item in (wanted, str(fallback_id or "")) if item))
-    repositories = list(_OPEN_REPOSITORIES)
-    if _task_execution_repository is not None:
-        repositories.append(_task_execution_repository)
-    for candidate in candidates:
-        for repository in repositories:
-            row = repository.get(candidate)
-            if row is not None:
-                return repository, row
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return None, None
-    repository = get_task_execution_repository()
+    from app.application.agent_orchestrator.task_dispatcher import (
+        current_worker_execution_repository,
+    )
+
+    repository = current_worker_execution_repository()
+    if repository is None:
+        repository = get_task_execution_repository()
     for candidate in candidates:
         row = repository.get(candidate)
         if row is not None:
@@ -549,10 +538,6 @@ def set_task_execution_repository_for_tests(
 ) -> None:
     global _task_execution_repository
     _task_execution_repository = repository
-    if repository is None:
-        _OPEN_REPOSITORIES.clear()
-    else:
-        remember_open_repository(repository)
 
 
 __all__ = [

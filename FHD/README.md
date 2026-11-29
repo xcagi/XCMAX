@@ -528,6 +528,8 @@ MODstore `VIBE_AGENT_V2` 保持默认关闭。脚本循环沿用原 AgentLoop �
 | Redis 回放与租约协议回归 | [fakeredis 2.41.0](https://github.com/cunla/fakeredis-py)，BSD-3-Clause，开发依赖固定 `fakeredis[lua]` | Lua extra 执行现有租约脚本；CI 必须安装，缺失时报错而非跳过。仅用于协议回归，不代替真实 Redis 服务的恢复验收。 |
 | 手机离线队列和请求身份恢复 | [Drift 2.35.4](https://github.com/simolus3/drift)，MIT，`mobile-flutter-poc/pubspec.lock` | 复用现有 SQLite/outbox 及迁移机制保存原 turn；已发送任务只能读取原回执。 |
 
+SQL 状态事实源的候选实现沿用 `uv.lock` 锁定的 SQLAlchemy 2.0.51（MIT），没有新增依赖。worker 内只查询实际绑定的执行队列，其他状态查询使用显式配置的 canonical queue，禁止扫描任意已实例化仓库；run、task 与 queue 必须使用当前同一 HOST SQL 绑定。同一 run 的快照 CAS 约束版本写入，task 执行字段从持久 run 派生，旧快照保存保留已落库的模型回执；任务列表、详情和状态流在独立只读事务内读取一致快照，缓存绑定实际读取的数据库，读取失败或快照失效拒绝发布结果。本地 scoped SQLite 验证与 PostgreSQL、正式 CI 的待核项分列于上述流程 SSOT；旧员工 JSON 的收敛及功能迁移继续由 A01 验收。
+
 通用开源运行时不能替本仓决定授权主体、审批计划指纹、父子任务归属或业务写回凭证，因此这些校验保留在现有接缝中。缺少原回执时保留 `unknown`；本地测试不代表真实模型、移动端构建、生产 PostgreSQL 或已部署产品验收。
 
 企业认知继续复用上述 SQLAlchemy 2.0.51（MIT）的事务、提交事件、唯一键和条件更新，Pydantic 2.13.5（MIT）的共享接口契约，以及 LangGraph 1.2.10（MIT）的原任务审批执行；版本以既有锁文件为准，没有新增通用状态机、消息总线或记忆数据库。NeuroBus、strategic plan、持久目标与执行后核验、Business Harness 与 MemoryV2 都从现有入口接入。产品适配仅处理原业务 ID/权威来源、tenant/actor/Mod 权限、投影过期、目标与动作绑定和证据引用；通用组件无法决定这些本产品业务语义，因此保留这些适配。接口、实体清单与验收边界见[流程 SSOT §2.3](docs/architecture/PROCESS_FLOW_SSOT.md#23-企业认知权威状态--经营目标--原任务执行--指标证据)。

@@ -432,6 +432,12 @@ def preserve_run_evidence(
         # The visible verdict follows the receipts actually retained above,
         # including rejected attempts to rewrite an unknown execution.
         project_verification(run)
+    if previous.llm_calls or run.llm_calls:
+        from app.application.agent_orchestrator.trace_model_usage import preserve_llm_receipts
+
+        # Identity and the actual planning generation were checked above.
+        # A new turn or renewed login does not discard metered observations.
+        preserve_llm_receipts(run, previous)
 
 
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
@@ -645,6 +651,8 @@ class SQLAlchemyAgentRunRepository:
     ) -> bool:
         from app.db.models.agent import AgentRunRecord
 
+        if run.run_id != previous.run_id:
+            return False
         record = db.get(AgentRunRecord, previous.run_id)
         if record is None:
             return False
@@ -972,21 +980,69 @@ class SQLAlchemyAgentRunRepository:
             ]
 
     def save_task(self, task: AgentTask) -> AgentTask:
+        """Backfill the run projection or acknowledge its result; never write execution facts."""
         self._ensure_schema()
         with self._session_scope() as db:
-            current = self._task_record_to_model(self._lock_task_record(db, task))
+            from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+
+            # Keep the run -> task lock order used by save_in_session. A late
+            # acknowledgement cannot publish an older projection over a new run.
+            run = None
+            if task.active_run_id:
+                db.query(AgentRunRecord).filter_by(run_id=task.active_run_id).update(
+                    {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+                )
+                run_record = db.get(AgentRunRecord, task.active_run_id, populate_existing=True)
+                run = self._record_to_run(run_record) if run_record is not None else None
+                if run is None:
+                    raise ValueError("任务账本缺少执行记录")
+                projection = task_from_run(run)
+                if (projection.tenant_id, projection.user_id, projection.task_id) != (
+                    task.tenant_id,
+                    task.user_id,
+                    task.task_id,
+                ):
+                    raise ValueError("任务投影与原执行记录身份不一致")
+                current = self._task_record_to_model(self._lock_task_record(db, projection))
+            else:
+                # Historical task-only rows remain readable/acknowledgeable;
+                # this presentation API cannot create a new execution authority.
+                query = db.query(AgentTaskRecord).filter_by(
+                    tenant_id=task.tenant_id, user_id=task.user_id, task_id=task.task_id
+                )
+                query.update(
+                    {AgentTaskRecord.updated_at: AgentTaskRecord.updated_at},
+                    synchronize_session=False,
+                )
+                task_record = query.populate_existing().one_or_none()
+                if task_record is None:
+                    raise ValueError("任务账本缺少执行记录")
+                current = self._task_record_to_model(task_record)
             if (current.active_run_id, current.attempt, current.updated_at) != (
                 task.active_run_id,
                 task.attempt,
                 task.updated_at,
             ):
                 return current
-            self._save_task_record(db, task)
-        return self.get_task(
-            user_id=task.user_id,
-            task_id=task.task_id,
-            tenant_id=task.tenant_id,
-        ) or copy.deepcopy(task)
+            saved = copy.deepcopy(current)
+            if run is not None:
+                saved = task_from_run(run, existing=saved)
+            saved.updated_at = current.updated_at
+            read_at = task.metadata.get("read_at")
+            if saved.status == current.status == "completed" and (
+                current.attention_state == ""
+                or (
+                    current.attention_state == "result_unread"
+                    and task.attention_state == ""
+                    and isinstance(read_at, str)
+                    and read_at
+                )
+            ):
+                saved.attention_state = ""
+                if current.attention_state == "result_unread":
+                    saved.metadata["read_at"] = read_at
+            self._save_task_record(db, saved)
+        return copy.deepcopy(saved)
 
     def get_task(
         self, *, user_id: str, task_id: str, tenant_id: str | None = None

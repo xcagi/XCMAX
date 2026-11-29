@@ -6,7 +6,6 @@ import hashlib
 import os
 import sqlite3
 import tempfile
-import weakref
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -541,9 +540,7 @@ class ClosedLoopRun:
         self._patches.syspath_prepend(str(Path(__file__).resolve().parents[2]))
         from app.application.agent_orchestrator import task_execution_repository as task_queues
 
-        # Failed setup tracebacks retain queue objects after their temp database
-        # is removed; give this acceptance run its own registry and restore both.
-        self._patches.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        # Restore the caller's explicit authority even if setup or execution fails.
         self._patches.setattr(task_queues, "_task_execution_repository", None)
         tmp = tempfile.TemporaryDirectory(prefix="closed-loop-")
         self._tmpdir = tmp
@@ -567,6 +564,11 @@ class ClosedLoopRun:
 
         factory = seed_employee_identity(
             engine, session_id="employee-acceptance-session", username="employee-acceptance"
+        )
+        self._patches.setattr(
+            task_queues,
+            "_task_execution_repository",
+            task_queues.SQLAlchemyTaskExecutionRepository(session_factory=factory),
         )
         self._patches.setattr(host_db, "HostSessionLocal", factory)
         self._patches.setattr(db_session, "SessionLocal", factory)

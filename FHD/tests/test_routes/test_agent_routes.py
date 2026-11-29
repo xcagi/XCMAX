@@ -574,9 +574,15 @@ def test_record_observed_tool_rejects_write_or_unknown_tools() -> None:
 )
 def test_observed_receipt_classification_survives_sql_storage_and_bounded_view(trusted_actor, case):
     from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
 
     actor = trusted_actor(role="admin")
     set_agent_run_repository_for_tests(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    set_task_execution_repository_for_tests(
+        SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    )
     output = {"success": True}
     if case == "deep_unknown":
         child = {"outcome_unknown": True}

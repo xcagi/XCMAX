@@ -430,10 +430,14 @@ def _execute_closed_loop(loop: Acceptance) -> None:
 
     from app.application.agent_orchestrator.task_execution_repository import (
         InMemoryTaskExecutionRepository,
+        get_task_execution_repository,
+        set_task_execution_repository_for_tests,
     )
     from app.domain.task_lifecycle.control import TaskLifecycleError
 
+    original_queue = get_task_execution_repository()
     queue = InMemoryTaskExecutionRepository(approval_timeout_seconds=1)
+    set_task_execution_repository_for_tests(queue)
     rejected = AgentRun(user_id="11", message="reject me", status="queued")
     rejected.metadata["runtime_context"] = {"tenant_id": "11"}
     queue.enqueue(rejected)
@@ -496,6 +500,7 @@ def _execute_closed_loop(loop: Acceptance) -> None:
         f"task {stranger.run_id} server_rejected={denied} state={queue.get(stranger.run_id).state}",
         task_id=stranger.run_id,
     )
+    set_task_execution_repository_for_tests(original_queue)
 
     from app.application.agent_orchestrator.approval_grant import (
         ApprovalGrantError,
@@ -1051,12 +1056,14 @@ def test_live_run_keeps_spawn_worker_importable(monkeypatch, tmp_path) -> None:
         run.close()
 
 
-def test_failed_live_run_does_not_leave_a_deleted_database_registered() -> None:
-    from app.application.agent_orchestrator.task_execution_repository import locate_task_execution
+def test_failed_live_run_restores_the_callers_queue_authority(monkeypatch) -> None:
+    from app.application.agent_orchestrator import task_execution_repository as queues
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
 
+    original = queues.InMemoryTaskExecutionRepository()
+    monkeypatch.setattr(queues, "_task_execution_repository", original)
     run = ClosedLoopRun()
     try:
         book = run.open_resources()
@@ -1067,4 +1074,5 @@ def test_failed_live_run_does_not_leave_a_deleted_database_registered() -> None:
     finally:
         run.close()
     assert retained is not None
-    assert locate_task_execution("after-failed-closed-loop") == (None, None)
+    assert queues.get_task_execution_repository() is original
+    assert queues.locate_task_execution("after-failed-closed-loop") == (None, None)
