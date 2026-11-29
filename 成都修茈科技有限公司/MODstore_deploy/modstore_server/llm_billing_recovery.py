@@ -16,7 +16,11 @@ from modstore_server.llm_wallet_client import JavaWalletClient
 
 
 async def existing_chat_receipt(
-    db: Session, user_id: int, key: str | None, original: dict[str, Any], request: Request
+    db: Session,
+    user_id: int,
+    key: str | None,
+    original: dict[str, Any],
+    request: Request,
 ) -> dict[str, Any] | None:
     """Read completed or settling requests before resolving mutable model routes."""
     if not key:
@@ -27,7 +31,9 @@ async def existing_chat_receipt(
     replay = ledger.completed_receipt(db, user_id, key, digest)
     if replay:
         if replay[0] == "conflict":
-            raise HTTPException(409, {"message": "同一请求键内容不同", "state": "conflict"})
+            raise HTTPException(
+                409, {"message": "同一请求键内容不同", "state": "conflict"}
+            )
         if isinstance(replay[1], dict):
             return replay[1]
         raise HTTPException(409, {"message": "原请求回执待核对", "state": "completed"})
@@ -43,10 +49,17 @@ async def existing_chat_receipt(
         from modstore_server.llm_billing import authorization_header
 
         receipt = await recover_receipt(
-            db, user_id, key, authorization_header(request), operation="chat", request=request
+            db,
+            user_id,
+            key,
+            authorization_header(request),
+            operation="chat",
+            request=request,
         )
         if receipt is None:
-            raise HTTPException(409, {"message": "原请求结算状态待核对", "state": state})
+            raise HTTPException(
+                409, {"message": "原请求结算状态待核对", "state": state}
+            )
         return receipt
     return None
 
@@ -118,7 +131,9 @@ async def recover_receipt(
 ) -> dict[str, Any] | None:
     row = (
         db.query(LlmClientRequest)
-        .filter_by(user_id=user_id, client_request_id=client_request_id, state="settling")
+        .filter_by(
+            user_id=user_id, client_request_id=client_request_id, state="settling"
+        )
         .one_or_none()
     )
     if row is None or not row.done_json:
@@ -133,7 +148,9 @@ async def recover_receipt(
         return None
     if operation is not None and receipt["operation"] != operation:
         return None
-    pat_user_id = getattr(request.state, "llm_pat_user_id", None) if request is not None else None
+    pat_user_id = (
+        getattr(request.state, "llm_pat_user_id", None) if request is not None else None
+    )
     is_pat = pat_user_id is not None
     if is_pat and pat_user_id != user_id:
         return None
@@ -195,8 +212,8 @@ def response_receipt(db: Session, user_id: int, key: str) -> dict[str, Any] | No
             "rejection": {
                 **rejection,
                 **{
-                    key: saved[key]
-                    for key in ("provider", "model", "key_source", "config_revision")
+                    field: saved[field]
+                    for field in ("provider", "model", "key_source", "config_revision")
                 },
             }
         }
@@ -208,3 +225,10 @@ def response_receipt(db: Session, user_id: int, key: str) -> dict[str, Any] | No
     }:
         return None
     return {"response": response, "headers": saved.get("headers") or {}}
+
+
+def response_request_state(
+    db: Session, user_id: int, key: str, state: str
+) -> dict[str, Any]:
+    terminal = response_receipt(db, user_id, key) if state == "completed" else None
+    return {"client_request_id": key, "state": state, **(terminal or {})}

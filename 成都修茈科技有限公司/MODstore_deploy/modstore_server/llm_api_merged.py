@@ -39,7 +39,10 @@ async def resolve_default_llm_route(
         platform_credentials,
         resolve_credentials,
     )
-    from modstore_server.llm_model_taxonomy import classify_model, model_context_capabilities
+    from modstore_server.llm_model_taxonomy import (
+        classify_model,
+        model_context_capabilities,
+    )
     from modstore_server.llm_operation_routes import select_operation_model
     from modstore_server.models import User as UserModel, get_session_factory
     from modstore_server.platform_model_config import read_state
@@ -70,7 +73,9 @@ async def resolve_default_llm_route(
         with get_session_factory()() as session:
             urow = session.query(UserModel).filter(UserModel.id == uid).first()
             try:
-                prefs = _facade().json.loads((urow.default_llm_json if urow else None) or "{}")
+                prefs = _facade().json.loads(
+                    (urow.default_llm_json if urow else None) or "{}"
+                )
             except (ValueError, TypeError):
                 prefs = {}
             if not isinstance(prefs, dict):
@@ -106,7 +111,9 @@ async def resolve_default_llm_route(
         if operation == "vision":
             try:
                 async with asyncio.timeout(4):
-                    m = await select_operation_model(uid, p, operation, key, base, model=m)
+                    m = await select_operation_model(
+                        uid, p, operation, key, base, model=m
+                    )
             except TimeoutError:
                 return None
             if not m:
@@ -133,7 +140,9 @@ async def resolve_default_llm_route(
                 ]
             if runtime == "codex":
                 from modstore_server.llm_gateway_contract import codex_route_contract
-                from modstore_server.llm_responses_transport import validate_responses_route
+                from modstore_server.llm_responses_transport import (
+                    validate_responses_route,
+                )
 
                 rows = {
                     str(row["id"]): row
@@ -147,12 +156,16 @@ async def resolve_default_llm_route(
                         continue
                     try:
                         validate_responses_route(
-                            chat_route_snapshot(p, candidate, key, base, key_source, source)
+                            chat_route_snapshot(
+                                p, candidate, key, base, key_source, source
+                            )
                         )
                         codex_route_contract(
                             p,
                             candidate,
-                            model_context_capabilities(p, candidate, rows.get(candidate, {})),
+                            model_context_capabilities(
+                                p, candidate, rows.get(candidate, {})
+                            ),
                         )
                     except HTTPException as exc:
                         # A platform default may try the next advertised model;
@@ -164,7 +177,11 @@ async def resolve_default_llm_route(
                     break
             else:
                 m = next(
-                    (str(i).strip() for i in mids if classify_model(p, str(i)) in {"llm", "vlm"}),
+                    (
+                        str(i).strip()
+                        for i in mids
+                        if classify_model(p, str(i)) in {"llm", "vlm"}
+                    ),
                     "",
                 )
             if not m:
@@ -181,7 +198,10 @@ async def resolve_default_llm_route(
             except RECOVERABLE_ERRORS:
                 block = None
         rows = (block or {}).get("models_detailed") or []
-        row = next((item for item in rows if isinstance(item, dict) and item.get("id") == m), {})
+        row = next(
+            (item for item in rows if isinstance(item, dict) and item.get("id") == m),
+            {},
+        )
         capabilities = model_context_capabilities(p, m, row)
         result = {
             "ok": True,
@@ -200,7 +220,10 @@ async def resolve_default_llm_route(
             result["route_token"] = chat_route_token(
                 snapshot,
                 uid,
-                runtime_contract={"runtime": result["runtime"], "model_capabilities": capabilities},
+                runtime_contract={
+                    "runtime": result["runtime"],
+                    "model_capabilities": capabilities,
+                },
             )
             if not result["route_token"]:
                 raise HTTPException(
@@ -217,7 +240,9 @@ async def resolve_default_llm_route(
             invalid("账户默认供应商无效，请重新选择聊天模型或跟随平台")
         if mode == "byok" and credentials[pref_p][2] != "user_override":
             invalid("所选 BYOK 不可用，未切换到收费平台", "NO_BYOK_CHAT_MODEL")
-        selected = await select(pref_p, pref_m, "explicit" if provider else "preference")
+        selected = await select(
+            pref_p, pref_m, "explicit" if provider else "preference"
+        )
         if not selected and operation == "vision" and not explicit_query and pref_m:
             selected = await select(pref_p, "", "operation_preference")
         if selected:
@@ -236,7 +261,8 @@ async def resolve_default_llm_route(
         if contract_rejection is not None:
             raise contract_rejection
         invalid(
-            "BYOK 未提供可用聊天模型，请选择其他 BYOK 模型或明确恢复跟随平台", "NO_BYOK_CHAT_MODEL"
+            "BYOK 未提供可用聊天模型，请选择其他 BYOK 模型或明确恢复跟随平台",
+            "NO_BYOK_CHAT_MODEL",
         )
     # 统一网关配置后即代表平台模型池，不静默回落历史的单厂商默认配置。
     if platform_credentials("litellm", state=state)[0]:
@@ -246,7 +272,8 @@ async def resolve_default_llm_route(
         if contract_rejection is not None:
             raise contract_rejection
         invalid(
-            "统一网关没有可用的平台聊天模型，请联系管理员检查网关模型池", "NO_PLATFORM_CHAT_MODEL"
+            "统一网关没有可用的平台聊天模型，请联系管理员检查网关模型池",
+            "NO_PLATFORM_CHAT_MODEL",
         )
     configured = state["providers"].get(state.get("default_provider"))
     if configured:
@@ -265,7 +292,9 @@ async def resolve_default_llm_route(
     if contract_rejection is not None:
         raise contract_rejection
     if platform_only:
-        invalid("没有可用的平台聊天模型，请联系管理员配置平台模型", "NO_PLATFORM_CHAT_MODEL")
+        invalid(
+            "没有可用的平台聊天模型，请联系管理员配置平台模型", "NO_PLATFORM_CHAT_MODEL"
+        )
     invalid("没有可用的聊天模型，请联系管理员配置聊天模型或配置 BYOK", "NO_CHAT_MODEL")
 
 
@@ -404,7 +433,8 @@ async def _fetch_catalog_provider_block(
         "models_detailed": [],
         "runtime_models": [],
         "media_counts": _facade().media_counts_from_detailed([]),
-        "supports_openai_images": provider in _facade().OAI_COMPAT_OPENAI_STYLE_PROVIDERS,
+        "supports_openai_images": provider
+        in _facade().OAI_COMPAT_OPENAI_STYLE_PROVIDERS,
         "fetched_at": None,
         "from_cache": False,
     }
@@ -431,7 +461,8 @@ async def _fetch_catalog_provider_block(
             "models_detailed": detailed,
             "runtime_models": list(block.get("runtime_models") or []),
             "media_counts": _facade().media_counts_from_detailed(detailed),
-            "supports_openai_images": provider in _facade().OAI_COMPAT_OPENAI_STYLE_PROVIDERS,
+            "supports_openai_images": provider
+            in _facade().OAI_COMPAT_OPENAI_STYLE_PROVIDERS,
             "fetched_at": block.get("fetched_at"),
             "error": block.get("error"),
             "from_cache": block.get("from_cache", False),
@@ -568,7 +599,9 @@ async def probe_llm_operation(
 ):
     from modstore_server.llm_operation_routes import probe_operation
 
-    return await probe_operation(db, admin.id, body.provider, body.model, body.operation)
+    return await probe_operation(
+        db, admin.id, body.provider, body.model, body.operation
+    )
 
 
 @_facade().router.get("/admin/runtime-route/quota")
@@ -653,7 +686,9 @@ async def post_detect_bare_credential(
 ):
     _facade()._require_byok_membership(db, user)
     if not _facade().fernet_configured():
-        raise _facade().HTTPException(503, "服务端未配置 MODSTORE_LLM_MASTER_KEY，无法保存 BYOK")
+        raise _facade().HTTPException(
+            503, "服务端未配置 MODSTORE_LLM_MASTER_KEY，无法保存 BYOK"
+        )
     key = body.api_key.strip()
     if not key:
         raise _facade().HTTPException(400, "api_key 为空")
@@ -703,7 +738,9 @@ async def put_llm_credentials(
         raise _facade().HTTPException(400, "unknown provider")
     _facade()._require_byok_membership(db, user)
     if not _facade().fernet_configured():
-        raise _facade().HTTPException(503, "服务端未配置 MODSTORE_LLM_MASTER_KEY，无法保存 BYOK")
+        raise _facade().HTTPException(
+            503, "服务端未配置 MODSTORE_LLM_MASTER_KEY，无法保存 BYOK"
+        )
     key = body.api_key.strip()
     if not key:
         raise _facade().HTTPException(400, "api_key 为空")
@@ -829,7 +866,9 @@ def _price_row_to_dict(r: _facade().AiModelPrice) -> _facade().Dict[str, _facade
             float(r.official_min_charge) if r.official_min_charge is not None else None
         ),
         "official_source": str(r.official_source or ""),
-        "official_synced_at": r.official_synced_at.isoformat() if r.official_synced_at else None,
+        "official_synced_at": r.official_synced_at.isoformat()
+        if r.official_synced_at
+        else None,
         "enabled": bool(r.enabled),
         "updated_at": r.updated_at.isoformat() if r.updated_at else None,
     }
@@ -839,7 +878,9 @@ def _price_row_to_dict(r: _facade().AiModelPrice) -> _facade().Dict[str, _facade
 """Implementation extracted from the public facade module."""
 
 
-def _upsert_ai_model_price(db: _facade().Session, body: LlmPriceDTO) -> _facade().AiModelPrice:
+def _upsert_ai_model_price(
+    db: _facade().Session, body: LlmPriceDTO
+) -> _facade().AiModelPrice:
     row = (
         db.query(_facade().AiModelPrice)
         .filter(
@@ -849,7 +890,9 @@ def _upsert_ai_model_price(db: _facade().Session, body: LlmPriceDTO) -> _facade(
         .first()
     )
     if not row:
-        row = _facade().AiModelPrice(provider=body.provider.strip(), model=body.model.strip())
+        row = _facade().AiModelPrice(
+            provider=body.provider.strip(), model=body.model.strip()
+        )
         db.add(row)
     row.label = body.label.strip()
     row.input_price_per_1k = float(body.input_price_per_1k)
@@ -865,7 +908,11 @@ async def llm_pricing(
     user: _facade().User = _facade().Depends(_facade()._get_current_user),
 ):
     settings = _facade().billing_settings_dict(db)
-    rows = db.query(_facade().AiModelPrice).filter(_facade().AiModelPrice.enabled.is_(True)).all()
+    rows = (
+        db.query(_facade().AiModelPrice)
+        .filter(_facade().AiModelPrice.enabled.is_(True))
+        .all()
+    )
     return {
         **settings,
         "items": [
@@ -893,11 +940,14 @@ async def llm_admin_list_pricing(
     if q:
         like = f"%{q.strip()}%"
         query = query.filter(
-            _facade().AiModelPrice.model.ilike(like) | _facade().AiModelPrice.label.ilike(like)
+            _facade().AiModelPrice.model.ilike(like)
+            | _facade().AiModelPrice.label.ilike(like)
         )
     total = query.count()
     rows = (
-        query.order_by(_facade().AiModelPrice.provider.asc(), _facade().AiModelPrice.model.asc())
+        query.order_by(
+            _facade().AiModelPrice.provider.asc(), _facade().AiModelPrice.model.asc()
+        )
         .offset(offset)
         .limit(limit)
         .all()
@@ -927,8 +977,12 @@ async def llm_admin_put_price(
 
 
 class LlmBillingSettingsDTO(_facade().BaseModel):
-    service_fee_multiplier: _facade().Optional[float] = _facade().Field(None, ge=1, le=10)
-    official_markup_multiplier: _facade().Optional[float] = _facade().Field(None, ge=1, le=10)
+    service_fee_multiplier: _facade().Optional[float] = _facade().Field(
+        None, ge=1, le=10
+    )
+    official_markup_multiplier: _facade().Optional[float] = _facade().Field(
+        None, ge=1, le=10
+    )
     default_input_price_per_1k: _facade().Optional[float] = _facade().Field(None, ge=0)
     default_output_price_per_1k: _facade().Optional[float] = _facade().Field(None, ge=0)
     default_min_charge: _facade().Optional[float] = _facade().Field(None, ge=0)
@@ -964,9 +1018,13 @@ class LlmPriceBatchTemplateDTO(_facade().BaseModel):
 
 class LlmPriceBatchDTO(_facade().BaseModel):
     provider: str = _facade().Field(..., min_length=2, max_length=64)
-    mode: str = _facade().Field("unpriced_only", pattern="^(unpriced_only|all_catalog)$")
+    mode: str = _facade().Field(
+        "unpriced_only", pattern="^(unpriced_only|all_catalog)$"
+    )
     model_ids: _facade().Optional[_facade().List[str]] = None
-    template: LlmPriceBatchTemplateDTO = _facade().Field(default_factory=LlmPriceBatchTemplateDTO)
+    template: LlmPriceBatchTemplateDTO = _facade().Field(
+        default_factory=LlmPriceBatchTemplateDTO
+    )
 
 
 @_facade().router.post("/admin/pricing/batch")
@@ -981,7 +1039,9 @@ async def llm_admin_batch_pricing(
     if body.model_ids:
         target_ids = [m.strip() for m in body.model_ids if m and m.strip()]
     else:
-        block = await _facade().get_models_for_provider(db, admin.id, prov, force_refresh=False)
+        block = await _facade().get_models_for_provider(
+            db, admin.id, prov, force_refresh=False
+        )
         target_ids = [str(x) for x in block.get("models") or [] if x]
     if not target_ids:
         raise _facade().HTTPException(400, "该厂商目录为空，请先刷新模型列表")
@@ -1048,7 +1108,9 @@ async def llm_admin_sync_official_prices(
     if body.model_ids:
         target_ids = [m.strip() for m in body.model_ids if m and m.strip()]
     else:
-        block = await _facade().get_models_for_provider(db, admin.id, prov, force_refresh=False)
+        block = await _facade().get_models_for_provider(
+            db, admin.id, prov, force_refresh=False
+        )
         target_ids = [str(x) for x in block.get("models") or [] if x]
     if not target_ids:
         raise _facade().HTTPException(400, "该厂商目录为空，请先刷新模型列表")
@@ -1057,7 +1119,9 @@ async def llm_admin_sync_official_prices(
     )
     if body.apply_markup:
         markup = _facade().official_markup_multiplier(db)
-        apply_result = _facade().apply_official_markup_to_rows(db, prov, target_ids, markup)
+        apply_result = _facade().apply_official_markup_to_rows(
+            db, prov, target_ids, markup
+        )
         result["apply_markup"] = apply_result
     db.commit()
     return {"ok": True, **result}
@@ -1081,7 +1145,9 @@ async def llm_admin_apply_official_markup(
     if body.model_ids:
         target_ids = [m.strip() for m in body.model_ids if m and m.strip()]
     else:
-        block = await _facade().get_models_for_provider(db, admin.id, prov, force_refresh=False)
+        block = await _facade().get_models_for_provider(
+            db, admin.id, prov, force_refresh=False
+        )
         target_ids = [str(x) for x in block.get("models") or [] if x]
     if not target_ids:
         raise _facade().HTTPException(400, "该厂商目录为空")
@@ -1178,7 +1244,9 @@ async def llm_conversation_detail(
             _facade().ChatMessage.conversation_id == row.id,
             _facade().ChatMessage.user_id == user.id,
         )
-        .order_by(_facade().ChatMessage.created_at.asc(), _facade().ChatMessage.id.asc())
+        .order_by(
+            _facade().ChatMessage.created_at.asc(), _facade().ChatMessage.id.asc()
+        )
         .all()
     )
     return {
@@ -1297,7 +1365,11 @@ async def _requested_chat_snapshot(db, user, body, messages):
         from modstore_server.llm_operation_routes import bind_resolved_chat_route
         from modstore_server.multimodal_llm import messages_have_multimodal_images
 
-        if body.route_token or body.config_revision is not None or body.key_source is not None:
+        if (
+            body.route_token
+            or body.config_revision is not None
+            or body.key_source is not None
+        ):
             raise HTTPException(400, "自动选模不能同时绑定模型快照")
         result = await _facade().resolve_default_llm_route(
             db,
@@ -1306,12 +1378,17 @@ async def _requested_chat_snapshot(db, user, body, messages):
             operation="vision" if messages_have_multimodal_images(messages) else "chat",
         )
         return bind_resolved_chat_route(db, int(user.id), result)
-    from modstore_server.llm_key_resolver import read_chat_route_token, resolve_chat_route_snapshot
+    from modstore_server.llm_key_resolver import (
+        read_chat_route_token,
+        resolve_chat_route_snapshot,
+    )
 
     if not body.route_token and body.config_revision is None:
         return None
     snapshot = (
-        read_chat_route_token(body.route_token, user.id, body.provider, body.model.strip())
+        read_chat_route_token(
+            body.route_token, user.id, body.provider, body.model.strip()
+        )
         if body.route_token
         else resolve_chat_route_snapshot(db, user.id, body.provider, body.model.strip())
     )
@@ -1396,7 +1473,9 @@ _chat_endpoint_facade = _facade()
 async def llm_chat_stream(
     request: _chat_endpoint_facade.Request,
     body: LlmChatDTO,
-    db: _chat_endpoint_facade.Session = _chat_endpoint_facade.Depends(_chat_endpoint_facade.get_db),
+    db: _chat_endpoint_facade.Session = _chat_endpoint_facade.Depends(
+        _chat_endpoint_facade.get_db
+    ),
     user: _chat_endpoint_facade.User = _chat_endpoint_facade.Depends(
         _chat_endpoint_facade._get_current_user
     ),
@@ -1407,7 +1486,10 @@ async def llm_chat_stream(
         from modstore_server.llm_billed_chat import _replay, _stream_response
         from modstore_server.llm_billing_recovery import existing_chat_receipt
 
-        original = {"operation": "native_auto_chat_stream", "request": body.model_dump()}
+        original = {
+            "operation": "native_auto_chat_stream",
+            "request": body.model_dump(),
+        }
         receipt = await existing_chat_receipt(
             db, int(user.id), body.client_request_id, original, request
         )
@@ -1437,21 +1519,25 @@ async def llm_chat_stream(
 async def llm_chat_request_state(
     request: _chat_endpoint_facade.Request,
     client_request_id: str,
-    db: _chat_endpoint_facade.Session = _chat_endpoint_facade.Depends(_chat_endpoint_facade.get_db),
+    db: _chat_endpoint_facade.Session = _chat_endpoint_facade.Depends(
+        _chat_endpoint_facade.get_db
+    ),
     user: _chat_endpoint_facade.User = _chat_endpoint_facade.Depends(
         _chat_endpoint_facade._get_current_user
     ),
 ):
-    """What this user's idempotency key reached; never the answer itself."""
+    """Read the authenticated account's original Responses receipt if completed."""
     from modstore_server import llm_client_requests as ledger
     from modstore_server.llm_billed_chat import _chat_total_deadline_s
+    from modstore_server.llm_billing_recovery import (
+        recover_receipt,
+        response_request_state,
+    )
 
     if not ledger.KEY_PATTERN.fullmatch(client_request_id):
         raise _chat_endpoint_facade.HTTPException(400, "请求键无效")
     state = ledger.lookup(db, int(user.id), client_request_id, _chat_total_deadline_s())
     if state == "settling":
-        from modstore_server.llm_billing_recovery import recover_receipt
-
         recovered = await recover_receipt(
             db,
             int(user.id),
@@ -1461,12 +1547,7 @@ async def llm_chat_request_state(
         )
         if recovered is not None:
             state = "completed"
-    from modstore_server.llm_billing_recovery import response_receipt
-
-    terminal = (
-        response_receipt(db, int(user.id), client_request_id) if state == "completed" else None
-    )
-    return {"client_request_id": client_request_id, "state": state, **(terminal or {})}
+    return response_request_state(db, int(user.id), client_request_id, state)
 
 
 @_facade().router.post("/image")
@@ -1538,7 +1619,9 @@ async def llm_video(
                 raise HTTPException(502, "视频供应商已拒绝原请求")
             return value
         if outcome != "run":
-            raise HTTPException(409, {"message": "视频提交状态待核对", "state": outcome})
+            raise HTTPException(
+                409, {"message": "视频提交状态待核对", "state": outcome}
+            )
         row = value
         request_id = ledger.attempt_request_id(int(user.id), key, row.attempts)
         ledger.mark_settling(db, row)
@@ -1559,8 +1642,17 @@ async def llm_video(
             ) from exc
         raise
     if not result.get("ok"):
-        if row is not None and result.get("status") not in {400, 401, 403, 404, 422, 429}:
-            raise HTTPException(409, {"message": "视频提交状态待核对", "request_id": request_id})
+        if row is not None and result.get("status") not in {
+            400,
+            401,
+            403,
+            404,
+            422,
+            429,
+        }:
+            raise HTTPException(
+                409, {"message": "视频提交状态待核对", "request_id": request_id}
+            )
         if row is not None:
             ledger.finish(db, row, {"ok": False})
         raise HTTPException(502, result.get("error") or "video upstream error")
@@ -1594,7 +1686,14 @@ async def llm_video(
             key_source,
             raw.get("usage") if isinstance(raw, dict) else None,
             pending=status.lower()
-            not in {"completed", "succeeded", "success", "failed", "cancelled", "canceled"},
+            not in {
+                "completed",
+                "succeeded",
+                "success",
+                "failed",
+                "cancelled",
+                "canceled",
+            },
         ),
     }
     if row is not None:
@@ -1612,7 +1711,10 @@ async def llm_pptx(
     except RuntimeError as e:
         raise _facade().HTTPException(503, str(e))
     filename = (
-        (body.filename or "ai-presentation.pptx").strip().replace("\\", "_").replace("/", "_")
+        (body.filename or "ai-presentation.pptx")
+        .strip()
+        .replace("\\", "_")
+        .replace("/", "_")
     )
     if not filename.lower().endswith(".pptx"):
         filename += ".pptx"

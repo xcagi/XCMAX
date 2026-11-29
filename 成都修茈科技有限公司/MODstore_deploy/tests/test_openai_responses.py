@@ -46,7 +46,12 @@ CAPABILITIES = {
 def _payload(**changes):
     return {
         "model": "litellm/account-model",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "Inspect orders"}]}],
+        "input": [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Inspect orders"}],
+            }
+        ],
         "tools": [
             {
                 "type": "function",
@@ -102,11 +107,19 @@ async def _consume(response):
         return json.loads(response.body), []
     frames = [frame async for frame in response.body_iterator]
     events = [
-        json.loads((frame.decode() if isinstance(frame, bytes) else frame).split("\ndata: ", 1)[1])
+        json.loads(
+            (frame.decode() if isinstance(frame, bytes) else frame).split(
+                "\ndata: ", 1
+            )[1]
+        )
         for frame in frames
     ]
     terminal = next(
-        (event["response"] for event in reversed(events) if event["type"] in responses._TERMINALS),
+        (
+            event["response"]
+            for event in reversed(events)
+            if event["type"] in responses._TERMINALS
+        ),
         None,
     )
     return terminal, events
@@ -130,7 +143,9 @@ def billed(db, monkeypatch):
     wallet = SimpleNamespace(
         enabled=True,
         validate_pat=Mock(),
-        preauthorize=AsyncMock(return_value=WalletHold("wallet-hold-7", Decimal(".05"), True)),
+        preauthorize=AsyncMock(
+            return_value=WalletHold("wallet-hold-7", Decimal(".05"), True)
+        ),
         settle=AsyncMock(),
         release=AsyncMock(),
         read_hold=AsyncMock(return_value=None),
@@ -174,7 +189,12 @@ def billed(db, monkeypatch):
                 {
                     "type": "response.created",
                     "sequence_number": 0,
-                    "response": {**result, "output": [], "usage": None, "status": "in_progress"},
+                    "response": {
+                        **result,
+                        "output": [],
+                        "usage": None,
+                        "status": "in_progress",
+                    },
                 },
                 {
                     "type": "response.function_call_arguments.delta",
@@ -194,11 +214,20 @@ def billed(db, monkeypatch):
                 )
             if state["duplicate"]:
                 events.append(
-                    {"type": "response.completed", "sequence_number": 3, "response": result}
+                    {
+                        "type": "response.completed",
+                        "sequence_number": 3,
+                        "response": result,
+                    }
                 )
             for event in events:
-                if event["type"] in responses._TERMINALS and state["cancel_on_terminal"]:
-                    asyncio.get_running_loop().call_soon(state["cancel_on_terminal"].cancel)
+                if (
+                    event["type"] in responses._TERMINALS
+                    and state["cancel_on_terminal"]
+                ):
+                    asyncio.get_running_loop().call_soon(
+                        state["cancel_on_terminal"].cancel
+                    )
                 yield responses._sse(event).encode()
             if state["pause"] is not None:
                 state["read_blocked"].set()
@@ -209,7 +238,9 @@ def billed(db, monkeypatch):
 
     def respond(request):
         state["requests"].append(request)
-        row = db.query(LlmClientRequest).filter_by(user_id=7, client_request_id=KEY).one()
+        row = (
+            db.query(LlmClientRequest).filter_by(user_id=7, client_request_id=KEY).one()
+        )
         assert row.state == "settling"
         assert request.url.path == "/v1/responses"
         assert request.headers["authorization"] == "Bearer server-only-model-key"
@@ -243,13 +274,31 @@ def billed(db, monkeypatch):
 
     async def call(*, body=None, uid=7, token=None, key=KEY):
         if token is None:
-            token = chat_route_token(state["route"], 7, runtime_contract=state["contract"])
+            token = chat_route_token(
+                state["route"], 7, runtime_contract=state["contract"]
+            )
         return await responses.run_billed_responses(
             _request(token, key), db, SimpleNamespace(id=uid), body or _payload()
         )
 
     state["call"] = call
     return state
+
+
+@pytest.mark.parametrize(
+    ("vendor", "expected"), [("moonshot", None), ("openai", "disabled")]
+)
+async def test_forward_only_supported_responses_options(billed, vendor, expected):
+    capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
+    billed["contract"] = {
+        "runtime": codex_route_contract("litellm", "account-model", capabilities),
+        "model_capabilities": capabilities,
+    }
+    result = await billed["call"]()
+    assert result.status_code == 200
+    forwarded = json.loads(billed["requests"][0].content)
+    assert forwarded.get("truncation") == expected
+    assert forwarded.get("service_tier") == (None if expected is None else "default")
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -263,16 +312,23 @@ async def test_sdk_preserves_wire_settles_once_and_replays_even_after_route_expi
     first = await billed["call"](body=body)
     result, events = await _consume(first)
     xcagi = result["xcagi"]
-    assert result["model"] == "deepseek-chat" and result["output"][0]["call_id"] == "call-orders"
+    assert (
+        result["model"] == "deepseek-chat"
+        and result["output"][0]["call_id"] == "call-orders"
+    )
     assert xcagi["schema"] == "xcmax.responses-billing.v1"
     assert xcagi["provider"] == "litellm" and xcagi["model"] == "account-model"
-    assert xcagi["config_revision"] == "revision-a" and xcagi["client_request_id"] == KEY
+    assert (
+        xcagi["config_revision"] == "revision-a" and xcagi["client_request_id"] == KEY
+    )
     assert xcagi["billed"] is not byok and xcagi["billing_status"] == (
         "byok" if byok else "settled"
     )
     assert xcagi["usage"] == _result()["usage"]
     assert xcagi["charge_amount"] == ("0.00" if byok else "0.02")
-    assert xcagi["hold_no"] == ("byok-" + xcagi["request_id"] if byok else "wallet-hold-7")
+    assert xcagi["hold_no"] == (
+        "byok-" + xcagi["request_id"] if byok else "wallet-hold-7"
+    )
     assert (
         first.headers["x-xcmax-upstream-attempts"] == "1"
         and first.headers["x-xcmax-upstream-fallbacks"] == "0"
@@ -316,7 +372,9 @@ async def test_sdk_preserves_wire_settles_once_and_replays_even_after_route_expi
         "http-500",
     ],
 )
-async def test_uncertain_attempt_never_reexecutes_or_releases_its_hold(billed, db, failure):
+async def test_uncertain_attempt_never_reexecutes_or_releases_its_hold(
+    billed, db, failure
+):
     if failure == "missing-counter":
         billed["headers"].pop("x-litellm-attempted-fallbacks")
     elif failure == "positive-counter":
@@ -334,7 +392,9 @@ async def test_uncertain_attempt_never_reexecutes_or_releases_its_hold(billed, d
     for _ in range(2):
         with pytest.raises(HTTPException) as error:
             await billed["call"]()
-        assert error.value.status_code == 409 and error.value.detail["state"] == "settling"
+        assert (
+            error.value.status_code == 409 and error.value.detail["state"] == "settling"
+        )
     assert len(billed["requests"]) == 1 and ledger.lookup(db, 7, KEY, 90) == "settling"
     billed["wallet"].settle.assert_not_awaited()
     billed["wallet"].release.assert_not_awaited()
@@ -366,19 +426,32 @@ async def test_schema_rejection_has_no_paid_retry(billed, db, invalid_at_gateway
     for _ in range(2):
         reply = await billed["call"](body=body)
         assert reply.status_code == 422
-        assert json.loads(reply.body)["detail"]["code"] == "CODEX_RESPONSE_SCHEMA_REJECTED"
+        assert (
+            json.loads(reply.body)["detail"]["code"] == "CODEX_RESPONSE_SCHEMA_REJECTED"
+        )
     assert len(billed["requests"]) == 1
     billed["wallet"].release.assert_awaited_once()
     billed["wallet"].settle.assert_not_awaited()
-    assert recovery.response_receipt(db, 7, KEY)["rejection"]["billing_status"] == "released"
+    assert (
+        recovery.response_receipt(db, 7, KEY)["rejection"]["billing_status"]
+        == "released"
+    )
     assert db.query(LlmCallLog).count() == 0
 
 
-async def test_schema_rejection_keeps_uncertain_hold_until_matching_wallet_readback(billed, db):
+async def test_schema_rejection_keeps_uncertain_hold_until_matching_wallet_readback(
+    billed, db
+):
     body = {
         "model": "litellm/account-model",
         "input": "Review evidence",
-        "text": {"format": {"type": "json_schema", "name": "review", "schema": {"type": "object"}}},
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "review",
+                "schema": {"type": "object"},
+            }
+        },
     }
     billed["status"] = 400
     billed["error_body"] = {"error": {"code": "invalid_json_schema"}}
@@ -394,7 +467,10 @@ async def test_schema_rejection_keeps_uncertain_hold_until_matching_wallet_readb
         "model": "account-model",
         "status": "released",
     }
-    billed["wallet"].read_hold.return_value = {**receipt, "request_id": "foreign-request"}
+    billed["wallet"].read_hold.return_value = {
+        **receipt,
+        "request_id": "foreign-request",
+    }
     with pytest.raises(HTTPException) as error:
         await billed["call"](body=body)
     assert error.value.status_code == 409
@@ -420,7 +496,9 @@ async def test_stream_failures_publish_no_success_terminal_and_leave_usage_unkno
     billed["wallet"].release.assert_not_awaited()
 
 
-async def test_terminal_is_held_until_native_eof_and_authoritative_settlement(billed, db):
+async def test_terminal_is_held_until_native_eof_and_authoritative_settlement(
+    billed, db
+):
     billed["pause"] = asyncio.Event()
     response = await billed["call"](body=_payload(stream=True))
     events = response.body_iterator
@@ -448,10 +526,14 @@ async def test_account_runtime_stream_limit_keeps_the_original_wallet_hold_witho
     if limit == "events":
         monkeypatch.setattr(llm_gateway_contract, "MAX_STREAM_EVENTS", 1)
     else:
-        prefix = b'data: {"unfinished":"' if limit == "partial-line" else b": keepalive\n\n"
+        prefix = (
+            b'data: {"unfinished":"' if limit == "partial-line" else b": keepalive\n\n"
+        )
         chunk = b"x" * 64 if limit == "partial-line" else b": " + b"x" * 64 + b"\n\n"
         billed["stream_chunks"] = [prefix, chunk, b"unread-tail"]
-        monkeypatch.setattr(platform_model_transport, "MAX_MODEL_STREAM_BYTES", len(prefix) + 63)
+        monkeypatch.setattr(
+            platform_model_transport, "MAX_MODEL_STREAM_BYTES", len(prefix) + 63
+        )
     body = _payload(stream=True)
     result, events = await _consume(await billed["call"](body=body))
     assert result is None and events[-1]["code"] == "CODEX_REQUEST_UNRESOLVED"
@@ -502,7 +584,9 @@ async def test_client_cancellation_closes_the_real_stream_and_keeps_original_att
 
 
 async def test_definite_wallet_rejection_is_not_an_unknown_paid_attempt(billed, db):
-    billed["wallet"].preauthorize.side_effect = HTTPException(402, "insufficient balance")
+    billed["wallet"].preauthorize.side_effect = HTTPException(
+        402, "insufficient balance"
+    )
     with pytest.raises(HTTPException) as error:
         await billed["call"]()
     assert error.value.status_code == 402
@@ -513,10 +597,14 @@ async def test_definite_wallet_rejection_is_not_an_unknown_paid_attempt(billed, 
     assert len(billed["requests"]) == billed["wallet"].settle.await_count == 1
 
 
-CONCURRENCY_KEY = concurrency_key("litellm", "account-model", config_revision="revision-a")
+CONCURRENCY_KEY = concurrency_key(
+    "litellm", "account-model", config_revision="revision-a"
+)
 
 
-async def test_platform_rate_limit_returns_window_reset_before_reservation(billed, db, monkeypatch):
+async def test_platform_rate_limit_returns_window_reset_before_reservation(
+    billed, db, monkeypatch
+):
     monkeypatch.setattr(responses, "enforce_risk_limits", billing.enforce_risk_limits)
     monkeypatch.setattr(billing, "time", SimpleNamespace(monotonic=lambda: 140.25))
     monkeypatch.setattr(billing, "_WINDOWS", {"llm_user_minute:7": [100.0, 121.0]})
@@ -563,7 +651,9 @@ async def test_completed_receipt_still_replays_while_the_model_is_saturated(
     concurrency.release(db, held)
 
 
-async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(billed, db):
+async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(
+    billed, db
+):
     concurrency.seed(db, CONCURRENCY_KEY, 4)
     billed["status"] = 429
     billed["headers"] = {**COUNTERS, "retry-after": "3"}
@@ -577,32 +667,69 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
     assert ledger.lookup(db, 7, KEY, 90) == "settling"
 
 
+@pytest.mark.parametrize("wallet_response_lost", [False, True])
 @pytest.mark.parametrize(
-    ("vendor", "message"),
+    "vendor, status, code, message",
     [
         (
+            "xiaomi_mimo",
+            429,
+            "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted",
+        ),
+        (
             "moonshot",
+            429,
+            "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
             "RateLimitError: OpenAIException - You've reached your 5-hour usage limit. "
             "Your quota will reset when the current 5-hour window ends.",
         ),
-        ("xiaomi_mimo", "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted"),
+        (
+            "moonshot",
+            400,
+            "CODEX_UPSTREAM_CONTEXT_LIMIT",
+            'litellm.BadRequestError: OpenAIException - {"error":{"message":"Your request exceeded k3-256k model token limit: 262144","type":"invalid_request_error"}}',
+        ),
     ],
 )
-async def test_quota_rejection_releases_once_and_replays_without_inference(
-    billed, db, vendor, message
+async def test_terminal_refusal_is_recoverable_by_request_id(
+    billed, db, wallet_response_lost, vendor, status, code, message
 ):
     capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
     billed["contract"] = {
         "runtime": codex_route_contract("litellm", "account-model", capabilities),
         "model_capabilities": capabilities,
     }
-    billed["status"] = 429
+    billed["status"] = status
     billed["error_body"] = {"error": {"message": message}}
-    for _ in range(2):
-        reply = await billed["call"]()
-        assert reply.status_code == 429
-        assert json.loads(reply.body)["detail"]["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
-    assert recovery.response_receipt(db, 7, KEY)["rejection"]["billing_status"] == "released"
+    if wallet_response_lost:
+        billed["wallet"].release.side_effect = TimeoutError("lost release response")
+        with pytest.raises(HTTPException) as unresolved:
+            await billed["call"]()
+        assert unresolved.value.status_code == 409
+        assert ledger.lookup(db, 7, KEY, 90) == "settling"
+        billed["wallet"].read_hold.return_value = {
+            "status": "released",
+            "hold_no": "wallet-hold-7",
+            "request_id": ledger.attempt_request_id(7, KEY, 1),
+            "provider": "litellm",
+            "model": "account-model",
+        }
+        assert await recovery.recover_receipt(db, 7, KEY, "test-authorization")
+    else:
+        result = await billed["call"]()
+        assert result.status_code == status
+    assert (await billed["call"]()).status_code == status
+    assert recovery.response_request_state(db, 7, KEY, "completed")["rejection"] == {
+        "code": code,
+        "provider": "litellm",
+        "model": "account-model",
+        "response_model": CAPABILITIES["response_model"],
+        "key_source": "platform",
+        "config_revision": "revision-a",
+        "billing_status": "released",
+    }
+    assert recovery.response_receipt(db, 8, KEY) is None
     assert len(billed["requests"]) == 1 and db.query(LlmCallLog).count() == 0
     billed["wallet"].release.assert_awaited_once()
     billed["wallet"].settle.assert_not_awaited()
@@ -665,14 +792,18 @@ async def test_stream_cancellation_releases_the_slot(billed, db):
         "oversize-output",
     ],
 )
-async def test_authentication_and_snapshot_guards_reject_before_wallet_or_model(billed, db, case):
+async def test_authentication_and_snapshot_guards_reject_before_wallet_or_model(
+    billed, db, case
+):
     options = {}
     if case == "other-user":
         options["uid"] = 8
     elif case == "expired":
         options["token"] = "invalid-snapshot"
     elif case == "expired-signed":
-        sealed = chat_route_token(billed["route"], 7, runtime_contract=billed["contract"])
+        sealed = chat_route_token(
+            billed["route"], 7, runtime_contract=billed["contract"]
+        )
         data = json.loads(decrypt_secret(sealed))
         data["expires"] = 0
         options["token"] = encrypt_secret(json.dumps(data))
@@ -694,18 +825,27 @@ async def test_authentication_and_snapshot_guards_reject_before_wallet_or_model(
         options["body"] = _payload(max_output_tokens=10000)
     with pytest.raises(HTTPException) as error:
         await billed["call"](**options)
-    if case in {"expired", "expired-signed", "not-codex", "runtime-contract", "capacity-contract"}:
+    if case in {
+        "expired",
+        "expired-signed",
+        "not-codex",
+        "runtime-contract",
+        "capacity-contract",
+    }:
         assert error.value.status_code == 412
     assert billed["requests"] == [] and db.query(LlmClientRequest).count() == 0
     billed["wallet"].preauthorize.assert_not_awaited()
 
 
-async def test_disabled_wallet_cannot_turn_platform_calls_into_unbilled_requests(billed, db):
+async def test_disabled_wallet_cannot_turn_platform_calls_into_unbilled_requests(
+    billed, db
+):
     billed["wallet"].enabled = False
     with pytest.raises(HTTPException) as error:
         await billed["call"]()
     assert (
-        error.value.status_code == 503 and error.value.detail["code"] == "CODEX_BILLING_UNAVAILABLE"
+        error.value.status_code == 503
+        and error.value.detail["code"] == "CODEX_BILLING_UNAVAILABLE"
     )
     assert not billed["requests"] and db.query(LlmClientRequest).count() == 0
 
@@ -713,7 +853,9 @@ async def test_disabled_wallet_cannot_turn_platform_calls_into_unbilled_requests
 async def test_wallet_readback_recovers_the_original_response_without_another_model_call(
     billed, db
 ):
-    billed["wallet"].settle.side_effect = HTTPException(502, "receipt lost after payment")
+    billed["wallet"].settle.side_effect = HTTPException(
+        502, "receipt lost after payment"
+    )
     with pytest.raises(HTTPException) as error:
         await billed["call"]()
     assert error.value.status_code == 409
@@ -722,12 +864,18 @@ async def test_wallet_readback_recovers_the_original_response_without_another_mo
     billed["wallet"].read_hold.return_value = {
         "status": "settled",
         "settled_amount": saved["charge_amount"],
-        **{field: saved[field] for field in ("hold_no", "request_id", "provider", "model")},
+        **{
+            field: saved[field]
+            for field in ("hold_no", "request_id", "provider", "model")
+        },
     }
     result, _ = await _consume(await billed["call"](token="expired-snapshot"))
     assert result["xcagi"]["billing_status"] == "settled"
     assert len(billed["requests"]) == billed["wallet"].settle.await_count == 1
-    assert db.query(LlmCallLog).count() == 1 and ledger.lookup(db, 7, KEY, 90) == "completed"
+    assert (
+        db.query(LlmCallLog).count() == 1
+        and ledger.lookup(db, 7, KEY, 90) == "completed"
+    )
 
 
 def test_responses_route_requires_the_existing_account_authentication(monkeypatch):
@@ -741,7 +889,9 @@ def test_responses_route_requires_the_existing_account_authentication(monkeypatc
     assert response.status_code == 401
 
 
-async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispatch(billed, db):
+async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispatch(
+    billed, db
+):
     response = await billed["call"](body=_payload(stream=True))
     frames = response.body_iterator
     await anext(frames)
@@ -756,18 +906,24 @@ async def test_closed_consumer_drains_and_recovers_exact_receipt_without_redispa
 
 
 @pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
-async def test_asgi_disconnect_settles_after_consumer_deadline(billed, db, disconnect_at):
+async def test_asgi_disconnect_settles_after_consumer_deadline(
+    billed, db, disconnect_at
+):
     from starlette.requests import ClientDisconnect
 
     billed["pause"] = asyncio.Event()
     body = _payload(stream=True)
-    request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
+    request = _request(
+        chat_route_token(billed["route"], 7, runtime_contract=billed["contract"])
+    )
     # Let the consumer's wait expire while the original server request drains.
     consumer_deadline = time.time() + 0.2
     request.scope["headers"].append(
         (b"x-xcmax-consumer-deadline-ms", str(int(consumer_deadline * 1000)).encode())
     )
-    response = await responses.run_billed_responses(request, db, SimpleNamespace(id=7), body)
+    response = await responses.run_billed_responses(
+        request, db, SimpleNamespace(id=7), body
+    )
 
     async def send(message):
         if message["type"] == disconnect_at:
@@ -796,8 +952,12 @@ async def test_asgi_disconnect_settles_after_consumer_deadline(billed, db, disco
 async def test_expired_or_invalid_deadline_never_reserves_or_dispatches(
     billed, db, deadline, consumer
 ):
-    request = _request(chat_route_token(billed["route"], 7, runtime_contract=billed["contract"]))
-    header = b"x-xcmax-consumer-deadline-ms" if consumer else b"x-xcmax-request-deadline-ms"
+    request = _request(
+        chat_route_token(billed["route"], 7, runtime_contract=billed["contract"])
+    )
+    header = (
+        b"x-xcmax-consumer-deadline-ms" if consumer else b"x-xcmax-request-deadline-ms"
+    )
     request.scope["headers"].append((header, deadline.encode()))
     with pytest.raises(HTTPException) as error:
         await responses.run_billed_responses(
@@ -828,3 +988,52 @@ async def test_malformed_tool_history_does_not_dispatch_or_hold(billed, db, argu
     billed["wallet"].preauthorize.assert_not_awaited()
     assert not billed["requests"]
     assert ledger.lookup(db, 7, KEY, 90) == "not_found"
+
+
+async def test_transport_closes_after_the_terminal_receipt_is_durable(
+    billed, db, monkeypatch
+):
+    original_close = transport.ResponsesTransport.close
+    observed_states = []
+
+    async def close(self):
+        observed_states.append(ledger.lookup(db, 7, KEY, 90))
+        await original_close(self)
+
+    monkeypatch.setattr(transport.ResponsesTransport, "close", close)
+    result, _ = await _consume(await billed["call"](body=_payload(stream=True)))
+    assert result["status"] == "completed"
+    assert observed_states and set(observed_states) == {"completed"}
+
+
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+async def test_asgi_disconnect_persists_original_terminal(billed, db, disconnect_at):
+    from starlette.requests import ClientDisconnect
+
+    billed["pause"] = asyncio.Event()
+    body = _payload(stream=True)
+    request = _request(
+        chat_route_token(billed["route"], 7, runtime_contract=billed["contract"])
+    )
+    response = await responses.run_billed_responses(
+        request, db, SimpleNamespace(id=7), body
+    )
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            raise BrokenPipeError
+
+    async def receive():
+        pytest.fail("ASGI 2.4 uses send failures to report disconnection")
+
+    running = asyncio.create_task(
+        response({**request.scope, "asgi": {"spec_version": "2.4"}}, receive, send)
+    )
+    billed["pause"].set()
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(running, timeout=5)
+    saved = recovery.response_receipt(db, 7, KEY)
+    assert saved["response"]["status"] == "completed"
+    assert len(billed["requests"]) == db.query(LlmCallLog).count() == 1
+    billed["wallet"].settle.assert_awaited_once()
+    assert concurrency.inflight(db, CONCURRENCY_KEY) == 0
