@@ -349,6 +349,59 @@ def can_replay_review_locally(run: Any, rows: list[dict]) -> bool:
     )
 
 
+def settled_context_review(run: Any, rows: list[dict] | None = None) -> tuple[str, str] | None:
+    """A released verifier refusal can reopen only its frozen review checkpoint."""
+    meta = run.metadata
+    runtime = meta.get("xiaox_runtime") or {}
+    job = meta.get(JOB_KEY) or {}
+    rows = _current_rows(runtime) if rows is None else rows
+    if (
+        run.status != "blocked"
+        or meta.get("runtime_type") != "xiaox"
+        or meta.get("recovery") != {"state": "manual_reconciliation_required"}
+        or meta.get("runtime_failure_kind") != "model_usage_unknown"
+        or meta.get("stream_interruption")
+        or runtime.get("revoked") is not True
+        or runtime.get("close_reason") != "reconciliation_required"
+        or runtime.get("coordinator_active")
+        or runtime.get("waiting_input")
+        or (meta.get("_xiaox_queued_request") or {}).get("state") == "queued"
+        or job.get("state") != "pending"
+        or job.get("error_code") != "goal_verification_transport_error"
+        or not rows
+        or any(
+            row.get("read_only") is not True
+            or not (receipt_verified(row) or receipt_settled_failure(row))
+            for row in rows
+        )
+    ):
+        return None
+    calls = runtime.get("model_requests") or {}
+    if not calls:
+        return None
+    key, call = max(calls.items(), key=lambda item: item[1].get("started_at") or 0)
+    rejection = call.get("reconciled_rejection") or {}
+    if (
+        call.get("state") != "failed"
+        or call.get("gateway_kind") != "market"
+        or call.get("purpose") != "verification"
+        or call.get("verification_job_id") != job.get("job_id")
+        or call.get("verification_input_digest") != job.get("input_digest")
+        or rejection.get("code") != MODEL_CONTEXT_LIMIT
+        or rejection.get("billing_status") not in {"released", "byok"}
+    ):
+        return None
+    candidate = copy.copy(run)
+    candidate.metadata = {**meta, "non_retryable": False}
+    request_key = f"verify_receipt_{canonical_digest([job.get('job_id'), key])}"
+    return (
+        (request_key, key)
+        if resumable_verification(candidate, rows)
+        and request_key not in (meta.get("runtime_requests") or {})
+        else None
+    )
+
+
 def compensable_verification(run: Any, rows: list[dict]) -> bool:
     """Only the original current gap report may request a budgeted continuation."""
     job = run.metadata.get(JOB_KEY) or {}
@@ -734,17 +787,22 @@ def enqueue_pending_goal_verifications(
         try:
             rows = store.receipt_snapshot(candidate.run_id)
             binding = store.get(candidate.run_id)
+            refusal = settled_context_review(binding.run, rows)
             compensating = (binding.run.metadata.get(JOB_KEY) or {}).get("state") == "needs_work"
             eligible = compensable_verification if compensating else resumable_verification
             if (
                 binding.metadata.get("coordinator_active")
-                or not eligible(binding.run, rows)
+                or not (refusal or eligible(binding.run, rows))
                 or resume_error(store, binding, rows)
             ):
                 continue
             verify_artifact_bytes(rows)
             job = binding.run.metadata[JOB_KEY]
-            key = f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            key = (
+                refusal[0]
+                if refusal
+                else f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            )
             if key in (binding.run.metadata.get("runtime_requests") or {}):
                 continue
 
@@ -758,6 +816,7 @@ def enqueue_pending_goal_verifications(
                     "source": "independent_goal_compensation"
                     if compensating
                     else "independent_goal_verification",
+                    **({"verification_rejection_id": refusal[1]} if refusal else {}),
                 }
                 stage_queued_request(
                     parent,
@@ -770,7 +829,7 @@ def enqueue_pending_goal_verifications(
                     },
                 )
 
-            enqueue_resume(store, binding.run, enqueue)
+            enqueue_resume(store, binding.run, enqueue, verification_rejection=refusal)
             queued += 1
         except XiaoxBindingError:
             continue  # Cancellation, ownership, metering and the original lease win.
