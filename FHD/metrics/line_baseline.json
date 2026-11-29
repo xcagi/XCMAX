@@ -1,5 +1,5 @@
 {
-  "lines": 2840203,
+  "lines": 2841039,
   "updated": "2026-11-29",
-  "note": "模型网关保存 Kimi 输入超限的拒绝终态，确认原预授权已释放后可按原请求编号查询。"
+  "note": "PR #3683 charter-150 approval/execution/data-boundary fixes: adds approval workspace components and runtime scheduler regressions (+840 lines net); required evidence for charter compliance, no removable equivalent"
 }
