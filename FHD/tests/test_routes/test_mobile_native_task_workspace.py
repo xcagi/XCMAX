@@ -9,6 +9,10 @@ from app.application.agent_orchestrator import (
     set_agent_run_repository_for_tests,
 )
 from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.task_execution_repository import (
+    InMemoryTaskExecutionRepository,
+    set_task_execution_repository_for_tests,
+)
 from app.application.agent_orchestrator.task_models import AgentTask
 from app.fastapi_routes.mobile_extensions.routes_tasks import TaskRoutes, task_summary
 from app.infrastructure.auth.agent_principal import AgentPrincipal, require_agent_principal
@@ -18,12 +22,14 @@ from app.infrastructure.auth.agent_principal import AgentPrincipal, require_agen
 def native():
     repo = InMemoryAgentRunRepository()
     set_agent_run_repository_for_tests(repo)
+    set_task_execution_repository_for_tests(InMemoryTaskExecutionRepository())
     app = FastAPI()
     app.include_router(TaskRoutes(SimpleNamespace(), lambda: None).router, prefix="/api/mobile/v1")
     app.dependency_overrides[require_agent_principal] = lambda: AgentPrincipal(
         user_id="owner", tenant_id="tenant"
     )
     yield TestClient(app), repo
+    set_task_execution_repository_for_tests(None)
     set_agent_run_repository_for_tests(None)
 
 

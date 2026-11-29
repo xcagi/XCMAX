@@ -16,10 +16,17 @@ pytestmark = pytest.mark.release_gate
 
 
 @pytest.fixture
-def scoped_app(host_app):  # noqa: F811 - imported pytest fixture
+def scoped_app(host_app, monkeypatch):  # noqa: F811 - imported pytest fixture
+    from app.application.agent_orchestrator.task_execution_repository import (
+        InMemoryTaskExecutionRepository,
+    )
     from app.db.models.user import Session, User
+    from app.fastapi_routes.domains.agent import route_support
 
     client, engine, repo = host_app
+    queue = InMemoryTaskExecutionRepository()
+    monkeypatch.setattr(route_support, "get_agent_run_repository", lambda: repo)
+    monkeypatch.setattr(route_support, "get_task_execution_repository", lambda: queue)
     with DbSession(engine) as db, db.begin():
         admin = db.get(User, 9)
         admin.role, admin.tier = "admin", "admin"
