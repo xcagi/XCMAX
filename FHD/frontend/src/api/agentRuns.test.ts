@@ -75,6 +75,7 @@ describe('agentRunsApi', () => {
   it('reads and archives durable tasks', async () => {
     await agentRunsApi.listTasks({ limit: 25, include_archived: false })
     await agentRunsApi.getTask('task-1')
+    await agentRunsApi.markTaskRead('task/1')
     await agentRunsApi.getTaskRuntime()
     await agentRunsApi.archiveTask('task-1')
 
@@ -83,9 +84,26 @@ describe('agentRunsApi', () => {
       include_archived: false,
     }, { timeoutMs: 30000, quiet: true })
     expect(apiMock.get).toHaveBeenCalledWith('/api/agent/tasks/task-1')
+    expect(apiMock.post).toHaveBeenCalledWith('/api/agent/tasks/task%2F1/read', {})
     expect(apiMock.get).toHaveBeenCalledWith('/api/agent/task-runtime')
     expect(apiMock.post).toHaveBeenCalledWith('/api/agent/tasks/task-1/archive', {})
     expect(agentRunsApi.taskEventStreamPath()).toBe('/api/agent/tasks/events/stream')
+  })
+
+  it('preserves queued admission and rejected clarification receipts without resubmitting', async () => {
+    const admission = { success: true, data: { task_id: 'task-1', status: 'queued', approval_status: 'pending' } }
+    const rejected = { success: false, message: 'Original run was cancelled' }
+    apiMock.post.mockResolvedValueOnce(admission).mockResolvedValueOnce(rejected)
+    const payload = {
+      task_id: 'task-1', title: '订单核对', tool_id: 'orders', action: 'query', params: { order_id: 'order-1' },
+    }
+    expect(await agentRunsApi.createTask(payload)).toBe(admission)
+    const answer = { step_id: 'step/1', parameters: { customer_id: 'customer-1' } }
+    expect(await agentRunsApi.answerClarification('run/1', answer)).toBe(rejected)
+    expect(apiMock.post.mock.calls).toEqual([
+      ['/api/agent/tasks', payload],
+      ['/api/agent/runs/run%2F1/clarification', answer],
+    ])
   })
 
   it('controls agent run lifecycle', async () => {

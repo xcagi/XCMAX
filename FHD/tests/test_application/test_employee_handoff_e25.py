@@ -210,20 +210,7 @@ def test_registered_handoff_runs_one_original_child_and_preserves_archive(
     assert load_employee_task_ledger(tmp_path)["tasks"][task_id]["child_task_ids"] == []
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "unknown_employee",
-        "other_tenant",
-        "unavailable",
-        "unverified",
-        "missing_actor",
-        "forged_scope",
-    ],
-)
-def test_registered_handoff_rejects_changed_authority(
-    customers_db, tmp_path, signed_handoff_actor, fault
-):
+def _assert_rejected_handoff(tmp_path, signed_handoff_actor, fault):
     _card(tmp_path, "employee-a")
     if fault != "unknown_employee":
         _card(
@@ -250,6 +237,26 @@ def test_registered_handoff_rejects_changed_authority(
         assert all(step.status != "completed" for step in child.steps)
         assert all(call.output.get("success") is not True for call in child.tool_calls)
     assert ledger_path(tmp_path).read_bytes() == original
+    return result
+
+
+@pytest.mark.parametrize(
+    "fault", ["unknown_employee", "unavailable", "unverified", "missing_actor", "forged_scope"]
+)
+def test_registered_handoff_rejects_changed_authority(
+    customers_db, tmp_path, signed_handoff_actor, fault
+):
+    _assert_rejected_handoff(tmp_path, signed_handoff_actor, fault)
+
+
+def test_cross_tenant_handoff_is_blocked(customers_db, tmp_path, signed_handoff_actor):
+    result = _assert_rejected_handoff(tmp_path, signed_handoff_actor, "other_tenant")
+    assert result["error_code"] == "handoff_cross_tenant"
+    assert not result.get("child_run_id")
+    assert all(
+        task["child_task_ids"] == []
+        for task in load_employee_task_ledger(tmp_path)["tasks"].values()
+    )
 
 
 @pytest.mark.parametrize(

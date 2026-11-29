@@ -626,7 +626,7 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     bool Function()? isCancelled,
   }) async {
     final path = 'api/agent/runs/${Uri.encodeComponent(runId)}';
-    final expectedTool = tool.trim().toLowerCase();
+    final expectedTool = XcagiMobileEndpoints.superEmployeeToolId(tool);
     var cursor = '';
     var stepId = '';
     var requestId = '';

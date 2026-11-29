@@ -259,8 +259,21 @@ def scoped_coverage(root: Path, data: dict, lane: str, report: Path) -> dict:
     return {**result, "status": "passed", "floors": floors, "measured": measured}
 
 
-def mobile_evidence(events: list[dict], selected: list[str], root: Path) -> dict:
+def mobile_evidence(events: list, selected: list[str], root: Path) -> dict:
     """Validate Dart's JSON reporter, including late errors and incomplete tests."""
+    records = events
+    if not records or not isinstance(records[0], dict) or not isinstance(records[-1], dict):
+        raise ValueError("mobile reporter must start and finish with native events")
+    events = []
+    for record in records:
+        if isinstance(record, list):
+            # Flutter --machine also emits this separate daemon protocol envelope.
+            if record != [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}]:
+                raise ValueError("unknown or malformed mobile daemon notification")
+        elif isinstance(record, dict):
+            events.append(record)
+        else:
+            raise ValueError("invalid mobile reporter event")
     suites, groups, started, finished = {}, {}, {}, {}
     for event in events:
         kind = event.get("type")

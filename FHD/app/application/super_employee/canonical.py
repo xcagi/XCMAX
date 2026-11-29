@@ -306,6 +306,9 @@ def execute(action: str, params: dict[str, Any], context: dict[str, Any]):
     native = {
         key: copy.deepcopy(value) for key, value in params["options"].items() if key in _OPTIONS
     }
+    conversation_id = (run.metadata.get("runtime_context") or {}).get("conversation_id")
+    if conversation_id is not None:
+        native["conversation_id"] = copy.deepcopy(conversation_id)
     native.update(
         request_id=params["request_id"],
         agent_run_id=run.run_id,

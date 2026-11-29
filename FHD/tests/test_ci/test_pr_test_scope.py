@@ -299,9 +299,10 @@ def test_scoped_coverage_preserves_numeric_floors_and_never_writes_global_histor
     assert not (root / "FHD/metrics/coverage-history.jsonl").exists()
 
 
-def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(tmp_path):
+@pytest.fixture
+def mobile_report(tmp_path):
     filename = tmp_path / "test/example_test.dart"
-    events = [
+    return [
         {"type": "start"},
         {"type": "allSuites", "count": 1},
         {"type": "suite", "suite": {"id": 1, "path": str(filename)}},
@@ -310,31 +311,80 @@ def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(tmp_path)
         {"type": "testDone", "testID": 1, "result": "success", "hidden": False, "skipped": False},
         {"type": "done", "success": True},
     ]
-    assert mobile_evidence(events, ["test/example_test.dart"], tmp_path)["tests"] == 1
+
+
+@pytest.mark.parametrize("with_daemon", [False, True])
+def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(
+    tmp_path, mobile_report, with_daemon
+):
+    def validate(events):
+        if with_daemon:
+            # Captured from Flutter 3.44.7 Linux/macOS --machine output.
+            events = [
+                events[0],
+                [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}],
+                *events[1:],
+            ]
+        return mobile_evidence(events, ["test/example_test.dart"], tmp_path)
+
+    events = mobile_report
+    assert validate(events)["tests"] == 1
     for bad in (
         events[:-1],
         events[:5] + events[6:],
         events[:-1] + [{"type": "error"}, events[-1]],
+        events + [{"type": "error"}],
+        events[:-1] + [{"type": "done", "success": False}],
     ):
         with pytest.raises(ValueError):
-            mobile_evidence(bad, ["test/example_test.dart"], tmp_path)
+            validate(bad)
     foreign = copy.deepcopy(events)
     foreign[2]["suite"]["path"] = str(tmp_path / "test/foreign_test.dart")
     with pytest.raises(ValueError):
-        mobile_evidence(foreign, ["test/example_test.dart"], tmp_path)
+        validate(foreign)
     omitted = copy.deepcopy(events)
     omitted[3]["group"]["testCount"] = 2
     with pytest.raises(ValueError, match="every collected test"):
-        mobile_evidence(omitted, ["test/example_test.dart"], tmp_path)
+        validate(omitted)
     skipped = copy.deepcopy(events)
     skipped[5]["skipped"] = True
     with pytest.raises(ValueError, match="skipped"):
-        mobile_evidence(skipped, ["test/example_test.dart"], tmp_path)
+        validate(skipped)
     relative = copy.deepcopy(events)
     relative[2]["suite"]["path"] = "test/example_test.dart"
-    assert mobile_evidence(relative, ["test/example_test.dart"], tmp_path)["files"] == [
-        "test/example_test.dart"
-    ]
+    assert validate(relative)["files"] == ["test/example_test.dart"]
+
+
+@pytest.mark.parametrize(
+    "notification",
+    [
+        [],
+        [None],
+        [{"event": "test.unknown", "params": {"vmServiceUri": None}}],
+        [{"event": "test.startedProcess"}],
+        [{"event": "test.startedProcess", "params": {}}],
+        [{"event": "test.startedProcess", "params": {"vmServiceUri": "unexpected"}}],
+        [{"event": "test.startedProcess", "params": {"vmServiceUri": None}, "type": "error"}],
+        [{"type": "error", "error": "nested test error"}],
+        [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}, {"type": "error"}],
+    ],
+)
+def test_mobile_evidence_rejects_unknown_error_and_incomplete_daemon_arrays(
+    tmp_path, mobile_report, notification
+):
+    events = [mobile_report[0], notification, *mobile_report[1:]]
+    with pytest.raises(ValueError, match="daemon notification"):
+        mobile_evidence(events, ["test/example_test.dart"], tmp_path)
+
+
+@pytest.mark.parametrize("before_start", [False, True])
+def test_mobile_daemon_notification_cannot_replace_reporter_boundaries(
+    tmp_path, mobile_report, before_start
+):
+    notification = [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}]
+    events = [notification, *mobile_report] if before_start else [*mobile_report, notification]
+    with pytest.raises(ValueError, match="start and finish"):
+        mobile_evidence(events, ["test/example_test.dart"], tmp_path)
 
 
 @pytest.mark.parametrize("key", ["GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"])

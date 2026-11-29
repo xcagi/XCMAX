@@ -13,7 +13,7 @@ from app.application.agent_orchestrator.approval_grant import consume_approval_g
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.super_employee import canonical
-from app.application.super_employee.profiles import CODEX_PROFILE
+from app.application.super_employee.profiles import CLAUDE_PROFILE, CODEX_PROFILE
 from app.application.super_employee_service import SuperEmployeeService
 from app.db.models.user import Session as UserSession
 from app.domain.app_pure.execution_scope import FACTORY_TOKEN_ENV, factory_context
@@ -209,6 +209,102 @@ def test_accepted_para_receipt_never_becomes_completed(core, monkeypatch):
     assert replay["success"] is False
     assert replay["dispatch"]["status"] == "accepted"
     assert calls == ["original-request"]
+
+
+@pytest.mark.parametrize("mutate_request_context", [False, True])
+def test_approved_claude_turns_resume_only_the_admitted_conversation(
+    core, monkeypatch, tmp_path, mutate_request_context
+):
+    from app.application.ai_chat.dialogue_memory import bind_chat_turn_context
+
+    service = SuperEmployeeService(CLAUDE_PROFILE, storage_root=tmp_path / "claude-messages")
+    monkeypatch.setattr(canonical, "external_service", lambda tool: service)
+    monkeypatch.setattr(
+        "app.application.super_employee_service.get_app_data_dir", lambda: tmp_path / "sessions"
+    )
+    monkeypatch.setattr(service, "_cli_path", lambda: "fixture-claude")
+    monkeypatch.setattr(service, "_cli_workspace", lambda context: str(tmp_path))
+    monkeypatch.setenv(f"{CLAUDE_PROFILE.env_tool_prefix}_CONVERSATION", "1")
+    monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "tool-idempotency.sqlite"))
+    core.context.pop("force_cli_direct")
+    attempts = []
+    session_ids = ["cli-session-a", "cli-session-b", "cli-session-a"]
+
+    def run_cli(cmd, cwd, idle, cap):
+        attempts.append(cmd)
+        return (
+            0,
+            json.dumps(
+                {
+                    "type": "result",
+                    "result": "original reply",
+                    "session_id": session_ids[len(attempts) - 1],
+                }
+            ),
+            "",
+            "",
+        )
+
+    monkeypatch.setattr(service, "_run_cli_idle", run_cli)
+    admitted = []
+    for index, conversation in enumerate(("conversation-a", "conversation-b", "conversation-a")):
+        request_id = f"conversation-request-{index}"
+        core.context.update(
+            request_id=request_id,
+            conversation_id=conversation,
+            session_id=conversation,
+            turn_id=request_id,
+        )
+        bind_chat_turn_context("Describe the current draft.", core.context)
+        submitted_context = dict(core.context)
+        response = service.invoke(
+            user_id=core.actor.user_id,
+            message="Describe the current draft.",
+            context=submitted_context,
+        )
+        assert response["execution_state"] == "waiting_approval"
+        assert len(attempts) == index
+        original = core.repo.get(response["run_id"])
+        if mutate_request_context:
+            submitted_context.update(
+                conversation_id="foreign-conversation",
+                session_id="foreign-conversation",
+                tenant_id="foreign-tenant",
+                _actor_authorization={},
+            )
+        completed = approve(core, response)
+        assert len(attempts) == index + 1
+        assert completed.status == "completed", (completed.error, completed.steps[0].output)
+        assert len(completed.tool_calls) == 1
+        for key in (
+            "conversation_id",
+            "user_id",
+            "actor_id",
+            "tenant_id",
+            "session_id",
+            "_actor_authorization",
+        ):
+            assert completed.metadata["runtime_context"].get(key) == original.metadata[
+                "runtime_context"
+            ].get(key)
+        admitted.append((completed.run_id, request_id, conversation))
+
+    resumes = [cmd[cmd.index("--resume") + 1] if "--resume" in cmd else None for cmd in attempts]
+    assert resumes == [None, None, "cli-session-a"]
+    assert json.loads(service._session_store_path().read_text()) == {
+        "claude_code:conversation-a": {"session_id": "cli-session-a"},
+        "claude_code:conversation-b": {"session_id": "cli-session-b"},
+    }
+    for run_id, request_id, conversation in admitted:
+        dispatch = service._messages.read_dispatch_request(core.actor.user_id, request_id)
+        assert dispatch["raw_context"]["conversation_id"] == conversation
+        assert dispatch["raw_context"]["agent_run_id"] == run_id
+        assert "_actor_authorization" not in dispatch["raw_context"]
+    replay = service.invoke(
+        user_id=core.actor.user_id, message="Describe the current draft.", context=core.context
+    )
+    assert replay["success"] is True and replay["run_id"] == admitted[-1][0]
+    assert len(attempts) == 3
 
 
 def test_factory_rotation_cannot_use_old_approval(core, monkeypatch):

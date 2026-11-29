@@ -15,13 +15,15 @@ void main() {
   var state = 'waiting_user';
   var streams = 0;
   var runReads = 0;
+  var nativeTool = 'codex';
   HttpResponse? withheldRun;
 
   void event(HttpResponse response, String id, String type, String text,
       {String runId = 'run-original'}) {
     response.write('id: $id\nevent: $type\ndata: ${jsonEncode({
       'event_id': id, 'run_id': runId, 'event_type': type,
-      'data': {'tool': 'codex', 'step_id': scenario == 'foreign_step' ? 'step-foreign' : 'step-original',
+      'data': {'tool': scenario == 'foreign_event_tool' ? 'cursor_agent' : nativeTool,
+        'step_id': scenario == 'foreign_step' ? 'step-foreign' : 'step-original',
         'call_id': scenario == 'foreign_call' ? 'call-foreign' : 'call-original',
         'request_id': scenario == 'foreign_request' ? 'request-foreign' : 'request-original', 'text': text},
     })}\n\n');
@@ -34,6 +36,7 @@ void main() {
     state = 'waiting_user';
     streams = 0;
     runReads = 0;
+    nativeTool = 'codex';
     withheldRun = null;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     http = HttpClient();
@@ -75,7 +78,9 @@ void main() {
           'metadata': {'runtime_context': {'turn_id': 'original-turn',
             'conversation_id': scenario == 'foreign_conversation' ? 'conversation-foreign' : 'conversation-original'}},
           'steps': [{'step_id': 'step-original', 'tool_id': 'super_employee',
-            'action': 'execute', 'status': state, 'params': {'tool': 'codex', 'request_id': 'request-original'},
+            'action': 'execute', 'status': state,
+            'params': {'tool': scenario == 'foreign_snapshot_tool' ? 'cursor_agent' : nativeTool,
+              'request_id': 'request-original'},
             if (state == 'completed') 'output': {'external_receipt': {
               'assistant_message': {'body': 'original output'},
               'dispatch': {'status': 'completed',
@@ -83,7 +88,7 @@ void main() {
             }}}],
           'tool_calls': [if (state != 'waiting_user') {'call_id': 'call-original',
             'step_id': 'step-original', 'tool_id': 'super_employee', 'action': 'execute',
-            'params': {'tool': 'codex', 'request_id': 'request-original'}}],
+            'params': {'tool': nativeTool, 'request_id': 'request-original'}}],
         }}));
       } else if (request.uri.path.endsWith('/events/stream')) {
         streams++;
@@ -140,9 +145,9 @@ void main() {
     await server.close(force: true);
   });
 
-  Future<String> invoke({void Function(String)? onToken,
+  Future<String> invoke({String tool = 'Codex', void Function(String)? onToken,
       void Function(String)? onStatus, bool Function()? isCancelled}) =>
-      api.streamSuperEmployeeMessage('Codex', 'task',
+      api.streamSuperEmployeeMessage(tool, 'task',
           conversationId: 'conversation-original', idempotencyKey: 'original-turn',
           onToken: onToken, onStatus: onStatus, isCancelled: isCancelled);
 
@@ -167,8 +172,29 @@ void main() {
     expect(requests.where((request) => request.startsWith('POST ')), hasLength(1));
   });
 
+  const toolCases = {
+    'Claude': ['claude_code', 'claude'],
+    'claude_code': ['claude_code', 'claude'],
+    'Cursor': ['cursor_agent', 'cursor'],
+    'cursor_agent': ['cursor_agent', 'cursor'],
+    'Trae': ['trae', 'trae'],
+  };
+  for (final entry in toolCases.entries) {
+    test('${entry.key} routes and observes its original canonical tool receipt', () async {
+      nativeTool = entry.value[0];
+      final tokens = <String>[];
+      expect(await invoke(tool: entry.key, onToken: tokens.add), 'original output');
+      expect(tokens, ['original ', 'output']);
+      expect(cursors, [null, 'e2']);
+      expect(requests.where((request) => request.startsWith('POST ')), [
+        'POST /api/mobile/v1/admin/${entry.value[1]}-super-employee/messages/stream',
+      ]);
+    });
+  }
+
   for (final failure in ['foreign_snapshot', 'foreign_event', 'foreign_receipt',
     'foreign_step', 'foreign_call', 'foreign_request', 'foreign_conversation',
+    'foreign_snapshot_tool', 'foreign_event_tool',
     'false_terminal', 'missing_observer']) {
     test('$failure cannot promote completion or authorize another execution', () async {
       scenario = failure;

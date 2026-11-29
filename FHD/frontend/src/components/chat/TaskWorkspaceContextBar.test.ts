@@ -66,6 +66,28 @@ describe('TaskWorkspaceContextBar', () => {
     expect(wrapper.find('.chat-workspace-context__signals .is-unread').exists()).toBe(false)
   })
 
+  it('prevents duplicate controls while an action is pending and allows pause and cancel after settlement', async () => {
+    const wrapper = mount(TaskWorkspaceContextBar, {
+      props: { title: '运行中的任务', status: 'running', actionPending: 'pause' },
+    })
+    const [pause, cancel] = wrapper.findAll('.chat-workspace-context__actions button')
+    expect([pause.text(), cancel.text()]).toEqual(['暂停', '取消'])
+    expect([pause.attributes('disabled'), cancel.attributes('disabled')]).toEqual(['', ''])
+    await pause.trigger('click')
+    await cancel.trigger('click')
+    expect(wrapper.emitted('control')).toBeUndefined()
+
+    await wrapper.setProps({ actionPending: '' })
+    await pause.trigger('click')
+    await wrapper.setProps({ actionPending: 'pause' })
+    await cancel.trigger('click')
+    expect(wrapper.emitted('control')).toEqual([['pause']])
+    await wrapper.setProps({ actionPending: '' })
+    await cancel.trigger('click')
+    expect(wrapper.emitted('control')).toEqual([['pause'], ['cancel']])
+    wrapper.unmount()
+  })
+
   it.each(['waiting_user', 'waiting_input'])('does not infer approval from %s without an approval signal', (status) => {
     const wrapper = mount(TaskWorkspaceContextBar, { props: { title: '补充订单信息', status } })
     const actions = wrapper.findAll('.chat-workspace-context__actions button').map(button => button.text())

@@ -117,6 +117,7 @@
         "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts"
       ],
       "frontend": [
+        "FHD/frontend/src/api/agentRuns.test.ts",
         "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts",
         "FHD/frontend/src/components/chat/TaskWorkspaceContextBar.test.*",
         "FHD/frontend/src/components/task-center/GlobalTaskCenter.test.*",
@@ -161,6 +162,7 @@
         "FHD/tests/test_ci/test_shard_order_contracts.py"
       ],
       "frontend": [
+        "FHD/frontend/src/api/agentRuns.test.ts",
         "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts",
         "FHD/frontend/src/components/chat/TaskWorkspaceContextBar.test.*",
         "FHD/frontend/src/components/task-center/GlobalTaskCenter.test.*",
@@ -201,6 +203,7 @@
       "reason": "MobileApiClient shares chat, admin and task SSE handling; cover original-run receipts, cancellation/ambiguity, session revocation, task approval and paired relay identity.",
       "paths": [
         "FHD/mobile-flutter-poc/lib/src/api/mobile_api_chat.part.dart",
+        "FHD/mobile-flutter-poc/lib/src/api/mobile_api_endpoints.part.dart",
         "FHD/mobile-flutter-poc/lib/src/data/mobile_repository_git_relay.part.dart"
       ],
       "mobile": [
