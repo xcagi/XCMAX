@@ -54,6 +54,10 @@ def account(monkeypatch, tmp_path):
 
     def response(request):
         state.calls.append(request)
+        if request.url.path.startswith("/api/llm/chat/requests/"):
+            assert request.method == "GET"
+            assert request.headers["Authorization"] == "Bearer private-account-41"
+            return httpx.Response(200, json=state.receipt)
         assert request.url.path == "/api/llm/resolve-chat-default"
         assert request.url.params["runtime"] == "codex"
         data = copy.deepcopy(state.snapshot)
@@ -73,7 +77,12 @@ def account(monkeypatch, tmp_path):
                     synthetic_qualification(settings.route, settings.qualification_file.parent)
                 )
             )
-        return {"ok": state.succeeds, "error_code": state.error_code, "checks": state.checks}
+        return {
+            "ok": state.succeeds,
+            "error_code": state.error_code,
+            "checks": state.checks,
+            "pending_request_id": getattr(state, "pending_request_id", None),
+        }
 
     monkeypatch.setattr(
         configuration,
@@ -133,6 +142,41 @@ def test_failed_setup_is_not_rebilled_on_each_chat_and_explicit_retry_is_bounded
     assert qualified.require_qualified() == qualified.route
     configuration.get_account_runtime_settings("41", retry=True)
     assert len(account.attempts) == 2
+
+
+def test_qualification_conflict_reads_only_original_receipt(account):
+    key = "a" * 32
+    account.pending_request_id = key
+    account.succeeds = False
+    account.error_code = "runtime_qualification_receipt_pending"
+    account.receipt = {"client_request_id": key, "state": "settling"}
+    with pytest.raises(configuration.RuntimeSetupError) as initial:
+        configuration.get_account_runtime_settings("41")
+    assert initial.value.code == account.error_code
+    status = configuration.get_account_runtime_status("41")
+    assert status["qualification"] == "in_progress" and status["retry_required"] is False
+    account.receipt["state"] = "failed"  # Legacy lookup may infer this from age alone.
+    with pytest.raises(configuration.RuntimeSetupError) as retry:
+        configuration.get_account_runtime_settings("41", retry=True)
+    assert retry.value.code == account.error_code
+    account.receipt.update(
+        state="completed",
+        rejection={
+            "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "provider": "litellm",
+            "model": "team-model",
+            "response_model": "claude-fixture",
+            "key_source": "platform",
+            "config_revision": "7",
+            "billing_status": "released",
+        },
+    )
+    status = configuration.get_account_runtime_status("41")
+    assert status["error_code"] == "runtime_model_quota_exhausted"
+    assert len(account.attempts) == 1
+    assert {request.url.path for request in account.calls if "/requests/" in request.url.path} == {
+        f"/api/llm/chat/requests/{key}"
+    }
 
 
 @pytest.mark.parametrize("succeeds", [True, False])

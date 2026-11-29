@@ -58,6 +58,10 @@ _QUALIFICATION_ERRORS = {
     "runtime_model_identity_mismatch": "模型响应标识与已保存的上游配置不一致。",
     "runtime_model_response_failed": "模型响应失败，请检查已保存的模型配置。",
     "runtime_model_probe_failed": "模型验收请求未完成，请检查模型网关连接。",
+    "runtime_model_quota_exhausted": "当前模型供应商的用量额度已用尽。",
+    "runtime_qualification_receipt_pending": "后台正在核对原模型验收请求，保留原请求及用量记录。",
+    "runtime_qualification_receipt_unknown": "原模型验收到达对账时限，终态仍待确认，原请求已保留。",
+    "runtime_qualification_receipt_unavailable": "原验收请求已结束，缺少可用于验收的完整执行证据。",
     "runtime_probe_turn_failed": "固定执行器未完成工具调用或原任务恢复检查。",
     "runtime_probe_receipt_missing": "无法核验隔离测试的实际操作回执。",
 }
@@ -81,15 +85,69 @@ def _qualification_failure(result: dict, *, retry_hint: str | None = None) -> Ru
         for name in QUALIFICATION_CHECKS
         if isinstance(raw_checks, dict) and raw_checks.get(name) in ("PASS", "FAIL")
     }
-    return RuntimeSetupError(
-        code,
-        _QUALIFICATION_ERRORS[code]
-        + (
+    hint = (
+        ""
+        if code
+        in {"runtime_qualification_receipt_pending", "runtime_qualification_receipt_unknown"}
+        else (
             retry_hint
             or "修复后可在模型设置中重新运行验收，或使用 xcagi-brain --timeout 600 runtime-check --retry。"
-        ),
+        )
+    )
+    return RuntimeSetupError(
+        code,
+        _QUALIFICATION_ERRORS[code] + hint,
         checks=checks,
     )
+
+
+def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
+    """Refresh an unresolved setup attempt only through its original receipt key."""
+    key = previous.get("pending_request_id")
+    if (
+        route.gateway_kind != "market"
+        or not isinstance(key, str)
+        or not re.fullmatch(r"[a-f0-9]{32}", key)
+    ):
+        return previous
+    url = httpx.URL(route.base_url).copy_with(path=f"/api/llm/chat/requests/{key}")
+    pending = (
+        {**previous, "error_code": "runtime_qualification_receipt_unknown"}
+        if time.time() >= previous.get("pending_receipt_until", float("inf"))
+        else previous
+    )
+    try:
+        with httpx_sync_client(timeout=3, follow_redirects=False, trust_env=False) as client:
+            response = client.get(url, headers={"Authorization": f"Bearer {route.token()}"})
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return pending
+    if not isinstance(payload, dict) or payload.get("client_request_id") != key:
+        return pending
+    # Legacy gateways can derive "failed" from the age of a processing row.
+    # Only an authoritative terminal or missing-receipt verdict clears the guard.
+    if payload.get("state") not in {"completed", "receipt_missing"}:
+        return pending
+    rejection = payload.get("rejection")
+    quota = (
+        isinstance(rejection, dict)
+        and rejection.get("code") == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+        and rejection.get("provider") == route.provider_id
+        and rejection.get("model") == route.model.removeprefix(route.provider_id + "/")
+        and rejection.get("response_model") == route.response_model
+        and rejection.get("config_revision") == route.config_revision
+        and rejection.get("key_source") == route.key_source
+        and rejection.get("billing_status")
+        == ("byok" if route.key_source == "user_override" else "released")
+    )
+    return {
+        **previous,
+        "pending_request_id": None,
+        "error_code": "runtime_model_quota_exhausted"
+        if quota
+        else "runtime_qualification_receipt_unavailable",
+    }
 
 
 def _account_connection(owner: str) -> Connection:
@@ -234,6 +292,13 @@ def _qualified_settings(
             except RuntimePolicyError:
                 pass  # Only the real runner may produce the missing qualification.
             previous = _read_setup_attempt(attempt, qualification)
+            if previous.get("pending_request_id") and not _attempt_binding_changed(
+                previous, settings
+            ):
+                current = _check_qualification_receipt(route, previous)
+                if current != previous:
+                    _write_private(attempt, json.dumps(current))
+                raise _qualification_failure(current, retry_hint=retry_hint)
             if (
                 previous
                 and not retry
@@ -277,6 +342,8 @@ def _qualified_settings(
                         "error_code": failure.code if result.get("ok") is not True else None,
                         "checks": failure.checks,
                         "model_attempted": result.get("model_attempted") is not False,
+                        "pending_request_id": result.get("pending_request_id"),
+                        "pending_receipt_until": time.time() + settings.turn_timeout_seconds,
                     }
                 ),
             )
@@ -642,14 +709,28 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
             ):
                 return status
             if previous:
+                if previous.get("pending_request_id") and settings.route is not None:
+                    current = _check_qualification_receipt(settings.route, previous)
+                    if current != previous:
+                        _write_private(attempt, json.dumps(current))
+                    previous = current
                 failure = _qualification_failure(previous)
                 state = "interrupted" if previous.get("state") == "interrupted" else "failed"
+                if previous.get("pending_request_id"):
+                    state = (
+                        "in_progress"
+                        if failure.code == "runtime_qualification_receipt_pending"
+                        else "blocked"
+                    )
                 status.update(
                     qualification="required" if previous.get("model_attempted") is False else state,
                     error_code=failure.code,
                     message=str(failure),
                     checks=failure.checks,
-                    retry_required=previous.get("model_attempted") is not False,
+                    retry_required=(
+                        previous.get("model_attempted") is not False
+                        and not previous.get("pending_request_id")
+                    ),
                 )
             return status
         status.update(
