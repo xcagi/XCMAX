@@ -60,9 +60,12 @@ _CONCURRENCY_WAIT_S = 8.0
 _TERMINALS = {"response.completed", "response.incomplete", "response.failed"}
 _ERRORS: tuple[type[Exception], ...] = (HTTPException, APIError, *RECOVERABLE_ERRORS)
 _QUOTA_REJECTED = "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
+_INPUT_LIMIT = "CODEX_UPSTREAM_CONTEXT_LIMIT"
 
 
-def _error(code: str, message: str, *, status: int = 409, **detail: Any) -> HTTPException:
+def _error(
+    code: str, message: str, *, status: int = 409, **detail: Any
+) -> HTTPException:
     return HTTPException(status, {"code": code, "message": message, **detail})
 
 
@@ -165,7 +168,7 @@ def _identity(response: Any, expected: str, response_id: str | None = None) -> s
 def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
     headers = {**receipt["headers"], "X-XCMax-Request-Replayed": "true"}
     if receipt.get("rejection"):
-        return _quota_rejection_response(headers)
+        return _rejection_response(receipt["rejection"]["code"], headers)
     wire = receipt["wire"]
     if wire.get("events") is not None:
         return StreamingResponse(
@@ -176,30 +179,64 @@ def _replay(receipt: dict[str, Any]) -> JSONResponse | StreamingResponse:
     return JSONResponse(wire["response"], headers=headers)
 
 
-def _quota_rejection_response(headers: dict[str, str] | None = None) -> JSONResponse:
+def _rejection_response(
+    code: str, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    if code == _INPUT_LIMIT:
+        return JSONResponse(
+            {"detail": {"code": code, "message": "模型拒绝了超出上下文上限的输入。"}},
+            status_code=400,
+            headers=headers,
+        )
     return JSONResponse(
-        {"detail": {"code": _QUOTA_REJECTED, "message": "所选模型的供应商用量额度已用尽。"}},
+        {
+            "detail": {
+                "code": _QUOTA_REJECTED,
+                "message": "所选模型的供应商用量额度已用尽。",
+            }
+        },
         status_code=429,
         headers=headers,
     )
 
 
-def _confirmed_quota_rejection(error: APIStatusError, upstream_vendor: str) -> bool:
+def _confirmed_rejection(error: APIStatusError, upstream_vendor: str) -> str | None:
     body = error.body if isinstance(error.body, dict) else {}
     detail = body.get("error", body)
     message = detail.get("message") if isinstance(detail, dict) else None
-    if error.status_code != 429 or not isinstance(message, str):
-        return False
+    if not isinstance(message, str):
+        return None
     vendor = upstream_vendor.casefold()
+    if error.status_code == 400 and vendor == "moonshot":
+        # LiteLLM may forward the Kimi error object or wrap it in its adapter message.
+        prefix = "litellm.BadRequestError: OpenAIException - "
+        if message.startswith(prefix):
+            try:
+                detail = json.loads(message.removeprefix(prefix)).get("error", {})
+            except (AttributeError, ValueError):
+                return None
+            message = detail.get("message") if isinstance(detail, dict) else None
+        if (
+            isinstance(detail, dict)
+            and detail.get("type") == "invalid_request_error"
+            and message == "Your request exceeded k3-256k model token limit: 262144"
+        ):
+            return _INPUT_LIMIT
+    if error.status_code != 429 or not isinstance(message, str):
+        return None
     if vendor in {"xiaomi", "xiaomi_mimo"}:
-        return message.casefold().strip() in {
+        if message.casefold().strip() in {
             "quota exhausted",
             "ratelimiterror: xiaomi_mimoexception - error code: 429 - quota exhausted",
             "xiaomi_mimoexception - error code: 429 - quota exhausted",
-        }
-    return vendor == "moonshot" and (
-        "You've reached your 5-hour usage limit. Your quota will reset" in message
-    )
+        }:
+            return _QUOTA_REJECTED
+    if (
+        vendor == "moonshot"
+        and "You've reached your 5-hour usage limit. Your quota will reset" in message
+    ):
+        return _QUOTA_REJECTED
+    return None
 
 
 async def run_billed_responses(
@@ -427,9 +464,13 @@ async def run_billed_responses(
             async with asyncio.timeout(timeout):
                 await transport.open(body)
         except APIStatusError as exc:
+            rejection_code = _confirmed_rejection(exc, runtime["upstream_vendor"])
             counters = {
                 name: exc.response.headers[name]
-                for name in ("x-litellm-attempted-retries", "x-litellm-attempted-fallbacks")
+                for name in (
+                    "x-litellm-attempted-retries",
+                    "x-litellm-attempted-fallbacks",
+                )
                 if name in exc.response.headers
             }
             if (
@@ -437,7 +478,7 @@ async def run_billed_responses(
                 or transport.denied
                 or (counters and not gateway_single_attempt(counters))
                 or (not byok and not hold.enabled)
-                or not _confirmed_quota_rejection(exc, runtime["upstream_vendor"])
+                or rejection_code is None
             ):
                 raise
             receipt = {
@@ -450,7 +491,7 @@ async def run_billed_responses(
                 "charge_amount": "0.00",
                 "headers": {},
                 "rejection": {
-                    "code": _QUOTA_REJECTED,
+                    "code": rejection_code,
                     "response_model": runtime["response_model"],
                     "billing_status": "byok" if byok else "released",
                 },
@@ -463,9 +504,9 @@ async def run_billed_responses(
                     async with asyncio.timeout(
                         max(0.0, deadline - asyncio.get_running_loop().time())
                     ):
-                        await wallet.release(auth, hold, _QUOTA_REJECTED, request_id)
+                        await wallet.release(auth, hold, rejection_code, request_id)
                 complete_receipt(db, row, receipt)
-            return _quota_rejection_response()
+            return _rejection_response(rejection_code)
         source = transport.source
         headers = transport.headers
         if body.get("stream"):

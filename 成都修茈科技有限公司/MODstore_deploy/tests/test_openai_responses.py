@@ -526,18 +526,33 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
 
 
 @pytest.mark.parametrize("wallet_response_lost", [False, True])
-async def test_xiaomi_quota_is_a_terminal_refusal_recoverable_by_request_id(
-    billed, db, wallet_response_lost
+@pytest.mark.parametrize(
+    "vendor, status, code, message",
+    [
+        (
+            "xiaomi_mimo",
+            429,
+            "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted",
+        ),
+        (
+            "moonshot",
+            400,
+            "CODEX_UPSTREAM_CONTEXT_LIMIT",
+            'litellm.BadRequestError: OpenAIException - {"error":{"message":"Your request exceeded k3-256k model token limit: 262144","type":"invalid_request_error"}}',
+        ),
+    ],
+)
+async def test_terminal_refusal_is_recoverable_by_request_id(
+    billed, db, wallet_response_lost, vendor, status, code, message
 ):
-    capabilities = {**CAPABILITIES, "upstream_vendor": "xiaomi_mimo"}
+    capabilities = {**CAPABILITIES, "upstream_vendor": vendor}
     billed["contract"] = {
         "runtime": codex_route_contract("litellm", "account-model", capabilities),
         "model_capabilities": capabilities,
     }
-    billed["status"] = 429
-    billed["error_message"] = (
-        "RateLimitError: Xiaomi_mimoException - Error code: 429 - quota exhausted"
-    )
+    billed["status"] = status
+    billed["error_message"] = message
     if wallet_response_lost:
         billed["wallet"].release.side_effect = TimeoutError("lost release response")
         with pytest.raises(HTTPException) as unresolved:
@@ -554,9 +569,10 @@ async def test_xiaomi_quota_is_a_terminal_refusal_recoverable_by_request_id(
         assert await recovery.recover_receipt(db, 7, KEY, "test-authorization")
     else:
         result = await billed["call"]()
-        assert result.status_code == 429
+        assert result.status_code == status
+    assert (await billed["call"]()).status_code == status
     assert recovery.response_request_state(db, 7, KEY, "completed")["rejection"] == {
-        "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+        "code": code,
         "provider": "litellm",
         "model": "account-model",
         "response_model": CAPABILITIES["response_model"],
