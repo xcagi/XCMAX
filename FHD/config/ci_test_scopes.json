@@ -204,7 +204,8 @@
       "paths": [
         "FHD/mobile-flutter-poc/lib/src/api/mobile_api_chat.part.dart",
         "FHD/mobile-flutter-poc/lib/src/api/mobile_api_endpoints.part.dart",
-        "FHD/mobile-flutter-poc/lib/src/data/mobile_repository_git_relay.part.dart"
+        "FHD/mobile-flutter-poc/lib/src/data/mobile_repository_git_relay.part.dart",
+        "FHD/mobile-flutter-poc/lib/src/data/offline/mobile_offline_store.dart"
       ],
       "mobile": [
         "FHD/mobile-flutter-poc/test/mobile_super_employee_stream_test.dart",
@@ -212,6 +213,7 @@
         "FHD/mobile-flutter-poc/test/mobile_lan_ambiguous_dispatch_test.dart",
         "FHD/mobile-flutter-poc/test/mobile_api_contract_test.dart",
         "FHD/mobile-flutter-poc/test/mobile_session_store_test.dart",
+        "FHD/mobile-flutter-poc/test/offline_store_test.dart",
         "FHD/mobile-flutter-poc/test/mobile_session_lifecycle_test.dart",
         "FHD/mobile-flutter-poc/test/native_task_clarification_test.dart",
         "FHD/mobile-flutter-poc/test/native_task_approval_snapshot_test.dart",

@@ -98,6 +98,39 @@ void main() {
     expect(rows.first['has_employee_profile'], isFalse);
   });
 
+  test('equal timestamps retain turn groups and legacy message order', () async {
+    const expected = [
+      ['legacy-a', 'assistant', ''],
+      ['legacy-z', 'user', ''],
+      ['turn-a', 'assistant', ''],
+      ['turn-a-user', 'user', 'a'],
+      ['turn-a-assistant', 'assistant', 'a'],
+      ['turn-b-user', 'user', 'b'],
+      ['turn-b-assistant', 'assistant', 'b'],
+    ];
+    for (final row in expected.reversed) {
+      await store.appendMessage('c1', {
+        ...message(7, row[0], role: row[1]),
+        'id': row[0],
+        'turn_id': row[2],
+      });
+    }
+
+    final rows = await store.cachedMessages('c1');
+    expect(rows.map((row) => [row['id'], row['role'], row['turn_id']]), expected);
+    expect((await store.latestMessagePreviews())['c1']?['body'],
+        'turn-b-assistant');
+
+    // The 80-row limit uses the same order when it cuts through a tied turn.
+    for (var i = 0; i < 79; i++) {
+      await store.appendMessage('c1', message(8 + i, 'later $i'));
+    }
+    final retained = await store.cachedMessages('c1');
+    expect(retained, hasLength(80));
+    expect(retained.first['id'], 'turn-b-assistant');
+    expect(retained.last['id'], 'm-86');
+  });
+
   test('expired display cache preserves unresolved execution identities', () async {
     var now = DateTime.utc(2026, 11, 25, 12);
     final cache = MobileOfflineStore.forExecutor(NativeDatabase.memory(),

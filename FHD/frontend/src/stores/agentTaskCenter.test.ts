@@ -558,6 +558,7 @@ describe('shared office stream consistency', () => {
     static current: Stream
     listeners = new Map<string, (event: MessageEvent) => void>()
     onerror: (() => void) | null = null
+    closed = false
     constructor() {
       Stream.current = this
     }
@@ -567,7 +568,7 @@ describe('shared office stream consistency', () => {
     emit(value: unknown) {
       this.listeners.get('task.snapshot')?.(new MessageEvent('task.snapshot', { data: JSON.stringify(value) }))
     }
-    close() {}
+    close() { this.closed = true }
   }
   let store: ReturnType<typeof useAgentTaskCenterStore>
   beforeEach(() => {
@@ -582,6 +583,86 @@ describe('shared office stream consistency', () => {
   afterEach(() => {
     store.stop()
     vi.unstubAllGlobals()
+  })
+
+  it('suspends background reconnects, refreshes the selected task on foreground and removes timers on stop', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    try {
+      store.start()
+      await store.refresh()
+      await store.openTask('task-1')
+      const original = Stream.current
+      original.emit([task])
+      expect(store.connected).toBe(true)
+      original.onerror?.()
+      expect(original.closed).toBe(true)
+      visibility.mockReturnValue('hidden')
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(store.connected).toBe(false)
+      expect(store.stale).toBe(true)
+      expect(store.tasks[0].task_id).toBe('task-1')
+      const lists = apiMock.listTasks.mock.calls.length
+      const details = apiMock.getTask.mock.calls.length
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(apiMock.listTasks).toHaveBeenCalledTimes(lists)
+      expect(Stream.current).toBe(original)
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await store.refresh()
+      expect(apiMock.listTasks).toHaveBeenCalledTimes(lists + 1)
+      expect(apiMock.getTask).toHaveBeenCalledTimes(details + 1)
+      expect(Stream.current).not.toBe(original)
+      expect(store.connected).toBe(false)
+      original.emit([{ ...task, title: 'stale connection' }])
+      expect(store.tasks[0].title).toBe(task.title)
+      const current = Stream.current
+      current.emit([task])
+      expect(store.connected).toBe(true)
+      window.dispatchEvent(new Event('focus'))
+      await store.refresh()
+      expect(Stream.current).toBe(current)
+      expect(apiMock.listTasks).toHaveBeenCalledTimes(lists + 2)
+      expect(apiMock.getTask).toHaveBeenCalledTimes(details + 3)
+      store.stop()
+      expect(current.closed).toBe(true)
+      document.dispatchEvent(new Event('visibilitychange'))
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(apiMock.listTasks).toHaveBeenCalledTimes(lists + 2)
+      expect(apiMock.getTask).toHaveBeenCalledTimes(details + 3)
+      expect(Stream.current).toBe(current)
+    } finally {
+      store.stop()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps background startup offline and polls only after the page becomes visible', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    const previous = Stream.current
+    try {
+      store.start()
+      await store.refresh()
+      expect(apiMock.listTasks).toHaveBeenCalledOnce()
+      expect(Stream.current).toBe(previous)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(apiMock.listTasks).toHaveBeenCalledOnce()
+      visibility.mockReturnValue('visible')
+      window.dispatchEvent(new Event('focus'))
+      await store.refresh()
+      expect(apiMock.listTasks).toHaveBeenCalledTimes(2)
+      expect(Stream.current).not.toBe(previous)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(apiMock.listTasks).toHaveBeenCalledTimes(3)
+      expect(store.stale).toBe(false)
+    } finally {
+      store.stop()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
   })
 
   it('does not let slow HTTP erase newer stream tasks or regress a later attempt', async () => {

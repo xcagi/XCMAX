@@ -22,7 +22,7 @@
       "reason": "沿主线任务准入契约保留原工具回执的统一恢复判断，并将纯费用规则导入领域层的同一实现。本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "继续使用原AgentOrchestrator和LangGraph；不新增调度循环或状态权威。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
@@ -34,19 +34,19 @@
       "reason": "在主线任务转换契约上补齐四维证据、模型用量及native生命周期的原SQL保存/CAS保护，拒绝陈旧或伪造状态覆盖。本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "原SQLAlchemy事务同时保护run/task/events和原生派发意图；不增加状态表。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
-      "base_blob": "d33d7642a3b2ffe4de5c37323a4d117c0490d0ca",
-      "head_blob": "5fcb75b15e0bc9f619c5ff9d85d3d6b7c9fc6780",
-      "before_lines": 835,
-      "after_lines": 875,
+      "base_blob": "57424a289fdd4ae9775557a52fd854ce2bac2f84",
+      "head_blob": "235b0f2bcb290b6712678ff3b9bc1dc0436e7106",
+      "before_lines": 844,
+      "after_lines": 884,
       "reason": "审批到期的原SQL事务归回现有队列仓储，共享run身份及timeout投影进入原队列模型；删除独立task_approval_expiry模块。保留原enqueue的同会话入口，使Cron原任务与等待审批队列一次提交；不增加队列或兼容层。本记录仅申请精确源码增长评审。",
-      "boundary": "原审批到期保持run-before-queue锁顺序、条件UPDATE、SAVEPOINT、原run CAS与rollback；Cron复用enqueue_waiting_approval_in_session，不在该方法内提交事务，外层失败统一回滚。",
+      "boundary": "原审批到期保持run-before-queue锁顺序、条件UPDATE、SAVEPOINT、原run CAS与rollback；Cron复用enqueue_waiting_approval_in_session，不在该方法内提交事务，外层失败统一回滚。 保留主线#3814的require_new首次入队、唯一键竞争拒绝及flush约束；原首次队列与run双CAS仍同事务提交。",
       "validation": "本次合解静态核对：迁入的expire_sql_approvals、身份及timeout投影AST与原模块相同，Cron入队及事务方法AST与合解前候选相同，旧模块导入引用为零。旧候选与来源分支回归不是当前候选验收，仍需最终精确提交的原审批、快照、回执和Cron定向测试及CI。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
@@ -58,7 +58,7 @@
       "reason": "统一现役工具执行者与原任务准入，保留幂等、审批和原回执边界，清退入口自行重复派发。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "只有原工具执行器触达业务，当前任务与租约继续为执行授权来源。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
@@ -70,7 +70,7 @@
       "reason": "绑定现役员工与外部执行工具的原权限范围，维持真实主体与租户拒绝边界。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "复用原工具注册和授权规则，不扩大客户端自报的权限。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_process.py": {
@@ -262,7 +262,7 @@
       "reason": "群聊沿原Runtime与原子任务恢复，结果只投影原run的执行、审批、核验与交付事实。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "群聊不持有第二执行循环，不将外部回复声明视为成功回执。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/dataset_rag/document_lifecycle.py": {
@@ -478,7 +478,7 @@
       "reason": "外部开发员工接回原审批任务，保留原调用、加密中继及原会话流式回执。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "原外部执行原语保持；重读、超时和取消不派发新工具。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/tools/workflow_tools/excel_analysis.py": {
@@ -652,13 +652,13 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "048500ef0d2e82322ba1daa4679e8794adb11343",
-      "head_blob": "33f25d5b635d9ca071226373111004e6b398a0d7",
+      "head_blob": "e7eb256fbc3a7add95d09a330a2b21a09205151b",
       "before_lines": 828,
-      "after_lines": 1032,
-      "reason": "在原绑定仓储接入native生命周期及派发意图CAS；最终成功发布在原SQL会话、主体与控制锁以及原API密钥注册表锁下复核。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
+      "after_lines": 1037,
+      "reason": "在原绑定仓储接入native生命周期及派发意图CAS；最终成功发布在原SQL会话、主体与控制锁以及原API密钥注册表锁下复核。 本记录是本次必要源码增长的评审请求，不代表架构批准。 原业务回执在完整校验、结算及别名同步后若整份状态未变，不再触发重复SQL保存；仅record_call启用，发布授权guard仍走原事务。",
       "boundary": "保留原generation、预算、model/tool回执；密钥锁位于SQL事务外，允许失败清理留存原事实；失败续跑核验继续复用主线receipt_projection唯一实现。",
-      "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。 原预算用例补重复终态及别名完整快照不变、新费用增量只计一次；路由拒绝继续后保留含updated_at的整任务幂等断言，最终候选执行结果另核。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/model_gateway.py": {
@@ -670,7 +670,7 @@
       "reason": "合并原模型请求对账和迟到计量保留，并将纯费用规则改为领域层的同一实现。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "原请求、原结算与原账号路径不变；未知模型费用不授权下一次调用。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/tools.py": {
@@ -1215,14 +1215,14 @@
     },
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
       "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
-      "base_blob": "3f6978a57033bd0bcbdc992666e2a2a155d99ace",
-      "head_blob": "05d4ec262a5d3962ebad373407a3a75e61838ee4",
-      "before_lines": 796,
-      "after_lines": 872,
+      "base_blob": "a8cad611794af6c81209f1e63ec067c6d1360004",
+      "head_blob": "910b515fed42e613bd16aef9370c5c21c861d398",
+      "before_lines": 788,
+      "after_lines": 864,
       "reason": "统一等待与未知队列投影；崩溃核验恢复在原租约事务保存running到blocked再到queued两条合法边，直接已核验收尾复用发布授权保护。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "复用原queue/run/task和SessionBook；任一写失败整体回滚，未决effect、旧lease、当前撤权不续派。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按main 05302f61f5与本条精确base/head blob复核职责和事务边界；仍需人工架构评审、主序列登记及同提交必要CI，不能用本记录替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
       "review_owner": "@42433422"
     }
   }

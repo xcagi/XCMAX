@@ -30,6 +30,12 @@ class MobileOfflineStore {
   // A display-cache TTL may never evict a non-terminal local turn.
   static const _unresolvedStatuses =
       "('pending', 'queued', 'sending', 'unknown', 'failed')";
+  // Same-millisecond turn rows keep the request before its reply. Legacy
+  // rows without a turn retain their existing message-ID ordering.
+  static const _messageTurnOrder =
+      "CASE WHEN turn_id = '' THEN message_id ELSE 'turn-' || turn_id END";
+  static const _messageRoleOrder =
+      "CASE WHEN turn_id <> '' AND role IN ('user', 'human') THEN 0 ELSE 1 END";
 
   static MobileOfflineStore? _shared;
 
@@ -89,7 +95,8 @@ class MobileOfflineStore {
       'SELECT message_id, conversation_id, role, body, time_text, ts, '
       'has_employee_profile, status, turn_id FROM chat_messages WHERE conversation_id = ? AND '
       '((cached_at > ? AND cached_at <= ?) OR status IN $_unresolvedStatuses) '
-      'ORDER BY ts ASC, message_id ASC',
+      'ORDER BY ts ASC, $_messageTurnOrder ASC, turn_id ASC, '
+      '$_messageRoleOrder ASC, message_id ASC',
       variables: [Variable<String>(conversationId), Variable<int>(_cacheCutoff(now)), Variable<int>(now)],
     ).get();
     return rows.map(_messageRow).toList(growable: false);
@@ -155,7 +162,8 @@ class MobileOfflineStore {
       'AND status NOT IN $_unresolvedStatuses AND message_id NOT IN ('
       'SELECT message_id FROM chat_messages WHERE conversation_id = ? '
       'AND status NOT IN $_unresolvedStatuses '
-      'ORDER BY ts DESC, message_id DESC LIMIT $_maxMessagesPerConversation)',
+      'ORDER BY ts DESC, $_messageTurnOrder DESC, turn_id DESC, '
+      '$_messageRoleOrder DESC, message_id DESC LIMIT $_maxMessagesPerConversation)',
       variables: [
         Variable<String>(conversationId),
         Variable<String>(conversationId)
@@ -195,11 +203,13 @@ class MobileOfflineStore {
   Future<Map<String, Map<String, Object?>>> latestMessagePreviews() async {
     final now = _nowMs;
     final rows = await _db.customSelect(
-      'WITH fresh AS (SELECT conversation_id, message_id, body, role, ts '
+      'WITH fresh AS (SELECT conversation_id, message_id, body, role, ts, turn_id, '
+      '$_messageTurnOrder AS turn_order, $_messageRoleOrder AS role_order '
       'FROM chat_messages WHERE cached_at > ? AND cached_at <= ?) '
       'SELECT f.conversation_id, f.body, f.role, f.ts FROM fresh f '
       'WHERE NOT EXISTS (SELECT 1 FROM fresh n WHERE n.conversation_id = f.conversation_id '
-      'AND (n.ts > f.ts OR (n.ts = f.ts AND n.message_id > f.message_id)))',
+      'AND (n.ts, n.turn_order, n.turn_id, n.role_order, n.message_id) '
+      '> (f.ts, f.turn_order, f.turn_id, f.role_order, f.message_id))',
       variables: [Variable<int>(_cacheCutoff(now)), Variable<int>(now)],
     ).get();
     return {

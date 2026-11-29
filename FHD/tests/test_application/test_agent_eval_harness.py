@@ -368,6 +368,14 @@ def test_ocr_eval_does_not_count_a_malformed_blocked_review_as_success(tmp_path,
     result = run_eval(path)["results"][0]
     assert result["passed"] is False
     assert result["details"]["run"]["status"] == "blocked"
+    turns = result["details"]["run"]["metadata"]["xiaox_runtime"]["lifecycle"]["turns"]
+    assert turns and all(turn["state"] == "completed" for turn in turns.values())
+    assert all(turn["items"] for turn in turns.values())
+    assert all(
+        item_id and item["state"] == "completed"
+        for turn in turns.values()
+        for item_id, item in turn["items"].items()
+    )
     assert {check["name"] for check in result["failed_checks"]} == {
         "ocr_review_status",
         "ocr_review_error_code",
@@ -428,6 +436,77 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     assert tool_permission._LIVE_OWNERS is original_owners
     assert "evaluation-only" not in original_claims
     assert "evaluation-owner" not in original_owners
+
+
+@pytest.mark.parametrize("fail_first_task", [False, True])
+def test_eval_isolates_vector_sql_and_restores_caller_caches(
+    monkeypatch, tmp_path, fail_first_task
+) -> None:
+    import os
+    from pathlib import Path
+
+    from app.application import user_memory_vector_app_service as memory_vector
+    from app.infrastructure.persistence import user_memory_vector_store as memory_store
+
+    caller_path = tmp_path / "caller-vectors.sqlite"
+    caller = memory_store.SQLiteUserMemoryVectorStore(str(caller_path))
+    caller.create_or_update_index(index_id="caller", user_id="caller")
+    caller.upsert_chunks(
+        "caller",
+        [{"chunk_id": "original", "content": "caller memory", "embedding": [1.0, 0.0]}],
+    )
+    caller_ingest = memory_vector.UserMemoryVectorIngestApplicationService(vector_store=caller)
+    caller_rag = memory_vector.UserMemoryRagApplicationService(vector_store=caller)
+    monkeypatch.setenv("USER_MEMORY_VECTOR_DB_PATH", str(caller_path))
+    monkeypatch.setenv("ENABLE_SQLITE_VECTOR_FALLBACK", "0")
+    monkeypatch.setattr(memory_store, "_user_memory_vector_store_instance", caller)
+    monkeypatch.setattr(memory_store, "_user_memory_sqlite_vector_store_instance", caller)
+    monkeypatch.setattr(memory_vector, "_user_memory_vector_ingest_service", caller_ingest)
+    monkeypatch.setattr(memory_vector, "_user_memory_rag_service", caller_rag)
+    owned = []
+    failure = RuntimeError("fixture interrupted after memory write")
+
+    def run_task(_task):
+        store = memory_store.get_user_memory_vector_store()
+        ingest = memory_vector.get_user_memory_vector_ingest_app_service()
+        rag = memory_vector.get_user_memory_rag_app_service()
+        path = Path(store._db_path)
+        assert store is not caller and store not in [item[0] for item in owned]
+        assert ingest is not caller_ingest and rag is not caller_rag
+        assert ingest._vector_store is store and rag._vector_store is store
+        assert path == Path(os.environ["USER_MEMORY_VECTOR_DB_PATH"])
+        assert path.parent == Path(os.environ["XCAGI_DATA_DIR"]).parent
+        assert all(not previous.exists() for _, previous in owned)
+        owned.append((store, path))
+        store.create_or_update_index(index_id="evaluation", user_id="evaluation")
+        store.upsert_chunks(
+            "evaluation",
+            [{"chunk_id": "fixture", "content": "evaluation memory", "embedding": [1.0, 0.0]}],
+        )
+        assert store.prune_index(index_id="evaluation", older_than=0, max_chunks=1) == 0
+        assert store.query("evaluation", [1.0, 0.0])[0]["content"] == "evaluation memory"
+        if fail_first_task and len(owned) == 1:
+            raise failure
+        return {"passed": True}
+
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [{}])
+    monkeypatch.setattr(eval_module, "run_task", run_task)
+    for index in range(2):
+        if fail_first_task and index == 0:
+            with pytest.raises(RuntimeError) as raised:
+                run_eval()
+            assert raised.value is failure
+        else:
+            assert run_eval()["passed"] == 1
+        assert memory_store._user_memory_vector_store_instance is caller
+        assert memory_store._user_memory_sqlite_vector_store_instance is caller
+        assert memory_vector._user_memory_vector_ingest_service is caller_ingest
+        assert memory_vector._user_memory_rag_service is caller_rag
+        assert os.environ["USER_MEMORY_VECTOR_DB_PATH"] == str(caller_path)
+        assert os.environ["ENABLE_SQLITE_VECTOR_FALLBACK"] == "0"
+        assert not owned[-1][1].exists()
+        assert caller.query("caller", [1.0, 0.0])[0]["content"] == "caller memory"
+        assert caller.query("evaluation", [1.0, 0.0]) == []
 
 
 @pytest.mark.parametrize("fail_task", [False, True])

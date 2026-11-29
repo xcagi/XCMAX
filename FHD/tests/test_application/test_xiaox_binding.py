@@ -304,14 +304,27 @@ def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_ac
         "status": "completed",
         "ai_cost_units_total": 4,
     }
-    for call_id in ("a", "a"):
-        store.record_call(run.run_id, call_id, receipt=receipt)
+    settled = store.record_call(run.run_id, "a", receipt=receipt).run.to_dict()
+    for child_run_id in ("", "fixture-budget-child"):
+        repeated = store.record_call(run.run_id, "a", child_run_id=child_run_id, receipt=receipt)
+        assert repeated.run.to_dict() == settled
     alias, created = store.claim_call(run.run_id, "new-model-call-id", **options)
     assert not created and alias["accounted_cost_units"] == 4
-    store.record_call(run.run_id, "new-model-call-id", receipt=receipt)
+    aliased = store.get(run.run_id).run.to_dict()
+    assert (
+        store.record_call(run.run_id, "new-model-call-id", receipt=receipt).run.to_dict() == aliased
+    )
     parent = store.get(run.run_id)
     assert parent.run.metadata["ai_cost_units_total"] == 6
     assert parent.run.metadata["reserved_cost_units"] == 3
+    revised = {**receipt, "ai_cost_units_total": 5}
+    changed = store.record_call(run.run_id, "new-model-call-id", receipt=revised)
+    assert changed.run.metadata["ai_cost_units_total"] == 7
+    assert changed.run.metadata["reserved_cost_units"] == 3
+    assert changed.metadata["calls"]["a"] == changed.metadata["calls"]["new-model-call-id"]
+    assert (
+        store.record_call(run.run_id, "a", receipt=revised).run.to_dict() == changed.run.to_dict()
+    )
     with pytest.raises(XiaoxBindingError) as error:
         store.claim_call(
             run.run_id, "over-budget", **{**options, "params": {"unit_name": "another"}}

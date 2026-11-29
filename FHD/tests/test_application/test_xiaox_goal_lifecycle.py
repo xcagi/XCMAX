@@ -469,6 +469,8 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
         }
         parent.final_output["xiaox_result"] = {
             "exit_status": "goal_verification_required",
+            "execution_state": "blocked",
+            "retryable": True,
             "business_receipts": [read, write],
             "failure_stage": "goal_verification",
             "failure_kind": "goal_verification_required",
@@ -484,6 +486,19 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
         assert after["failure_kind"] == "goal_verification_required"
         assert after["failure_reason"] == "仍有原始目标未完成"
         assert after["model_request_attempts"] == 4 and after["active_seconds"] == 12.0
+        assert after["retryable"] is True
+
+        parent.final_output["xiaox_result"]["retryable"] = False
+        frozen = copy.deepcopy(parent.to_dict())
+        assert project_receipt_state(parent, [read, write]) is None
+        changed_read = copy.deepcopy(read)
+        changed_read["state"] = "unknown"
+        changed_read["receipt"].update(status="unknown", outcome="unknown")
+        uncertain = project_receipt_state(parent, [changed_read, write])
+        assert uncertain is not None and uncertain.status == "blocked"
+        assert uncertain.final_output["xiaox_result"]["execution_state"] == "unknown"
+        assert uncertain.final_output["xiaox_result"]["reconciliation_required"] is True
+        assert parent.to_dict() == frozen
 
 
 @pytest.mark.parametrize(

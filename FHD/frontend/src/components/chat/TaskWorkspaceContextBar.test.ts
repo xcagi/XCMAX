@@ -30,6 +30,7 @@ describe('TaskWorkspaceContextBar', () => {
     await wrapper.get('.chat-workspace-context__actions button').trigger('click')
     expect(wrapper.emitted('control')).toEqual([['approve']])
     expect(wrapper.get('[aria-label="客户B销售开票工作区统一进度"]').attributes('aria-valuenow')).toBe('45')
+    wrapper.unmount()
   })
 
   it('derives resume, retry and cancel controls from canonical status fallbacks', async () => {

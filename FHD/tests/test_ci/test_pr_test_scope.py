@@ -1,6 +1,7 @@
 """Real merge trees and collectors reject missing, stale or narrowed PR scopes."""
 
 import copy
+import hashlib
 import json
 import os
 import shutil
@@ -300,10 +301,10 @@ def test_scoped_coverage_preserves_numeric_floors_and_never_writes_global_histor
 
 
 @pytest.fixture
-def mobile_report(tmp_path):
+def mobile_machine_events(tmp_path):
     filename = tmp_path / "test/example_test.dart"
     return [
-        {"type": "start"},
+        {"type": "start", "protocolVersion": "0.1.1"},
         {"type": "allSuites", "count": 1},
         {"type": "suite", "suite": {"id": 1, "path": str(filename)}},
         {"type": "group", "group": {"id": 1, "suiteID": 1, "parentID": None, "testCount": 1}},
@@ -315,7 +316,7 @@ def mobile_report(tmp_path):
 
 @pytest.mark.parametrize("with_daemon", [False, True])
 def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(
-    tmp_path, mobile_report, with_daemon
+    tmp_path, mobile_machine_events, with_daemon
 ):
     def validate(events):
         if with_daemon:
@@ -327,7 +328,7 @@ def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(
             ]
         return mobile_evidence(events, ["test/example_test.dart"], tmp_path)
 
-    events = mobile_report
+    events = mobile_machine_events
     assert validate(events)["tests"] == 1
     for bad in (
         events[:-1],
@@ -370,21 +371,129 @@ def test_mobile_machine_evidence_rejects_missing_tests_and_late_errors(
     ],
 )
 def test_mobile_evidence_rejects_unknown_error_and_incomplete_daemon_arrays(
-    tmp_path, mobile_report, notification
+    tmp_path, mobile_machine_events, notification
 ):
-    events = [mobile_report[0], notification, *mobile_report[1:]]
+    events = [mobile_machine_events[0], notification, *mobile_machine_events[1:]]
     with pytest.raises(ValueError, match="daemon notification"):
         mobile_evidence(events, ["test/example_test.dart"], tmp_path)
 
 
 @pytest.mark.parametrize("before_start", [False, True])
 def test_mobile_daemon_notification_cannot_replace_reporter_boundaries(
-    tmp_path, mobile_report, before_start
+    tmp_path, mobile_machine_events, before_start
 ):
     notification = [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}]
-    events = [notification, *mobile_report] if before_start else [*mobile_report, notification]
+    events = (
+        [notification, *mobile_machine_events]
+        if before_start
+        else [*mobile_machine_events, notification]
+    )
     with pytest.raises(ValueError, match="start and finish"):
         mobile_evidence(events, ["test/example_test.dart"], tmp_path)
+
+
+def test_mobile_machine_evidence_accepts_flutter_process_notifications(
+    tmp_path, mobile_machine_events
+):
+    notification = [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}]
+    events = mobile_machine_events
+    messages = [
+        {
+            "type": "print",
+            "testID": 1,
+            "messageType": "print",
+            "message": message,
+        }
+        for message in (json.dumps(notification), '{"type":"error","testID":1}')
+    ]
+    result = mobile_evidence(
+        [*events[:2], notification, *events[2:-1], *messages, events[-1]],
+        ["test/example_test.dart"],
+        tmp_path,
+    )
+    assert result == mobile_evidence(events, ["test/example_test.dart"], tmp_path)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        [],
+        [None],
+        [{"type": "error"}],
+        [{"event": "test.failedProcess", "params": {"vmServiceUri": None}}],
+        [{"event": "test.startedProcess", "params": {}}],
+        [{"event": "test.startedProcess", "params": {"vmServiceUri": 7}}],
+        [
+            {
+                "event": "test.startedProcess",
+                "params": {"vmServiceUri": "http://127.0.0.1:8181/fixture/"},
+            }
+        ],
+        [{"event": "test.startedProcess", "params": {"vmServiceUri": None}, "type": "error"}],
+        [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}, {"type": "error"}],
+        {"event": "test.startedProcess", "params": {"vmServiceUri": None}},
+        {"type": "unrecognized"},
+        {"type": "start", "protocolVersion": "99.0.0"},
+        {"type": "start"},
+        None,
+        "not a reporter event",
+    ],
+)
+def test_mobile_machine_evidence_rejects_unknown_envelopes(tmp_path, mobile_machine_events, record):
+    with pytest.raises(ValueError, match="unknown mobile"):
+        mobile_evidence(
+            [*mobile_machine_events[:-1], record, mobile_machine_events[-1]],
+            ["test/example_test.dart"],
+            tmp_path,
+        )
+
+
+@pytest.mark.parametrize("outcome", ["success", "flutter_failure", "late_error", "missing_test"])
+def test_mobile_runner_preserves_raw_events_and_real_failures(
+    tmp_path, monkeypatch, mobile_machine_events, outcome
+):
+    source = "a" * 40
+    for name, value in {
+        "GITHUB_SHA": source,
+        "GITHUB_RUN_ID": "42",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    selected = ["test/example_test.dart"]
+    events = mobile_machine_events
+    events[2]["suite"]["path"] = selected[0]
+    events.insert(2, [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}])
+    if outcome == "late_error":
+        events.insert(-1, {"type": "error", "testID": 1})
+    elif outcome == "missing_test":
+        events = [
+            event for event in events if not isinstance(event, dict) or event["type"] != "testDone"
+        ]
+    raw = "\n".join(json.dumps(event) for event in events) + "\n"
+
+    def flutter(command, *, cwd, stdout, check):
+        assert command == ["flutter", "test", "--no-pub", "--machine", *selected]
+        assert cwd == tmp_path / "FHD/mobile-flutter-poc" and check is True
+        stdout.write(raw)
+        if outcome == "flutter_failure":
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("scripts.ci.pr_test_scope.subprocess.run", flutter)
+    scope = {"source_sha": source, "lanes": {"mobile": {"tests": selected}}}
+    output = tmp_path / "evidence"
+    if outcome == "success":
+        summary = run_mobile(tmp_path, scope, output)
+        assert summary["status"] == "passed" and summary["tests"] == 1
+        assert summary["files"] == selected
+        assert summary["events_sha256"] == hashlib.sha256(raw.encode()).hexdigest()
+        assert json.loads((output / "summary.json").read_text()) == summary
+    else:
+        failure = subprocess.CalledProcessError if outcome == "flutter_failure" else ValueError
+        with pytest.raises(failure):
+            run_mobile(tmp_path, scope, output)
+        assert not (output / "summary.json").exists()
+    assert (output / "events.jsonl").read_text() == raw
 
 
 @pytest.mark.parametrize("key", ["GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"])

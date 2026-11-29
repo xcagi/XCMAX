@@ -181,6 +181,7 @@ class XiaoxBindingStore:
         generation: int | None = None,
         retry_failed: bool = False,
         guard: Callable[[Any, AgentRun, dict[str, Any], bool], None] | None = None,
+        skip_unchanged: bool = False,
     ) -> XiaoxBinding:
         """Retry only pure metadata changes, never replay a business callback."""
         for _ in range(8):
@@ -196,6 +197,10 @@ class XiaoxBindingStore:
                 self._validate_authority(previous, metadata)
             if guard is None:
                 mutation(current, metadata)
+                if skip_unchanged and current.to_dict() == previous.to_dict():
+                    # Re-observing identical receipts must not create a new SQL
+                    # version. The full mutation still validates and settles facts.
+                    return self.get(run_id)
                 accepted = self.repository.save_if_unchanged(
                     current, previous, allow_safe_retry=retry_failed
                 )
@@ -992,7 +997,7 @@ class XiaoxBindingStore:
                 if key != call_id and row["child_task_id"] == call["child_task_id"]:
                     metadata["calls"][key] = copy.deepcopy(call)
 
-        return self.update(run_id, record)
+        return self.update(run_id, record, skip_unchanged=True)
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:
         from app.infrastructure.xiaox.receipts import read_call_receipt

@@ -1275,12 +1275,28 @@ void main() {
       );
 
       expect(reply, '普通回复');
-      final cached = await (await _sharedStore()).cachedMessages(
+      final offlineStore = await _sharedStore();
+      final cached = await offlineStore.cachedMessages(
         'pinned:assistant',
       );
       expect(cached, hasLength(2));
       expect(cached[0]['role'], 'user');
       expect(cached[1]['role'], 'assistant');
+
+      // Exercise equal timestamps deterministically, including a reply that
+      // is restored before the request. IDs and the original turn stay intact.
+      for (final row in cached.reversed) {
+        await offlineStore.appendMessage('pinned:assistant', {
+          ...row,
+          'ts': cached.first['ts'],
+          'time_text': cached.first['time_text'],
+        });
+      }
+      final tied = await offlineStore.cachedMessages('pinned:assistant');
+      expect(tied.map((row) => row['id']), cached.map((row) => row['id']));
+      expect(tied.map((row) => row['role']), ['user', 'assistant']);
+      final previews = await offlineStore.latestMessagePreviews();
+      expect(previews['pinned:assistant']?['body'], '普通回复');
     },
   );
 

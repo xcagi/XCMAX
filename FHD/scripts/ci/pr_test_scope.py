@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 CATALOG = "FHD/config/ci_test_scopes.json"
@@ -259,21 +260,35 @@ def scoped_coverage(root: Path, data: dict, lane: str, report: Path) -> dict:
     return {**result, "status": "passed", "floors": floors, "measured": measured}
 
 
-def mobile_evidence(events: list, selected: list[str], root: Path) -> dict:
+def mobile_evidence(records: Sequence[object], selected: list[str], root: Path) -> dict:
     """Validate Dart's JSON reporter, including late errors and incomplete tests."""
-    records = events
     if not records or not isinstance(records[0], dict) or not isinstance(records[-1], dict):
         raise ValueError("mobile reporter must start and finish with native events")
     events = []
     for record in records:
+        # Flutter's pinned EventPrinter emits a singleton daemon notification
+        # alongside Dart reporter objects; it is not a test result or inventory.
         if isinstance(record, list):
-            # Flutter --machine also emits this separate daemon protocol envelope.
             if record != [{"event": "test.startedProcess", "params": {"vmServiceUri": None}}]:
-                raise ValueError("unknown or malformed mobile daemon notification")
-        elif isinstance(record, dict):
-            events.append(record)
-        else:
-            raise ValueError("invalid mobile reporter event")
+                raise ValueError("unknown mobile daemon notification")
+            continue
+        if not isinstance(record, dict) or record.get("type") not in (
+            "start",
+            "allSuites",
+            "suite",
+            "debug",
+            "group",
+            "testStart",
+            "print",
+            "error",
+            "testDone",
+            "done",
+        ):
+            raise ValueError("unknown mobile machine event")
+        if record["type"] == "start" and record.get("protocolVersion") != "0.1.1":
+            raise ValueError("unknown mobile reporter protocol")
+        # A Dart print.message remains data, even if its text looks like JSON.
+        events.append(record)
     suites, groups, started, finished = {}, {}, {}, {}
     for event in events:
         kind = event.get("type")
