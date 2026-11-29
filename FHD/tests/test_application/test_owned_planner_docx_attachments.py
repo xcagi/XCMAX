@@ -467,3 +467,33 @@ def test_owned_docx_preview_uses_only_verified_upload(monkeypatch, scenario):
             ]
         }
     opened.assert_called_once_with(row.storage_path, owner_user_id=7)
+
+
+
+def test_chat_text_upload_resolves_only_in_its_bound_conversation(trusted_actor, monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.application.agent_orchestrator.attachment_inputs import (
+        AttachmentInputError,
+        resolve_attachment_context,
+    )
+    from app.fastapi_routes.platform_shell_routes import router
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
+    owner = trusted_actor()
+    app = FastAPI()
+    app.include_router(router)
+    path = "/api/platform-shell/chat-office-file-upload?attachment_only=true&chat_session_id=chat-a"
+    with TestClient(app, headers=owner.headers) as client:
+        result = client.post(path, files={"file": ("fixture.txt", b"batch: RIVER-417", "text/plain")})
+    assert result.status_code == 200, result.text
+    ids = [result.json()["data"]["upload_id"]]
+    context = {**owner.context, "attachment_upload_ids": ids}
+    _, (artifact,) = resolve_attachment_context(
+        {**context, "session_id": "chat-a", "conversation_id": "chat-a"}
+    )
+    assert artifact["preview"]["text"] == "batch: RIVER-417"
+    assert artifact["preview"]["coverage"]["truncated"] is False
+    with pytest.raises(AttachmentInputError, match="不属于当前会话"):
+        resolve_attachment_context({**context, "session_id": "chat-b", "conversation_id": "chat-b"})

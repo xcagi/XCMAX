@@ -75,8 +75,10 @@ async function uploadOfficeFile(file: File, endpoint: string): Promise<OfficeFil
   }
 }
 
-export async function uploadChatWordAttachment(file: File): Promise<{ uploadId: string; name: string }> {
-  const data = await postOfficeFile(file, `${CHAT_OFFICE_UPLOAD}?attachment_only=true`)
+export async function uploadChatDocumentAttachment(file: File, chatSessionId?: string): Promise<{ uploadId: string; name: string }> {
+  const query = new URLSearchParams({ attachment_only: 'true' })
+  if (chatSessionId) query.set('chat_session_id', chatSessionId)
+  const data = await postOfficeFile(file, `${CHAT_OFFICE_UPLOAD}?${query}`)
   const uploadId = asString(data.upload_id).trim()
   if (!uploadId) throw new Error('上传未返回附件凭证')
   return { uploadId, name: asString(data.filename).trim() || file.name }

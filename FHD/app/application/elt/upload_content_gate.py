@@ -23,6 +23,7 @@ _LABEL = {
     ".xlsx": "Excel 工作簿",
     ".xlsm": "Excel 工作簿",
     ".csv": "CSV 表格",
+    ".txt": "纯文本文件",
     ".tsv": "TSV 表格",
     ".docx": "Word 文档",
     ".doc": "Word 文档",
@@ -34,6 +35,7 @@ _LABEL = {
     ".jpeg": "JPEG 图片",
 }
 _MIME = {
+    ".txt": {"text/plain"},
     ".tsv": {"text/tab-separated-values", "text/plain", "text/tsv"},
     ".xlsx": {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -152,6 +154,13 @@ def check_stored_content(path: Path, suffix: str) -> None:
     elif suffix in _IMAGE_MAGIC:
         if not head.startswith(_IMAGE_MAGIC[suffix]):
             raise _mismatch(suffix, "图片文件头不匹配")
+    elif suffix == ".txt":
+        if b"\x00" in head or head.startswith(_BINARY_MAGIC):
+            raise _mismatch(suffix, "包含二进制内容")
+        try:
+            path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise _mismatch(suffix, "不是 UTF-8 文本") from exc
     elif suffix in {".csv", ".tsv"}:
         if b"\x00" in head or head.startswith(_BINARY_MAGIC):
             raise _mismatch(suffix, "包含二进制内容，不是文本表格")

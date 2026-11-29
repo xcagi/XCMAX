@@ -97,7 +97,7 @@ it('uploads Word chat context without workspace or tutorial fallbacks', async ()
   mocks.apiFetch.mockResolvedValueOnce(jsonRes({
     success: true, data: { upload_id: 'owned-word', filename: file.name },
   }))
-  await expect(mod.uploadChatWordAttachment(file)).resolves.toEqual({
+  await expect(mod.uploadChatDocumentAttachment(file)).resolves.toEqual({
     uploadId: 'owned-word', name: file.name,
   })
   expect(mocks.apiFetch).toHaveBeenCalledExactlyOnceWith(
@@ -105,7 +105,7 @@ it('uploads Word chat context without workspace or tutorial fallbacks', async ()
     expect.objectContaining({ method: 'POST', body: expect.any(FormData) }),
   )
   mocks.apiFetch.mockReset().mockResolvedValueOnce(jsonRes({}, { ok: false, status: 404 }))
-  await expect(mod.uploadChatWordAttachment(file)).rejects.toThrow('404')
+  await expect(mod.uploadChatDocumentAttachment(file)).rejects.toThrow('404')
   expect(mocks.apiFetch).toHaveBeenCalledTimes(1)
 })
 
