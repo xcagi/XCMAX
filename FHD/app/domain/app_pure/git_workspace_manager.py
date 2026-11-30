@@ -133,8 +133,14 @@ class GitWorkspaceManager:
         if persistent and os.path.realpath(wt_path) == os.path.realpath(persistent):
             return  # 持久 worktree 保留；下次 prepare 先检查是否存在未确认的改动。
         try:
-            self.git(base_cwd, "worktree", "remove", "--force", wt_path, timeout=60)
-        except RECOVERABLE_ERRORS:
+            result = self.git(base_cwd, "worktree", "remove", wt_path, timeout=60)
+            if result.returncode != 0:
+                logger.warning(
+                    "worktree remove 被拒绝，保留 %s: %s",
+                    wt_path,
+                    (result.stderr.strip() or result.stdout.strip())[:300],
+                )
+        except (subprocess.SubprocessError, *RECOVERABLE_ERRORS):
             logger.warning("worktree remove 失败 %s", wt_path, exc_info=True)
 
     def commit_and_push(self, cwd: str, branch: str, text: str) -> tuple[bool, str]:
