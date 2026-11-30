@@ -829,7 +829,8 @@
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/FlywayPostgresMigrationTest.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/UserRepository.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/WalletRepository.java",
-        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/controller/LlmWalletServiceController.java"
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/controller/LlmWalletServiceController.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/controller/LlmWalletServiceControllerContractTest.java"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_contract.py",
