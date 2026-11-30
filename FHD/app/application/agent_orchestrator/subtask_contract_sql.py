@@ -39,6 +39,50 @@ def _read_control(db: Any, identity: str) -> Any:
     )
 
 
+def _parent_reconciliation_required(db: Any, parent: Any) -> bool:
+    """Separate a first delegation's no-replay policy from unknown original effects."""
+    from datetime import UTC, datetime
+
+    from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
+    from app.domain.task_lifecycle.control import SessionBook
+    from app.domain.task_lifecycle.results import execution_result_outcome_unknown
+
+    if not requires_retry_reconciliation(parent):
+        return False
+    if (
+        requires_retry_reconciliation(parent, respect_retry_policy=False)
+        or parent.status != "running"
+        or parent.metadata.get("trace_mode")
+        or any(
+            execution_result_outcome_unknown(output, include_execution=True)
+            for output in [
+                parent.final_output,
+                *(step.output for step in parent.steps),
+                *(call.output for call in parent.tool_calls),
+            ]
+        )
+        or any(
+            model_unsettled(parent.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
+        or SessionBook(db).get("agent", tenant_id_of_run(parent), parent.run_id).get("effects")
+    ):
+        return True
+    deadline = parent.metadata.get("admin_employee_receipt_deadline")
+    if deadline is not None:
+        try:
+            expires = datetime.fromisoformat(deadline)
+            if expires.tzinfo is None or expires <= datetime.now(UTC):
+                return True
+        except (TypeError, ValueError):
+            return True
+    # Keep the parent's original non_retryable flag: this admission does not
+    # authorize retry, takeover, or replay of the parent's existing operation.
+    return False
+
+
 def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = False) -> None:
     """Freeze and index a new child under its locked parent; rollback covers both."""
     from app.application.agent_orchestrator.run_audit_scope import attach_child_result
@@ -63,7 +107,7 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
     parent = read(parent_id)
     if parent is None:
         raise SubtaskContractError("subtask_parent_unavailable", "子任务发布前原父任务必须已持久化")
-    if requires_retry_reconciliation(parent):
+    if _parent_reconciliation_required(db, parent):
         raise SubtaskContractError(
             "subtask_reconciliation_required", "父任务存在未知业务效果，须先核对原回执"
         )

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib
+from typing import Any
 
 # --- from llm_runtime_autopilot_part01.py ---
 """Implementation extracted from the public facade module."""
@@ -58,7 +59,7 @@ def autopilot_ledger_path() -> _facade().Path:
     return _facade().Path(root).expanduser().resolve() / "llm" / "route_autopilot.jsonl"
 
 
-def _secret_safe(value: _facade().Any) -> _facade().Any:
+def _secret_safe(value: Any) -> Any:
     from modstore_server.llm_quota_monitor import scrub_llm_error
 
     if isinstance(value, dict):
@@ -72,7 +73,7 @@ def _secret_safe(value: _facade().Any) -> _facade().Any:
     return value
 
 
-def _read_audit_events() -> list[dict[str, _facade().Any]]:
+def _read_audit_events() -> list[dict[str, Any]]:
     path = _facade().autopilot_ledger_path()
     if not path.is_file():
         return []
@@ -87,7 +88,7 @@ def _read_audit_events() -> list[dict[str, _facade().Any]]:
     return [row for row in rows if isinstance(row, dict)][-_facade()._MAX_LEDGER_LINES :]
 
 
-def _write_audit(event: dict[str, _facade().Any]) -> None:
+def _write_audit(event: dict[str, Any]) -> None:
     from modstore_server.llm_runtime_route import _process_file_lock
 
     event = _facade()._secret_safe(event)
@@ -107,7 +108,7 @@ def _write_audit(event: dict[str, _facade().Any]) -> None:
         _facade().os.replace(tmp, path)
 
 
-def _record(event: dict[str, _facade().Any]) -> dict[str, _facade().Any]:
+def _record(event: dict[str, Any]) -> dict[str, Any]:
     safe_event = _facade()._secret_safe(event)
     _facade()._write_audit(safe_event)
     return safe_event
@@ -128,7 +129,7 @@ def _consecutive_route_errors(provider: str, model: str) -> int:
     return count
 
 
-def _route_residence_seconds(current: dict[str, _facade().Any] | None) -> float | None:
+def _route_residence_seconds(current: dict[str, Any] | None) -> float | None:
     if not isinstance(current, dict):
         return None
     raw = str(current.get("switched_at") or "").strip()
@@ -143,7 +144,7 @@ def _route_residence_seconds(current: dict[str, _facade().Any] | None) -> float 
         return None
 
 
-def autopilot_status() -> dict[str, _facade().Any]:
+def autopilot_status() -> dict[str, Any]:
     path = _facade().autopilot_ledger_path()
     rows = _facade()._read_audit_events()
     last = _facade()._secret_safe(rows[-1]) if rows else None
@@ -198,15 +199,15 @@ def _ordered_models(provider: str, models: list[str]) -> list[str]:
     from modstore_server.services.llm import _BENCH_DEFAULT_MODELS
 
     preferred = str(_BENCH_DEFAULT_MODELS.get(provider) or "")
-    unique = list(dict.fromkeys((str(model) for model in models if str(model))))
+    unique = list(dict.fromkeys(str(model) for model in models if str(model)))
     if preferred in unique:
         return [preferred, *[model for model in unique if model != preferred]]
     return unique
 
 
 def _quota_by_provider(
-    snapshot: dict[str, _facade().Any],
-) -> dict[str, dict[str, _facade().Any]]:
+    snapshot: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
     return {
         str(row.get("provider") or ""): row
         for row in snapshot.get("providers") or []
@@ -220,9 +221,9 @@ def _quota_by_provider(
 
 async def reconcile_llm_route_autopilot(
     *, triggered_by: str = "manual", force: bool = False
-) -> dict[str, _facade().Any]:
+) -> dict[str, Any]:
     """Probe the effective route and automatically move away from hard failure/quota exhaustion."""
-    event: dict[str, _facade().Any] = {
+    event: dict[str, Any] = {
         "ok": True,
         "checked_at": _facade()._now_iso(),
         "triggered_by": str(triggered_by or "manual")[:64],
@@ -324,7 +325,9 @@ async def reconcile_llm_route_autopilot(
             "provider_quota"
             if current_quota.get("visibility") == "exact"
             and quota_state in {"exhausted", "warning"}
-            else "configured_catalog" if not current_available else "route_probe"
+            else "configured_catalog"
+            if not current_available
+            else "route_probe"
         ),
     }
     if current_state == "healthy":
@@ -365,8 +368,8 @@ async def reconcile_llm_route_autopilot(
         event.update({"action": "observed_unhealthy", "reason": "minimum_residence_not_met"})
         return _facade()._record(event)
     provider_order = [*dict.fromkeys([*_facade()._provider_order(), *blocks.keys()])]
-    attempts: list[dict[str, _facade().Any]] = []
-    selected: _facade().Optional[tuple[str, str]] = None
+    attempts: list[dict[str, Any]] = []
+    selected: tuple[str, str] | None = None
     probe_count = 0
     probe_limit_reached = False
     for provider in provider_order:
@@ -513,7 +516,7 @@ async def reconcile_llm_route_autopilot(
 
 def run_llm_route_autopilot(
     *, triggered_by: str = "scheduler", force: bool = False
-) -> dict[str, _facade().Any]:
+) -> dict[str, Any]:
     return _facade().asyncio.run(
         _facade().reconcile_llm_route_autopilot(triggered_by=triggered_by, force=force)
     )

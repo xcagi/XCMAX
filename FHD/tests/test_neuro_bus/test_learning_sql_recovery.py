@@ -541,7 +541,7 @@ def test_offline_candidate_keeps_disjoint_evidence_without_release_authority(
     )
 
     monkeypatch.setattr(
-        "app.domain.neuro.evolution.learning_feedback.maybe_trigger_online_learner",
+        "app.application.neuro_learning.maybe_trigger_online_learner",
         lambda: result,
     )
     for callback in (

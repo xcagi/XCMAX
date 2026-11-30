@@ -250,7 +250,9 @@ def _independently_verified_child(
     *,
     contracted: bool,
     require_business_completion: bool = True,
+    readback_failure: dict[str, Any] | None = None,
 ) -> bool:
+    """Reject unverified children; optionally retain the fresh readback denial code."""
     if contracted and isinstance(child.metadata.get("xiaox_runtime"), dict):
         from app.application.agent_orchestrator.subtask_contracts import (
             native_child_result_verified,
@@ -290,6 +292,8 @@ def _independently_verified_child(
                 "node_id": step.node_id,
             }
             checked = verify_step_result(run=child, step=step, call=call, context=observed)
+            if not checked.get("accepted") and readback_failure is not None:
+                readback_failure.update(checked)
             if not checked.get("accepted") or (
                 require_business_completion
                 and not verification_supports_business_completion(checked)

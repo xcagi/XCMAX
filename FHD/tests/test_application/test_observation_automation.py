@@ -199,8 +199,8 @@ def test_late_observer_cannot_overwrite_user_cancellation(world, monkeypatch):
 
 
 def test_existing_dispatcher_tick_recovers_feedback_after_consumer_exception(world, monkeypatch):
+    from app.application import neuro_learning
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
-    from app.domain.neuro.evolution import learning_feedback
 
     calls = []
 
@@ -210,7 +210,7 @@ def test_existing_dispatcher_tick_recovers_feedback_after_consumer_exception(wor
             raise OSError("injected disconnect")
         return {"updated": True, "backlog": 0, "window_size": 50}
 
-    monkeypatch.setattr(learning_feedback, "maybe_trigger_online_learner", learn)
+    monkeypatch.setattr(neuro_learning, "maybe_trigger_online_learner", learn)
     monkeypatch.setattr(
         "app.application.dataset_rag.auto_sync_scheduler.ensure_source_observer",
         lambda: {"status": "ok"},
@@ -371,7 +371,7 @@ def _stub_feedback_sources(monkeypatch, observe):
         observe,
     )
     for name, path in (
-        ("learning", "app.domain.neuro.evolution.learning_feedback.maybe_trigger_online_learner"),
+        ("learning", "app.application.neuro_learning.maybe_trigger_online_learner"),
         ("files", "app.application.local_file_access.indexer.schedule_local_file_observations"),
         ("external", "app.application.dataset_rag.auto_sync_scheduler.ensure_source_observer"),
     ):

@@ -1219,6 +1219,11 @@ class XiaoxBindingStore:
         return self.update(run_id, record, skip_unchanged=True)
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:
+        """Refresh original receipts; denied readback cannot overwrite a saved call.
+
+        Historical audits read the stored SQL call rows directly. This operation
+        requires fresh evidence and propagates its authorization denial.
+        """
         from app.infrastructure.xiaox.receipts import read_call_receipt
 
         binding = self.get(run_id)

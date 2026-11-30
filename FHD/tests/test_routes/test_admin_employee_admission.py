@@ -1076,9 +1076,15 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                 child.metadata["runtime_context"]["parent_task_id"] = "unrelated"
             if outcome == "foreign_employee":
                 child.metadata["runtime_context"]["employee_id"] = "unrelated"
-            if outcome == "unverified":
+            if outcome in {
+                "unverified",
+                "foreign_parent",
+                "foreign_mod",
+                "foreign_task",
+                "foreign_employee",
+            }:
                 # Simulate damaged durable data. The real repository correctly
-                # rejects manufacturing completion without independent proof.
+                # rejects forged frozen identities or completion without proof.
                 with entry.factory.begin() as db:
                     row = db.get(AgentRunRecord, child.run_id)
                     row.status = child.status

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from app.infrastructure.neuro_learning import (
     get_learning_store,
     insert_once,
 )
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
 def _source_key(record: AgentRunRecord) -> str:
@@ -518,3 +520,19 @@ def run_learning_tick(
     ):
         result.update(status="blocked", reason="independent_result_unavailable")
     return {**result, **statistics, "source_recovery": recovery, "legacy_import": legacy}
+
+
+def maybe_trigger_online_learner() -> dict[str, Any]:
+    """窗口够大时触发策略增量更新（不碰意图分类器）。"""
+    try:
+        return run_learning_tick()
+    except RECOVERABLE_ERRORS as exc:
+        logging.getLogger(__name__).debug("maybe_trigger_online_learner failed", exc_info=True)
+        return {
+            "updated": False,
+            "version": None,
+            "reason": "error",
+            "status": "error",
+            "error": type(exc).__name__,
+            "backlog": None,
+        }

@@ -131,7 +131,7 @@ def _compensation_blocks_continuation(run: AgentRun) -> bool:
     )
 
 
-def requires_retry_reconciliation(run: AgentRun) -> bool:
+def requires_retry_reconciliation(run: AgentRun, *, respect_retry_policy: bool = True) -> bool:
     from app.application.agent_orchestrator.result_verification import verification_blocked
 
     recovery = run.metadata.get("recovery")
@@ -139,7 +139,7 @@ def requires_retry_reconciliation(run: AgentRun) -> bool:
         verification_blocked(run)
         or bool(run.metadata.get("compensated_node_ids"))
         or _compensation_blocks_continuation(run)
-        or bool(run.metadata.get("non_retryable"))
+        or (respect_retry_policy and bool(run.metadata.get("non_retryable")))
         or (
             isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
         )

@@ -27,6 +27,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
     verification_supports_business_completion,
+    verification_supports_surface_completion,
 )
 from app.infrastructure.xiaox.binding import (
     XiaoxBinding,
@@ -410,6 +411,7 @@ def read_call_receipt(
         from app.application.agent_orchestrator.run_audit_scope import _independently_verified_child
         from app.domain.task_lifecycle.subtask_contract import validate_contract_output
 
+        readback_failure: dict[str, Any] = {}
         try:
             validate_contract_output(child.metadata["subtask_contract"], child.final_output)
             verified = _independently_verified_child(
@@ -417,15 +419,44 @@ def read_call_receipt(
                 store.repository.get,
                 contracted=True,
                 require_business_completion=False,
+                readback_failure=readback_failure,
             )
         except ValueError:
             verified = False
+        if not verified and readback_failure.get("code") in {
+            "result_read_permission_unavailable",
+            "verification_credential_denied",
+        }:
+            # Losing permission to observe cannot relabel the original effect.
+            # Fail this fresh consumption before receipt_snapshot can record it;
+            # historical audit readers retain the original SQL call row.
+            raise XiaoxBindingError(
+                str(readback_failure["code"]),
+                "当前授权不足，无法重新核验；原业务执行回执保持不变",
+            )
     status = child.status
     if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
         status = "running"
     if status == "completed" and not verified:
         status = "failed"
     business_verified = verified and verification_supports_business_completion(verification)
+    # The original page action has a narrower acceptance contract than a business
+    # transaction. Its stored report qualifies only after the fresh readback above.
+    surface_verified = bool(
+        verified
+        and child.metadata.get("subtask_contract")
+        and not business_verified
+        and all(
+            record is not None
+            and verification_supports_surface_completion(
+                record.metadata.get("verification"),
+                record.metadata.get("verification_contract"),
+                record.output,
+            )
+            for record in (latest.get(step.step_id) for step in completed_steps)
+        )
+    )
+    action_verified = business_verified or surface_verified
     execution = _failed_execution_receipt(child, step, latest.get(step.step_id))
     approval_card = None
     clarification = None
@@ -476,6 +507,8 @@ def read_call_receipt(
         or (
             "业务回执已核验"
             if business_verified
+            else "原页面操作已满足冻结验收条件，外部业务效果尚未独立核验"
+            if surface_verified
             else "原执行回执已核验，业务目标尚未独立核验"
             if verified
             else "业务任务尚未完成"
@@ -487,13 +520,14 @@ def read_call_receipt(
 
     return {
         "state_dimensions": run_state_dimensions(child),
-        "success": business_verified,
-        "verified": business_verified,
+        "success": action_verified,
+        "verified": action_verified,
         **(
             {"execution_receipt_verified": True, "business_effect_verified": False}
             if verified and not business_verified
             else {}
         ),
+        **({"verification_scope": "visible_page_assertion"} if surface_verified else {}),
         "status": status,
         "run_id": child.run_id,
         "task_id": call["child_task_id"],

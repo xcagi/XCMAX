@@ -561,7 +561,7 @@ class AgentTaskDispatcher:
             self._feedback_status = status
             return
         try:
-            from app.domain.neuro.evolution.learning_feedback import maybe_trigger_online_learner
+            from app.application.neuro_learning import maybe_trigger_online_learner
 
             if stopped():
                 return

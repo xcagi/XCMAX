@@ -690,25 +690,55 @@ def test_answer_queued_for_same_parent_preserves_new_input_and_original_scope(
 
 @pytest.mark.parametrize("tamper", ["unbound", "tenant", "owner", "parent", "mod"])
 def test_parent_queue_claim_does_not_authorize_forged_or_foreign_children(runtime_entry, tamper):
-    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    import json
+
+    from app.application.agent_orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.business_write_guard import (
+        worker_claim_owns_run,
+        worker_claim_scope,
+    )
     from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.agent_orchestrator.tool_permission import begin_idempotent_replay
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+    from app.db.models.agent import AgentRunRecord
 
     state = runtime_entry
     run_id = create(state)
     execution = state.queue.claim("parent-worker", lease_seconds=120)
-    child = AgentRun(user_id=str(state.actor.user_id), message="test child", run_id="bound-child")
-    child.metadata["runtime_context"] = {**state.actor.context, "parent_run_id": run_id}
-    if tamper == "tenant":
-        child.metadata["runtime_context"]["tenant_id"] = "999"
-    elif tamper == "owner":
-        child.user_id = "999"
-    elif tamper == "parent":
-        child.metadata["runtime_context"]["parent_run_id"] = "forged-parent"
-    elif tamper == "mod":
-        child.metadata["runtime_context"]["_mod_authorization"] = {"mod_id": "foreign-mod"}
+    plan = PlanGraph(
+        plan_id="queue-child-read",
+        intent="query",
+        nodes=[
+            WorkflowNode(
+                node_id="query-products",
+                tool_id="products",
+                action="query",
+                params={"keyword": "test"},
+                risk="low",
+                idempotent=True,
+            )
+        ],
+    )
+    child = AgentRun(
+        user_id=str(state.actor.user_id),
+        message="test child",
+        run_id="bound-child",
+        plan_id=plan.plan_id,
+    )
+    child.metadata["runtime_context"] = {
+        **state.repository.get(run_id).metadata["runtime_context"],
+        "parent_run_id": run_id,
+    }
+    child.metadata["plan"] = plan_to_dict(plan)
+    child.steps = [AgentOrchestrator._step_from_node(node) for node in plan.nodes]
+    apply_task_context(child, child.metadata["runtime_context"])
+    # Publish a valid child through the original atomic contract gate first.
     state.repository.save(child)
+    contract = state.repository.get(child.run_id).metadata["subtask_contract"]
+    assert contract["parent_run_id"] == run_id
+    assert contract["allowed_actions"] == ["products.query"]
     previous = state.repository.get(run_id)
     parent = copy.deepcopy(previous)
     if tamper != "unbound":
@@ -718,6 +748,25 @@ def test_parent_queue_claim_does_not_authorize_forged_or_foreign_children(runtim
     assert persisted_calls == (
         {} if tamper == "unbound" else {"bound": {"child_run_id": child.run_id}}
     )
+    with worker_claim_scope(state.repository, execution, "parent-worker"):
+        assert worker_claim_owns_run(child.run_id) is (tamper != "unbound")
+    if tamper != "unbound":
+        # Fault injection belongs after admission: model old/corrupt SQL evidence,
+        # without asking the normal publisher to accept an unauthorized contract.
+        with state.actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, child.run_id)
+            payload = json.loads(record.payload_json)
+            context = payload["metadata"]["runtime_context"]
+            if tamper == "tenant":
+                context["tenant_id"] = "999"
+            elif tamper == "owner":
+                payload["user_id"] = record.user_id = "999"
+            elif tamper == "parent":
+                context["parent_run_id"] = "forged-parent"
+            elif tamper == "mod":
+                context["_mod_authorization"] = {"mod_id": "foreign-mod"}
+            record.payload_json = json.dumps(payload)
+        assert state.repository.get(child.run_id).metadata["subtask_contract"] == contract
     with (
         worker_claim_scope(state.repository, execution, "parent-worker"),
         pytest.raises(WorkerLeaseLost),

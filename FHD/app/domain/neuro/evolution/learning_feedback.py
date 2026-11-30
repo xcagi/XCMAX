@@ -124,21 +124,3 @@ def record_task_outcome(
             note=note,
         )
     )
-
-
-def maybe_trigger_online_learner() -> dict[str, Any]:
-    """窗口够大时触发策略增量更新（不碰意图分类器）。"""
-    try:
-        from app.application.neuro_learning import run_learning_tick
-
-        return run_learning_tick()
-    except RECOVERABLE_ERRORS as exc:
-        logger.debug("maybe_trigger_online_learner failed", exc_info=True)
-        return {
-            "updated": False,
-            "version": None,
-            "reason": "error",
-            "status": "error",
-            "error": type(exc).__name__,
-            "backlog": None,
-        }
