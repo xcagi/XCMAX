@@ -267,7 +267,7 @@ def test_development_original_approval_rejects_a_changed_host_workspace(
     assert (other / _SOURCE).read_text() == _ORIGINAL
 
 
-@pytest.mark.parametrize("configuration", ["pytest.ini", "tests/conftest.py"])
+@pytest.mark.parametrize("configuration", ["pytest.ini", "pytest.toml", ".pytest.toml", "tests/conftest.py"])
 def test_development_approval_rejects_changed_test_collection(development_runtime, configuration):
     state = development_runtime
     receipt = state.invoke("collection-change", state.operation("run_pytest"))
@@ -275,7 +275,9 @@ def test_development_approval_rejects_changed_test_collection(development_runtim
         state.repository.get(receipt["run_id"]), principal_id=str(state.actor.user_id)
     )["grant"]
     assert not (state.root / "imported-before-approval").exists()
-    if configuration == "pytest.ini":
+    if configuration.endswith(".toml"):
+        (state.root / configuration).write_text('[pytest]\npython_functions = ["test_total_identity"]\n')
+    elif configuration == "pytest.ini":
         (state.root / configuration).write_text("[pytest]\npython_functions = test_total_identity\n")
     else:
         (state.root / "FHD/tests/conftest.py").write_text(

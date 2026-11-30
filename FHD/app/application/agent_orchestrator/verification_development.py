@@ -27,7 +27,7 @@ _ACTIONS = {
     ("vibe-coding-maintainer", "read_file"),
 }
 _MAX_BYTES = 2 * 1024 * 1024
-_CONFIG_NAMES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")
+_CONFIG_NAMES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")
 _CONTEXT_FLAGS = (
     "_development_contract",
     "employee_collaboration_skip",
