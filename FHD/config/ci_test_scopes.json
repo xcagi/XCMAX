@@ -39,6 +39,7 @@
         "FHD/tests/fixtures/employee_closed_loop.py",
         "FHD/tests/fixtures/employee_execution_faults.py",
         "FHD/tests/fixtures/relay_native.py",
+        "FHD/tests/fixtures/xiaox_goal_review.py",
         "FHD/tests/fixtures/xiaox_http_runtime.py",
         "FHD/tests/fixtures/xiaox_runtime.py",
         "FHD/scripts/dev/run_agent_fault_regression.py",
@@ -118,7 +119,10 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
-        "FHD/tests/test_application/test_redecomposition_decisions.py"
+        "FHD/tests/test_application/test_redecomposition_decisions.py",
+        "FHD/tests/test_application/test_goal_review_repair.py",
+        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
+        "FHD/tests/test_application/test_react_progress_contract.py"
       ]
     },
     {
