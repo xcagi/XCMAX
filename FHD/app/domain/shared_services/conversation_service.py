@@ -370,9 +370,7 @@ class ConversationService(NeuroEventPublisherMixin):
                     # reply: there is nothing left to replace, and retrying the
                     # settlement would roll back a transaction on every poll.
                     if str(exc) == "conversation was deleted":
-                        logger.info(
-                            "skip queued reply settlement for deleted conversation %s", session_id
-                        )
+                        logger.info("skip queued reply settlement for deleted conversation")
                         return None
                     raise
                 messages = db.query(AIConversation).filter(
