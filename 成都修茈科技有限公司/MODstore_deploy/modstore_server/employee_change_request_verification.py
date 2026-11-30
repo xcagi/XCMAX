@@ -483,7 +483,6 @@ def _maybe_run_post_apply_consistency(
     }
 
 
-
 def _verify_file_bound_narrow_ci(
     repo_root: Path,
     *,
@@ -510,9 +509,7 @@ def _verify_file_bound_narrow_ci(
             raise ValueError("source path does not match persisted file receipt")
         if file_baseline(workspace_root, workspace_path) != file_receipt:
             raise ChangeConflict("file changed before bound post-apply verification")
-        actual_content = read_baseline_text(
-            workspace_root, workspace_path, file_receipt
-        )
+        actual_content = read_baseline_text(workspace_root, workspace_path, file_receipt)
         digest = hashlib.sha256(actual_content.encode("utf-8")).hexdigest()
         if digest != file_receipt.get("sha256"):
             raise ChangeConflict("readback digest differs from applied receipt")
@@ -541,8 +538,7 @@ def _verify_file_bound_narrow_ci(
             and relative.suffix == ".py"
             and "py_compile" in executed
             and all(
-                isinstance(step, dict)
-                and (step.get("skipped") is True or step.get("ok") is True)
+                isinstance(step, dict) and (step.get("skipped") is True or step.get("ok") is True)
                 for step in steps
             )
         )

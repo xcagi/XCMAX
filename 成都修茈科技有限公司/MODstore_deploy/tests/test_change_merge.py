@@ -675,6 +675,7 @@ def test_post_apply_file_drift_keeps_uncertain_effect(changes, monkeypatch):
             "outcome_unknown"
         )
     assert not any(
-        body.get("ok") is True for name, body in observed
+        body.get("ok") is True
+        for name, body in observed
         if name in ("change_request.verify_complete", "change_request.result")
     )
