@@ -461,6 +461,8 @@ def enqueue_resume(
     store: XiaoxBindingStore,
     parent: AgentRun,
     mutation: Callable[[AgentRun, dict[str, Any]], None],
+    *,
+    receipt_continuation: bool = False,
 ) -> AgentRun:
     """Publish a continuation and its queue row in the same host transaction."""
     from app.application.agent_orchestrator.task_models import task_from_run
@@ -563,14 +565,18 @@ def enqueue_resume(
         expected, first_admission = parent, False
         if canonicalize("agent", parent.status) == "running":
             first_admission = stage_continuation_checkpoint(db, queue, current, execution)
+        if first_admission or receipt_continuation:
+            # Parent queue -> child queue/run -> parent run. Existing and first
+            # queues must both settle exact original effects before admitting
+            # another decision turn; a final parent CAS rolls all changes back.
+            validate_synchronous_continuation_receipts(db, parent, first_admission=first_admission)
+        if canonicalize("agent", parent.status) == "running":
             if not repository.save_if_unchanged_in_session(db, current, parent):
                 raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
             expected = copy.deepcopy(current)
             # Commands share this run fence. Recheck after acquiring it, while
             # the original parent still supplies its resumable control state.
             store._validate_control(parent)
-            if first_admission:
-                validate_synchronous_continuation_receipts(db, parent)
         mutation(current, metadata)
         if not repository.save_if_unchanged_in_session(db, current, expected):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
