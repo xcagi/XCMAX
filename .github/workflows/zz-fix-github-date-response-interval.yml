@@ -43,7 +43,10 @@ jobs:
 
       - name: Install focused test dependencies
         shell: bash
-        run: python -m pip install --disable-pip-version-check pytest PyYAML
+        run: |
+          set -euo pipefail
+          pytest_pin="$(python FHD/scripts/dev/check_requirements_lock.py --pytest-pin)"
+          python -m pip install --disable-pip-version-check "$pytest_pin" pytest-asyncio PyYAML
 
       - name: Apply the authenticated clock interval repair
         shell: bash
