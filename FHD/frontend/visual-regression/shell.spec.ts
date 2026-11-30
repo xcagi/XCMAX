@@ -1,7 +1,6 @@
-import { readChatComposerText } from '../e2e/helpers'
 import { test, expect } from '@playwright/test'
 import { installStartupReadinessMocks } from '../e2e/startup-readiness-fixture'
-import { capture, isolate } from './capture'
+import { capture, isolate, readChatComposerText } from './capture'
 
 for (const [width, height] of [[1440, 900], [1024, 768]]) {
   test('desktop shell ' + width, async ({ page, baseURL }) => {

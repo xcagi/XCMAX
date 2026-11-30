@@ -1,7 +1,9 @@
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { expect, type APIRequestContext, type Locator, type Page } from '@playwright/test'
+import { expect, type APIRequestContext, type Page } from '@playwright/test'
+
+export { readChatComposerText } from '../visual-regression/capture'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -305,14 +307,4 @@ export async function prepareErpSession(request: APIRequestContext): Promise<str
 
 export async function imUserHeaders(request: APIRequestContext, userId: string): Promise<Record<string, string>> {
   return csrfHeaders(request, { 'X-User-ID': userId })
-}
-
-/** Preserve exact text assertions when the native editor uses paragraph nodes. */
-export function readChatComposerText(input: Locator): Promise<string> {
-  return input.evaluate(element => {
-    if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) return element.value
-    return Array.from(element.children, row =>
-      (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, ''),
-    ).join('\n')
-  })
 }

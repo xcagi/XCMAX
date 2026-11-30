@@ -641,7 +641,11 @@ const { approveTaskWithFeedback, approveRunFromChat } = useTaskApprovalFeedback(
 
 const messageInput = ref('')
 const chatSender = ref<InstanceType<typeof XSender> | null>(null)
-const composerInput = () => chatSender.value?.getSender()?.chatElement.richText
+const composerInput = (): HTMLDivElement | undefined => chatSender.value?.getSender()?.chatElement.richText
+function focusComposer() {
+  composerInput()?.focus()
+  chatSender.value?.focus('last')
+}
 function readComposerText(): string {
   const input = composerInput()
   if (!input) return ''
@@ -849,7 +853,7 @@ const {
   warmVoiceModel,
 } = useChatVoiceInput({
   messageInput, isLoading, sessionId: currentSessionId,
-  focusInput: () => chatSender.value?.focus('last'),
+  focusInput: focusComposer,
 })
 
 // Best-effort ASR warm so first push-to-talk is not a 6–7s cold load (item 4 latency).
@@ -1060,7 +1064,7 @@ function chooseAllWorksheetTemplates() {
 const sendQuick = (text: string) => {
   // 顶部快捷按钮只填入输入框，由用户确认后再发送，避免误触直接执行。
   messageInput.value = text
-  void nextTick(() => chatSender.value?.focus('last'))
+  void nextTick(focusComposer)
 }
 
 function protectComposerKeydown(event: KeyboardEvent) {

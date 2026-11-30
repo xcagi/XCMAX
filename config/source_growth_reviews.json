@@ -783,14 +783,14 @@
     },
     "FHD/frontend/src/views/ChatView.vue": {
       "base_file": "FHD/frontend/src/views/ChatView.vue",
-      "base_blob": "b9af4370a252e353834c2c12cb49908a3553f689",
-      "head_blob": "e680f0387fd7412d351074d38c86206da020b8f7",
-      "before_lines": 1138,
-      "after_lines": 1206,
-      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；保留#3682原桌面对话布局及当前main交互，不另建交付入口。 本登记不是人工架构批准。 本轮移除ElSender局部样式对键盘焦点的覆盖，沿现有主题Token显示focus-visible轮廓。",
-      "boundary": "可选恢复等待同一启动状态；状态退回未就绪时推进原generation，使旧恢复失效，成功后沿原入口恢复。原required、账号owner、消息revision和实际E2E断言均保持；显式workspace的可选同步遵循相同时序。 合并 Xiaox 运行时接续、草稿及通知相关的前端交互。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
-      "validation": "本轮 Vitest run：sanitizeHtml、chatBubbleDisplay、lightMarkdown及deep四个原测试模块58项通过，Kellai两模块11项通过；前者覆盖共享富文本边界，不替代ChatView/消息编排的完整frontend-test与构建，最终集成CI仍按新HEAD核对。 聊天组件与导航原55项包含于6模块283项通过；实体安全58项另通过。真实浏览器4个焦点场景与16张视觉截图仍待新HEAD CI，不以jsdom代替。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "base_blob": "e680f0387fd7412d351074d38c86206da020b8f7",
+      "head_blob": "d6f0f6c59609027df48d2a8dbf33599b4c5522f9",
+      "before_lines": 1206,
+      "after_lines": 1279,
+      "reason": "本次精确增长评审请求：在原ChatView接入Element Plus X 2.0.3官方XSender，保留同一草稿、宿主填入、附件、语音、键盘与发送链路，并复用原组件实现原生生命周期取消。",
+      "boundary": "宿主只维护原DOM身份、原件上传捕获、同步输入快照和原焦点/输入法合同；原生编辑器仍来自固定版本依赖，源码修复可重建且保留上游许可证。本登记不授予架构审批。",
+      "validation": "前序精确候选e4正式CI的本分片694通过、1个原快捷填入焦点断言失败；其余已记录native与真实Vue生命周期10通过、输入/拖拽2通过、Tab双向2通过。本次修复原DOM focus、明确DOM类型及基线视觉夹具入口，保留原断言与阈值；最终准确HEAD的类型、构建、视觉和原交互结果另行记录。",
+      "follow_up": "请原维护者按本记录精确base/head blob及新增原合同回归复核宿主适配职责；此记录仅为增长评审请求，不代表人工批准，不替代完整CI、正常主线合并或浏览器验收。",
       "review_owner": "@42433422"
     },
     "FHD/frontend/src/views/PersyKnowledgeView.vue": {
