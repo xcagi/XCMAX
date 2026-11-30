@@ -32,10 +32,9 @@ _LAZY_EXPORTS.update(dict.fromkeys(_DEPLOYMENT_NAMES, ".deployment_modes"))
 
 
 def __getattr__(name: str) -> Any:
-    try:
-        module_name = _LAZY_EXPORTS[name]
-    except KeyError:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = getattr(import_module(module_name, __name__), name)
     globals()[name] = value
     return value
