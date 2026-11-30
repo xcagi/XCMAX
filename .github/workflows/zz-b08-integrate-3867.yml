@@ -1,0 +1,112 @@
+name: Integrate verified B08 into PR 3867
+
+on:
+  push:
+    branches:
+      - codex/b08-bound-verification-replay-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: b08-integrate-pr-3867
+  cancel-in-progress: false
+
+jobs:
+  integrate:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      SOURCE_SHA: 3d2cf687b682fea04bfc329f5790c2dfe87ffde9
+      EXPECTED_MAIN: dd83f485e74fd809fdf31ff0407486bd70839285
+      EXPECTED_TARGET: b8696141f40d85f0351c4d1c5ff6aa12043fbf17
+      TARGET_BRANCH: codex/c12ae5a093ef/root
+    steps:
+      - name: Checkout integration trigger
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Merge current main without losing verified B08 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$EXPECTED_MAIN"
+          test "$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)" = "$EXPECTED_TARGET"
+          git fetch --no-tags origin "$EXPECTED_MAIN"
+
+          # Discard the trigger-only workflow commit. The published target history
+          # contains the verified source and real main, never the staging workflow.
+          git reset --hard "$SOURCE_SHA"
+
+          set +e
+          git merge --no-ff --no-commit "$EXPECTED_MAIN"
+          merge_rc=$?
+          set -e
+          if [[ "$merge_rc" -ne 0 ]]; then
+            mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+            test "${#conflicts[@]}" -gt 0
+            for path in "${conflicts[@]}"; do
+              case "$path" in
+                FHD/CHANGELOG.md|FHD/config/ci_test_scopes.json)
+                  git checkout --ours -- "$path"
+                  ;;
+                *)
+                  echo "::error::Unexpected merge conflict: $path"
+                  exit 1
+                  ;;
+              esac
+            done
+          fi
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          changelog = Path('FHD/CHANGELOG.md')
+          text = changelog.read_text(encoding='utf-8')
+          entry = '- 补齐桌面运行时包入口的可信测试范围，使初始化变更继续执行原部署模式与数据库配置回归；仅更新选测目录，不改变运行时行为或验收门槛。\n'
+          marker = '## Unreleased\n'
+          if entry not in text:
+              if not text.startswith(marker):
+                  raise SystemExit('Unreleased heading moved')
+              text = marker + entry + text[len(marker):]
+              changelog.write_text(text, encoding='utf-8')
+
+          catalog = Path('FHD/config/ci_test_scopes.json')
+          raw = catalog.read_text(encoding='utf-8')
+          old = (
+              '        "FHD/app/desktop_runtime/database_profile.py",\n'
+              '        "FHD/app/desktop_runtime/deployment_modes.py",'
+          )
+          new = '        "FHD/app/desktop_runtime/*",'
+          if old in raw:
+              raw = raw.replace(old, new, 1)
+              catalog.write_text(raw, encoding='utf-8')
+          data = json.loads(catalog.read_text(encoding='utf-8'))
+          group = next(row for row in data['groups'] if row['name'] == 'charter-database-preservation')
+          paths = group['paths']
+          assert paths.count('FHD/app/desktop_runtime/*') == 1
+          assert 'FHD/app/desktop_runtime/database_profile.py' not in paths
+          assert 'FHD/app/desktop_runtime/deployment_modes.py' not in paths
+          PY
+
+          git add FHD/CHANGELOG.md FHD/config/ci_test_scopes.json
+          test -z "$(git diff --name-only --diff-filter=U)"
+          mapfile -t changed < <(git diff --cached --name-only "$SOURCE_SHA" | LC_ALL=C sort)
+          mapfile -t expected < <(printf '%s\n' FHD/CHANGELOG.md FHD/config/ci_test_scopes.json | LC_ALL=C sort)
+          test "${changed[*]}" = "${expected[*]}"
+          git diff --cached --check
+          git commit -m 'merge: integrate verified B08 and desktop scope mainline'
+          test "$(git rev-parse HEAD^1)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^2)" = "$EXPECTED_MAIN"
+
+          remote_target="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+          test "$remote_target" = "$EXPECTED_TARGET"
+          git push origin "HEAD:$TARGET_BRANCH"
