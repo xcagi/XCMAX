@@ -156,7 +156,9 @@
         "FHD/tests/test_application/test_workflow_plan_store.py",
         "FHD/tests/test_di/test_workflow_composition.py",
         "FHD/tests/application/test_dependency_*.py",
-        "FHD/tests/application/test_ready_batch_optimizer.py"
+        "FHD/tests/application/test_ready_batch_optimizer.py",
+        "FHD/tests/test_infrastructure/test_checkpoint_bridge.py",
+        "FHD/tests/test_application/test_native_task_recovery.py"
       ]
     },
     {
