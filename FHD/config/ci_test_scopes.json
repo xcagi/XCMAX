@@ -700,7 +700,9 @@
         "FHD/frontend/visual-regression/a11y-shell.spec.ts",
         "FHD/frontend/interaction-perf/interaction.spec.ts",
         "FHD/frontend/scripts/vendor_x_sender.py",
-        "FHD/frontend/src/test-stubs/chatComposer.ts"
+        "FHD/frontend/src/test-stubs/chatComposer.ts",
+        "FHD/frontend/src/composables/useAppShellBridge.ts",
+        "FHD/frontend/e2e/_run_sidebar_capability_closed_loop.mjs"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRunApproval.test.*",
@@ -720,7 +722,8 @@
         "FHD/frontend/src/views/ChatTaskNavigation*.test.*",
         "FHD/frontend/src/views/settings-view/SettingsEnterpriseModelCard.test.*",
         "FHD/frontend/src/utils/chatComposer*.test.*",
-        "FHD/frontend/src/utils/xSenderLifecycle.test.ts"
+        "FHD/frontend/src/utils/xSenderLifecycle.test.ts",
+        "FHD/frontend/src/composables/useAppShellBridge.test.ts"
       ]
     },
     {
