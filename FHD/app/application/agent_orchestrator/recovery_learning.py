@@ -26,6 +26,7 @@ from app.application.agent_orchestrator.result_verification import (
 )
 from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.domain.task_lifecycle.agent_runtime_results import ACTIVE_STATES
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
@@ -75,15 +76,21 @@ def _shape(value: Any, identities: dict[str, str], key: str = "") -> Any:
     if isinstance(value, list):
         return [_shape(child, identities, key) for child in value]
     if isinstance(value, str):
+        # References normalize node identity, never erase the surrounding method.
+        # SELECT/DELETE or different commands must not share learned authority.
+        normalized = _REFERENCE.sub(
+            lambda match: "{{" + identities.get(match[1], "external") + match[2] + "}}",
+            value,
+        )
+        if key in _SELECTORS:
+            return {"selector": normalized}
+        if key in _OPAQUE_METHODS:
+            return {"method_sha256": canonical_hash(normalized)}
         references = _REFERENCE.findall(value)
         if references:
             return {
                 "references": [[identities.get(name, "external"), suffix] for name, suffix in references]
             }
-        if key in _SELECTORS:
-            return {"selector": value}
-        if key in _OPAQUE_METHODS:
-            return {"method_sha256": canonical_hash(value)}
     return {"type": type(value).__name__}
 
 
@@ -397,6 +404,8 @@ def _score(sample: dict[str, Any], samples: dict[str, dict[str, Any]]) -> dict[s
 
 
 def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
+    from app.infrastructure.xiaox.receipts import _pending_step
+
     identities = {
         identity
         for group in ((history.get("proposal") or {}).get("replacements") or {}).values()
@@ -406,25 +415,50 @@ def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
         if step.node_id not in identities:
             continue
         call = latest_step_call(run, step)
-        if call is None or call.status == "running":
+        if call is None:
             continue
+        if call.status == "running":
+            if run.status in ACTIVE_STATES:
+                continue
+            return True
         original = replace(
             step, params=copy.deepcopy(call.params), output=copy.deepcopy(call.output)
         )
         # The replaced step's raw call remains evidence even if a later plan
         # eventually completes the task with a different recovery method.
-        if (
-            call.status == "failed"
-            or execution_result_outcome_unknown(call.output, include_execution=True)
-            or not _accepted_report_valid(run, original, call)
+        if call.status == "failed" or execution_result_outcome_unknown(
+            call.output, include_execution=True
         ):
             return True
+        if _accepted_report_valid(run, original, call) or _pending_step(run, original, call):
+            continue
+        # StepExecution durably saves the bound raw receipt before independent QC.
+        # Only that original active, report-free window is pending. A failed or
+        # unknown call, invalid binding, existing QC refusal, or terminal missing
+        # report still withdraws the recommendation.
+        if (
+            run.status in ACTIVE_STATES
+            and step.status == "completed"
+            and call.status == "completed"
+            and call.metadata.get("verification") in (None, {})
+        ):
+            try:
+                if _binding_valid(
+                    run, original, call, run.metadata.get("runtime_context") or {},
+                    call.metadata.get("verification_contract"),
+                ):
+                    continue
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+        return True
     return False
 
 
 def _adverse(
     source: AgentRun, sample: dict[str, Any], rows: list[AgentRun], samples: dict[str, dict[str, Any]]
 ) -> str:
+    from app.infrastructure.xiaox.receipts import _pending_step
+
     candidate_id = sample["candidate"]["candidate_id"]
     promotion = _promotion(source, candidate_id)
     if not promotion:
@@ -453,10 +487,25 @@ def _adverse(
                 # permission to pretend the adopted execution did not happen.
                 return run.run_id
             observed = samples.get(run.run_id)
-            if _uncertain(run) or _adopted_outcome_unverified(run, history) or (
+            if _uncertain(run) or _adopted_outcome_unverified(run, history):
+                return run.run_id
+            if (
                 run.status in {"completed", "failed", "timed_out", "blocked", "unknown", "cancelled", "rejected"}
                 and (observed is None or observed["success"] is not True)
             ):
+                identities = {
+                    identity
+                    for group in ((history.get("proposal") or {}).get("replacements") or {}).values()
+                    for identity in group
+                }
+                if run.status == "blocked" and any(
+                    _pending_step(run, step, latest_step_call(run, step))
+                    for step in run.steps
+                    if step.node_id in identities
+                ):
+                    # The original receipt gate independently binds this parked
+                    # readback. It is neither a failed nor a successful sample.
+                    continue
                 return run.run_id
     return ""
 

@@ -45,7 +45,7 @@ def recovery_facts(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'recovery-ledger.sqlite'}")
     factory = sessionmaker(bind=engine)
     repository = SQLAlchemyAgentRunRepository(session_factory=factory)
-    original_snapshots, databases = {}, {}
+    original_snapshots, databases, runtimes = {}, {}, {}
     sequence = 0
 
     def make(
@@ -64,7 +64,7 @@ def recovery_facts(tmp_path, monkeypatch):
         sequence += 1
         directory = tmp_path / f"effect-{sequence}"
         directory.mkdir()
-        memory, runner, run, original, context, _, dispatches, _ = _runtime(
+        memory, runner, run, original, context, readback, dispatches, _ = _runtime(
             directory, monkeypatch
         )
         database = directory / "actual-effect.sqlite3"
@@ -101,6 +101,32 @@ def recovery_facts(tmp_path, monkeypatch):
             idempotent=True, read_only=True,
         )
         dispatch_write = runner.executor.execute
+
+        def independent_readback(**kwargs):
+            if kwargs["step"].action != "inspect":
+                return readback(**kwargs)
+            with sqlite3.connect(database) as db:
+                count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+            matches = kwargs["output"].get("count") == count
+            return {
+                "status": "verified" if matches else "failed",
+                "code": "inspection_readback_matches" if matches else "inspection_readback_mismatch",
+                "checks": [{
+                    "check_id": "count",
+                    "status": "passed" if matches else "failed",
+                    "source": "separate_database_connection",
+                    "evidence": {"count": count},
+                }],
+            }
+
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+            independent_readback,
+        )
+        runtimes[run.run_id] = SimpleNamespace(
+            runner=runner, context=context, dispatch_write=dispatch_write,
+            readback=independent_readback, read_spec=read_spec, write_spec=write_spec,
+        )
         failure = {
             "success": False,
             "error_code": "capability_unavailable",
@@ -216,7 +242,7 @@ def recovery_facts(tmp_path, monkeypatch):
 
     yield SimpleNamespace(
         make=make, repository=repository, reopen=reopen, factory=factory,
-        original_snapshots=original_snapshots, databases=databases,
+        original_snapshots=original_snapshots, databases=databases, runtimes=runtimes,
     )
     engine.dispose()
 
@@ -383,8 +409,9 @@ def test_legacy_raw_mod_scope_cannot_mix_holdouts_or_leak_recommendations(recove
     assert effective_recovery_strategy(facts.reopen(), foreign) == {}
 
 
+@pytest.mark.parametrize("replacement_failure_mode", ["no_effect", "unknown", "qc_rejected"])
 def test_native_recovery_reads_independent_recommendation_and_withdraws_on_degradation(
-    trusted_actor, monkeypatch, tmp_path
+    trusted_actor, monkeypatch, tmp_path, replacement_failure_mode
 ):
     outcomes, actor = [], None
     for index in range(4):
@@ -407,6 +434,7 @@ def test_native_recovery_reads_independent_recommendation_and_withdraws_on_degra
             trusted_actor, monkeypatch, tmp_path / f"original-parent-{index}",
             inventory=False, use_strategy=True, actor=actor,
             customer_name=f"独立恢复验收客户-{index}", fail_replacement=index == 3,
+            replacement_failure_mode=replacement_failure_mode,
         )
         actor = outcome.actor
         outcomes.append(outcome)
@@ -589,3 +617,175 @@ def test_recovery_method_preserves_distinct_original_output_roles():
     exchanged = copy.deepcopy(proposal)
     exchanged["output_sources"] = {"old-left": "new-right", "old-right": "new-left"}
     assert _method(exchanged, original) != expected
+
+
+@pytest.mark.parametrize(
+    "observation",
+    ["active", "known_pending", "failed", "unknown", "terminal_unverified", "invalid_binding"],
+)
+def test_adopted_sql_receipt_waits_for_original_host_verification(
+    recovery_facts, monkeypatch, isolated_circuit_state, observation
+):
+    from app.application.agent_orchestrator import step_execution as execution_module
+    from app.infrastructure.xiaox.receipts import _pending_step
+
+    facts = recovery_facts
+    _, probe, advice = _qualify(facts)
+    previous = facts.make(parent="adopted-qc-window", outcome="baseline")
+    source = facts.repository.get(advice["source_run_id"])
+    candidate = _pending_adoption(facts, source, previous)
+    candidate.status = "running"
+    # This evaluation fixture seeds the exact host-bound graph on original SQL.
+    # Atomic revision admission is covered by the separate native chain.
+    _inject_sql_snapshot(facts, candidate)
+    runtime = facts.runtimes[candidate.run_id]
+    runner = runtime.runner
+    runner.repository = facts.repository
+    specs = {"inspect": runtime.read_spec, "create": runtime.write_spec}
+    runner.dependencies = SimpleNamespace(
+        action_spec=lambda _tool, action: specs[action],
+        validate=lambda tool, action, _params: ToolValidationResult(
+            ok=True, tool_id=tool, action=action, spec=specs[action]
+        ),
+    )
+    inspect, write = candidate.steps[-2:]
+    initial_call = copy.deepcopy(candidate.tool_calls[0].to_dict())
+
+    def execute(step, *, runtime_context):
+        if step.action == "inspect":
+            with sqlite3.connect(facts.databases[candidate.run_id]) as db:
+                count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+            return {"success": True, "count": count}
+        if observation == "failed":
+            return copy.deepcopy(previous.tool_calls[0].output)
+        if observation == "known_pending":
+            return {"success": True, "status": "accepted", "operation_id": "original-queued-write"}
+        output = runtime.dispatch_write(step, runtime_context=runtime_context)
+        if observation == "unknown":
+            # The real row was committed; the original execution cannot confirm
+            # its acknowledgment. Never substitute a no-effect receipt.
+            return {
+                "success": False, "outcome": "unknown",
+                "error_code": "tool_outcome_unknown", "reconciliation_required": True,
+                "execution": {"outcome": "unknown", "effect": "unknown"},
+            }
+        return output
+
+    def readback(**kwargs):
+        if observation != "known_pending" or kwargs["step"].action == "inspect":
+            return runtime.readback(**kwargs)
+        with sqlite3.connect(facts.databases[candidate.run_id]) as db:
+            count = db.execute("SELECT COUNT(*) FROM effects").fetchone()[0]
+        assert count == 0
+        return {
+            "status": "inconclusive", "code": "operation_pending",
+            "checks": [{
+                "check_id": "row", "status": "unavailable",
+                "source": "separate_database_connection", "evidence": {"count": count},
+            }],
+        }
+
+    runner.executor = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        readback,
+    )
+    outputs = {}
+    runner.execute_step(candidate, inspect, runtime_context=runtime.context, node_outputs=outputs)
+    original_verify = execution_module.verify_step_result
+    observed = []
+
+    class ObservationOnly(Exception):
+        pass
+
+    def inspect_original_sql_before_qc(*, run, step, call, context):
+        if step.step_id != write.step_id:
+            return original_verify(run=run, step=step, call=call, context=context)
+        current = facts.reopen().get(run.run_id)
+        raw = next(item for item in current.tool_calls if item.call_id == call.call_id)
+        assert raw.output == call.output
+        assert not raw.metadata.get("verification")
+        if observation == "terminal_unverified":
+            current.status = "completed"
+            _inject_sql_snapshot(facts, current)
+        elif observation == "invalid_binding":
+            raw.metadata["verification_output_sha256"] = "damaged-durable-binding"
+            _inject_sql_snapshot(facts, current)
+        observe_recovery_learning(facts.reopen(), current)
+        after = effective_recovery_strategy(facts.reopen(), probe)
+        evaluation = facts.repository.get(source.run_id).metadata["recovery_learning"]["evaluation"]
+        if observation in {"active", "known_pending"}:
+            assert after["candidate_id"] == advice["candidate_id"]
+            assert after["policy_version"] == advice["policy_version"]
+            assert after["independent_sample_count"] == advice["independent_sample_count"]
+            assert evaluation["status"] == "active"
+            assert _events(facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
+        else:
+            assert after == {}
+            assert evaluation["status"] == "withdrawn"
+            assert len(_events(facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+        observed.append(raw.call_id)
+        if observation in {"terminal_unverified", "invalid_binding"}:
+            # The deliberately terminal or corrupted SQL snapshot must remain
+            # unverified; do not repair it inside this negative control.
+            raise ObservationOnly
+        return original_verify(run=run, step=step, call=call, context=context)
+
+    monkeypatch.setattr(execution_module, "verify_step_result", inspect_original_sql_before_qc)
+    if observation in {"terminal_unverified", "invalid_binding"}:
+        with pytest.raises(ObservationOnly):
+            runner.execute_step(candidate, write, runtime_context=runtime.context, node_outputs=outputs)
+    else:
+        runner.execute_step(candidate, write, runtime_context=runtime.context, node_outputs=outputs)
+    assert len(observed) == 1
+    current = facts.reopen().get(candidate.run_id)
+    assert current.tool_calls[0].to_dict() == initial_call
+    with sqlite3.connect(facts.databases[candidate.run_id]) as db:
+        expected = 0 if observation in {"failed", "known_pending"} else 1
+        assert db.execute("SELECT COUNT(*) FROM effects").fetchone()[0] == expected
+    if observation == "known_pending":
+        current_write = next(item for item in current.steps if item.step_id == write.step_id)
+        current_call = current.tool_calls[-1]
+        assert current.status == "blocked"
+        assert current.metadata["recovery"]["state"] == "result_pending"
+        assert current_call.metadata["verification"]["accepted"] is False
+        assert _pending_step(current, current_write, current_call)
+    for _ in range(2):
+        observe_recovery_learning(facts.reopen(), current)
+        after = effective_recovery_strategy(facts.reopen(), probe)
+        if observation in {"active", "known_pending"}:
+            assert after["candidate_id"] == advice["candidate_id"]
+            assert after["independent_sample_count"] == advice["independent_sample_count"]
+            assert _events(facts.repository, source.run_id, "recovery.strategy_withdrawn") == []
+        else:
+            assert after == {}
+            assert len(_events(facts.repository, source.run_id, "recovery.strategy_withdrawn")) == 1
+
+
+@pytest.mark.parametrize("parameter", ["sql", "command", "method"])
+def test_recovery_signature_keeps_full_method_around_normalized_references(parameter):
+    first = "SELECT value FROM business WHERE id={{inspect.id}}"
+    other = "DELETE FROM business WHERE id={{inspect.id}}"
+
+    def proposal(reader, writer, method, business_name):
+        return {
+            "nodes": [
+                {"node_id": reader, "tool_id": "business", "action": "inspect", "params": {}},
+                {
+                    "node_id": writer, "tool_id": "business", "action": "execute",
+                    "params": {parameter: method, "name": business_name},
+                    "depends_on": [reader],
+                },
+            ],
+            "replacements": {"original": [reader, writer]},
+            "output_sources": {"original": writer},
+        }
+
+    original = [{"node_id": "original"}]
+    expected = _method(proposal("inspect", "execute", first, "Customer A"), original)
+    renamed = proposal(
+        "reader-random-8", "writer-random-9",
+        first.replace("inspect.id", "reader-random-8.id"), "Different customer",
+    )
+    assert expected is not None and _method(renamed, original) == expected
+    assert _method(proposal("inspect", "execute", other, "Customer A"), original) != expected
