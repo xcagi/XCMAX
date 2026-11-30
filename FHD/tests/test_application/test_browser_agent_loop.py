@@ -240,8 +240,12 @@ def test_dynamic_browser_uses_exact_schema_original_approval_and_independent_pag
     receipt = h.store.receipt_snapshot(h.parent.run_id)[-1]["receipt"]
     assert child.status == "completed" and receipt["verified"] is True, (child.error, receipt)
     assert [call[0] for call in h.calls] == ["browser_snapshot", "browser_click"]
-    assert len(h.probes) == 2 and h.probes[0][0] == observed["run_id"]
-    assert h.probes[1][0] == child.run_id and h.calls[1][1] == {"ref": "e1"}
+    assert [probe[0] for probe in h.probes] == [
+        observed["run_id"],
+        observed["run_id"],
+        child.run_id,
+    ]
+    assert h.calls[1][1] == {"ref": "e1"}
     assert h.calls[0][2]["session_scope"] == h.calls[1][2]["session_scope"]
     assert h.calls[1][2]["expected_session_id"] == "generation-1"
     proof = receipt["verification"]["steps"][0]["checks"][0]["evidence"]
