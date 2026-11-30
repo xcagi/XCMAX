@@ -13,11 +13,15 @@ from sqlalchemy.orm import sessionmaker
 
 @pytest.fixture
 def changes(tmp_path, monkeypatch):
-    from modstore_server import employee_change_request_service as service
-    from modstore_server import employee_runtime, incident_bus, models
     from modstore_server import (
         auto_approve_policy,
         cr_git_pipeline,
+    )
+    from modstore_server import employee_change_request_service as service
+    from modstore_server import (
+        employee_runtime,
+        incident_bus,
+        models,
         retort_clarification_gate,
     )
 
@@ -215,8 +219,8 @@ def test_absent_target_approval_does_not_follow_a_replaced_directory(changes, re
 
 
 def _enable_real_autonomy(monkeypatch, tmp_path):
-    from modstore_server.autonomy_guard_delegate import ensure_fhd_on_path
     from modstore_server import retort_clarification_gate
+    from modstore_server.autonomy_guard_delegate import ensure_fhd_on_path
 
     for suffix in ("DB_PATH", "LOG_PATH"):
         monkeypatch.setenv("XCAGI_AUTONOMY_AUDIT_" + suffix, str(tmp_path / suffix.lower()))
@@ -416,6 +420,7 @@ def test_file_receipt_commit_uncertainty_never_replays_the_write(
 
 def test_original_ci_event_still_triggers_existing_qa_contract(changes, monkeypatch):
     from pathlib import Path
+
     from modstore_server import incident_bus
 
     catalog = json.loads(
@@ -444,6 +449,7 @@ def test_original_ci_event_still_triggers_existing_qa_contract(changes, monkeypa
 
 def test_original_posthoc_consumer_accepts_actual_persisted_apply_event(changes, monkeypatch):
     from datetime import UTC, datetime
+
     from modstore_server import employee_runtime, incident_bus
     from modstore_server.autonomy_posthoc_contracts import verify_code_write_action
 
