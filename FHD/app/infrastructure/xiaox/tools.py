@@ -490,7 +490,14 @@ class XiaoxToolBridge:
         call_id = args.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
-        safe_read = spec.is_read_only_call(params) and spec.risk == "low"
+        # An ELT preview only stages a run; it writes no business record and must
+        # not compete with the approved execute receipt as an uncovered write.
+        safe_read = (
+            spec.is_read_only_call(params) and spec.risk == "low"
+        ) or (spec.tool_id, spec.action) == (
+            "elt_import",
+            "preview",
+        )
         review, approval_preview = {}, ""
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):

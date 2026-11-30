@@ -169,6 +169,17 @@ def _default_storage_path() -> Path:
     return Path(get_app_data_dir(create=False)).resolve() / "dataset_rag" / "datasets.json"
 
 
+def _chunks_source_digest(state: _DatasetState) -> str:
+    """Identity of the chunk set already projected into the vector store."""
+    digest = hashlib.sha256()
+    for chunk in state.chunks:
+        metadata = chunk.metadata if isinstance(chunk.metadata, dict) else {}
+        digest.update(str(metadata.get("content_hash") or "").encode("utf-8"))
+        digest.update(str(getattr(chunk, "text", "")).encode("utf-8", "ignore"))
+        digest.update(b"\x1f")
+    return digest.hexdigest()
+
+
 def _build_dataset_vector_index_backend(
     *, backend_name: str | None, storage_path: Path, vector_index_path: str | Path | None
 ) -> DatasetVectorIndexBackend | None:
@@ -319,9 +330,18 @@ class DatasetRagApplicationService:
             self._vector.embedder, state, allow_model_io=not rebuilding
         )
         self._renumber_chunks(state)
-        self._vector._sync_vector_index_locked(state)
+        # Rewriting the whole vector store on every rehydration costs seconds for
+        # a few thousand chunks and blocks every knowledge reader. Only project it
+        # again when the chunk set actually changed since the last sync.
+        digest = _chunks_source_digest(state)
+        need_sync = dirty or state.index.get("vector_backend_source_digest") != digest
+        if need_sync:
+            self._vector._sync_vector_index_locked(state)
         self._vector._refresh_index_metadata(state)
-        if dirty:
+        if need_sync:
+            # _refresh_index_metadata rebuilds the index; record the projection
+            # identity afterwards so the next rehydration can skip the rewrite.
+            state.index["vector_backend_source_digest"] = digest
             state.index["_persist_after_load"] = True
 
     def ingest_document(

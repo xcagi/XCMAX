@@ -6,6 +6,9 @@
 
 import json
 import logging
+import os
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
@@ -31,6 +34,96 @@ from app.neuro_bus.event_publisher_mixin import NeuroEventPublisherMixin
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+
+# 已删除会话的排队回复是终态，但调度器仍会周期性扫描回执。记住这些会话，
+# 让恢复循环直接跳过，而不是每轮都开事务再回滚。结论同时落 SQLite，
+# 后端重启后无需再把历史会话整体重试一遍。
+_DELETED_CONVERSATIONS: set[str] = set()
+_DELETED_CONVERSATIONS_LOCK = threading.Lock()
+_DELETED_CONVERSATIONS_MAX = 4096
+_DELETED_STORE_LOCK = threading.RLock()
+_DELETED_STORE: Any = None
+_DELETED_STORE_DISABLED = False
+_DELETED_STORE_TTL_SECONDS = 7 * 24 * 3600
+
+
+def _deleted_store() -> Any:
+    global _DELETED_STORE, _DELETED_STORE_DISABLED
+    if _DELETED_STORE is not None or _DELETED_STORE_DISABLED:
+        return _DELETED_STORE
+    # 测试进程共享同一个数据目录，跨用例残留会让“已删除”结论串味；测试只用内存。
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        _DELETED_STORE_DISABLED = True
+        return None
+    with _DELETED_STORE_LOCK:
+        if _DELETED_STORE is not None or _DELETED_STORE_DISABLED:
+            return _DELETED_STORE
+        try:
+            import sqlite3
+
+            from app.utils.path_io.path_utils import get_app_data_dir
+
+            path = os.path.join(get_app_data_dir(), "deleted_conversations.sqlite3")
+            conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS deleted_conversations ("
+                "session_id TEXT PRIMARY KEY, deleted_at REAL NOT NULL)"
+            )
+            conn.execute(
+                "DELETE FROM deleted_conversations WHERE deleted_at < ?",
+                (time.time() - _DELETED_STORE_TTL_SECONDS,),
+            )
+            conn.commit()
+        except RECOVERABLE_ERRORS:
+            _DELETED_STORE_DISABLED = True
+            return None
+        _DELETED_STORE = conn
+        return _DELETED_STORE
+
+
+def conversation_known_deleted(session_id: str) -> bool:
+    if not session_id:
+        return False
+    with _DELETED_CONVERSATIONS_LOCK:
+        if session_id in _DELETED_CONVERSATIONS:
+            return True
+    conn = _deleted_store()
+    if conn is None:
+        return False
+    try:
+        with _DELETED_STORE_LOCK:
+            row = conn.execute(
+                "SELECT 1 FROM deleted_conversations WHERE session_id=?", (session_id,)
+            ).fetchone()
+    except RECOVERABLE_ERRORS:
+        return False
+    if row is None:
+        return False
+    with _DELETED_CONVERSATIONS_LOCK:
+        _DELETED_CONVERSATIONS.add(session_id)
+    return True
+
+
+def _remember_deleted_conversation(session_id: str) -> None:
+    with _DELETED_CONVERSATIONS_LOCK:
+        if len(_DELETED_CONVERSATIONS) >= _DELETED_CONVERSATIONS_MAX:
+            _DELETED_CONVERSATIONS.clear()
+        _DELETED_CONVERSATIONS.add(session_id)
+    conn = _deleted_store()
+    if conn is None:
+        return
+    try:
+        with _DELETED_STORE_LOCK:
+            conn.execute(
+                "INSERT OR REPLACE INTO deleted_conversations (session_id, deleted_at) "
+                "VALUES (?, ?)",
+                (session_id, time.time()),
+            )
+            conn.commit()
+    except RECOVERABLE_ERRORS:
+        _ = None
 
 
 class ConversationRevisionError(ValueError):
@@ -358,12 +451,24 @@ class ConversationService(NeuroEventPublisherMixin):
             with source_guard(db) if source_guard is not None else nullcontext(True) as current:
                 if not current:
                     return None
-                session = lock_conversation_session(
-                    db,
-                    session_id=session_id,
-                    user_id=self._normalize_user_id(user_id),
-                    expected_revision=expected_revision,
-                )
+                try:
+                    session = lock_conversation_session(
+                        db,
+                        session_id=session_id,
+                        user_id=self._normalize_user_id(user_id),
+                        expected_revision=expected_revision,
+                    )
+                except ConversationRevisionError as exc:
+                    # A deleted conversation is a terminal outcome for its queued
+                    # reply: there is nothing left to replace, and retrying the
+                    # settlement would roll back a transaction on every poll.
+                    if str(exc) == "conversation was deleted":
+                        _remember_deleted_conversation(session_id)
+                        logger.info(
+                            "skip queued reply settlement for deleted conversation %s", session_id
+                        )
+                        return None
+                    raise
                 messages = db.query(AIConversation).filter(
                     AIConversation.session_id == session_id,
                     AIConversation.user_id == user_id,

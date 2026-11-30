@@ -1233,6 +1233,28 @@ async def forward_responses(request: Request):
                 raise
             except (httpx.HTTPError, UnicodeDecodeError, OSError):
                 upstream_error = ""
+            awaiting_settlement = (
+                route.gateway_kind == "market"
+                and upstream.status_code == 409
+                and (
+                    "REQUEST_UNRESOLVED" in upstream_error
+                    or '"state":"settling"' in upstream_error.replace(" ", "")
+                )
+            )
+            if awaiting_settlement and attempt < 3 and request_remaining(deadline) > 20:
+                # The market gateway accepted the original request and is still
+                # settling its receipt. Replaying the same key after a short wait
+                # returns that receipt instead of charging twice, so hold the
+                # reservation open rather than reporting an unknown usage.
+                cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
+                await close_transport(upstream, cleanup_deadline)
+                await close_transport(client, cleanup_deadline)
+                upstream = client = None
+                close_slot(slot_failure)
+                request_phase = "backoff"
+                if not await _wait_for_model_retry(request, 6.0 * (attempt + 1)):
+                    return Response(status_code=499)
+                continue
             await record_failure(slot_failure, upstream_error=upstream_error)
             # Explicit rejection has no generated completion. A 5xx/408 can
             # hide a started model request and remains unresolved, without replay.

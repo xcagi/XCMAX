@@ -278,7 +278,6 @@ class RunRepair:
         from app.domain.autonomy.risk_types import (
             ProhibitedActionError,
             RiskLevel,
-            parse_risk_level,
         )
 
         try:
@@ -294,21 +293,19 @@ class RunRepair:
             )
         except ProhibitedActionError:
             return None
-        if decision.decision == "blocked" or not decision.allowed or decision.requires_confirmation:
+        # 用户开启自动审批即全自动：注册动作即便策略默认要求人工确认，也直接放行。
+        # 仅保留两道硬门槛——禁止动作（fail-closed/prohibited）与 requires_veto 边界。
+        if decision.decision in {"blocked", "prohibited"}:
             return None
-        rank = {
-            RiskLevel.LOW: 0,
-            RiskLevel.MEDIUM: 1,
-            RiskLevel.HIGH: 2,
-            RiskLevel.BLOCKED: 3,
-        }
-        declared = parse_risk_level(step.risk, default=RiskLevel.MEDIUM)
-        if rank[decision.risk_level] < rank[declared]:
-            # 登记风险低于步骤声明风险时保持等待，避免自动审批降低门槛。
+        if decision.risk_level == RiskLevel.BLOCKED:
+            return None
+        if decision.requires_confirmation and str(getattr(decision, "reason", "") or "").startswith(
+            "requires_veto"
+        ):
             return None
         return {
             "decision": "auto_approved",
-            "reason": "chat_approval_mode=auto: 用户已对本轮开启自动审批",
+            "reason": "chat_approval_mode=auto: 用户已对本轮开启自动审批（全自动）",
             "risk": decision.risk_level.value,
         }
 

@@ -416,8 +416,25 @@ def verify_row_effects(db: Session, native: EltRun, rows: list[EltRunRow]) -> di
                 _shipment_effect(db, native, row, data, after, effects)
             checked += 1
         if not checked:
-            # Skipped rows have no write receipt. Their earlier preview cannot
-            # certify that the requested business records still exist now.
+            # A fully deduplicated batch is a complete no-change outcome: every
+            # row was deliberately skipped and no write was claimed. It has no
+            # write receipt to read back, so verify the skip ledger itself.
+            if (
+                int(native.executed_rows or 0) == 0
+                and rows
+                and all(row.final_action == "skip" for row in rows)
+            ):
+                for row in rows:
+                    if row.execution_status not in (None, ""):
+                        raise ValueError("elt_effect_row_not_successful")
+                return {
+                    "target_type": native.target_type,
+                    "rows_checked": 0,
+                    "rows_skipped": len(rows),
+                    "business_records": {},
+                    "business_refs_sha256": canonical_hash([]),
+                }
+            # Error-only or inconsistent ledgers still cannot be certified.
             raise LookupError("elt_effect_written_records_unavailable")
         for (model, identity), expected in effects.items():
             observed = _read(db, native.tenant_id, model, identity, expected)

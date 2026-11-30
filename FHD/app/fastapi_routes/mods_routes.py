@@ -275,8 +275,19 @@ def _register_mods_endpoints(router) -> None:
         safe_pack_id = secure_filename((pack_id or "").strip())
         if not safe_pack_id or safe_pack_id != (pack_id or "").strip():
             return {"success": False, "error": "员工包编号无效"}
-        root = os.path.join(_default_mods_root(), "_employees", safe_pack_id, "manifest.json")
-        if not os.path.isfile(root):
+        candidates = [
+            os.path.join(_default_mods_root(), "_employees", safe_pack_id, "manifest.json")
+        ]
+        try:
+            from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+            admin_root = admin_employee_pack_root(_default_mods_root())
+            if admin_root is not None:
+                candidates.append(os.path.join(str(admin_root), safe_pack_id, "manifest.json"))
+        except RECOVERABLE_ERRORS:
+            logger.debug("admin employee root unavailable", exc_info=True)
+        root = next((path for path in candidates if os.path.isfile(path)), "")
+        if not root:
             return {"success": False, "error": "员工包未安装或 manifest 不存在"}
         try:
             with open(root, encoding="utf-8") as f:

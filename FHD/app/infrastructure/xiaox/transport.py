@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import ipaddress
 import json
+import logging
 import math
 import os
 import secrets
@@ -32,6 +33,8 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 CODEX_SDK_VERSION = "0.171.0"
 CODEX_RUNTIME_VERSION = "0.171.0"
 _PROVIDER = "xcmax_gateway"
+
+logger = logging.getLogger(__name__)
 
 
 class XiaoxTransportError(RuntimeError):
@@ -376,6 +379,9 @@ class XiaoxTransport:
                 "xiaox_connection_lost"
                 if type(exc).__name__ == "TransportClosedError"
                 else "xiaox_request_failed"
+            )
+            logger.warning(
+                "Xiaox runtime call failed: %s: %s", type(exc).__name__, exc, exc_info=True
             )
             raise XiaoxTransportError(
                 code, "Xiaox runtime request failed", outcome_unknown=outcome_unknown

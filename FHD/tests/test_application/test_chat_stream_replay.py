@@ -499,6 +499,36 @@ async def test_producer_completion_joins_heartbeat_and_releases_lease(monkeypatc
     assert not any(t.get_coro().__name__ == "_renew_replay_lease" for t in asyncio.all_tasks())
 
 
+def test_local_replay_survives_a_process_restart(tmp_path, monkeypatch):
+    """无 Redis 时回放镜像到 SQLite：进程内缓冲清空后仍能续传。"""
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    if replay._SQLITE_CONN is not None:
+        replay._SQLITE_CONN.close()
+    replay._SQLITE_CONN = None
+    replay._SQLITE_DISABLED = False
+    try:
+        assert replay.claim_runner("restart-turn", owner="7", tenant="2")
+        replay.append("restart-turn", {"type": "token", "text": "a"}, owner="7", tenant="2")
+        replay.append("restart-turn", {"type": "token", "text": "b"}, owner="7", tenant="2")
+        replay.mark_finished("restart-turn", "done", owner="7", tenant="2")
+
+        # 模拟后端重启：内存缓冲与生产权全部丢失，只剩 SQLite。
+        replay._events.clear()
+        replay._status.clear()
+        replay._running.clear()
+        replay._touched.clear()
+
+        rows = replay.events_after("restart-turn", owner="7", tenant="2")
+        assert [row["payload"]["text"] for row in rows] == ["a", "b"]
+        assert replay.has_replay("restart-turn", owner="7", tenant="2") is True
+        assert replay.finish_status("restart-turn", owner="7", tenant="2") == "done"
+    finally:
+        if replay._SQLITE_CONN is not None:
+            replay._SQLITE_CONN.close()
+        replay._SQLITE_CONN = None
+        replay._SQLITE_DISABLED = False
+
+
 @pytest.mark.parametrize("backend", ["local", "lua"])
 def test_claim_clears_old_replay_before_publishing_lease(backend):
     if backend == "lua":

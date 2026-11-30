@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ from app.application.dataset_rag.models import (
 )
 from app.domain.app_pure.dataset_rag_queue import DatasetStateLock
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+logger = logging.getLogger(__name__)
 
 
 class DatasetRepository:
@@ -149,6 +152,7 @@ class DatasetRepository:
             if any(state.index.pop("_persist_after_load", None) for state in loaded.values()):
                 self._persist_locked()
         except RECOVERABLE_ERRORS:
+            logger.exception("dataset snapshot load failed; serving empty state")
             self.datasets = {}
 
     def _persist_locked(self) -> None:

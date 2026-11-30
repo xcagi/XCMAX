@@ -157,7 +157,7 @@ def _resolve_owned_upload(
     if ids is not None:
         if (
             not isinstance(ids, list)
-            or not 1 <= len(ids) <= 4
+            or not 1 <= len(ids) <= 16
             or any(not isinstance(item, str) or not item or len(item) > 80 for item in ids)
             or len(set(ids)) != len(ids)
         ):

@@ -63,6 +63,13 @@ def backfill_missing_embeddings(
             same_model = not fingerprint or meta.get("_embedding_fingerprint") == fingerprint
             if same_model and (not expected_dim or len(existing) == expected_dim):
                 continue
+            if fingerprint and (not expected_dim or len(existing) == expected_dim):
+                # Legacy rows predate the fingerprint label. The stored vector
+                # already matches the active model dimension, so adopt it instead
+                # of re-embedding every chunk on each load.
+                chunk.metadata = {**meta, "_embedding_fingerprint": fingerprint}
+                changed = True
+                continue
         extra = _embedding_metadata(embedder, chunk.text) if allow_model_io else {}
         updated = {
             key: value
@@ -198,6 +205,9 @@ class VectorIndexService:
             "vector_backend_synced_chunks": int(previous.get("vector_backend_synced_chunks") or 0),
             "vector_backend_synced_at": str(previous.get("vector_backend_synced_at") or ""),
             "vector_backend_error": str(previous.get("vector_backend_error") or ""),
+            "vector_backend_source_digest": str(
+                previous.get("vector_backend_source_digest") or ""
+            ),
             "synonyms": previous.get("synonyms", {}),
             "qa_pairs": previous.get("qa_pairs", []),
             "updated_at": _utc_now_iso(),

@@ -9,7 +9,9 @@ Redis Stream，连接只按游标跟随，因此跨 worker 的续传不依赖进
 - 连续性：事件与序号由 Stream 条目 ID 原子生成，故障切换不会重启序号；
   运行期后端不可用时显式失败，不静默切到进程内缓冲。
 
-无 Redis 的单进程部署（桌面）退回进程内缓冲，语义保持一致。
+无 Redis 的单进程部署（桌面）退回进程内缓冲，并把事件镜像到
+``<app_data_dir>/chat_stream_replay.sqlite3``；后端重启后仍能按 turn 续传，
+而进程内缓冲继续承担当前进程的快速路径。
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -36,6 +39,12 @@ _status: dict[str, str] = {}
 _running: set[str] = set()
 _touched: dict[str, float] = {}
 _leases: dict[str, Any] = {}
+
+# SQLite 只镜像本地回放，供重启后恢复；Redis 模式下不使用。
+_SQLITE_LOCK = threading.RLock()
+_SQLITE_CONN: sqlite3.Connection | None = None
+_SQLITE_DISABLED = False
+_SQLITE_FILENAME = "chat_stream_replay.sqlite3"
 
 
 class ReplayBackendUnavailable(RuntimeError):
@@ -81,6 +90,97 @@ def _redis_keys(scoped: str, prefix: str) -> tuple[str, str, str]:
     return f"{base}:stream", f"{base}:status", f"{base}:lease"
 
 
+def _sqlite() -> sqlite3.Connection | None:
+    """本地回放镜像库；打不开时退化为纯内存，不影响主流程。"""
+    global _SQLITE_CONN, _SQLITE_DISABLED
+    if _SQLITE_CONN is not None or _SQLITE_DISABLED:
+        return _SQLITE_CONN
+    with _SQLITE_LOCK:
+        if _SQLITE_CONN is not None or _SQLITE_DISABLED:
+            return _SQLITE_CONN
+        try:
+            from app.utils.path_io.path_utils import get_app_data_dir
+
+            path = os.path.join(get_app_data_dir(), _SQLITE_FILENAME)
+            conn = sqlite3.connect(path, timeout=10, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS replay_events ("
+                "scoped TEXT NOT NULL, seq INTEGER NOT NULL, payload TEXT NOT NULL, "
+                "created_at REAL NOT NULL, PRIMARY KEY (scoped, seq))"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS replay_status ("
+                "scoped TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at REAL NOT NULL)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS ix_replay_events_created "
+                "ON replay_events(created_at)"
+            )
+            conn.commit()
+        except RECOVERABLE_ERRORS:
+            _SQLITE_DISABLED = True
+            return None
+        _SQLITE_CONN = conn
+        return _SQLITE_CONN
+
+
+def _sqlite_write(statement: str, params: tuple[Any, ...]) -> None:
+    conn = _sqlite()
+    if conn is None:
+        return
+    try:
+        with _SQLITE_LOCK:
+            conn.execute(statement, params)
+            conn.commit()
+    except RECOVERABLE_ERRORS:
+        _ = None
+
+
+def _sqlite_events(scoped: str) -> list[dict[str, Any]] | None:
+    conn = _sqlite()
+    if conn is None:
+        return None
+    try:
+        with _SQLITE_LOCK:
+            rows = conn.execute(
+                "SELECT seq, payload FROM replay_events WHERE scoped=? ORDER BY seq",
+                (scoped,),
+            ).fetchall()
+    except RECOVERABLE_ERRORS:
+        return None
+    events: list[dict[str, Any]] = []
+    for seq, payload in rows:
+        try:
+            decoded = json.loads(payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(decoded, dict):
+            events.append({"seq": str(seq), "payload": decoded})
+    return events
+
+
+def _sqlite_status(scoped: str) -> str | None:
+    conn = _sqlite()
+    if conn is None:
+        return None
+    try:
+        with _SQLITE_LOCK:
+            row = conn.execute(
+                "SELECT status FROM replay_status WHERE scoped=?", (scoped,)
+            ).fetchone()
+    except RECOVERABLE_ERRORS:
+        return None
+    return str(row[0]) if row else None
+
+
+def _sqlite_prune() -> None:
+    cutoff = time.time() - REPLAY_TTL_SECONDS
+    _sqlite_write("DELETE FROM replay_events WHERE created_at < ?", (cutoff,))
+    _sqlite_write("DELETE FROM replay_status WHERE updated_at < ?", (cutoff,))
+
+
 def _prune_locked() -> None:
     if len(_touched) < 200:
         return
@@ -114,7 +214,19 @@ def append(
         if len(bucket) > REPLAY_MAX_EVENTS:
             del bucket[: len(bucket) - REPLAY_MAX_EVENTS]
         _touched[scoped] = time.time()
-        return str(seq)
+    _sqlite_write(
+        "INSERT OR REPLACE INTO replay_events (scoped, seq, payload, created_at) "
+        "VALUES (?, ?, ?, ?)",
+        (scoped, seq, json.dumps(payload, ensure_ascii=False), time.time()),
+    )
+    if seq % 200 == 0:
+        _sqlite_prune()
+    if seq > REPLAY_MAX_EVENTS:
+        _sqlite_write(
+            "DELETE FROM replay_events WHERE scoped=? AND seq<=?",
+            (scoped, seq - REPLAY_MAX_EVENTS),
+        )
+    return str(seq)
 
 
 def events_after(
@@ -182,12 +294,24 @@ def events_after(
     after_int = 0 if from_start else int(cursor)
     with _lock:
         bucket = _events.get(scoped) or []
-        if after_int and not any(int(row["seq"]) == after_int for row in bucket):
-            raise ReplayBackendUnavailable("原事件游标已失效，请核对原任务回执")
-        if from_start and bucket and int(bucket[0]["seq"]) != 1:
-            raise ReplayBackendUnavailable("回放历史不完整，请核对原任务回执")
         _touched[scoped] = time.time()
-        return [dict(row) for row in bucket if int(row["seq"]) > after_int][:limit]
+    if not bucket:
+        # 进程重启后内存为空：从 SQLite 镜像恢复，语义与在线缓冲一致。
+        restored = _sqlite_events(scoped)
+        if restored:
+            if from_start and int(restored[0]["seq"]) != 1:
+                raise ReplayBackendUnavailable("回放历史不完整，请核对原任务回执")
+            if after_int and not any(int(row["seq"]) == after_int for row in restored):
+                raise ReplayBackendUnavailable("原事件游标已失效，请核对原任务回执")
+            return [row for row in restored if int(row["seq"]) > after_int][:limit]
+        if after_int:
+            raise ReplayBackendUnavailable("原事件游标已失效，请核对原任务回执")
+        return []
+    if after_int and not any(int(row["seq"]) == after_int for row in bucket):
+        raise ReplayBackendUnavailable("原事件游标已失效，请核对原任务回执")
+    if from_start and bucket and int(bucket[0]["seq"]) != 1:
+        raise ReplayBackendUnavailable("回放历史不完整，请核对原任务回执")
+    return [dict(row) for row in bucket if int(row["seq"]) > after_int][:limit]
 
 
 def has_replay(turn_id: str, *, owner: str = "", tenant: str = "") -> bool:
@@ -202,7 +326,9 @@ def has_replay(turn_id: str, *, owner: str = "", tenant: str = "") -> bool:
         except RECOVERABLE_ERRORS:
             raise ReplayBackendUnavailable("回放状态读取失败") from None
     with _lock:
-        return bool(_events.get(scoped) or scoped in _status or scoped in _running)
+        if _events.get(scoped) or scoped in _status or scoped in _running:
+            return True
+    return bool(_sqlite_events(scoped) or _sqlite_status(scoped))
 
 
 def claim_runner(turn_id: str, *, owner: str = "", tenant: str = "") -> bool:
@@ -252,6 +378,8 @@ def claim_runner(turn_id: str, *, owner: str = "", tenant: str = "") -> bool:
         _events.pop(scoped, None)
         _status.pop(scoped, None)
         _touched[scoped] = time.time()
+    _sqlite_write("DELETE FROM replay_events WHERE scoped=?", (scoped,))
+    _sqlite_write("DELETE FROM replay_status WHERE scoped=?", (scoped,))
     return True
 
 
@@ -328,6 +456,11 @@ def mark_finished(
             with _lock:
                 _status[scoped] = status
                 _touched[scoped] = time.time()
+            _sqlite_write(
+                "INSERT OR REPLACE INTO replay_status (scoped, status, updated_at) "
+                "VALUES (?, ?, ?)",
+                (scoped, status, time.time()),
+            )
     finally:
         release_runner(turn_id, owner=owner, tenant=tenant, runner=runner)
 
@@ -348,7 +481,8 @@ def finish_status(turn_id: str, *, owner: str = "", tenant: str = "") -> str | N
             value = value.decode()
         return str(value) if value else None
     with _lock:
-        return _status.get(scoped)
+        status = _status.get(scoped)
+    return status if status is not None else _sqlite_status(scoped)
 
 
 def lease_alive(turn_id: str, *, owner: str = "", tenant: str = "") -> bool:
@@ -381,3 +515,6 @@ def clear(turn_id: str, *, owner: str = "", tenant: str = "", runner: Any = None
     client, prefix = _require_client()
     if client is not None:
         _fenced(client, scoped, prefix, runner, "clear")
+    else:
+        _sqlite_write("DELETE FROM replay_events WHERE scoped=?", (scoped,))
+        _sqlite_write("DELETE FROM replay_status WHERE scoped=?", (scoped,))

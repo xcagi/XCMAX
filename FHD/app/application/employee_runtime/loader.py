@@ -56,6 +56,16 @@ def _employee_roots() -> list[Path]:
     """Prefer installed overrides; retain the read-only bundled fallback."""
     roots = [_employees_root()]
     try:
+        from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+        admin_root = admin_employee_pack_root(roots[0].parent)
+        if admin_root is not None and all(
+            admin_root.resolve() != root.resolve() for root in roots
+        ):
+            roots.append(admin_root)
+    except RECOVERABLE_ERRORS:
+        logger.debug("resolve admin employee root failed", exc_info=True)
+    try:
         from app.mod_sdk.edition_policy import bundled_mods_dir
 
         bundled = bundled_mods_dir()
