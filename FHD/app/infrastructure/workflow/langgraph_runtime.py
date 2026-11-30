@@ -25,6 +25,7 @@ import importlib
 import logging
 import os
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -73,6 +74,8 @@ _INTERNAL_CHANNELS = frozenset(
         "failure",
         "message",
         "next_node",
+        "node_statuses",
+        "dependency_decisions",
     }
 )
 
@@ -95,8 +98,15 @@ class _ReadersWriterGate:
     every node is treated as a writer so the whole graph is serialized.
     """
 
-    def __init__(self, parallel: bool, max_readers: int | None = None) -> None:
+    def __init__(
+        self,
+        parallel: bool,
+        max_readers: int | None = None,
+        *,
+        resource_parallel_node_ids: frozenset[str] = frozenset(),
+    ) -> None:
         self._parallel = parallel
+        self._resource_parallel_node_ids = resource_parallel_node_ids
         if max_readers is None:
             try:
                 max_readers = int(os.environ.get("XCAGI_PLAN_PARALLEL_MAX") or "4")
@@ -125,6 +135,11 @@ class _ReadersWriterGate:
     def _is_exclusive(self, node: WorkflowNode) -> bool:
         if not self._parallel:
             return True
+        if node.node_id in self._resource_parallel_node_ids:
+            # Only the Agent host sets these IDs after per-step authorization.
+            # The existing scheduler selected a conflict-free wave, and the
+            # original tool boundary still obtains its durable SQL claim.
+            return False
         return not self.is_reader(node)
 
     @contextlib.contextmanager
@@ -196,8 +211,18 @@ class XCAGILangGraphRuntime(LangGraphConstructionMixin, LangGraphExecutionMixin,
         self._publisher: StateEventPublisher | None = state_event_publisher
         self._state_schema: StateSchema | None = state_schema
         self._callback: Any = None
+        self._dependency_provider: Any = None
         self._native_checkpointer = native_checkpointer
         self._thread_id = thread_id
+
+    def configure_dependencies(
+        self,
+        provider: Callable[[], dict[str, Any]],
+        *,
+        parallel_writers: frozenset[str] = frozenset(),
+    ) -> None:
+        self._dependency_provider = provider
+        self._resource_parallel_node_ids = parallel_writers
 
     # -- StateGraph construction -----------------------------------------------
 

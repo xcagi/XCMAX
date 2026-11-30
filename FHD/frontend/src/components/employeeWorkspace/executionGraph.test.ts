@@ -29,3 +29,22 @@ describe('persisted execution graph', () => {
     expect(executionGraph([])).toEqual({ nodes: [], edges: [] })
   })
 })
+
+
+it('uses the same persisted typed dependency graph when the parent has no local tool steps', () => {
+  const graph = executionGraph([], {
+    plan_id: 'p', revision: 3, sequence: 7,
+    nodes: [
+      { node_id: 'a', label: '已验收采购', status: 'completed', join: 'all_success' },
+      { node_id: 'b', label: '结算', status: 'pending', join: 'all_success' },
+    ],
+    edges: [{ source: 'a', target: 'b', kind: 'condition' }],
+    decisions: { a: { state: 'invalid', reasons: ['验收证据失效'] } },
+    critical_path: { nodes: ['b'], uncertainty: 'unknown' },
+  })
+  expect(graph.edges).toHaveLength(1)
+  expect(graph.edges[0].label).toBe('条件')
+  expect(graph.nodes[0].label).toContain('失败')
+  expect(graph.nodes[0].data?.step.error).toBe('验收证据失效')
+  expect(graph.nodes[1].style).toMatchObject({ borderWidth: '3px' })
+})

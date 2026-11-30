@@ -5,7 +5,8 @@ import { Background } from '@vue-flow/background'
 import { Controls } from '@vue-flow/controls'
 import { MiniMap } from '@vue-flow/minimap'
 import { ElTag } from 'element-plus'
-import type { AgentRunStep } from '@/api/agentRuns'
+import type { AgentRunStep, AgentRunEvent } from '@/api/agentRuns'
+import { buildAgentRunTraceFromEvents } from '@/utils/agentRunTraceModel'
 import { taskStatusLabel } from '@/utils/taskWorkspacePresentation'
 import { executionGraph } from './executionGraph'
 import '@vue-flow/core/dist/style.css'
@@ -13,14 +14,15 @@ import '@vue-flow/core/dist/theme-default.css'
 import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 
-const props = defineProps<{ steps: AgentRunStep[]; runId: string }>()
+const props = defineProps<{ steps: AgentRunStep[]; runId: string; events?: AgentRunEvent[] }>()
 const id = `employee-execution-${props.runId}`
 const { fitView } = useVueFlow(id)
-const graph = computed(() => executionGraph(props.steps))
+const dependency = computed(() => buildAgentRunTraceFromEvents(props.events || [], props.runId).dependency_graph)
+const graph = computed(() => executionGraph(props.steps, dependency.value))
 const selectedId = ref('')
-const selected = computed(() => props.steps.find((s) => (s.node_id || s.step_id) === selectedId.value))
+const selected = computed<AgentRunStep | undefined>(() => graph.value.nodes.find(node => node.id === selectedId.value)?.data?.step)
 watch(
-  () => props.steps.map((s) => `${s.node_id}:${s.depends_on?.join(',')}`).join('|'),
+  () => `${dependency.value?.revision || 0}:${graph.value.nodes.map(n => n.id).join('|')}:${graph.value.edges.map(e => e.id).join('|')}`,
   async () => {
     await nextTick()
     void fitView({ padding: 0.3, maxZoom: 1 })

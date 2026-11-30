@@ -258,6 +258,12 @@ class WorkflowNode:
     # ``next`` 为无条件默认后继；``branches`` 为按 output 匹配的条件后继。
     next: str | None = None
     branches: list[Branch] = field(default_factory=list)
+    # Containment is identity, never an execution prerequisite.
+    parent_node_id: str = ""
+    condition: dict[str, Any] = field(default_factory=dict)
+    input_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    join: str = "all_success"
+    join_threshold: int = 1
 
 
 @dataclass
@@ -268,6 +274,9 @@ class PlanGraph:
     nodes: list[WorkflowNode] = field(default_factory=list)
     risk_level: RiskLevel = "low"
     metadata: dict[str, Any] = field(default_factory=dict)
+    protocol_version: int = 2
+    revision: int = 1
+    previous_revision: int | None = None
 
 
 @dataclass
@@ -312,6 +321,13 @@ def validate_plan_graph(plan: PlanGraph) -> str | None:
     if error := database_restore_error(plan):
         return error
 
+    from app.application.workflow.dependency_contracts import (
+        node_dependency_sources,
+        validate_dependency_contracts,
+    )
+
+    if error := validate_dependency_contracts(plan):
+        return error
     node_ids = {node.node_id for node in plan.nodes}
     if len(node_ids) != len(plan.nodes):
         return "node_id 不能重复"
@@ -323,7 +339,7 @@ def validate_plan_graph(plan: PlanGraph) -> str | None:
             return f"节点 {node.node_id} 缺少 tool_id"
         if not node.action:
             return f"节点 {node.node_id} 缺少 action"
-        for dep in node.depends_on:
+        for dep in node_dependency_sources(node):
             if dep not in node_ids:
                 return f"节点 {node.node_id} 依赖不存在: {dep}"
             if dep == node.node_id:
@@ -372,7 +388,9 @@ def step_plan_nodes(plan: PlanGraph) -> tuple[list[WorkflowNode], str | None]:
 
 def _plan_sorter(nodes: list[WorkflowNode]) -> TopologicalSorter[str]:
     """Use the standard graph implementation for both data and control edges."""
-    predecessors = {node.node_id: set(node.depends_on) for node in nodes}
+    from app.application.workflow.dependency_contracts import node_dependency_sources
+
+    predecessors = {node.node_id: node_dependency_sources(node) for node in nodes}
     for node in nodes:
         for target in [node.next, *(branch.target for branch in node.branches)]:
             if target is not None:
@@ -382,12 +400,12 @@ def _plan_sorter(nodes: list[WorkflowNode]) -> TopologicalSorter[str]:
 
 def plan_to_dict(plan: PlanGraph) -> dict[str, Any]:
     """把 ``PlanGraph`` 序列化为可 JSON 持久化的 dict（供跨会话续跑存库）。"""
-    return {
+    payload: dict[str, Any] = {
         "plan_id": plan.plan_id,
         "intent": plan.intent,
         "todo_steps": list(plan.todo_steps),
         "risk_level": plan.risk_level,
-        "metadata": dict(plan.metadata),
+        "metadata": copy.deepcopy(plan.metadata),
         "nodes": [
             {
                 "node_id": n.node_id,
@@ -400,12 +418,39 @@ def plan_to_dict(plan: PlanGraph) -> dict[str, Any]:
                 "depends_on": list(n.depends_on),
                 "next": n.next,
                 "branches": [
-                    {"target": b.target, "condition": dict(b.condition)} for b in n.branches
+                    {"target": b.target, "condition": copy.deepcopy(b.condition)}
+                    for b in n.branches
                 ],
             }
             for n in plan.nodes
         ],
     }
+    # Preserve the exact v1 wire shape/digest for existing approval checkpoints.
+    if plan.protocol_version != 1:
+        payload.update(
+            protocol_version=plan.protocol_version,
+            revision=plan.revision,
+            previous_revision=plan.previous_revision,
+        )
+    for node, item in zip(plan.nodes, payload["nodes"], strict=True):
+        extension = {
+            "parent_node_id": node.parent_node_id,
+            "condition": copy.deepcopy(node.condition),
+            "input_bindings": copy.deepcopy(node.input_bindings),
+            "join": node.join,
+            "join_threshold": node.join_threshold,
+        }
+        if plan.protocol_version != 1 or any(
+            (
+                node.parent_node_id,
+                node.condition,
+                node.input_bindings,
+                node.join != "all_success",
+                node.join_threshold != 1,
+            )
+        ):
+            item.update(extension)
+    return payload
 
 
 def plan_fingerprint(plan: PlanGraph) -> str:
@@ -437,14 +482,19 @@ def plan_from_dict(data: dict[str, Any] | PlanGraph | None) -> PlanGraph | None:
                 node_id=str(n.get("node_id") or ""),
                 tool_id=str(n.get("tool_id") or ""),
                 action=str(n.get("action") or ""),
-                params=dict(n.get("params") or {}),
+                params=copy.deepcopy(n.get("params") or {}),
                 risk=n.get("risk", "low"),
                 idempotent=bool(n.get("idempotent", False)),
                 description=str(n.get("description") or ""),
                 depends_on=list(n.get("depends_on") or []),
+                parent_node_id=n.get("parent_node_id", ""),
+                condition=copy.deepcopy(n.get("condition", {})),
+                input_bindings=copy.deepcopy(n.get("input_bindings", {})),
+                join=n.get("join", "all_success"),
+                join_threshold=n.get("join_threshold", 1),
                 next=n.get("next"),
                 branches=[
-                    Branch(target=b["target"], condition=dict(b.get("condition") or {}))
+                    Branch(target=b["target"], condition=copy.deepcopy(b.get("condition") or {}))
                     for b in n.get("branches") or []
                 ],
             )
@@ -454,6 +504,9 @@ def plan_from_dict(data: dict[str, Any] | PlanGraph | None) -> PlanGraph | None:
         intent=str(data.get("intent") or ""),
         todo_steps=list(data.get("todo_steps") or []),
         risk_level=data.get("risk_level", "low"),
-        metadata=dict(data.get("metadata") or {}),
+        metadata=copy.deepcopy(data.get("metadata") or {}),
         nodes=nodes,
+        protocol_version=data.get("protocol_version", 1),
+        revision=data.get("revision", 1),
+        previous_revision=data.get("previous_revision"),
     )

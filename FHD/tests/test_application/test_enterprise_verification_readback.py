@@ -10,6 +10,7 @@ from app.application.agent_orchestrator.result_verification import (
     freeze_verification_contract,
     verified_step_output,
 )
+from app.application.agent_orchestrator.run_repository import get_agent_run_repository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -35,10 +36,10 @@ def cognition(dynamic_chat_runtime, monkeypatch, tmp_path):
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, _ = _seed_order(actor)
     repository = state.repository
-    monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
-        lambda: repository,
-    )
+    # runtime_entry owns the real process registry and restores it at teardown.
+    # Replacing the getter here lets lazily imported receipt readers retain a
+    # closed test's repository after monkeypatch has restored the module.
+    assert get_agent_run_repository() is repository
     goals = GoalService(actor.factory)
     execution = EnterpriseExecutionService(
         goals=goals,

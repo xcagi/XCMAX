@@ -124,6 +124,8 @@ def apply_clarification(
 
 def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> str | None:
     """Preflight every node against the current registry before graph execution."""
+    from app.application.workflow.dependency_contracts import node_dependency_sources
+
     clarification_by_target: dict[str, list[dict[str, Any]]] = {}
     node_by_id = {node.node_id: node for node in plan.nodes or []}
     for candidate in plan.nodes or []:
@@ -168,7 +170,8 @@ def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> 
         if not isinstance(required_params, list):
             required_params = []
         params = node.params or {}
-        allowed_missing: set[str] = set()
+        # Bindings are deferred values, not permission to omit arbitrary fields.
+        allowed_missing: set[str] = set(node.input_bindings)
         for clarification in clarification_by_target.get(node.node_id, []):
             if clarification.get("reason") == "missing_required":
                 missing_fields = clarification.get("missing_fields")
@@ -185,6 +188,18 @@ def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> 
         schema = (
             action_input_metadata(node.tool_id, node.action, action_meta).get("input_schema") or {}
         )
+        for input_field, binding in node.input_bindings.items():
+            property_schema = (schema.get("properties") or {}).get(input_field)
+            if property_schema is None and schema.get("additionalProperties") is False:
+                return f"节点 {node.node_id} 的输入绑定字段未登记：{input_field}"
+            declared = binding.get("schema", {}).get("type")
+            expected = property_schema.get("type") if isinstance(property_schema, dict) else None
+            declared_types = set(declared if isinstance(declared, list) else [declared]) - {None}
+            expected_types = set(expected if isinstance(expected, list) else [expected]) - {None}
+            if "number" in expected_types:
+                expected_types.add("integer")
+            if declared_types and expected_types and not declared_types <= expected_types:
+                return f"节点 {node.node_id} 的输入绑定与工具字段类型不兼容：{input_field}"
         allowed_missing.update(
             key
             for key in ("user_id", "tenant_id")
@@ -196,7 +211,8 @@ def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> 
         )
 
         reference_error = validate_plan_references(
-            host_reference_params(node.tool_id, node.action, params)[0], set(node.depends_on or [])
+            host_reference_params(node.tool_id, node.action, params)[0],
+            node_dependency_sources(node),
         )
         if reference_error:
             return f"节点 {node.node_id} 参数预检失败：{reference_error}"
@@ -211,7 +227,7 @@ def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> 
             node.tool_id,
             node.action,
             params,
-            allow_references_from=set(node.depends_on or []),
+            allow_references_from=node_dependency_sources(node),
             allow_missing_fields=allowed_missing,
         )
         if not validation.ok:

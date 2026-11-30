@@ -353,6 +353,13 @@ def _action_claims(run: AgentRun, step: AgentStep, principal_id: str) -> dict[st
 
 
 def waiting_step(run: AgentRun) -> AgentStep | None:
+    intent = run.metadata.get("dependency_compensation") or {}
+    if intent.get("state") == "waiting_approval":
+        from app.application.agent_orchestrator.dependency_recovery import (
+            dependency_compensation_waiting_step,
+        )
+
+        return dependency_compensation_waiting_step(run)
     return next((step for step in run.steps if step.status == "waiting_user"), None)
 
 

@@ -144,6 +144,16 @@ def _registered_router_ocr(
     return {"success": False, "message": f"未知 ocr action: {action}"}
 
 
+def _excel_write_unsettled(result: Any) -> bool:
+    return not isinstance(result, dict) or bool(
+        result.get("success") is not True
+        or result.get("outcome_unknown")
+        or result.get("requires_reconciliation")
+        or result.get("reconciliation_required")
+        or result.get("outcome") == "unknown"
+    )
+
+
 def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
     if not records:
         return {"success": False, "message": "没有可导入的记录"}
@@ -155,7 +165,9 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
 
     def receipt(success: bool, message: str, code: str = "") -> dict:
         processed = created_products + skipped_products
-        reconciliation = not success and bool(write_in_flight or created_units or created_products)
+        reconciliation = not success and bool(
+            write_in_flight or created_units or created_products or updated_prices
+        )
         return {
             "success": success,
             "message": message,
@@ -203,14 +215,8 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
             if not matched:
                 write_in_flight = True
                 create_unit = customer_service.create({"customer_name": unit_name})
-                write_in_flight = not isinstance(create_unit, dict) or bool(
-                    create_unit.get("success") is not True
-                    or create_unit.get("outcome_unknown")
-                    or create_unit.get("requires_reconciliation")
-                    or create_unit.get("reconciliation_required")
-                    or create_unit.get("outcome") == "unknown"
-                )
-                if write_in_flight or create_unit.get("success") is not True:
+                write_in_flight = _excel_write_unsettled(create_unit)
+                if write_in_flight:
                     failed_rows = 1
                     return receipt(
                         False, "客户创建失败，已停止产品写入", "excel_import_customer_failed"
@@ -250,13 +256,12 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
                     )
                     product_id = matched_item.get("id") or matched_item.get("product_id")
                     if product_id is not None and abs(existing_price - unit_price) > 0.005:
+                        write_in_flight = True
                         update_result = products_service.update_product(
                             int(product_id), {"price": unit_price, "unit_price": unit_price}
                         )
-                        if (
-                            not isinstance(update_result, dict)
-                            or update_result.get("success") is not True
-                        ):
+                        write_in_flight = _excel_write_unsettled(update_result)
+                        if write_in_flight:
                             failed_rows = 1
                             return receipt(
                                 False,
@@ -281,14 +286,8 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
                 if optional_value not in (None, ""):
                     product_payload[optional_field] = optional_value
             create_product = products_service.create_product(product_payload)
-            write_in_flight = not isinstance(create_product, dict) or bool(
-                create_product.get("success") is not True
-                or create_product.get("outcome_unknown")
-                or create_product.get("requires_reconciliation")
-                or create_product.get("reconciliation_required")
-                or create_product.get("outcome") == "unknown"
-            )
-            if write_in_flight or create_product.get("success") is not True:
+            write_in_flight = _excel_write_unsettled(create_product)
+            if write_in_flight:
                 failed_rows = 1
                 return receipt(False, "产品写入失败，已停止后续导入", "excel_import_product_failed")
             created_products += 1

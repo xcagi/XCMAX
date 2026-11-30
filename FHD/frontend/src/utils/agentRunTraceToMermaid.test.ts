@@ -1,151 +1,83 @@
 import { describe, expect, it } from 'vitest'
 import { traceToMermaid } from './agentRunTraceToMermaid'
-import type { AgentRunTraceData, TraceToolPhase } from './agentRunTraceModel'
+import { buildAgentRunTraceFromEvents, type AgentRunTraceData } from './agentRunTraceModel'
 
-function toolPhase(overrides: Partial<TraceToolPhase> & Pick<TraceToolPhase, 'node_id' | 'tool_id'>): TraceToolPhase {
-  return {
-    kind: 'tool',
-    status: 'success',
-    started_event_id: overrides.started_event_id || overrides.node_id,
-    title: overrides.tool_id,
-    action: 'a',
-    observations: [],
-    waiting_approval: false,
-    retries: 0,
-    repair_history: [],
-    ...overrides,
-  }
+function graph(overrides: Record<string, unknown> = {}) {
+  return { plan_id: 'p', revision: 1, sequence: 1,
+    nodes: ['a', 'b', 'c'].map(node_id => ({ node_id, label: `任务 ${node_id}`, status: 'pending', join: 'all_success' })),
+    edges: [{ source: 'a', target: 'c', kind: 'dependency' }, { source: 'b', target: 'c', kind: 'dependency' }],
+    decisions: {}, critical_path: { nodes: ['a', 'c'], uncertainty: 'unknown' }, ...overrides }
+}
+function trace(value = graph()): AgentRunTraceData {
+  return buildAgentRunTraceFromEvents([{ event_id: 'graph1', run_id: 'r', event_type: 'workflow.dependencies', data: value }], 'r')
 }
 
-function makeTrace(overrides: Partial<AgentRunTraceData> = {}): AgentRunTraceData {
-  return {
-    run_id: 'run_test',
-    intent: 'test_intent',
-    status: 'success',
-    phases: [],
-    terminal: true,
-    ...overrides,
-  }
-}
-
-/** 多工具成功轨迹：才允许生成计划图 */
-function multiToolTrace(extraPhases: AgentRunTraceData['phases'] = []): AgentRunTraceData {
-  return makeTrace({
-    phases: [
-      { kind: 'planner', status: 'success', started_event_id: 'e0', title: '执行计划' },
-      toolPhase({ node_id: 'n1', tool_id: 't1', started_event_id: 'e1' }),
-      toolPhase({ node_id: 'n2', tool_id: 't2', started_event_id: 'e2' }),
-      ...extraPhases,
-    ],
-  })
-}
-
-describe('traceToMermaid', () => {
-  it('returns empty string for null/undefined/empty/trivial traces', () => {
+describe('traceToMermaid: persisted dependency graph', () => {
+  it('does not invent dependency arrows from chronology', () => {
+    const phases = ['a', 'b'].map((node_id, i) => ({ event_id: `e${i}`, run_id: 'r', event_type: 'tool.started', data: { node_id, tool_id: 'read', action: 'get' } }))
+    expect(traceToMermaid(buildAgentRunTraceFromEvents(phases, 'r'))).toBe('')
     expect(traceToMermaid(null)).toBe('')
     expect(traceToMermaid(undefined)).toBe('')
-    expect(traceToMermaid(makeTrace({ phases: [] }))).toBe('')
-    // 单工具成功：不生成图
-    expect(
-      traceToMermaid(
-        makeTrace({
-          phases: [toolPhase({ node_id: 'n1', tool_id: 'customers' })],
-        }),
-      ),
-    ).toBe('')
-    // 仅 planner：trivial
-    expect(
-      traceToMermaid(
-        makeTrace({
-          phases: [{ kind: 'planner', status: 'success', started_event_id: 'e1', title: '执行计划' }],
-        }),
-      ),
-    ).toBe('')
   })
-
-  it('generates flowchart TD for multi-tool runs', () => {
-    const out = traceToMermaid(multiToolTrace())
-    expect(out.startsWith('flowchart TD')).toBe(true)
-    expect(out).toContain('p0([执行计划])')
-    expect(out).toContain('class p0 st-success')
+  it('shows a pending graph before the first tool call', () => {
+    const source = traceToMermaid(trace())
+    expect(source).toContain('flowchart TD')
+    expect(source).toContain('n0["任务 a"]')
+    expect(source).toContain('n0 -->|依赖| n2')
+    expect(source).toContain('n1 -->|依赖| n2')
+    expect(source).not.toContain('n0 -->|依赖| n1')
   })
-
-  it('renders tool phase as subroutine shape', () => {
-    const out = traceToMermaid(
-      makeTrace({
-        phases: [
-          toolPhase({ node_id: 'n1', tool_id: 'query_inventory', status: 'running' }),
-          toolPhase({ node_id: 'n2', tool_id: 't2', status: 'running' }),
-        ],
-        status: 'running',
-        terminal: false,
-      }),
-    )
-    expect(out).toContain('p0[[query_inventory]]')
-    expect(out).toContain('class p0 st-running')
+  it('shows explicit condition and containment relations separately', () => {
+    const source = traceToMermaid(trace(graph({ edges: [
+      { source: 'a', target: 'b', kind: 'condition' }, { source: 'a', target: 'c', kind: 'contains' },
+    ] })))
+    expect(source).toContain('n0 -->|条件| n1')
+    expect(source).toContain('n0 -.->|包含| n2')
   })
-
-  it('renders run phase as circle shape', () => {
-    const out = traceToMermaid(multiToolTrace([{ kind: 'run', status: 'success', started_event_id: 'e9', title: '执行完成' }]))
-    expect(out).toContain('(((执行完成)))')
+  it('shows the original blocker and critical-path emphasis', () => {
+    const source = traceToMermaid(trace(graph({ decisions: { c: { state: 'waiting', reasons: ['等待验收回执'] } } })))
+    expect(source).toContain('等待验收回执')
+    expect(source).toContain('class n0 critical')
+    expect(source).toContain('class n2 st-waiting')
+    for (const status of ['running', 'success', 'failed', 'waiting', 'blocked']) expect(source).toContain(`classDef st-${status}`)
   })
-
-  it('connects adjacent phases with arrows', () => {
-    const out = traceToMermaid(multiToolTrace([{ kind: 'run', status: 'success', started_event_id: 'e3', title: 'done' }]))
-    expect(out).toContain('p0 --> p1')
-    expect(out).toContain('p1 --> p2')
+  it('keeps a newly invalidated business fact visible after its earlier successful execution', () => {
+    const value = trace(graph({ decisions: { a: { state: 'invalid', reasons: ['原业务事实失效'] } } }))
+    value.phases.push({ kind: 'tool', status: 'success', node_id: 'a', tool_id: 'db', action: 'read',
+      started_event_id: 'old', title: 'old success', observations: [], waiting_approval: false, retries: 0, repair_history: [] })
+    const source = traceToMermaid(value)
+    expect(source).toContain('class n0 st-failed')
+    expect(source).toContain('原业务事实失效')
   })
-
-  it('labels failed edges with 失败', () => {
-    const out = traceToMermaid(
-      makeTrace({
-        status: 'failed',
-        phases: [
-          { kind: 'planner', status: 'success', started_event_id: 'e1', title: 'p1' },
-          toolPhase({ node_id: 'n1', tool_id: 't1', status: 'failed' }),
-          toolPhase({ node_id: 'n2', tool_id: 't2', status: 'success' }),
-        ],
-      }),
-    )
-    expect(out).toContain('p0 -->|失败| p1')
+  it('escapes hostile labels and never uses external IDs as Mermaid code', () => {
+    const value = graph()
+    value.nodes[0].label = '"] --> bad[<script>'
+    value.nodes[0].node_id = 'id;click bad'
+    value.edges[0].source = 'id;click bad'
+    const source = traceToMermaid(trace(value))
+    expect(source).toContain('#quot;')
+    expect(source).not.toContain('<script>')
+    expect(source).not.toContain('id;click bad')
+    expect(source).toContain('n0 -->|依赖| n2')
   })
-
-  it('labels waiting edges with 等待', () => {
-    const out = traceToMermaid(
-      makeTrace({
-        status: 'waiting',
-        terminal: false,
-        phases: [
-          { kind: 'planner', status: 'success', started_event_id: 'e1', title: 'p1' },
-          toolPhase({
-            node_id: 'n1',
-            tool_id: 't1',
-            status: 'waiting',
-            waiting_approval: true,
-          }),
-          toolPhase({ node_id: 'n2', tool_id: 't2', status: 'running' }),
-        ],
-      }),
-    )
-    expect(out).toContain('p0 -->|等待| p1')
+  it('rejects foreign node references and duplicate node identities', () => {
+    expect(trace(graph({ edges: [{ source: 'foreign', target: 'a', kind: 'dependency' }] })).dependency_graph).toBeUndefined()
+    const value = graph(); value.nodes[1].node_id = 'a'
+    expect(trace(value).dependency_graph).toBeUndefined()
   })
-
-  it('includes all 5 classDef styles', () => {
-    const out = traceToMermaid(multiToolTrace())
-    expect(out).toContain('classDef st-running')
-    expect(out).toContain('classDef st-success')
-    expect(out).toContain('classDef st-failed')
-    expect(out).toContain('classDef st-waiting')
-    expect(out).toContain('classDef st-blocked')
+  it('ignores delayed older graph versions and duplicate events', () => {
+    const events = [graph({ revision: 2, sequence: 5 }), graph({ revision: 1, sequence: 9 }), graph({ revision: 2, sequence: 4 })]
+      .map((data, index) => ({ event_id: `e${index}`, run_id: 'r', event_type: 'workflow.dependencies', data }))
+    const result = buildAgentRunTraceFromEvents([...events, events[0]], 'r')
+    expect(result.dependency_graph?.revision).toBe(2)
+    expect(result.dependency_graph?.sequence).toBe(5)
   })
-
-  it('escapes brackets in labels', () => {
-    const out = traceToMermaid(
-      makeTrace({
-        phases: [toolPhase({ node_id: 'n1', tool_id: 'query[db]' }), toolPhase({ node_id: 'n2', tool_id: 't2' })],
-      }),
-    )
-    expect(out).toContain('query(db)')
-    expect(out).not.toContain('query[db]')
+  it('uses live tool observations for current node status', () => {
+    const result = buildAgentRunTraceFromEvents([
+      { event_id: 'g', run_id: 'r', event_type: 'workflow.dependencies', data: graph() },
+      { event_id: 's', run_id: 'r', event_type: 'tool.started', data: { node_id: 'a', tool_id: 'read' } },
+      { event_id: 'f', run_id: 'r', event_type: 'tool.failed', data: { node_id: 'a', error: 'failed' } },
+    ], 'r')
+    expect(traceToMermaid(result)).toContain('class n0 st-failed')
   })
 })

@@ -78,6 +78,41 @@ export interface TraceRunPhase extends TraceBasePhase {
 
 export type TracePhase = TracePlannerPhase | TraceToolPhase | TraceRunPhase
 
+export interface DependencyGraphView {
+  plan_id: string
+  revision: number
+  sequence: number
+  nodes: Array<{ node_id: string; label: string; status: string; join: string }>
+  edges: Array<{ source: string; target: string; kind: string }>
+  decisions: Record<string, { state: string; reasons: string[] }>
+  critical_path: { nodes: string[]; uncertainty: string }
+}
+
+function readDependencyGraph(value: Record<string, unknown>): DependencyGraphView | undefined {
+  if (typeof value.plan_id !== 'string' || !Number.isInteger(value.revision) || Number(value.revision) < 1
+    || !Number.isInteger(value.sequence) || !Array.isArray(value.nodes) || value.nodes.length > 6000
+    || !Array.isArray(value.edges) || value.edges.length > 24000) return undefined
+  const nodes = value.nodes.map(asRecord)
+  if (nodes.some(node => typeof node.node_id !== 'string' || typeof node.label !== 'string'
+    || typeof node.status !== 'string' || typeof node.join !== 'string')) return undefined
+  const identities = new Set(nodes.map(node => node.node_id))
+  if (identities.size !== nodes.length) return undefined
+  const edges = value.edges.map(asRecord)
+  if (edges.some(edge => !identities.has(edge.source) || !identities.has(edge.target)
+    || !['dependency', 'contains', 'condition', 'default'].includes(asString(edge.kind)))) return undefined
+  const decisions: DependencyGraphView['decisions'] = {}
+  for (const [key, raw] of Object.entries(asRecord(value.decisions))) {
+    const item = asRecord(raw)
+    if (identities.has(key) && typeof item.state === 'string' && Array.isArray(item.reasons)) {
+      decisions[key] = { state: item.state, reasons: item.reasons.filter((reason): reason is string => typeof reason === 'string').slice(0, 16) }
+    }
+  }
+  const critical = asRecord(value.critical_path)
+  return { plan_id: value.plan_id, revision: Number(value.revision), sequence: Number(value.sequence),
+    nodes: nodes as unknown as DependencyGraphView['nodes'], edges: edges as unknown as DependencyGraphView['edges'],
+    decisions, critical_path: { nodes: Array.isArray(critical.nodes) ? critical.nodes.filter((key): key is string => typeof key === 'string' && identities.has(key)) : [], uncertainty: asString(critical.uncertainty) } }
+}
+
 export interface AgentRunTraceData extends ExecutionObservation {
   run_id: string
   /** 用户消息意图（取自 events data.intent 或 run_id 缩写） */
@@ -89,6 +124,7 @@ export interface AgentRunTraceData extends ExecutionObservation {
   duration_scope?: string
   /** 按时间顺序的 phase 列表 */
   phases: TracePhase[]
+  dependency_graph?: DependencyGraphView
   /** 末次更新的 event_id（用于增量同步判断） */
   last_event_id?: string
   /** 是否终态 */
@@ -228,8 +264,7 @@ export function isTrivialChatTrace(trace: AgentRunTraceData | null | undefined):
 
 /** 执行计划图：仅多工具/复杂链路才有信息量；单工具默认不展示。 */
 export function shouldShowAgentRunPlanGraph(trace: AgentRunTraceData | null | undefined): boolean {
-  if (!trace || isTrivialChatTrace(trace)) return false
-  return toolPhasesOf(trace).length >= 2
+  return Boolean(trace?.dependency_graph && trace.dependency_graph.nodes.length >= 2)
 }
 
 /**
@@ -248,6 +283,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
   let lastEventId: string | undefined
   let traceId: string | undefined
   let runObservation: ExecutionObservation = {}
+  let dependencyGraph: DependencyGraphView | undefined
   let durationScope: string | undefined
   const seenEvents = new Set<string>()
   const runtimePlanners = new Map<string, TracePlannerPhase>()
@@ -282,6 +318,13 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     }
     if (!intent) intent = pickString(data, 'intent', 'user_message', 'message_text')
     if (ev.event_id) lastEventId = ev.event_id
+
+    if (type === 'workflow.dependencies') {
+      const graph = readDependencyGraph(data)
+      if (graph && (!dependencyGraph || graph.revision > dependencyGraph.revision
+        || (graph.revision === dependencyGraph.revision && graph.sequence > dependencyGraph.sequence))) dependencyGraph = graph
+      continue
+    }
 
     if (type === 'run.observed') {
       totalDurationMs = pickNumber(data, 'duration_ms') ?? totalDurationMs
@@ -622,6 +665,7 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     total_duration_ms: totalDurationMs,
     duration_scope: durationScope,
     phases,
+    dependency_graph: dependencyGraph,
     last_event_id: lastEventId,
     terminal,
   }

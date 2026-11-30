@@ -527,6 +527,7 @@ def build_tool_specs_v2() -> dict[tuple[str, str], ToolActionSpecV2]:
                         "requires_write_approval",
                         "provider_scope",
                         "data_scope",
+                        "resources",
                         "execution_alias",
                     )
                     if key in action_meta

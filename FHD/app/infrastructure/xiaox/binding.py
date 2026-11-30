@@ -27,6 +27,7 @@ from app.infrastructure.xiaox.stuck_detection import (
     build_observation_record,
     events_from_history,
     record_loop_stop,
+    tool_observation,
 )
 
 _KEY = "xiaox_runtime"
@@ -86,23 +87,6 @@ class XiaoxBindingError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
-    if name != "execute_action":
-        return result
-    # Compare business facts, not fresh child/call IDs or accounting timestamps.
-    # Preserve the entire tool output: changing business data is real progress.
-    return {
-        **{
-            key: result.get(key)
-            for key in ("success", "verified", "status", "execution", "error_code", "artifacts")
-        },
-        "tool_calls": [
-            {key: row.get(key) for key in ("tool_id", "action", "params", "output", "status")}
-            for row in result.get("tool_calls") or []
-        ],
-    }
 
 
 def _identity(run: AgentRun) -> str:
@@ -337,11 +321,12 @@ class XiaoxBindingStore:
 
         original = run
         seen = set()
+        delegated_child = None
         for _ in range(16):
             if run.run_id in seen:
                 raise XiaoxBindingError("owner_changed", "任务父子关联形成循环")
             seen.add(run.run_id)
-            self._validate_run_control(run)
+            self._validate_run_control(run, delegated_child=delegated_child)
             parent_id = str((run.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
             if not parent_id:
                 return
@@ -355,10 +340,12 @@ class XiaoxBindingStore:
                 )
             ):
                 raise XiaoxBindingError("owner_changed", "原父任务已丢失或归属发生变化")
-            run = parent
+            delegated_child, run = run, parent
         raise XiaoxBindingError("owner_changed", "任务父子关联层级超限")
 
-    def _validate_run_control(self, run: AgentRun) -> None:
+    def _validate_run_control(
+        self, run: AgentRun, *, delegated_child: AgentRun | None = None
+    ) -> None:
         if (
             run.metadata.get("non_retryable")
             or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
@@ -372,6 +359,10 @@ class XiaoxBindingStore:
         if run.status in {"cancelled", "paused"}:
             raise XiaoxBindingError(run.status, "任务已取消或暂停")
         if run.status in AGENT_TERMINAL_STATES | {"blocked", "unknown"}:
+            from app.application.agent_orchestrator.resource_claims import resource_delegation_wait
+
+            if delegated_child is not None and resource_delegation_wait(run, delegated_child):
+                return
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
     def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:
@@ -474,7 +465,7 @@ class XiaoxBindingStore:
             or result.get("needs_user_input")
             or result.get("status") in {"claimed", "running", "waiting_user", "waiting_approval"}
         )
-        observation = _tool_observation(name, result)
+        observation = tool_observation(name, result)
         outcome = canonical_digest([name, observation])
         record = build_observation_record(name, arguments, result, observation)
 
@@ -494,7 +485,7 @@ class XiaoxBindingStore:
                 call = (metadata.get("calls") or {}).get(arguments.get("call_id")) or {}
                 key = str(call.get("child_task_id") or result.get("task_id") or "")
                 observations = metadata.setdefault("tool_receipt_observations", {})
-                receipt_digest = canonical_digest(_tool_observation("execute_action", result))
+                receipt_digest = canonical_digest(tool_observation("execute_action", result))
                 if key and observations.get(key) != receipt_digest:
                     observations[key] = receipt_digest
                     history = []
@@ -593,6 +584,7 @@ class XiaoxBindingStore:
         generation: int,
         cost_units: int = 0,
         isolated_artifact: bool = False,
+        expected_dependency_plan_sha256: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         from app.application.agent_orchestrator.budget import budget_exceeded_payload
 
@@ -612,6 +604,14 @@ class XiaoxBindingStore:
         def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal created
             created = False
+            if (
+                expected_dependency_plan_sha256 is not None
+                and (metadata.get("dependency_plan_sha256") or "")
+                != expected_dependency_plan_sha256
+            ):
+                raise XiaoxBindingError(
+                    "plan_conflict", "依赖图在派发前发生变化，请读取原任务后重新判定"
+                )
             if metadata.get("active_phase") == "verification":
                 raise XiaoxBindingError("verification_only", "独立核验阶段不能派发业务工具")
             if metadata.get("waiting_input"):

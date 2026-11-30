@@ -142,9 +142,9 @@ def _plan_arguments(value: dict[str, Any]) -> str:
 
 def render_action_plan(binding: Any, output: str) -> PlanVerdict:
     """Produce the only displayed steps, using validated identities and parameters."""
+    from app.application.agent_runtime.dependency_plan import verify_plan_capabilities
     from app.application.agent_runtime.goal_verifier import (
         _unique_json_object,
-        _verify_plan_capabilities,
     )
 
     try:
@@ -178,7 +178,7 @@ def render_action_plan(binding: Any, output: str) -> PlanVerdict:
             step.model_dump(exclude={"kind"}) for step in plan.steps if isinstance(step, ToolStep)
         ]
         proofs, error = (
-            _verify_plan_capabilities(binding, calls, require_documented_params=True)
+            verify_plan_capabilities(binding, calls, require_documented_params=True)
             if calls
             else ([], "")
         )

@@ -331,7 +331,7 @@ onActivated(() => void refresh())
           </header>
           <el-tabs v-model="pane" class="workspace-tabs">
             <el-tab-pane label="执行流程" name="flow">
-              <TaskExecutionGraph v-if="activeRun?.steps?.length" :steps="activeRun.steps" :run-id="activeRun.run_id" />
+              <TaskExecutionGraph v-if="activeRun && (activeRun.steps?.length || activeRun.events?.some(event => event.event_type === 'workflow.dependencies'))" :steps="activeRun.steps || []" :events="activeRun.events" :run-id="activeRun.run_id" />
               <el-empty v-else description="尚未生成执行步骤" :image-size="80" />
             </el-tab-pane>
             <el-tab-pane :label="`执行记录 ${activeRun?.events?.length || 0}`" name="events">

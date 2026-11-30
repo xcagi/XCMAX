@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
+from app.application.agent_runtime.dependency_plan import verify_plan_capabilities
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
@@ -235,86 +236,6 @@ def _resolve_file_citations(
                 )
 
 
-def _verify_plan_capabilities(
-    binding: Any,
-    calls: list[dict[str, Any]],
-    *,
-    require_documented_params: bool = False,
-) -> tuple[list[dict[str, str]], str]:
-    from app.application.agent_orchestrator.param_references import (
-        host_reference_params,
-        unresolved_placeholders,
-        validate_plan_references,
-    )
-    from app.application.agent_orchestrator.tool_spec import validate_tool_call
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, validate_plan_graph
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-    from app.infrastructure.xiaox.tools import XiaoxToolBridge, action_schema_violation
-
-    if len(calls) > 64:
-        return [], "单次方案最多核对 64 项动作，请保留未核对项目"
-    nodes = [
-        WorkflowNode(
-            **{key: call[key] for key in ("node_id", "tool_id", "action", "params", "depends_on")}
-        )
-        for call in calls
-    ]
-    if error := validate_plan_graph(
-        PlanGraph(binding.run.run_id, binding.run.message, nodes=nodes)
-    ):
-        return [], error
-    proofs: list[dict[str, str]] = []
-    for node, call in zip(nodes, calls, strict=True):
-        identity = f"{node.tool_id}.{node.action}"
-        try:
-            params = XiaoxToolBridge.action_parameters(call)
-            spec = XiaoxToolBridge.authorized_action_spec(binding, call)
-        except XiaoxBindingError as exc:
-            return [], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。"
-        if (node.tool_id, node.action) != (spec.tool_id, spec.action):
-            return [], f"方案动作 {identity} 与真实契约标识不一致"
-        schema = spec.input_schema
-        properties = schema.get("properties")
-        if (
-            require_documented_params
-            and isinstance(properties, dict)
-            and schema.keys().isdisjoint(
-                {
-                    "additionalProperties",
-                    "patternProperties",
-                    "unevaluatedProperties",
-                    "allOf",
-                    "anyOf",
-                    "oneOf",
-                    "$ref",
-                }
-            )
-            and params.keys() - properties.keys()
-        ):
-            return [], f"方案动作 {identity} 包含契约中未登记的参数"
-        host_params, _ = host_reference_params(node.tool_id, node.action, params)
-        dependencies = set(node.depends_on)
-        if error := validate_plan_references(host_params, dependencies):
-            return [], f"方案动作 {identity}：{error}"
-        validation = validate_tool_call(
-            node.tool_id,
-            node.action,
-            params,
-            allow_references_from=dependencies,
-            resolved_spec=spec,
-        )
-        if not validation.ok:
-            return [], f"方案动作 {identity}：{validation.message}"
-        if not unresolved_placeholders(host_params) and (
-            violation := action_schema_violation(spec, params)
-        ):
-            return [], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}"
-        if call["approval_required"] != spec.approval_required:
-            return [], f"方案动作 {identity} 的审批说明与当前契约不符"
-        proofs.append({"call_digest": canonical_digest(call), "schema_digest": spec.schema_digest})
-    return proofs, ""
-
-
 def verify_runtime_goal(
     binding: Any,
     config: Any,
@@ -464,7 +385,7 @@ def verify_runtime_goal(
                 )
                 return _finish_report(report)
             calls = planned_tool_calls(previous["review"])
-            if not calls or _verify_plan_capabilities(binding, calls) == (
+            if not calls or verify_plan_capabilities(binding, calls) == (
                 previous.get("plan_capabilities"),
                 "",
             ):
@@ -852,7 +773,7 @@ def verify_runtime_goal(
                 errors.append("方案的能力声明未通过与交付类型一致的核对。")
             calls = planned_tool_calls(review)
             if calls and not errors:
-                proofs, plan_error = _verify_plan_capabilities(binding, calls)
+                proofs, plan_error = verify_plan_capabilities(binding, calls)
                 if plan_error:
                     errors.append(plan_error)
                 else:

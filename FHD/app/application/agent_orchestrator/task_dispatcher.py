@@ -122,6 +122,7 @@ class AgentTaskDispatcher:
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
         self._goal_verification_cursor: dict[str, str] = {}
+        self._dependency_wait_cursor: dict[str, str] = {}
 
     @property
     def instance_id(self) -> str:
@@ -308,6 +309,19 @@ class AgentTaskDispatcher:
                 reconcile_pending_outcomes(repository=self._run_repo, stopped=self._stop.is_set)
             except RECOVERABLE_ERRORS:
                 logger.warning("enterprise outcome reconciliation remains pending", exc_info=True)
+            from app.application.agent_orchestrator.dependency_runtime import (
+                reconcile_dependency_waits,
+            )
+
+            try:
+                reconcile_dependency_waits(
+                    repository=self._run_repo,
+                    queue=self._execution_repo,
+                    cursor=self._dependency_wait_cursor,
+                    stopped=self._stop.is_set,
+                )
+            except RECOVERABLE_ERRORS:
+                logger.warning("original dependency waits remain pending", exc_info=True)
             try:
                 resume_ready_xiaox_runs(
                     repository=self._run_repo,
@@ -437,8 +451,13 @@ class AgentTaskDispatcher:
                 error_code = "worker_run_unavailable"
             else:
                 state, error_code = dispatched_run_state(run)
-        except EltCheckpointWorkerExited:
+        except EltCheckpointWorkerExited as exc:
             abandon = True
+            from app.application.agent_orchestrator.elt_checkpoint_recovery import (
+                record_checkpoint_resource_exit,
+            )
+
+            record_checkpoint_resource_exit(repository, exc)
             try:
                 self._execution_repo.heartbeat(
                     execution.run_id,

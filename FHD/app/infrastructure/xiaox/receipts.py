@@ -61,6 +61,8 @@ def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
                     key: value
                     for key, value in child_metadata.items()
                     if not key.startswith("verification")
+                    and key
+                    not in {"resource_claim", "resource_children", "resource_not_dispatched"}
                 },
                 "source": "xiaox_child_receipt",
                 "child_run_id": child_id,

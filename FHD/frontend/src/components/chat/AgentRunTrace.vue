@@ -18,6 +18,13 @@
         <summary>诊断信息</summary>
         <pre>{{ executionObservationDetails(trace) }}</pre>
       </details>
+      <details v-if="dependencyDiagram" class="art-dependency-graph" data-testid="dependency-graph" :open="graphOpen">
+        <summary @click.prevent="graphOpen = !graphOpen">任务依赖 · {{ trace.dependency_graph?.nodes.length }} 项</summary>
+        <div v-if="graphOpen" class="art-dependency-content">
+          <p>粗边框表示当前依赖关键路径。{{ trace.dependency_graph?.critical_path.uncertainty === 'unknown' ? '耗时样本不足，仅作执行顺序参考。' : '估时依据已有调用记录，仍受资源与等待条件影响。' }}</p>
+          <MessageBody :content="dependencyDiagram" />
+        </div>
+      </details>
       <div class="art-stream">
         <details
           v-for="(phase, idx) in trace.phases"
@@ -109,6 +116,8 @@ import type {
   TraceRunPhase,
   TraceToolPhase,
 } from '@/utils/agentRunTraceModel'
+import MessageBody from './MessageBody.vue'
+import { traceToMermaid } from '@/utils/agentRunTraceToMermaid'
 import { executionObservationDetails } from '@/utils/agentRunTraceModel'
 import { getToolPermission, setToolPermission, type ToolPermissionScope } from '@/utils/toolPermissionCache'
 
@@ -172,7 +181,12 @@ const statusLabel = computed(() => STATUS_LABELS[props.trace.status] || props.tr
 const defaultOpen = computed(() => props.trace.status === 'waiting')
 const userOpen = ref<boolean>()
 const phaseOpen = ref<Record<string, boolean>>({})
-watch(() => props.trace.run_id, () => { userOpen.value = undefined; phaseOpen.value = {} })
+const graphOpen = ref(false)
+const dependencyDiagram = computed(() => {
+  const source = traceToMermaid(props.trace)
+  return source ? '```mermaid\n' + source + '\n```' : ''
+})
+watch(() => props.trace.run_id, () => { userOpen.value = undefined; phaseOpen.value = {}; graphOpen.value = false })
 const toolPhases = computed(() => props.trace.phases.filter((phase): phase is TraceToolPhase => phase.kind === 'tool'))
 const toolCount = computed(() => toolPhases.value.length)
 

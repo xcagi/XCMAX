@@ -162,6 +162,7 @@ jobs:
             tests/test_application/test_agent_task_admission.py \
             tests/test_application/test_task_execution_repository.py \
             tests/test_application/test_task_event_durability.py \
+            tests/application/test_dependency_database_transactions.py \
             tests/test_application/test_task_dispatcher.py \
             tests/test_application/test_agent_loop.py \
             tests/application/test_employee_runtime_write_approval.py \

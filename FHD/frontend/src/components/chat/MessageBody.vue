@@ -5,6 +5,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { Mermaid } from 'mermaid'
 import { sanitizeChatBubbleMarkdown } from '@/utils/sanitizeHtml'
 import { sanitizeMermaidSource } from '@/utils/mermaidSanitize'
 import { shouldDeferMarkdownWhileStreaming } from '@/utils/chatMarkdownStreaming'
@@ -30,13 +31,10 @@ const rendered = computed(() => {
   return html
 })
 
-let mermaidApi: {
-  initialize: (config?: Record<string, unknown>) => void
-  run: (options?: Record<string, unknown>) => Promise<void>
-} | null = null
+let mermaidApi: Mermaid | null = null
 let mermaidInit = false
 
-async function getMermaid() {
+async function getMermaid(): Promise<Mermaid> {
   if (!mermaidApi) {
     const mod = await import('mermaid')
     mermaidApi = mod.default

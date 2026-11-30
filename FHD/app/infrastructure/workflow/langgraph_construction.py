@@ -90,14 +90,23 @@ class LangGraphConstructionMixin:
         exclusive_node_ids = frozenset(
             node.node_id for node in plan.nodes if not _ReadersWriterGate.is_reader(node)
         )
+        governed_dependencies = getattr(self, "_dependency_provider", None) is not None or any(
+            node.condition or node.input_bindings or node.join != "all_success"
+            for node in plan.nodes
+        )
         serial_scheduler = (
             not parallel
+            or governed_dependencies
+            or bool((runtime_context or {}).get("node_statuses"))
             or bool(exclusive_node_ids)
             or any(node.branches or node.next or len(node.depends_on) > 1 for node in plan.nodes)
         )
         if serial_scheduler and "__xcagi_schedule__" in {node.node_id for node in plan.nodes}:
             raise ValueError("计划节点占用了 LangGraph 调度保留标识")
-        gate = _ReadersWriterGate(parallel)
+        gate = _ReadersWriterGate(
+            parallel,
+            resource_parallel_node_ids=frozenset(getattr(self, "_resource_parallel_node_ids", ())),
+        )
         effective = state_schema or self._state_schema
         graph = StateGraph(self._schema(runtime_context, effective))
         for node in plan.nodes:
@@ -112,10 +121,11 @@ class LangGraphConstructionMixin:
                     block_unselected=parallel and not serial_scheduler,
                     dependent_node_ids=self._dependent_nodes(plan, node.node_id),
                     exclusive_node_ids=exclusive_node_ids,
+                    legacy_failure_blocked=not governed_dependencies,
                 ),
             )
         if serial_scheduler:
-            self._add_serial_scheduler(graph, plan)
+            self._add_serial_scheduler(graph, plan, parallel=parallel)
         else:
             self._add_edges(graph, plan)
         return graph
@@ -385,7 +395,9 @@ class LangGraphConstructionMixin:
             "results": Annotated[list, operator.add],
             "failure": Annotated[dict, _merge_dict],
             "message": str,
-            "next_node": str,
+            "next_node": Any,
+            "node_statuses": Annotated[dict, _merge_dict],
+            "dependency_decisions": Annotated[dict, _merge_dict],
         }
         # Schema-declared keys get graph channels that mirror their merge semantics
         # (append → list reducer, merge_dict → dict reducer, set → LastValue).
@@ -428,6 +440,8 @@ class LangGraphConstructionMixin:
         state.setdefault("executed", [])
         state.setdefault("blocked", [])
         state.setdefault("results", [])
+        state.setdefault("node_statuses", {})
+        state.setdefault("dependency_decisions", {})
         if self._native_checkpointer is not None:
             # A new input on an existing native thread must clear old failure
             # channels; stateless runs retain their existing context shape.
@@ -474,8 +488,15 @@ class LangGraphConstructionMixin:
             path_map["__end__"] = END
             graph.add_conditional_edges(n.node_id, self._make_route_fn(n, targets), path_map)
 
-    def _add_serial_scheduler(self, graph: StateGraph, plan: PlanGraph) -> None:
-        """Schedule one ready node per graph turn, preserving AND deps and OR routes."""
+    def _add_serial_scheduler(
+        self, graph: StateGraph, plan: PlanGraph, *, parallel: bool = False
+    ) -> None:
+        """Release a deterministic ready wave inside the original LangGraph."""
+        from app.application.workflow.dependency_contracts import (
+            evaluate_control_dependencies,
+            evaluate_node_dependencies,
+        )
+
         schedule_id = "__xcagi_schedule__"
         nodes = list(plan.nodes)
         node_ids = {node.node_id for node in nodes}
@@ -484,8 +505,14 @@ class LangGraphConstructionMixin:
             if self._failure_halts_graph(state):
                 return {"next_node": "__end__"}
             executed = set(state.get("executed") or [])
-            blocked = set(state.get("blocked") or [])
+            skipped = set(state.get("blocked") or [])
             outputs = state.get("node_outputs") or {}
+            statuses = {node.node_id: "pending" for node in nodes}
+            statuses.update(state.get("node_statuses") or {})
+            for node_id in executed:
+                output = outputs.get(node_id, {})
+                statuses[node_id] = "failed" if output.get("success") is False else "completed"
+            statuses.update(dict.fromkeys(skipped, "skipped"))
             if any(
                 isinstance(outputs.get(nid), dict)
                 and (
@@ -495,72 +522,172 @@ class LangGraphConstructionMixin:
                 for nid in executed
             ):
                 return {"next_node": "__end__"}
-            newly_blocked: list[str] = []
-            while True:
-                progressed = False
+            provider = getattr(self, "_dependency_provider", None)
+            host = provider() if provider is not None else {}
+            if provider is not None:
+                outputs = host.get("outputs", {})
+            evidence = host.get("evidence", {})
+            scope = host.get("scope")
+            versions = host.get("output_versions", {})
+            statuses.update(host.get("statuses", {}))
+            if provider is not None:
+                frozen = set(host.get("frozen_node_ids", ()))
+                # Persisted route skips are a projection, not receipts. Current
+                # host calls freeze dispatched facts; unstarted skips are
+                # recomputed from their original routing sources each wave.
+                skipped = {
+                    nid
+                    for nid, status in host.get("statuses", {}).items()
+                    if status == "skipped" and nid in frozen
+                }
+                for nid, status in statuses.items():
+                    if status == "skipped" and nid not in frozen:
+                        statuses[nid] = "pending"
+            statuses.update(dict.fromkeys(skipped, "skipped"))
+            invalidated = set(host.get("invalidated", ()))
+            decisions: dict[str, Any] = {}
+            ready: list[WorkflowNode] = []
+            newly_skipped: list[str] = []
+            # At most one pass per node can add a skip; no open-ended recovery loop.
+            for _ in range(len(nodes) + 1):
+                changed = False
+                ready = []
                 for node in nodes:
                     nid = node.node_id
-                    if nid in executed or nid in blocked or nid in newly_blocked:
+                    if nid in executed or nid in skipped:
                         continue
-                    if any(dep in blocked or dep in newly_blocked for dep in node.depends_on):
-                        newly_blocked.append(nid)
-                        progressed = True
-                        continue
-                    if any(dep not in executed for dep in node.depends_on):
-                        continue
-                    routers = [source for source in nodes if nid in self._candidates(source)]
-                    if any(
-                        source.node_id not in executed | blocked | set(newly_blocked)
-                        for source in routers
-                    ):
-                        continue
-                    if any(
-                        source.node_id in executed
-                        and source.node_id not in blocked
-                        and not isinstance(outputs.get(source.node_id), dict)
-                        for source in routers
-                    ):
-                        return {
-                            "next_node": "__end__",
-                            "blocked": newly_blocked,
-                            "failure": {
-                                "node_id": nid,
-                                "error": "条件路由缺少已执行节点的结果证据",
-                                "recovery_hint": "检查 checkpoint 中的路由输出后再恢复。",
-                            },
-                            "workflow_status": {"state": "blocked", "message": "路由证据不完整"},
+                    if nid in invalidated:
+                        decisions[nid] = {
+                            "state": "invalid",
+                            "reasons": ["上游业务事实已失效，等待原始回执核对或补偿"],
                         }
-                    selected_by_router = any(
-                        source.node_id in executed
-                        and self._resolve_successor(source, outputs.get(source.node_id, {})) == nid
-                        for source in routers
-                    )
-                    if routers and not selected_by_router:
-                        newly_blocked.append(nid)
-                        progressed = True
                         continue
-                    return {"next_node": nid, "blocked": newly_blocked}
-                if not progressed:
+                    control = evaluate_control_dependencies(plan, node, statuses, outputs)
+                    if control is not None:
+                        decisions[nid] = {
+                            "state": control.state,
+                            "reasons": list(control.reasons),
+                            "sources": list(control.sources),
+                        }
+                        if control.state == "skipped":
+                            skipped.add(nid)
+                            newly_skipped.append(nid)
+                            statuses[nid] = "skipped"
+                            changed = True
+                        continue
+                    verdict = evaluate_node_dependencies(
+                        plan,
+                        node,
+                        statuses,
+                        outputs,
+                        evidence,
+                        scope=scope,
+                        output_versions=versions,
+                        validate=False,
+                    )
+                    decisions[nid] = {
+                        "state": verdict.state,
+                        "reasons": list(verdict.reasons),
+                        "sources": list(verdict.sources),
+                    }
+                    if verdict.ready:
+                        ready.append(node)
+                if not changed:
                     break
-            remaining = node_ids - executed - blocked - set(newly_blocked)
-            if remaining:
-                return {
-                    "next_node": "__end__",
-                    "blocked": newly_blocked,
-                    "failure": {
-                        "node_id": schedule_id,
-                        "error": "LangGraph 无法找到满足依赖与路由条件的后续节点",
-                        "recovery_hint": "计划已暂停；请检查依赖和分支证据后重新规划。",
-                    },
-                    "workflow_status": {"state": "blocked", "message": "计划执行进入死端"},
+            update: dict[str, Any] = {
+                "blocked": newly_skipped,
+                "node_statuses": statuses,
+                "dependency_decisions": decisions,
+            }
+            if ready:
+                from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+                from app.application.workflow.ready_batch_optimizer import (
+                    select_optimized_ready_batch,
+                )
+                from app.application.workflow.resource_policy import (
+                    ResourceDemand,
+                    resolve_resources,
+                )
+
+                settings = host.get("scheduling") or {}
+                allowed_writes = frozenset(getattr(self, "_resource_parallel_node_ids", ()))
+                demands, costs = {}, {}
+                for node in ready:
+                    spec = get_tool_action_spec(node.tool_id, node.action)
+                    costs[node.node_id] = int(getattr(spec, "cost_units", 0) or 0)
+                    if (
+                        not _ReadersWriterGate.is_reader(node)
+                        and node.node_id not in allowed_writes
+                    ):
+                        demands[node.node_id] = [ResourceDemand("host", "*", "*", "write")]
+                        continue
+                    try:
+                        demands[node.node_id] = resolve_resources(
+                            node,
+                            spec,
+                            tenant_id=str(getattr(scope, "tenant_id", "")),
+                        )
+                    except ValueError:
+                        # Bound parameters may not exist until dispatch. Never
+                        # use that uncertainty to claim distinct resources.
+                        demands[node.node_id] = [ResourceDemand("host", "*", "*", "write")]
+                quota = min(32, max(1, int(settings.get("max_parallel", 4)))) if parallel else 1
+                if any(
+                    not _ReadersWriterGate.is_reader(node) and node.node_id not in allowed_writes
+                    for node in nodes
+                ):
+                    # An unapproved writer retains the original fail-stop batch
+                    # boundary, including reads that precede its decision.
+                    quota = 1
+                batch = select_optimized_ready_batch(
+                    plan,
+                    [node.node_id for node in ready],
+                    demands,
+                    max_parallel=quota,
+                    budget_units=settings.get("budget_units"),
+                    costs=costs,
+                    estimates=settings.get("estimates"),
+                    priorities=settings.get("priorities"),
+                    deadlines=settings.get("deadlines"),
+                    waiting_since=settings.get("waiting_since"),
+                    completed=sorted(executed | skipped),
+                    now=settings.get("now"),
+                    enabled=settings.get("optimizer_enabled") is True,
+                )
+                for node_id, reason in batch["blocked"].items():
+                    decisions[node_id] = {
+                        **decisions[node_id],
+                        "state": "waiting",
+                        "reasons": [reason],
+                    }
+                update["next_node"] = batch["ready"] or "__end__"
+                update["workflow_status"] = {
+                    "state": "running" if batch["ready"] else "blocked",
+                    "scheduling": batch,
+                    **(
+                        {"dependency_wait": True, "message": "任务等待资源、并发配额或预算"}
+                        if not batch["ready"]
+                        else {}
+                    ),
                 }
-            return {"next_node": "__end__", "blocked": newly_blocked}
+                return update
+            remaining = node_ids - executed - skipped
+            update["next_node"] = "__end__"
+            if remaining:
+                update["workflow_status"] = {
+                    "state": "blocked",
+                    "message": "任务等待依赖条件或原始业务证据",
+                    "waiting_node_ids": sorted(remaining),
+                    "dependency_wait": True,
+                }
+            return update
 
-        def route(state: dict[str, Any]) -> str:
-            target = str(state.get("next_node") or "__end__")
-            return target if target in node_ids else "__end__"
+        def route(state: dict[str, Any]) -> Any:
+            selected = state.get("next_node")
+            if isinstance(selected, list) and selected and all(nid in node_ids for nid in selected):
+                return selected
+            return "__end__"
 
-        # The state schema is generated at runtime, so its TypedDict is not static.
         cast(Any, graph).add_node(schedule_id, schedule)
         graph.add_edge(START, schedule_id)
         for node in nodes:
@@ -583,13 +710,15 @@ class LangGraphConstructionMixin:
     @classmethod
     def _dependent_nodes(cls, plan: PlanGraph, failed_node_id: str) -> list[str]:
         """Include dependency and routed descendants, leaving unrelated branches runnable."""
+        from app.application.workflow.dependency_contracts import node_dependency_sources
+
         blocked = {failed_node_id}
         while True:
             previous = set(blocked)
             for node in plan.nodes:
                 if node.node_id in blocked:
                     blocked.update(cls._candidates(node))
-                elif any(dependency in blocked for dependency in node.depends_on):
+                elif any(dependency in blocked for dependency in node_dependency_sources(node)):
                     blocked.add(node.node_id)
             if blocked == previous:
                 return sorted(blocked - {failed_node_id})
@@ -635,6 +764,7 @@ class LangGraphConstructionMixin:
         block_unselected: bool = True,
         dependent_node_ids: list[str] | None = None,
         exclusive_node_ids: frozenset[str] = frozenset(),
+        legacy_failure_blocked: bool = True,
     ) -> Any:
         nid = node.node_id
         candidates = set(self._candidates(node))
@@ -650,6 +780,7 @@ class LangGraphConstructionMixin:
                 "executed": [nid],
                 "results": [self._result_dict(result)],
                 "node_outputs": {nid: result.output},
+                "node_statuses": {nid: "completed" if result.success else "failed"},
                 "workflow_trace": [self._trace_entry(result)],
             }
             if result.success:
@@ -677,7 +808,13 @@ class LangGraphConstructionMixin:
                     - set(state.get("blocked") or [])
                     - set(dependent_node_ids or [])
                 )
-                affected = dependent_node_ids if isolated else plan_node_ids
+                affected = (
+                    dependent_node_ids
+                    if isolated and legacy_failure_blocked
+                    else []
+                    if isolated
+                    else plan_node_ids
+                )
                 update["blocked"] = [p for p in (affected or []) if p not in done]
                 update["failure"] = {
                     "node_id": nid,

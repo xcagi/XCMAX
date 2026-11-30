@@ -607,6 +607,10 @@ def verified_effect_receipt(run: AgentRun, step: AgentStep) -> bool:
 
 
 def summarize_verification(run: AgentRun) -> dict[str, Any]:
+    from app.application.agent_orchestrator.plan_revision import remaining_dependency_recovery
+
+    recovery = remaining_dependency_recovery(run)
+    historical = set(recovery["historical_node_ids"]) if recovery else set()
     reports = []
     for step in run.steps:
         call = latest_step_call(run, step)
@@ -633,30 +637,57 @@ def summarize_verification(run: AgentRun) -> dict[str, Any]:
                     "checks": [],
                 }
             )
+    for report in reports:
+        if report["node_id"] in historical:
+            report["obligation"] = "historical_invalidated"
+    current = [report for report in reports if report["node_id"] not in historical]
+    required_goals = set(recovery["goal_contracts"]) if recovery else set()
+    verified_goals = {
+        step.node_id
+        for step in run.steps
+        if step.node_id in required_goals and verified_effect_receipt(run, step)
+    }
     status = next(
         (
             status
             for status in ("failed", "inconclusive", "pending", "not_verified")
-            if any(report.get("status") == status for report in reports)
+            if any(report.get("status") == status for report in current)
         ),
         "verified"
-        if any(report.get("status") == "verified" for report in reports)
+        if any(report.get("status") == "verified" for report in current)
         else "not_required"
-        if reports
+        if current
         else "not_verified",
     )
-    return {
+    summary = {
         "protocol": PROTOCOL,
-        "status": status,
-        "accepted": bool(reports) and all(r.get("status") in ACCEPTED_STATUSES for r in reports),
-        "independently_verified_steps": sum(r.get("status") == "verified" for r in reports),
-        "contract_only_steps": sum(r.get("status") == "not_required" for r in reports),
+        "status": "pending" if required_goals - verified_goals else status,
+        "accepted": bool(current)
+        and not (required_goals - verified_goals)
+        and all(r.get("status") in ACCEPTED_STATUSES for r in current),
+        "independently_verified_steps": sum(r.get("status") == "verified" for r in current),
+        "contract_only_steps": sum(r.get("status") == "not_required" for r in current),
         "steps": reports,
     }
+    if recovery:
+        summary["remaining_recovery"] = {
+            "recovery_id": recovery["recovery_id"],
+            "historical_node_ids": sorted(historical),
+            "required_goal_node_ids": sorted(required_goals),
+            "verified_goal_node_ids": sorted(verified_goals),
+        }
+    return summary
 
 
 def verification_blocked(run: AgentRun) -> bool:
-    return any(step_verification_blocked(run, step) for step in run.steps)
+    from app.application.agent_orchestrator.plan_revision import remaining_dependency_recovery
+
+    recovery = remaining_dependency_recovery(run)
+    historical = set(recovery["historical_node_ids"]) if recovery else set()
+    return any(
+        step.node_id not in historical and step_verification_blocked(run, step)
+        for step in run.steps
+    )
 
 
 def project_verification(run: AgentRun) -> dict[str, Any]:

@@ -120,6 +120,11 @@ def mcp_tool_definitions(
     """Use MCP SDK types; schema is glue around the existing capability catalog."""
     from mcp.types import Tool
 
+    from app.domain.task_lifecycle.goal_review_models import PlanToolAction
+
+    plan_schema = PlanToolAction.model_json_schema()
+    plan_definitions = plan_schema.pop("$defs", {})
+
     fields: dict[str, dict[str, str | list[str]]] = {
         "tool_id": {"type": "string"},
         "action": {"type": "string"},
@@ -148,6 +153,12 @@ def mcp_tool_definitions(
             "读取当前能力的精确参数和结果契约、风险及 schema_digest；执行动作必须使用此摘要。",
             fields,
             ["tool_id", "action"],
+        ),
+        (
+            "prepare_plan",
+            "为确有依赖的多步任务提交结构化依赖图。每个节点引用当前 request 或 capability:工具.动作 原文并说明理由，schema_digest 必须来自能力描述。登记只校验和保存，不执行。后续 execute_action 的 call_id 必须等于 node_id；已登记图不能覆盖原执行事实。",
+            {"nodes": {"type": "array", "minItems": 1, "maxItems": 64, "items": plan_schema}},
+            ["nodes"],
         ),
         (
             "execute_action",
@@ -194,6 +205,9 @@ def mcp_tool_definitions(
         if visible != [] or name not in {"capability_describe", "execute_action"}
         for description, props, required in [definitions_by_name[name]]
     ]
+    for tool in tools:
+        if tool.name == "prepare_plan":
+            tool.input_schema["$defs"] = plan_definitions
     if visible is None or ("employee", "execute") in visible:
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 

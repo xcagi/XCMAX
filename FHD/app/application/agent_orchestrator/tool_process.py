@@ -1011,7 +1011,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 
         if elt_claim[2] < DEFAULT_MAX_ATTEMPTS:
-            raise EltCheckpointWorkerExited
+            raise EltCheckpointWorkerExited(worker=process)
     return {
         "outcome": "unknown",
         "error_code": "tool_worker_exited" if early_exit else "tool_worker_incomplete",

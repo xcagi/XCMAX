@@ -626,6 +626,7 @@ def pause_for_ambiguous_target(
     field_path: list[str | int] | None = None,
     reference: str = "",
     projections: list[Any] | None = None,
+    _step_id: str | None = None,
 ) -> bool:
     """执行期把「多候选引用」转为澄清：插入 clarify 步骤并等待用户选择。"""
     from app.application.workflow.workflow_types import WorkflowNode, plan_from_dict, plan_to_dict
@@ -633,6 +634,7 @@ def pause_for_ambiguous_target(
     candidates = _candidate_rows(rows, projections)
     if not candidates:
         return False
+    previous = deepcopy(run)
     target_field = str(field or "id")
     labels: list[str] = []
     for index, candidate in enumerate(candidates, start=1):
@@ -650,6 +652,12 @@ def pause_for_ambiguous_target(
     if field_path:
         detail.update(field_path=list(field_path), reference=reference)
     plan = plan_from_dict(run.metadata.get("plan")) if run.metadata.get("plan") else None
+    if plan is not None:
+        from app.application.agent_orchestrator.plan_revision import MAX_PLAN_REVISIONS
+
+        history = run.metadata.get("plan_revisions") or []
+        if not isinstance(history, list) or len(history) >= MAX_PLAN_REVISIONS:
+            return False
     used_ids = {item.node_id for item in run.steps}
     if plan is not None:
         used_ids.update(node.node_id for node in plan.nodes)
@@ -690,6 +698,9 @@ def pause_for_ambiguous_target(
             "candidates": candidates,
         },
     )
+    if _step_id is not None:
+        # The pure revision validator recreates this exact question identity.
+        clarify_step.step_id = _step_id
     if reference and field_path:
         from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
@@ -730,4 +741,10 @@ def pause_for_ambiguous_target(
         "前序结果存在多个候选，已暂停并请求用户选择",
         {"node_id": step.node_id, "candidates": len(candidates), "field": target_field},
     )
+    if plan is not None:
+        from app.application.agent_orchestrator.plan_revision import (
+            stage_host_clarification_revision,
+        )
+
+        stage_host_clarification_revision(previous, run, plan, clarify_step)
     return True

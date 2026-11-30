@@ -114,6 +114,7 @@ def safe_continuation_error(
     run: AgentRun, *, approved_unsubmitted_step_id: str = "", elt_checkpoint_step_id: str = ""
 ) -> str:
     """Check persisted receipts and today's registry before any automatic replay."""
+    from app.application.agent_orchestrator.plan_revision import remaining_dependency_recovery
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
 
@@ -124,8 +125,13 @@ def safe_continuation_error(
     plan = plan_from_dict(run.metadata.get("plan"))
     if plan is None or not plan.nodes or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
         return "持久化计划缺失或无效，不能自动恢复"
-    steps = {step.node_id: step for step in run.steps}
-    if len(steps) != len(run.steps) or set(steps) != {node.node_id for node in plan.nodes}:
+    recovery = remaining_dependency_recovery(run)
+    auxiliary = set(recovery["auxiliary_node_ids"]) if recovery else set()
+    historical = set(recovery["historical_node_ids"]) if recovery else set()
+    steps = {step.node_id: step for step in run.steps if step.node_id not in auxiliary}
+    if len(steps) != len(run.steps) - len(auxiliary) or set(steps) != {
+        node.node_id for node in plan.nodes
+    }:
         return "计划与执行步骤不一致，不能恢复"
     approval_ids = plan.metadata.get("approval_required_node_ids") or []
     if not isinstance(approval_ids, list) or any(str(value) not in steps for value in approval_ids):
@@ -134,9 +140,6 @@ def safe_continuation_error(
         step = steps[node.node_id]
         from app.application.agent_orchestrator.result_verification import verified_step_output
 
-        observed = verified_step_output(run, step) if step.status == "completed" else step.output
-        if execution_result_requires_reconciliation(observed):
-            return "步骤执行结果尚需人工核对，不能恢复执行"
         if (node.tool_id, node.action, node.params, node.depends_on) != (
             step.tool_id,
             step.action,
@@ -144,6 +147,11 @@ def safe_continuation_error(
             step.depends_on,
         ):
             return "原计划与执行步骤已变化，不能恢复"
+        if node.node_id in historical:
+            continue  # The CAS proof preserves this known invalid receipt as history.
+        observed = verified_step_output(run, step) if step.status == "completed" else step.output
+        if execution_result_requires_reconciliation(observed):
+            return "步骤执行结果尚需人工核对，不能恢复执行"
         if step.status == "completed":
             if observed.get("success") is not True or execution_result_error(observed):
                 return "已完成步骤缺少成功回执，需要人工核对"
@@ -151,6 +159,11 @@ def safe_continuation_error(
         if step.status == "skipped":
             continue
         spec = get_tool_action_spec(step.tool_id, step.action)
+        if recovery and step.status == "pending" and not (step.attempt_count or step.started_at):
+            # New remaining work reaches normal live approval/budget admission;
+            # this is never permission to retry an already dispatched action.
+            if spec is not None:
+                continue
         if (
             step.risk == "high"
             and spec is not None

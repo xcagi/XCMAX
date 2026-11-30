@@ -413,6 +413,11 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 if not admitted:
                     return replay(published)
                 run = published
+                from app.application.agent_orchestrator.resource_claims import (
+                    register_resource_child,
+                )
+
+                register_resource_child(self._repo, run)
             if auto_execute:
                 self._execute_with_durable_lease(run, runtime_context=dict(runtime_context or {}))
             return checkpoint(run)
@@ -926,10 +931,18 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.error = graph_error
             run.add_event("workflow.graph_rejected", run.error)
             return
+        if "dependency_original_plan" not in run.metadata:
+            run.metadata["dependency_original_plan"] = copy.deepcopy(plan_to_dict(plan))
         self._apply_repair_policy(run, plan_metadata)
         self._attach_artifacts_from_payload(run, plan_metadata, source="plan.metadata")
         self._refresh_artifact_metadata(run)
         run.status = "queued" if run.steps else "blocked"
+        if not graph_error and plan.nodes:
+            from app.application.agent_orchestrator.dependency_runtime import (
+                record_dependency_decisions,
+            )
+
+            record_dependency_decisions(run, {})
         if not run.steps:
             from app.application.workflow.sql_execution_policy import (
                 REFUSAL_CODE,
@@ -978,6 +991,18 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any],
         approved_step_id: str = "",
     ) -> None:
+        # A child-wait receipt describes this exact pause, not a general grant
+        # for descendants to ignore a later blocked state.
+        run.metadata.pop("child_result_wait", None)
+        from app.application.agent_orchestrator.dependency_runtime import dependency_wait_expired
+
+        if dependency_wait_expired(run):
+            run.status, run.error = "timed_out", "等待依赖已超过原任务约定期限"
+            run.add_event(
+                "workflow.dependency_wait_timed_out", run.error, {"execution_started": False}
+            )
+            self._repo.save(run)
+            return
         if not run.steps:
             run.status = "blocked"
             run.error = run.error or "planner returned no executable steps"
@@ -993,6 +1018,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             self._repo.save(run)
             return
         from app.application.agent_orchestrator.result_verification import (
+            latest_step_call,
             project_verification,
             verification_blocked,
             verified_enterprise_admission,
@@ -1003,15 +1029,33 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.status, run.error = "blocked", "独立结果核验尚未通过，请先核验原执行回执"
             self._repo.save(run)
             return
+        from app.application.agent_orchestrator.plan_revision import remaining_dependency_recovery
+
+        remaining_recovery = remaining_dependency_recovery(run)
+        historical = set(remaining_recovery["historical_node_ids"]) if remaining_recovery else set()
         node_outputs: dict[str, Any] = {
             step.node_id: verified_step_output(run, step)
             for step in run.steps
-            if step.status == "completed"
+            if step.status == "completed" and step.node_id not in historical
         }
 
         def pause_for_enterprise_readback() -> None:
             run.status, run.error = "blocked", "子任务已受理，尚未独立核验业务结果"
             run.final_output["node_outputs"] = dict(node_outputs)
+            run.metadata["child_result_wait"] = {
+                "calls": [
+                    {
+                        "call_id": call.call_id,
+                        "report_sha256": (call.metadata.get("verification") or {}).get(
+                            "report_sha256"
+                        ),
+                        "child_run_ids": sorted(call.metadata.get("resource_children") or {}),
+                    }
+                    for step in run.steps
+                    if verified_enterprise_admission(run, step)
+                    and (call := latest_step_call(run, step)) is not None
+                ]
+            }
 
         if any(verified_enterprise_admission(run, step) for step in run.steps):
             pause_for_enterprise_readback()
@@ -1032,6 +1076,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.add_event("workflow.graph_rejected", run.error, {"run_id": run.run_id})
             self._repo.save(run)
             return
+        if recovery := remaining_dependency_recovery(run):
+            for node_id in recovery["auxiliary_node_ids"]:
+                steps_by_node.pop(node_id, None)
         if {node.node_id for node in plan.nodes} != set(steps_by_node):
             run.status, run.error = "blocked", "计划图节点与已保存执行步骤不一致，拒绝执行"
             unsafe = _mark_prior_effects_for_reconciliation(run, "workflow_node_set_mismatch")
@@ -1262,11 +1309,15 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     "error_code": "plan_node_binding_invalid",
                     "message": run.error,
                 }
+            from app.application.workflow.dependency_contracts import node_dependency_sources
+
+            plan_node = next(node for node in plan.nodes if node.node_id == step.node_id)
             validation = validate_tool_call(
                 tool_id,
                 action,
                 step.params,
-                allow_references_from=set(step.depends_on),
+                allow_references_from=node_dependency_sources(plan_node),
+                allow_missing_fields=set(plan_node.input_bindings),
             )
             if not validation.ok or validation.spec is None:
                 step.status = "failed"
@@ -1318,19 +1369,51 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     },
                 )
                 step.risk, step.idempotent = server_risk, server_idempotent
-                plan_node = next(
-                    (node for node in plan.nodes if node.node_id == step.node_id), None
-                )
-                if plan_node is not None:
-                    plan_node.risk, plan_node.idempotent = server_risk, server_idempotent
-                    run.metadata["plan"] = plan_to_dict(plan)
-            outputs = state.get("node_outputs")
-            outputs = outputs if isinstance(outputs, dict) else node_outputs
+                plan_node.risk, plan_node.idempotent = server_risk, server_idempotent
+                run.metadata["plan"] = plan_to_dict(plan)
+            from app.application.agent_orchestrator.dependency_runtime import dependency_context
+
+            # Checkpoint/state is a scheduling view, never a replacement data receipt.
+            outputs = dependency_context(run, self._repo)["outputs"]
             if self._apply_requested_control(run):
                 stopped_for_interaction = True
                 return {"success": True, "requires_confirmation": True}
             original_params = copy.deepcopy(step.params)
+            if plan_node.input_bindings:
+                from app.application.agent_orchestrator.dependency_runtime import dependency_context
+                from app.application.workflow.dependency_contracts import (
+                    DependencyBindingError,
+                    bind_inputs,
+                )
+
+                try:
+                    step.params = bind_inputs(
+                        plan_node,
+                        outputs,
+                        output_versions=dependency_context(run, self._repo)["output_versions"],
+                    )
+                except DependencyBindingError as exc:
+                    run.status, run.error = "blocked", str(exc)
+                    run.metadata["dependency_wait"] = True
+                    stopped_for_interaction = True
+                    return {
+                        "success": False,
+                        "error_code": "dependency_binding_invalid",
+                        "message": run.error,
+                    }
+            self._repo.save(run)
+            before_references = copy.deepcopy(run)
             if refuse_unresolved_step(run, step, outputs):
+                previous_revision = (before_references.metadata.get("plan") or {}).get(
+                    "revision", 1
+                )
+                current_revision = (run.metadata.get("plan") or {}).get("revision", 1)
+                if current_revision != previous_revision:
+                    from app.application.agent_orchestrator.plan_revision import (
+                        commit_host_clarification,
+                    )
+
+                    commit_host_clarification(self._repo, before_references, run)
                 stopped_for_interaction = True
                 return dict(
                     step.output
@@ -1469,6 +1552,14 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     self._mark_budget_exceeded(run, step, budget, node_outputs=outputs)
                     return {"success": False, "error_code": "budget_exceeded", "message": run.error}
                 self._execute_step(run, step, runtime_context=runtime_context, node_outputs=outputs)
+                if (run.metadata.get("resource_wait") or {}).get("node_id") == step.node_id:
+                    stopped_for_interaction = True
+                    return {
+                        "success": False,
+                        "execution_state": "blocked",
+                        "error_code": "dependency_resource_wait",
+                        "message": run.error,
+                    }
                 from app.application.agent_orchestrator.result_verification import (
                     step_verification_blocked,
                 )
@@ -1594,11 +1685,30 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         "thread_id": thread_id,
                     }
                     self._repo.save(run)
+                from app.application.agent_orchestrator.dependency_runtime import dependency_context
+
+                # Only the live host contract and autonomy gate can opt a writer
+                # into parallel slots; every call still acquires its SQL claim.
+                parallel_writers = frozenset(
+                    node.node_id
+                    for node in plan.nodes
+                    if (spec := get_tool_action_spec(node.tool_id, node.action)) is not None
+                    and bool(spec.policy.get("resources"))
+                    and spec.idempotent
+                    and not node.input_bindings
+                    and self.auto_execution_decision(steps_by_node[node.node_id], runtime_context)
+                    is not None
+                )
+                runtime.configure_dependencies(
+                    lambda: dependency_context(run, self._repo),
+                    parallel_writers=parallel_writers,
+                )
                 graph_result = runtime.run(
                     plan,
                     runtime_context={
                         **runtime_context,
                         "node_outputs": node_outputs,
+                        "node_statuses": {s.node_id: s.status for s in run.steps},
                         "executed": [s.node_id for s in run.steps if s.status == "completed"],
                         "blocked": [s.node_id for s in run.steps if s.status == "skipped"],
                     },
@@ -1611,6 +1721,26 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.add_event("workflow.graph_rejected", run.error, {"run_id": run.run_id})
             self._repo.save(run)
             return
+        from app.application.agent_orchestrator.dependency_runtime import (
+            record_dependency_decisions,
+        )
+
+        for node_id, state in (graph_result.final_context.get("node_statuses") or {}).items():
+            projected_step = steps_by_node.get(node_id)
+            if (
+                projected_step is not None
+                and state == "skipped"
+                and projected_step.status == "pending"
+                and not projected_step.attempt_count
+            ):
+                projected_step.status, projected_step.error = "skipped", "条件路由未选中该步骤"
+        decisions = graph_result.final_context.get("dependency_decisions") or {}
+        record_dependency_decisions(run, decisions)
+        if (graph_result.final_context.get("workflow_status") or {}).get("dependency_wait"):
+            run.metadata["dependency_wait"] = True
+            run.status, run.error = "blocked", graph_result.message
+        elif graph_result.success:
+            run.metadata.pop("dependency_wait", None)
         for node_id, output in (graph_result.final_context.get("node_outputs") or {}).items():
             if node_id in steps_by_node and isinstance(output, dict):
                 step = steps_by_node[node_id]

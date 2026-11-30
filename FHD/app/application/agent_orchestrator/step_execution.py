@@ -245,6 +245,8 @@ class StepExecution:
                 )
                 self.repository.save(run)
                 return
+            from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
             tool_call = ToolCall(
                 step_id=step.step_id,
                 node_id=step.node_id,
@@ -261,6 +263,8 @@ class StepExecution:
                     "idempotent": step.idempotent,
                     "timeout_seconds": int(getattr(spec, "timeout_seconds", 0) or 0),
                     "attempt_count": attempt_count,
+                    "plan_revision": (run.metadata.get("plan") or {}).get("revision", 1),
+                    "plan_sha256": canonical_hash(run.metadata.get("plan") or {}),
                 },
             )
             authorization_permission = getattr(spec, "permission", "")
@@ -272,8 +276,46 @@ class StepExecution:
             run.tool_calls.append(tool_call)
             project_verification(run)
             self.usage.refresh_run_cost_metadata(run)
+            from app.application.agent_orchestrator.resource_claims import admit_resources
+
+            admission = admit_resources(
+                self.repository,
+                run,
+                tool_call,
+                spec,
+                runtime_context=runtime_context,
+            )
+            if not admission["admitted"]:
+                step.status, run.status = "pending", "blocked"
+                step.error = run.error = "任务等待资源释放或原调用结果核对"
+                tool_call.status, tool_call.cost_units = "failed", 0
+                tool_call.finished_at = utc_now_iso()
+                tool_call.output = {
+                    "success": False,
+                    "error_code": "dependency_resource_wait",
+                    "execution_state": "not_executed",
+                    "retryable": False,
+                    "execution": {"outcome": "not_executed", "committed": False},
+                    "message": run.error,
+                }
+                step.output = copy.deepcopy(tool_call.output)
+                bind_execution_receipt(tool_call)
+                run.metadata["dependency_wait"] = True
+                run.metadata["resource_wait"] = {
+                    "node_id": step.node_id,
+                    "step_id": step.step_id,
+                    "call_id": tool_call.call_id,
+                    "blockers": admission["blockers"],
+                }
+                run.add_event("resource.waiting", run.error, run.metadata["resource_wait"])
+                self.usage.refresh_run_cost_metadata(run)
+                self.repository.save(run)
+                return
+            run.metadata.pop("resource_wait", None)
         ctx = dict(runtime_context or {})
-        self._execute_call(run, step, tool_call, runtime_context, ctx, node_outputs, spec)
+        not_dispatched = self._execute_call(
+            run, step, tool_call, runtime_context, ctx, node_outputs, spec
+        )
         from app.application.agent_orchestrator.tool_permission import absorb_tool_output
 
         run.metadata["runtime_context"] = absorb_tool_output(
@@ -359,6 +401,15 @@ class StepExecution:
         # verification. ToolCall/step completion records execution, while the
         # independent report gates graph progress and the final run status.
         bind_execution_receipt(tool_call)
+        if not_dispatched:
+            tool_call.metadata["resource_not_dispatched"] = {
+                "reason": not_dispatched,
+                "call_id": tool_call.call_id,
+                "claim_sha256": (tool_call.metadata.get("resource_claim") or {}).get(
+                    "claim_sha256"
+                ),
+                "output_sha256": canonical_hash(tool_call.output),
+            }
         project_verification(run)
         self.repository.save(run)
         verify_step_result(run=run, step=step, call=tool_call, context=ctx)
@@ -408,7 +459,8 @@ class StepExecution:
         ctx: dict[str, Any],
         node_outputs: dict[str, Any],
         spec: Any,
-    ) -> None:
+    ) -> str:
+        not_dispatched = ""
         attempt_count = step.attempt_count
         run_trace = ensure_run_trace(run)
         parent_id = run_trace.get("span_id")
@@ -488,6 +540,7 @@ class StepExecution:
             tool_call.metadata["idempotency_key"] = ctx["idempotency_key"]
             validation = self.dependencies.validate(step.tool_id, step.action, step.params)
             if not validation.ok:
+                not_dispatched = "validation"
                 output = {
                     "success": False,
                     "error_code": validation.error_code,
@@ -496,6 +549,7 @@ class StepExecution:
                     "action": validation.action,
                 }
             elif not self.usage.record_tool_usage_entry(run, tool_call):
+                not_dispatched = "billing"
                 output = {
                     "success": False,
                     "error_code": "tool_billing_blocked",
@@ -539,6 +593,9 @@ class StepExecution:
                         "error_type": type(exc).__name__,
                         "message": "工具执行失败",
                     }
+            if not_dispatched:
+                output["execution"] = {"outcome": "not_executed", "committed": False}
+                output["execution_state"] = "not_executed"
             admitted = normalize_tool_execution_result(
                 step,
                 _confirm_customer_create(step, dict(output or {}), runtime_context),
@@ -556,6 +613,7 @@ class StepExecution:
             if step.output.get("success") is not True:
                 step.output["success"] = False
             record_tool_result(span, step.output)
+        return not_dispatched
 
     @staticmethod
     def _record_verification(run: AgentRun, step: AgentStep, call: ToolCall) -> None:
@@ -613,6 +671,8 @@ class StepExecution:
             "step_id": step.step_id,
             "node_id": step.node_id,
             "call_id": tool_call.call_id,
+            "plan_revision": metadata.get("plan_revision"),
+            "plan_sha256": metadata.get("plan_sha256", ""),
             "action": step.action,
             "attempt": step.attempt_count,
             "attempt_count": step.attempt_count,

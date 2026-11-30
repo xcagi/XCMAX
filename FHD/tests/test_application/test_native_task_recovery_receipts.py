@@ -42,6 +42,206 @@ from tests.test_application.test_native_task_recovery import (
 )
 
 
+def _assert_checkpoint_resource_fences(repository, run, execution):
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.elt_checkpoint_recovery import (
+        checkpoint_resource_inheritance,
+    )
+    from app.application.agent_orchestrator.resource_claims import admit_resources
+    from app.application.agent_orchestrator.run_models import ToolCall
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.application.agent_orchestrator.worker_repository import (
+        ClaimedRunRepository,
+        WorkerLeaseLost,
+    )
+
+    original_exit = copy.deepcopy(run.tool_calls[0].metadata["elt_checkpoint_exit"])
+    assert original_exit["process"]["pid"] > 0
+    assert original_exit["process"]["exit_code"] == 23
+    assert original_exit["queue_owner"] == "old"
+    assert original_exit["queue_generation"] == execution.execution_count - 1
+    assert original_exit["approval_sha256"] == canonical_hash(run.metadata["approval_receipt"])
+    stale = copy.deepcopy(run)
+    stale.tool_calls[0].metadata.pop("elt_checkpoint_exit")
+    repository.save(stale)
+    assert repository.get(run.run_id).tool_calls[0].metadata["elt_checkpoint_exit"] == original_exit
+    forged = repository.get(run.run_id)
+    forged.tool_calls[0].metadata["elt_checkpoint_exit"]["process"]["exit_code"] = 0
+    with pytest.raises(ValueError, match="process-exit evidence cannot change"):
+        repository.save(forged)
+
+    previous = copy.deepcopy(run)
+    assert AgentOrchestrator(repository=repository)._prepare_expired_execution_recovery(previous)
+    candidate = copy.deepcopy(previous)
+    step = candidate.steps[0]
+    step.attempt_count += 1
+    call = ToolCall(
+        step.step_id,
+        step.node_id,
+        step.tool_id,
+        step.action,
+        params=copy.deepcopy(step.params),
+    )
+    candidate.tool_calls.append(call)
+    claimed = ClaimedRunRepository(repository, execution, "replacement")
+    assert checkpoint_resource_inheritance(claimed, previous, candidate, call, {}) == {
+        (run.run_id, previous.tool_calls[0].call_id)
+    }
+    for defect in (
+        "approval_request",
+        "approval_scope",
+        "checkpoint",
+        "params",
+        "idempotency",
+        "queue_generation",
+        "unknown_receipt",
+        "missing_exit",
+    ):
+        changed, before = copy.deepcopy(candidate), copy.deepcopy(previous)
+        if defect == "approval_request":
+            changed.metadata["approval_receipt"]["approval_request_id"] = "different-approval"
+        elif defect == "approval_scope":
+            changed.metadata["approval_receipt"]["params_sha256"] = "different-input"
+        elif defect == "checkpoint":
+            changed.metadata["dispatch"]["elt_checkpoint_protocol"] = "untrusted-protocol"
+        elif defect == "params":
+            changed.tool_calls[-1].params["file_paths"] = [str(uuid.uuid4())]
+        elif defect == "idempotency":
+            changed.tool_calls[-1].metadata["idempotency_key"] = "different-action"
+        elif defect == "queue_generation":
+            proof = before.tool_calls[0].metadata["elt_checkpoint_exit"]
+            proof["queue_generation"] = execution.execution_count
+            proof["proof_sha256"] = canonical_hash(
+                {key: value for key, value in proof.items() if key != "proof_sha256"}
+            )
+        elif defect == "unknown_receipt":
+            before.tool_calls[0].output.update(outcome="unknown", cleanup_verified=True)
+        else:
+            before.tool_calls[0].metadata.pop("elt_checkpoint_exit")
+        assert not checkpoint_resource_inheritance(
+            claimed, before, changed, changed.tool_calls[-1], {}
+        ), defect
+
+    stored = repository.get(run.run_id).to_dict()
+    for defect in ("owner", "generation"):
+        wrong = copy.deepcopy(execution)
+        if defect == "generation":
+            wrong.execution_count += 1
+        unowned = ClaimedRunRepository(
+            repository, wrong, "impostor" if defect == "owner" else "replacement"
+        )
+        attempt = copy.deepcopy(candidate)
+        with pytest.raises(WorkerLeaseLost):
+            admit_resources(
+                unowned,
+                attempt,
+                attempt.tool_calls[-1],
+                get_tool_action_spec(step.tool_id, step.action),
+                runtime_context=attempt.metadata["runtime_context"],
+            )
+        assert repository.get(run.run_id).to_dict() == stored
+
+
+def _assert_checkpoint_resource_settlement(repository, queue, run, fixture, monkeypatch):
+    from app.application.agent_orchestrator.elt_checkpoint_recovery import (
+        checkpoint_resource_settled,
+    )
+    from app.application.agent_orchestrator.result_verification import verify_step_result
+    from tests.application.test_dependency_resources import acquire, candidate
+
+    first, current = run.tool_calls
+    original = copy.deepcopy(first.to_dict())
+    assert current.metadata["resource_claim"]["inherited_elt_claims"] == {
+        first.call_id: first.metadata["resource_claim"]["claim_sha256"]
+    }
+    assert not checkpoint_resource_settled(run, first)
+    outsider = candidate(
+        repository, "outside-import", tenant=run.metadata["runtime_context"]["tenant_id"]
+    )
+    blocked = acquire(repository, *outsider)
+    assert not blocked["admitted"] and len(blocked["blockers"]) == 2
+    assert all(row["call_id"] == "" for row in blocked["blockers"]), (
+        "different owner's IDs stay private"
+    )
+    forged = copy.deepcopy(run)
+    forged.tool_calls[-1].metadata["verification"].update(status="verified", accepted=True)
+    assert not checkpoint_resource_settled(forged, forged.tool_calls[0])
+
+    def independent_fixture_readback(**_):
+        # This independent SQLite adapter certifies this fixture's two files;
+        # it does not install a production verifier for arbitrary ELT results.
+        with sqlite3.connect(fixture) as db:
+            observed = db.execute("select file from elt_checkpoint_test order by file").fetchall()
+        assert observed == [(1,), (2,)]
+        return {
+            "status": "verified",
+            "code": "fixture_checkpoint_files_observed",
+            "checks": [
+                {
+                    "check_id": "original_file_imports",
+                    "status": "passed",
+                    "source": "fixture_sqlite_readback",
+                    "evidence": {"file_paths": run.steps[0].params["file_paths"], "rows": observed},
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        independent_fixture_readback,
+    )
+    assert verify_step_result(
+        run=run, step=run.steps[0], call=current, context=run.metadata["runtime_context"]
+    )["accepted"]
+    repository.save(run)
+    stored = repository.get(run.run_id)
+    assert stored.tool_calls[0].to_dict() == original
+    assert stored.tool_calls[-1].output == {"success": True, "data": {"executed_rows": 2}}
+    assert checkpoint_resource_settled(stored, stored.tool_calls[0])
+    assert acquire(repository, *outsider)["admitted"]
+    assert queue.get(run.run_id).state == "unknown", "resource admission cannot rewrite the queue"
+
+
+def test_tool_cleanup_flags_cannot_manufacture_host_exit_authority(trusted_actor):
+    from app.application.agent_orchestrator.elt_checkpoint_recovery import (
+        EltCheckpointWorkerExited,
+        record_checkpoint_resource_exit,
+    )
+    from app.application.agent_orchestrator.run_models import ToolCall
+    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+
+    actor = trusted_actor(role="admin")
+    repository, queue = _repositories(actor)
+    run = _run(actor)
+    step = run.steps[0]
+    call = ToolCall(step.step_id, step.node_id, step.tool_id, step.action, params=step.params)
+    call.output = {"success": False, "outcome": "unknown", "cleanup_verified": True}
+    run.tool_calls.append(call)
+    repository.save(run)
+    queue.enqueue(run)
+    claim = queue.claim("owner", lease_seconds=60)
+    fake = EltCheckpointWorkerExited(
+        worker=SimpleNamespace(clean=True, worker_exited=True, worker_pid=42, worker_exitcode=23)
+    )
+    assert fake.process_receipt is None
+    record_checkpoint_resource_exit(ClaimedRunRepository(repository, claim, "owner"), fake)
+    stored = repository.get(run.run_id)
+    assert "elt_checkpoint_exit" not in stored.tool_calls[0].metadata
+    before = copy.deepcopy(stored.to_dict())
+    stored.tool_calls[0].metadata["elt_checkpoint_exit"] = {
+        "cleanup_verified": True,
+        "process": {"pid": 42, "exit_code": 23},
+    }
+    with pytest.raises(ValueError, match="original host supervisor"):
+        repository.save(stored)
+    assert repository.get(run.run_id).to_dict() == before
+    new_run = copy.deepcopy(stored)
+    new_run.run_id = "run_forged_initial_proof"
+    with pytest.raises(ValueError, match="original host supervisor"):
+        repository.save(new_run)
+    assert repository.get(new_run.run_id) is None
+
+
 @pytest.mark.parametrize("cleanup_verified", [True, False], ids=["verified", "unverified"])
 def test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim(
     trusted_actor, monkeypatch, tmp_path, cleanup_verified
@@ -168,6 +368,7 @@ def test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim(
         )
     new = queue.claim("replacement", lease_seconds=60)
     assert new.run_id == old.run_id and new.execution_count == old.execution_count + 1
+    _assert_checkpoint_resource_fences(repository, stored, new)
     dispatcher._execute_claim(new, "replacement")
     stored = repository.get(run.run_id)
     # cleanup_verified refers to reaping the exited process, not import-result
@@ -189,6 +390,7 @@ def test_spawned_elt_checkpoint_transfers_only_the_exact_approved_claim(
             (1,),
             (2,),
         ]
+    _assert_checkpoint_resource_settlement(repository, queue, stored, fixture, monkeypatch)
 
 
 @pytest.mark.parametrize("competing_action", ["cancel", "claim"])

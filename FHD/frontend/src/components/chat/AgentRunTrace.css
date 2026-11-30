@@ -337,3 +337,8 @@
     color: #bce6cf;
   }
 }
+
+.art-dependency-graph { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--border-color, #dce3ed); border-radius: 8px; }
+.art-dependency-graph > summary { cursor: pointer; font-size: 13px; }
+.art-dependency-content { max-height: 560px; overflow: auto; }
+.art-dependency-content > p { font-size: 12px; color: var(--text-secondary, #667085); }

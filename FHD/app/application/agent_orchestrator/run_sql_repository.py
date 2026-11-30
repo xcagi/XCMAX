@@ -248,11 +248,25 @@ def preserve_run_evidence(
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     _validate_run_status(run.status)
     if previous is None:
+        from app.application.agent_orchestrator.elt_checkpoint_recovery import (
+            preserve_checkpoint_resource_exits,
+        )
+
+        preserve_checkpoint_resource_exits(run, None)
+        if any(row.get("remaining_recovery") for row in run.metadata.get("plan_revisions") or []):
+            raise ValueError("剩余图恢复证明必须来自原任务图修订 CAS，不能首次保存")
         if allow_verified_xiaox_recovery or allow_checkpoint_recovery:
             raise ValueError("恢复投影必须绑定已存在的原任务")
         return
     _validate_run_status(previous.status)
     old = previous.metadata
+    if "dependency_original_plan" in old:
+        if (
+            "dependency_original_plan" in run.metadata
+            and run.metadata["dependency_original_plan"] != old["dependency_original_plan"]
+        ):
+            raise ValueError("首次准入的原始任务图不可改写")
+        run.metadata["dependency_original_plan"] = copy.deepcopy(old["dependency_original_plan"])
     settled_xiaox = bool(
         allow_verified_xiaox_recovery
         and previous.metadata.get("runtime_type") == "xiaox"
@@ -285,6 +299,35 @@ def preserve_run_evidence(
     )
 
     preserve_verification_receipts(run, previous)
+    from app.application.agent_orchestrator.resource_claims import preserve_resource_claims
+
+    preserve_resource_claims(run, previous)
+    from app.application.agent_orchestrator.elt_checkpoint_recovery import (
+        preserve_checkpoint_resource_exits,
+    )
+
+    preserve_checkpoint_resource_exits(run, previous)
+    from app.application.agent_orchestrator.dependency_recovery import (
+        preserve_dependency_compensation,
+        preserve_dependency_invalidations,
+    )
+
+    preserve_dependency_invalidations(run, previous, allow_observation=allow_planning_replacement)
+    preserve_dependency_compensation(run, previous, allow_admission=allow_planning_replacement)
+    revision_update = (run.metadata.get("plan") or {}).get("revision", 1) != (
+        previous.metadata.get("plan") or {}
+    ).get("revision", 1)
+    if revision_update:
+        from app.application.agent_orchestrator.plan_revision import (
+            valid_host_clarification_update,
+            valid_plan_revision_update,
+        )
+
+        if not allow_planning_replacement or not (
+            valid_plan_revision_update(run, previous)
+            or valid_host_clarification_update(run, previous)
+        ):
+            raise ValueError("任务图修订必须经过原快照 CAS 并保留全部执行事实")
     if (run.run_id, run.user_id, run.created_at, tenant_id_of_run(run), mod_id_of_run(run)) != (
         previous.run_id,
         previous.user_id,
@@ -304,6 +347,21 @@ def preserve_run_evidence(
                 )
             assert_legacy_transition("agent", previous.status, run.status)
             return
+    if not revision_update:
+        from app.application.agent_orchestrator.plan_revision import assert_same_revision_structure
+
+        assert_same_revision_structure(run, previous)
+        if "plan_revisions" not in old and any(
+            row.get("remaining_recovery") for row in run.metadata.get("plan_revisions") or []
+        ):
+            raise ValueError("剩余图恢复证明必须来自原任务图修订 CAS")
+        if "plan_revisions" in old:
+            if (
+                "plan_revisions" in run.metadata
+                and run.metadata["plan_revisions"] != old["plan_revisions"]
+            ):
+                raise ValueError("任务图历史不能通过普通保存改写")
+            run.metadata["plan_revisions"] = copy.deepcopy(old["plan_revisions"])
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
     if old.get("non_retryable") and not (settled_pending or settled_xiaox):
         run.metadata["non_retryable"] = True
@@ -372,10 +430,15 @@ def preserve_run_evidence(
 
     for field, identity in (("steps", "step_id"), ("tool_calls", "call_id")):
         incoming = {getattr(item, identity): item for item in getattr(run, field)}
+        requested_order = list(incoming)
         combined = {}
         for item in getattr(previous, field):
             key = getattr(item, identity)
             replacement = incoming.pop(key, None)
+            if revision_update and field == "steps" and replacement is None:
+                # The revision invariant has proven that this retired step was
+                # never dispatched, and stored its old snapshot in graph history.
+                continue
             resolved_approval = item.output.get("pending_approval") is True and any(
                 event.event_type == "approval.resolved"
                 and event.data.get("approval_request_id")
@@ -425,7 +488,13 @@ def preserve_run_evidence(
                     replacement.metadata["verification"] = observation
             combined[key] = replacement
         combined.update(incoming)
-        setattr(run, field, list(combined.values()))
+        setattr(
+            run,
+            field,
+            [combined[key] for key in requested_order]
+            if revision_update and field == "steps"
+            else list(combined.values()),
+        )
     events = {event.event_id: copy.deepcopy(event) for event in previous.events}
     for event in run.events:
         events.setdefault(event.event_id, event)

@@ -67,6 +67,35 @@ describe('AgentRunTrace', () => {
     expect(wrapper.find('.art-step.is-planner.has-detail').exists()).toBe(false)
   })
 
+  it('opens the persisted dependency graph and refreshes without replaying timeline edges', async () => {
+    const trace = makeTrace('running')
+    trace.dependency_graph = {
+      plan_id: 'plan', revision: 1, sequence: 1,
+      nodes: [
+        { node_id: 'a', label: '读取订单', status: 'completed', join: 'all_success' },
+        { node_id: 'b', label: '核对回执', status: 'pending', join: 'all_success' },
+      ],
+      edges: [{ source: 'a', target: 'b', kind: 'dependency' }],
+      decisions: { b: { state: 'waiting', reasons: ['等待仓储验收'] } },
+      critical_path: { nodes: ['b'], uncertainty: 'unknown' },
+    }
+    const wrapper = mount(AgentRunTrace, { props: { trace }, global: { stubs: {
+      MessageBody: { props: ['content'], template: '<pre data-testid="rendered-diagram">{{ content }}</pre>' },
+    } } })
+    expect(wrapper.find('[data-testid="rendered-diagram"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="dependency-graph"] > summary').trigger('click')
+    expect(wrapper.get('[data-testid="rendered-diagram"]').text()).toContain('n0 -->|依赖| n1')
+    expect(wrapper.text()).toContain('等待仓储验收')
+    expect(wrapper.text()).toContain('耗时样本不足')
+    const updated = { ...trace, dependency_graph: { ...trace.dependency_graph, revision: 2, sequence: 2,
+      decisions: { b: { state: 'invalid', reasons: ['原始产物已失效'] } } } }
+    await wrapper.setProps({ trace: updated })
+    expect(wrapper.get('[data-testid="rendered-diagram"]').text()).toContain('原始产物已失效')
+    expect(wrapper.text()).not.toContain('等待仓储验收')
+    await wrapper.setProps({ trace: makeTrace('running') })
+    expect(wrapper.find('[data-testid="dependency-graph"]').exists()).toBe(false)
+  })
+
   afterEach(() => {
     clearToolPermission('browser_search')
     setRuntimeTenantStorageScopeInput(null)

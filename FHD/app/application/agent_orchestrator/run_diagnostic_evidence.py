@@ -100,6 +100,12 @@ _PUBLIC_CODES = frozenset(
         "progress_stalled",
         "unclassified_failure",
         "child_receipt_missing",
+        "dependency_contract_invalid",
+        "dependency_projection_stale",
+        "dependency_evidence_missing",
+        "dependency_invalidated",
+        "dependency_wait_stalled",
+        "resource_outcome_unknown",
     ]
 )
 _CONTROL_CODES = _PUBLIC_CODES | {"goal_verification_required", "runtime_failed"}
@@ -126,6 +132,16 @@ _KINDS = (
 )
 _IDENTIFIER = re.compile(r"^(?:run|task|evt|call|step|req)_[0-9a-f]{32}$")
 _HASH_REFERENCE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_DEPENDENCY_KINDS = frozenset(
+    {"status", "data", "artifact", "approval", "verification", "event", "resource"}
+)
+DEPENDENCY_RECOVERY = {
+    "inspect_current_graph": "重新读取原任务的当前图版本，校验依赖引用、输入合同及作用域；通过原改图入口修订尚未执行的节点。",
+    "refresh_dependency_decisions": "通过原任务恢复入口重新读取当前图和原始回执，重新判定等待节点；保留既有派发身份。",
+    "reconcile_original_receipt": "按原调用身份查询并核对业务结果与原始回执；在结果明确前保留占用，不重放未知副作用。",
+    "restore_invalidated_evidence": "核对失效来源及受影响产物；使用原核验、恢复或已授权的补偿流程处理，再重新判定下游。",
+    "inspect_waiting_evidence": "核对所列等待类型的责任方、原始审批或业务回执以及超时设置；取得有效证据后由原调度器恢复。",
+}
 
 
 def diagnostic_digest(value: Any) -> str:
@@ -197,6 +213,245 @@ def _model_states(runtime: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _safe_dependencies(value: dict[str, Any]) -> dict[str, Any]:
+    """The replay schema contains identities and states, never condition keys/data."""
+    return {
+        "plan_ref": _reference(value.get("plan_ref")),
+        "revision": value.get("revision") if type(value.get("revision")) is int else 0,
+        "plan_sha256": str(value.get("plan_sha256") or "")
+        if re.fullmatch(r"[0-9a-f]{64}", str(value.get("plan_sha256") or ""))
+        else "",
+        "graph_state": _enum(value.get("graph_state"), frozenset({"valid", "invalid", "missing"})),
+        "projection_state": _enum(
+            value.get("projection_state"), frozenset({"current", "stale", "missing"})
+        ),
+        "projection_at": _clock(value.get("projection_at")),
+        "waiting": value.get("waiting") is True,
+        "future_wake_at": _clock(value.get("future_wake_at")),
+        "wait_kinds": sorted(
+            {_enum(kind, _DEPENDENCY_KINDS) for kind in value.get("wait_kinds") or []}
+        ),
+        **{
+            key: sorted({_reference(ref) for ref in value.get(key) or []})
+            for key in (
+                "waiting_node_refs",
+                "missing_receipt_refs",
+                "invalidated_node_refs",
+                "invalid_node_refs",
+            )
+        },
+        "resources": sorted(
+            [
+                {
+                    "call_ref": _reference(row.get("call_ref")),
+                    "lease_until": _clock(row.get("lease_until")),
+                    "outcome_unknown": row.get("outcome_unknown") is True,
+                    "source": _enum(
+                        row.get("source"), frozenset({"original_call", "admission_observation"})
+                    ),
+                }
+                for row in value.get("resources") or []
+                if isinstance(row, dict)
+            ],
+            key=lambda row: (row["source"], row["call_ref"], row["lease_until"] or 0),
+        ),
+    }
+
+
+def _time_condition(condition: dict[str, Any]) -> float | None:
+    """A positive time-only expression has a deterministic earliest wake time."""
+    if condition.get("kind") == "event" and str(condition.get("key") or "").startswith("after:"):
+        return _clock(condition["key"][6:])
+    for operator in ("all", "any", "at_least"):
+        if operator not in condition:
+            continue
+        children = condition[operator]
+        count = (
+            children["count"]
+            if operator == "at_least"
+            else 1
+            if operator == "any"
+            else len(children)
+        )
+        children = children["of"] if operator == "at_least" else children
+        times = [_time_condition(child) for child in children]
+        if times and all(value is not None for value in times):
+            return sorted(value for value in times if value is not None)[count - 1]
+    return None
+
+
+def dependency_observation(run: Any) -> dict[str, Any] | None:
+    """Project original SQL facts without querying a business tool or changing a run."""
+    if isinstance(run, SimpleNamespace) and hasattr(run, "_diagnostic_dependencies"):
+        return _safe_dependencies(run._diagnostic_dependencies)
+    metadata = run.metadata
+    raw = metadata.get("plan")
+    if (
+        not raw
+        and not metadata.get("resource_wait")
+        and not any(call.metadata.get("resource_claim") for call in run.tool_calls)
+    ):
+        return None
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.resource_claims import _settled
+    from app.application.workflow.dependency_contracts import node_dependency_sources
+    from app.application.workflow.workflow_types import (
+        plan_fingerprint,
+        plan_from_dict,
+        validate_plan_graph,
+    )
+    from app.domain.task_lifecycle.results import execution_result_outcome_unknown
+
+    value: dict[str, Any] = {
+        "plan_ref": _dict(raw).get("plan_id"),
+        "revision": _dict(raw).get("revision"),
+        "graph_state": "missing",
+        "projection_state": "missing",
+        "waiting": bool(metadata.get("dependency_wait")),
+        "resources": [],
+    }
+    try:
+        plan = plan_from_dict(raw)
+        if plan and validate_plan_graph(plan):
+            raise ValueError("invalid graph")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        plan, value["graph_state"] = None, "invalid"
+    if plan is not None:
+        value.update(
+            plan_ref=plan.plan_id,
+            revision=plan.revision,
+            plan_sha256=plan_fingerprint(plan),
+            graph_state="valid",
+        )
+        projection = next(
+            (
+                event
+                for event in reversed(run.events)
+                if event.event_type == "workflow.dependencies"
+            ),
+            None,
+        )
+        decisions = {}
+        if projection is not None:
+            value["projection_at"] = projection.created_at
+            current = (
+                projection.data.get("plan_id"),
+                projection.data.get("revision"),
+                projection.data.get("plan_sha256"),
+            ) == (plan.plan_id, plan.revision, value["plan_sha256"])
+            observed_states = {
+                row.get("node_id"): row.get("status")
+                for row in projection.data.get("nodes") or []
+                if isinstance(row, dict)
+            }
+            live_states = {step.node_id: step.status for step in run.steps}
+            current = current and all(
+                observed_states.get(node.node_id) == live_states.get(node.node_id, "pending")
+                for node in plan.nodes
+            )
+            value["projection_state"] = "current" if current else "stale"
+            decisions = _dict(projection.data.get("decisions")) if current else {}
+        steps = {step.node_id: step for step in run.steps}
+        pending = {
+            node.node_id
+            for node in plan.nodes
+            if getattr(steps.get(node.node_id), "status", "pending")
+            not in {"completed", "skipped", "failed", "cancelled"}
+        }
+        waiting = {
+            node_id
+            for node_id in pending
+            if _dict(decisions.get(node_id)).get("state") in {"waiting", "blocked", "invalid"}
+        }
+        value["waiting_node_refs"] = waiting
+        value["invalid_node_refs"] = {
+            node_id for node_id in waiting if decisions[node_id].get("state") == "invalid"
+        }
+        frontier = [
+            node
+            for node in plan.nodes
+            if node.node_id in waiting and not (node_dependency_sources(node) & pending)
+        ]
+        wake_times = [
+            _time_condition(node.condition)
+            if getattr(steps.get(node.node_id), "status", "pending") in {"pending", "blocked"}
+            else None
+            for node in frontier
+        ]
+        value["future_wake_at"] = (
+            min(value for value in wake_times if value is not None)
+            if wake_times and all(item is not None for item in wake_times)
+            else None
+        )
+        leaves = [node.condition for node in frontier]
+        kinds = set()
+        while leaves:
+            condition = leaves.pop()
+            if isinstance(condition, list):
+                leaves.extend(condition)
+            elif isinstance(condition, dict):
+                if condition.get("kind") in _DEPENDENCY_KINDS:
+                    kinds.add(condition["kind"])
+                leaves.extend(condition[key] for key in ("all", "any", "not") if key in condition)
+                if "at_least" in condition:
+                    leaves.append(condition["at_least"]["of"])
+        value["wait_kinds"] = kinds
+        calls = {call.step_id: call for call in run.tool_calls}
+        required = {
+            source
+            for node in plan.nodes
+            if node.node_id in waiting
+            for source in node_dependency_sources(node)
+        }
+        value["missing_receipt_refs"] = {
+            source
+            for source in required
+            if source in steps
+            and steps[source].status == "completed"
+            and (
+                not (call := calls.get(steps[source].step_id))
+                or call.node_id != source
+                or not call.finished_at
+                or call.metadata.get("verification_output_sha256") != canonical_hash(call.output)
+            )
+        }
+        invalidated = {
+            node_id
+            for record in metadata.get("dependency_invalidations") or []
+            if isinstance(record, dict) and record.get("status") == "invalid"
+            for node_id in record.get("affected_node_ids") or []
+        }
+        if invalidated:
+            from app.application.agent_orchestrator.plan_revision import affected_node_ids
+
+            value["invalidated_node_refs"] = affected_node_ids(
+                plan, invalidated & {node.node_id for node in plan.nodes}
+            )
+    for call in run.tool_calls:
+        claim = _dict(call.metadata.get("resource_claim"))
+        if claim and not _settled(run, call, claim):
+            value["resources"].append(
+                {
+                    "call_ref": call.call_id,
+                    "lease_until": claim.get("expires_at"),
+                    "outcome_unknown": execution_result_outcome_unknown(
+                        call.output, include_execution=True
+                    ),
+                    "source": "original_call",
+                }
+            )
+    for blocker in _dict(metadata.get("resource_wait")).get("blockers") or []:
+        if isinstance(blocker, dict):
+            value["resources"].append(
+                {
+                    "call_ref": blocker.get("call_id"),
+                    "outcome_unknown": blocker.get("code") == "resource_reconciliation_required",
+                    "source": "admission_observation",
+                }
+            )
+    return _safe_dependencies(value)
+
+
 def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
     metadata = run.metadata
     runtime = _dict(metadata.get("xiaox_runtime"))
@@ -210,11 +465,13 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
         )
         for call in run.tool_calls
     }
+    dependencies = dependency_observation(run)
     return {
         "now": _number(now),
         "stale_after_seconds": _number(stale_after_seconds),
         "missing_child_refs": sorted({_reference(value) for value in missing_child_refs}),
         "run": {
+            **({"dependencies": dependencies} if dependencies is not None else {}),
             "status": _enum(run.status, _STATES),
             "created_at": _clock(run.created_at),
             "updated_at": _clock(run.updated_at),
@@ -304,6 +561,8 @@ def _restore(inputs):
         ],
     )
     execution = None if inputs["execution"] is None else SimpleNamespace(**inputs["execution"])
+    if "dependencies" in saved:
+        run._diagnostic_dependencies = saved["dependencies"]
     return run, execution
 
 
@@ -321,6 +580,13 @@ def _finding(value: dict[str, Any] | None) -> dict[str, Any] | None:
         safe["missing_child_refs"] = sorted(
             {_reference(ref) for ref in value["missing_child_refs"]}
         )
+    if "dependency" in value:
+        safe["dependency"] = _safe_dependencies(value["dependency"])
+        safe["recovery"] = [
+            {"code": item["code"], "guidance": DEPENDENCY_RECOVERY[item["code"]]}
+            for item in value.get("recovery") or []
+            if isinstance(item, dict) and item.get("code") in DEPENDENCY_RECOVERY
+        ]
     return safe
 
 
@@ -474,6 +740,10 @@ def build_diagnostic_evidence(
             "lease_expired",
             "deadline_exceeded",
             "child_receipt_missing",
+            "dependency_projection_stale",
+            "dependency_evidence_missing",
+            "dependency_wait_stalled",
+            "resource_outcome_unknown",
         }
         else "reported_failure",
     }

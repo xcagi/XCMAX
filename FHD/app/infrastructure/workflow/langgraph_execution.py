@@ -6,6 +6,11 @@ import copy
 import time
 from typing import TYPE_CHECKING, Any
 
+from app.application.workflow.dependency_contracts import (
+    branch_condition_matches,
+    evaluate_branch,
+    resolve_successor,
+)
 from app.application.workflow.ports import CheckpointStore, StateEventPublisher, StateUpdateEvent
 from app.application.workflow.workflow_types import (
     NodeExecutionResult,
@@ -295,30 +300,16 @@ class LangGraphExecutionMixin:
         )
 
     def _resolve_successor(self, node: WorkflowNode, output: dict[str, Any]) -> str | None:
-        target = self.evaluate_branch(node, output)
-        if target is not None:
-            return target
-        return str(node.next) if node.next is not None else None
+        return resolve_successor(node, output)
 
     @staticmethod
     def evaluate_branch(node: WorkflowNode, output: dict[str, Any]) -> str | None:
         """Return the target of the first matching branch, else ``None``."""
-        if not isinstance(output, dict):
-            output = {}
-        for branch in node.branches or []:
-            if LangGraphExecutionMixin._condition_matches(branch.condition, output):
-                return str(branch.target)
-        return None
+        return evaluate_branch(node, output)
 
     @staticmethod
     def _condition_matches(condition: dict[str, Any], output: dict[str, Any]) -> bool:
-        if not isinstance(condition, dict):
-            return False
-        key = condition.get("key")
-        if key is None or not isinstance(key, str):
-            return False
-        expected = condition.get("equals", condition.get("value"))
-        return output.get(key) == expected
+        return branch_condition_matches(condition, output)
 
     @staticmethod
     def _recovery_hint(
@@ -421,7 +412,9 @@ class LangGraphExecutionMixin:
             for node in plan.nodes:
                 if node.node_id in executed or node.node_id in blocked:
                     continue
-                if any(dependency in blocked for dependency in node.depends_on):
+                if node.join == "all_success" and any(
+                    dependency in blocked for dependency in node.depends_on
+                ):
                     blocked.add(node.node_id)
                     changed = True
         state["executed"] = sorted(executed)
@@ -459,6 +452,14 @@ class LangGraphExecutionMixin:
             )
 
         unresolved = sorted(node_ids - executed - blocked)
+        if unresolved and (state.get("workflow_status") or {}).get("dependency_wait"):
+            return WorkflowRunResult(
+                plan_id=plan.plan_id,
+                success=False,
+                node_results=node_results,
+                final_context=state,
+                message="任务等待依赖条件或原始业务证据",
+            )
         if unresolved:
             message = f"工作流执行进入死端，未完成节点：{', '.join(unresolved)}"
             state["blocked"] = sorted(blocked | set(unresolved))
@@ -603,6 +604,25 @@ class LangGraphExecutionMixin:
                         partial["blocked"] = []
                         partial["failure"] = {}
                         partial["workflow_status"] = {"state": "running"}
+                        latest = {
+                            str(record.get("node_id") or ""): record
+                            for record in chunk.get("results") or []
+                            if isinstance(record, dict)
+                        }
+                        by_id = {node.node_id: node for node in plan.nodes}
+                        for node_id, record in latest.items():
+                            if (
+                                node_id in reader_ids
+                                and node_id not in successful_ids
+                                and not record.get("success")
+                                and self._failure_is_local(
+                                    by_id[node_id], NodeExecutionResult(**record)
+                                )
+                            ):
+                                # This resumable projection is separate from
+                                # the immutable failed result and trace above.
+                                # Unknown effects and unsafe calls stay frozen.
+                                (partial.get("node_statuses") or {}).pop(node_id, None)
                         self._save_checkpoint(checkpointer, plan, partial)
                         last_saved = len(successful_ids)
                         checkpointed_nodes = successful_ids

@@ -441,6 +441,9 @@
           "idempotent": false,
           "permission": "product.edit",
           "read_only": false,
+          "resources": [
+            {"kind": "record", "collection": "catalog_products_v1", "param": "product_id", "mode": "write", "scope": "tenant"}
+          ],
           "required_params": [
             "operation_id",
             "product_id",
@@ -534,6 +537,9 @@
           "idempotent": false,
           "permission": "product.edit",
           "read_only": false,
+          "resources": [
+            {"kind": "record", "collection": "catalog_products_v1", "param": "product_id", "mode": "write", "scope": "tenant"}
+          ],
           "required_params": [
             "operation_id",
             "product_id",

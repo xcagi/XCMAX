@@ -450,7 +450,8 @@ describe('buildAgentRunTraceFromEvents', () => {
     ]
     const trace = buildAgentRunTraceFromEvents(events, 'run_tools')
     expect(isTrivialChatTrace(trace)).toBe(false)
-    expect(shouldShowAgentRunPlanGraph(trace)).toBe(true)
+    // Phase chronology alone is not a dependency graph.
+    expect(shouldShowAgentRunPlanGraph(trace)).toBe(false)
   })
 
   it('isTrivialChatTrace is false when single tool fails', () => {

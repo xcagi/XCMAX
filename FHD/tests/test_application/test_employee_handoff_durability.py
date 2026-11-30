@@ -366,20 +366,23 @@ def test_explicit_parent_run_is_reused_and_credentials_are_not_persisted(handoff
 def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
     from app.application.employee_runtime.executor import execute_employee_task_local
 
+    handoff = {
+        "continuity_action": "handoff",
+        "task_id": handoff_env.context["task_id"],
+        **{
+            key: handoff_env.body[key]
+            for key in ("permissions", "delegated_tool", "delegated_action", "delegated_params")
+        },
+    }
     first = execute_employee_task_local(
         "employee-a",
         "交给员工乙",
         {
-            "continuity_action": "handoff",
+            **copy.deepcopy(handoff),
             "tenant_id": "999",
             "user_id": "999",
             "_actor_authorization": {"proof": "forged"},
-            "task_id": handoff_env.context["task_id"],
             "target_employee": "employee-b",
-            "permissions": ["business_db.read"],
-            "delegated_tool": "business_db",
-            "delegated_action": "read",
-            "delegated_params": {"entity": "customers", "keyword": "交接客户甲"},
         },
         user_id=11,
         workspace_root=str(handoff_env.workspace),
@@ -392,15 +395,10 @@ def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
         "employee-b",
         "继续交接",
         {
-            "continuity_action": "handoff",
+            **copy.deepcopy(handoff),
             "tenant_id": "11",
             "user_id": "11",
-            "task_id": handoff_env.context["task_id"],
             "target_employee": "employee-c",
-            "permissions": ["business_db.read"],
-            "delegated_tool": "business_db",
-            "delegated_action": "read",
-            "delegated_params": {"entity": "customers", "keyword": "交接客户甲"},
         },
         user_id=11,
         workspace_root=str(handoff_env.workspace),
@@ -411,6 +409,12 @@ def test_completed_handoff_becomes_the_next_employees_real_parent(handoff_env):
     assert receipt["parent_run_id"] == first_receipt["child_run_id"]
     child = handoff_env.repository().get(receipt["child_run_id"])
     assert child.metadata["runtime_context"]["root_run_id"] == first_receipt["parent_run_id"]
+    # This parent provides the previous employee's confirmed context. Its read
+    # ToolCall is not an employee.execute/enterprise.plan resource delegation.
+    assert "resource_parent" not in child.metadata
+    predecessor = handoff_env.repository().get(first_receipt["child_run_id"])
+    assert predecessor.tool_calls[0].metadata["resource_claim"]
+    assert "resource_children" not in predecessor.tool_calls[0].metadata
 
 
 def test_known_failed_child_remains_failed_without_another_dispatch(handoff_env, monkeypatch):

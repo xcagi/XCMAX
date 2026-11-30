@@ -16,6 +16,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
+    DEPENDENCY_RECOVERY,
+    dependency_observation,
+)
+from app.application.agent_orchestrator.run_diagnostic_evidence import (
     build_diagnostic_evidence as _evidence,
 )
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
@@ -108,6 +112,52 @@ def _child_refs(run: AgentRun) -> dict[str, tuple[Any, ...]]:
     }
 
 
+def _dependency_diagnosis(
+    run: AgentRun, observation: dict[str, Any] | None, *, now: float, stale_after_seconds: float
+) -> dict[str, Any] | None:
+    if observation is None:
+        return None
+    layer, kind, recovery = "runtime", "", ""
+    if any(
+        row["outcome_unknown"] or (row["lease_until"] is not None and row["lease_until"] + 5 < now)
+        for row in observation["resources"]
+    ):
+        kind, recovery = "resource_outcome_unknown", "reconcile_original_receipt"
+    elif observation["invalidated_node_refs"]:
+        layer, kind, recovery = (
+            "verification",
+            "dependency_invalidated",
+            "restore_invalidated_evidence",
+        )
+    elif observation["graph_state"] == "invalid" or observation["invalid_node_refs"]:
+        layer, kind, recovery = "planning", "dependency_contract_invalid", "inspect_current_graph"
+    elif observation["waiting"]:
+        changed = observation["projection_at"] or _timestamp(run.updated_at)
+        if changed is None or now - changed <= max(30.0, stale_after_seconds):
+            return None
+        if observation["projection_state"] != "current":
+            kind, recovery = "dependency_projection_stale", "refresh_dependency_decisions"
+        elif observation["missing_receipt_refs"]:
+            layer, kind, recovery = (
+                "verification",
+                "dependency_evidence_missing",
+                "reconcile_original_receipt",
+            )
+        elif observation["future_wake_at"] is not None and observation["future_wake_at"] > now:
+            return None
+        else:
+            kind, recovery = "dependency_wait_stalled", "inspect_waiting_evidence"
+    if not kind:
+        return None
+    return {
+        "layer": layer,
+        "kind": kind,
+        "code": kind,
+        "dependency": observation,
+        "recovery": [{"code": recovery, "guidance": DEPENDENCY_RECOVERY[recovery]}],
+    }
+
+
 def diagnose_run(
     run: AgentRun,
     execution: Any = None,
@@ -126,6 +176,10 @@ def diagnose_run(
     recovery = _dict(run.metadata.get("verification_recovery"))
     diagnostics = failure_diagnostics(run, result)
     stage, code = diagnostics["failure_stage"], diagnostics["failure_kind"]
+    observation = dependency_observation(run)
+    dependency = _dependency_diagnosis(
+        run, observation, now=now, stale_after_seconds=stale_after_seconds
+    )
     waiting = _waiting_layer(run)
     if waiting:
         updated = _timestamp(run.updated_at)
@@ -155,7 +209,7 @@ def diagnose_run(
             and stage
             and code not in {"goal_evidence_pending", "goal_verification_required"}
         ):
-            return None
+            return dependency
     if code in {"model_usage_unknown", "business_outcome_unknown"}:
         return {
             "layer": "model" if code == "model_usage_unknown" else "tool",
@@ -173,6 +227,15 @@ def diagnose_run(
             "kind": f"{layer}_failed" if layer != "unknown" else "unclassified_failure",
             "code": code or "unclassified_failure",
         }
+    if dependency is not None:
+        return dependency
+    if (
+        observation
+        and observation["waiting"]
+        and observation["future_wake_at"] is not None
+        and observation["future_wake_at"] > now
+    ):
+        return None
     runtime = _dict(run.metadata.get("xiaox_runtime"))
     deadline = (
         _timestamp(runtime.get("deadline_at"))

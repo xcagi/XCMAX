@@ -88,6 +88,9 @@ def _run(actor, *, status="queued", completed_write=False):
     plan = PlanGraph(
         plan_id="durable-plan",
         intent="query",
+        # These completed writes are historical receipts predating graph v2;
+        # keep the legacy continuation contract without weakening v2 evidence.
+        protocol_version=1 if completed_write else 2,
         nodes=[
             first,
             WorkflowNode(

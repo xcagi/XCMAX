@@ -2,10 +2,38 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class PlanDependencyOrigin(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    kind: Literal["explicit", "implicit", "data", "resource", "business_rule"]
+    source_id: str = Field(min_length=1, max_length=240)
+    source_excerpt: str = Field(min_length=1, max_length=4000)
+    rationale: str = Field(min_length=1, max_length=2000)
+    upstream: str = Field(default="", max_length=80)
+
+
+class PlanBranch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    target: str = Field(min_length=1, max_length=80)
+    condition: dict[str, Any]
+
+    @field_validator("condition")
+    @classmethod
+    def bounded_output_comparison(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if (
+            set(value) not in ({"key", "equals"}, {"key", "value"})
+            or not isinstance(value.get("key"), str)
+            or not 1 <= len(value["key"]) <= 512
+            or len(json.dumps(value, allow_nan=False)) > 4096
+        ):
+            raise ValueError("控制分支必须显式比较原始输出的 key 与 equals/value")
+        return value
 
 
 class PlanToolAction(BaseModel):
@@ -16,6 +44,15 @@ class PlanToolAction(BaseModel):
     params: dict[str, Any]
     depends_on: list[str] = Field(default_factory=list, max_length=64)
     approval_required: bool
+    condition: dict[str, Any] = Field(default_factory=dict)
+    input_bindings: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    join: Literal["all_success", "any_success", "all_done", "quorum"] = "all_success"
+    join_threshold: int = Field(default=1, ge=1, le=64)
+    parent_node_id: str = Field(default="", max_length=80)
+    next: str | None = Field(default=None, min_length=1, max_length=80)
+    branches: list[PlanBranch] = Field(default_factory=list, max_length=64)
+    schema_digest: str = Field(default="", max_length=64)
+    provenance: list[PlanDependencyOrigin] = Field(default_factory=list, max_length=128)
 
 
 class PlannedToolCall(PlanToolAction):

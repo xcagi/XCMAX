@@ -285,6 +285,9 @@ def _insert_parent(
             record.payload_json = json.dumps(run.to_dict(), ensure_ascii=False)
             db.flush()  # The database primary key fences workers in other processes.
             repository.save_in_session(db, run)
+            from app.application.agent_orchestrator.resource_claims import register_resource_child
+
+            register_resource_child(repository, run, session=db)
             if queue is not None:
                 queue.enqueue_in_session(db, run, requested_by=run.user_id)
     except IntegrityError:

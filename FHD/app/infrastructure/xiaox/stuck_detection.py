@@ -288,6 +288,23 @@ def _json_value(value: Any) -> Any:
         return str(value)
 
 
+def tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if name != "execute_action":
+        return result
+    # Compare business facts, not fresh child/call IDs or accounting timestamps.
+    # Preserve the entire tool output: changing business data is real progress.
+    return {
+        **{
+            key: result.get(key)
+            for key in ("success", "verified", "status", "execution", "error_code", "artifacts")
+        },
+        "tool_calls": [
+            {key: row.get(key) for key in ("tool_id", "action", "params", "output", "status")}
+            for row in result.get("tool_calls") or []
+        ],
+    }
+
+
 def build_observation_record(
     name: str,
     arguments: dict[str, Any],

@@ -7,7 +7,7 @@ Do not add new port modules under this package (structure gate G5).
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from app.application.workflow.workflow_types import PlanGraph, StateSchema, WorkflowRunResult
 from app.domain.workflow.ports import (
@@ -52,6 +52,15 @@ class Callback(Protocol):
 @runtime_checkable
 class WorkflowRuntime(Protocol):
     """Execute, resume, and replay a workflow plan."""
+
+    def configure_dependencies(
+        self,
+        provider: Callable[[], dict[str, Any]],
+        *,
+        parallel_writers: frozenset[str] = frozenset(),
+    ) -> None:
+        """Bind host-owned evidence and admitted parallel slots before graph construction."""
+        ...
 
     def run(
         self,

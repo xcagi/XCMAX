@@ -14,15 +14,28 @@ ExecutionState = TaskState | Literal["claimed", "completed"]
 
 def dispatched_run_state(run: AgentRun) -> tuple[str, str]:
     """Project the persisted run receipt when its worker yields execution."""
+    from app.application.agent_orchestrator.dependency_recovery import (
+        dependency_compensation_outcome,
+    )
+    from app.application.agent_orchestrator.plan_revision import remaining_dependency_recovery
     from app.application.agent_orchestrator.result_verification import verified_step_output
     from app.domain.task_lifecycle.adapters import LegacyTransitionError, canonicalize
     from app.domain.task_lifecycle.results import execution_result_pending_state
 
+    compensation = dependency_compensation_outcome(run)
+    if compensation is not None:
+        return compensation
     recovery = run.metadata.get("recovery")
+    remaining = remaining_dependency_recovery(run)
+    historical = set(remaining["historical_node_ids"]) if remaining else set()
     pending = execution_result_pending_state(
         {
             "final_output": run.final_output,
-            "outputs": [verified_step_output(run, step) for step in run.steps if step.output],
+            "outputs": [
+                verified_step_output(run, step)
+                for step in run.steps
+                if step.output and step.node_id not in historical
+            ],
         }
     )
     if (

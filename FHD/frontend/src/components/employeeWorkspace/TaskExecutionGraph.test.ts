@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import TaskExecutionGraph from './TaskExecutionGraph.vue'
 const fitView = vi.hoisted(() => vi.fn())
 vi.mock('@vue-flow/core', () => ({
+  Position: { Left: 'left', Right: 'right' },
   useVueFlow: () => ({ fitView }),
   VueFlow: { name: 'VueFlow', props: ['nodes', 'edges'], emits: ['node-click'], template: '<div><slot /></div>' },
 }))

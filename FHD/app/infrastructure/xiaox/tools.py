@@ -279,6 +279,10 @@ class XiaoxToolBridge:
     def _invoke_bound(
         self, binding: XiaoxBinding, name: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
+        if name == "prepare_plan":
+            from app.application.agent_runtime.dependency_plan import prepare_dependency_plan
+
+            return prepare_dependency_plan(self, binding, arguments)
         if name == "capability_search":
             words = str(arguments.get("query") or "").strip().casefold()[:200].split()
             limit = arguments.get("limit", 12)
@@ -414,6 +418,21 @@ class XiaoxToolBridge:
         saved = self.store.record_call(
             binding.run_id, call_id, child_run_id=receipt.get("run_id", ""), receipt=receipt
         )
+        if saved.metadata.get("dependency_plan") is not None:
+            from app.application.agent_runtime.dependency_plan import publish_dependency_plan
+
+            try:
+                publish_dependency_plan(self, saved)
+            except XiaoxBindingError as exc:
+                # Recording an original unknown outcome can itself close the
+                # execution lane. Its already persisted receipt must still be
+                # returned; an auxiliary trace update grants no retry rights.
+                if not (
+                    exc.code == "reconciliation_required"
+                    and saved.metadata["calls"][call_id]["receipt"].get("status") == "unknown"
+                    and saved.metadata["calls"][call_id]["receipt"].get("verified") is False
+                ):
+                    raise
         return dict(saved.metadata["calls"][call_id]["receipt"])
 
     @staticmethod
@@ -435,6 +454,11 @@ class XiaoxToolBridge:
         return params
 
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
+        from app.application.agent_runtime.dependency_plan import guard_prepared_action
+
+        args, dependency_denial, dependency_digest = guard_prepared_action(self, binding, args)
+        if dependency_denial is not None:
+            return dependency_denial
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -576,6 +600,7 @@ class XiaoxToolBridge:
             generation=binding.metadata["generation"],
             cost_units=spec.cost_units,
             isolated_artifact=isolated_artifact,
+            expected_dependency_plan_sha256=dependency_digest,
         )
         if not created:
             return self._evidence(self.store.get(binding.run_id), call_id)

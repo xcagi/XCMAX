@@ -320,6 +320,20 @@ class BackgroundTaskExecutionMixin:
         run = self._repo.get(run_id)
         if run is None:
             return None
+        from app.application.agent_orchestrator.plan_revision import remaining_dependency_recovery
+
+        if run.metadata.get("dependency_compensation") and not remaining_dependency_recovery(run):
+            from app.application.agent_orchestrator.dependency_recovery import (
+                execute_dependency_compensation_checkpoint,
+            )
+
+            if run.status not in {"queued", "running"}:
+                return cast("AgentRun | None", run)
+            if self._apply_requested_control(run):
+                return cast("AgentRun | None", self._repo.get(run_id))
+            return execute_dependency_compensation_checkpoint(
+                self, run, runtime_context=dict(run.metadata.get("runtime_context") or {})
+            )
         if requires_retry_reconciliation(run):
             from app.application.agent_orchestrator.result_verification import verification_blocked
 

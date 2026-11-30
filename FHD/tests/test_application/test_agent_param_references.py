@@ -155,7 +155,7 @@ def _orchestrator():
     return AgentOrchestrator(repository=repo, tool_executor=executor), executor
 
 
-def _run(product_rows: list[dict]) -> AgentRun:
+def _run(product_rows: list[dict], *, verified: bool = True) -> AgentRun:
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
     run = AgentRun(user_id="u1", message="卖给验收单位 1个，从库存出库发货")
@@ -203,6 +203,34 @@ def _run(product_rows: list[dict]) -> AgentRun:
     run.plan_id = plan.plan_id
     run.intent = plan.intent
     run.metadata["plan"] = plan_to_dict(plan)
+    if verified:
+        from copy import deepcopy
+
+        from app.application.agent_orchestrator.result_verification import (
+            bind_execution_receipt,
+            freeze_verification_contract,
+            verify_step_result,
+        )
+        from app.application.agent_orchestrator.run_models import ToolCall
+        from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+        # V2 consumers require the original input/output binding and the real
+        # host's read contract verdict; a hand-written completed flag is not proof.
+        call = ToolCall(
+            step_id=query.step_id,
+            node_id=query.node_id,
+            tool_id=query.tool_id,
+            action=query.action,
+            params=deepcopy(query.params),
+            output=deepcopy(query.output),
+            status="completed",
+        )
+        run.tool_calls.append(call)
+        freeze_verification_contract(
+            run, query, call, get_tool_action_spec(query.tool_id, query.action), {}
+        )
+        bind_execution_receipt(call)
+        assert verify_step_result(run=run, step=query, call=call, context={})["accepted"]
     return run
 
 
@@ -350,7 +378,9 @@ def test_downstream_reference_refusal_blocks_replay_of_completed_stock_out(db, s
     from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
 
     orchestrator, executor = _orchestrator()
-    run = _run([PRODUCT_ROW])
+    # This case intentionally represents a v1 historical write without a
+    # verifier contract; retry must still quarantine its original side effect.
+    run = _run([PRODUCT_ROW], verified=False)
     run.steps[0].idempotent = True
     stock = run.steps[1]
     stock.idempotent = stored_idempotent
@@ -374,6 +404,7 @@ def test_downstream_reference_refusal_blocks_replay_of_completed_stock_out(db, s
     plan = PlanGraph(
         plan_id=run.plan_id,
         intent=run.intent,
+        protocol_version=1,
         nodes=[
             WorkflowNode(
                 node_id=step.node_id,
