@@ -863,7 +863,8 @@
         "FHD/frontend/src/constants/databaseStorageModes.generated.ts",
         "FHD/mobile-flutter-poc/lib/src/data/deployment_modes_ssot.dart",
         "FHD/frontend/src/i18n/locales/zh-CN/settings.json",
-        "FHD/frontend/src/i18n/locales/en-US/settings.json"
+        "FHD/frontend/src/i18n/locales/en-US/settings.json",
+        "FHD/config/visual_regression_approvals.json"
       ],
       "frontend": [
         "FHD/frontend/src/composables/settings/useSettingsBasics.test.ts",
