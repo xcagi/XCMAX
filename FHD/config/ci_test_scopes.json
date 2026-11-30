@@ -118,7 +118,8 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
-        "FHD/tests/test_application/test_redecomposition_decisions.py"
+        "FHD/tests/test_application/test_redecomposition_decisions.py",
+        "FHD/tests/test_application/test_recovery_strategy*.py"
       ]
     },
     {
@@ -658,7 +659,7 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
       ]
     },
-{
+    {
       "name": "xiaox-goal-review-shared-fixture",
       "reason": "The shared goal-review fixture feeds the original verifier, repair, loop-observation and forward-recovery consumers; scope them from the trusted mainline catalog before any candidate reuses it, keeping every existing assertion.",
       "paths": [
@@ -678,7 +679,245 @@
         "FHD/tests/test_application/test_xiaox_goal_verifier.py",
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
         "FHD/tests/test_application/test_xiaox_runtime.py",
-        "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py",
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_development.py",
+        "FHD/tests/test_application/test_xiaox_plan_revisions.py"
+      ]
+    },
+    {
+      "name": "employee-development-tools",
+      "reason": "The original employee dispatcher shares pytest, filesystem and workspace authority; retain existing specialized-tool, process-cleanup, write-preview, approval and executor consumers.",
+      "paths": [
+        "FHD/app/mod_sdk/employee_tools/quality.py",
+        "FHD/app/mod_sdk/employee_tools/workspace.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_employee_specialized_tools.py",
+        "FHD/tests/test_application/test_employee_specialized_tools_ext.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools_cov.py",
+        "FHD/tests/test_mod_sdk/test_employee_tool_component_boundaries.py",
+        "FHD/tests/test_application/test_write_approval_flow.py",
+        "FHD/tests/test_application/test_write_preview.py",
+        "FHD/tests/test_application/test_reviewed_query_executor_boundary.py",
+        "FHD/tests/test_application/test_enterprise_acceptance.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision*.py"
+      ]
+    },
+    {
+      "name": "xiaox-workbook-runtime-shared-fixture",
+      "reason": "The original SQL workbook fixture is shared by native workbook, revision, receipt-recovery and strategy-evidence consumers; retain each real consumer when its task or goal binding changes.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_workbook_runtime.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py"
+      ]
+    },
+    {
+      "name": "charter-account-identity",
+      "reason": "Original owner/member identity, preserved personal entitlement, protected workspace preferences and server-derived membership; no new authorization engine.",
+      "paths": [
+        "FHD/app/domain/identity/__init__.py",
+        "FHD/app/domain/shared_services/user_preference_service.py",
+        "FHD/app/application/tenant_workspace_prefs.py",
+        "FHD/app/application/tenant_subscription_app_service.py",
+        "FHD/app/fastapi_routes/market_bridge/membership.py",
+        "FHD/app/fastapi_routes/market_account.py",
+        "FHD/app/fastapi_routes/domains/static/static_routes.py"
+      ],
+      "backend": [
+        "FHD/tests/test_tenant_workspace_prefs.py",
+        "FHD/tests/test_application/test_tenant_workspace_prefs.py",
+        "FHD/tests/test_application/test_tenant_subscription.py",
+        "FHD/tests/test_application/test_tenant_subscription_cov.py",
+        "FHD/tests/test_application/test_workspace_prefs_industry_deprecated.py",
+        "FHD/tests/test_routes/test_workspace_prefs_routes.py",
+        "FHD/tests/test_routes/test_mobile_workspace_prefs.py",
+        "FHD/tests/test_routes/test_auth_subscription_register.py",
+        "FHD/tests/test_routes/test_market_account_oidc_bridge.py",
+        "FHD/tests/test_middleware/test_subscription_gate.py",
+        "FHD/tests/routes/test_market_account.py",
+        "FHD/tests/test_routes/test_market_account*.py",
+        "FHD/tests/test_routes/test_static_routes.py",
+        "FHD/tests/test_routes/test_misc_routes_cov.py"
+      ]
+    },
+    {
+      "name": "charter-database-preservation",
+      "reason": "Retire dynamic Mod database selection without losing historical data; independently select model/network/database settings using existing startup and desktop contracts.",
+      "paths": [
+        "FHD/app/db/__init__.py",
+        "FHD/app/db/init_db.py",
+        "FHD/app/db/bootstrap/locations.py",
+        "FHD/app/infrastructure/db/mod_database_url.py",
+        "FHD/app/desktop_runtime/database_profile.py",
+        "FHD/app/desktop_runtime/deployment_modes.py",
+        "FHD/app/fastapi_routes/desktop_runtime.py",
+        "FHD/config/deployment_modes.yaml",
+        "FHD/config/database_storage_modes.yaml",
+        "FHD/config/deployment_modes.generated.json",
+        "FHD/config/database_storage_modes.generated.json",
+        "FHD/scripts/dev/deployment_modes_ssot.py",
+        "FHD/scripts/dev/database_storage_ssot.py",
+        "FHD/scripts/verify_mod_db_routing.py",
+        "FHD/app/desktop_runtime/db.py",
+        "FHD/app/db/ensure_mod_postgres.py",
+        "FHD/scripts/bootstrap_mod_dbs.py",
+        "FHD/scripts/migrate_mod_dbs.py",
+        "FHD/XCAGI/xcagi-backend-with-db.cmd",
+        "FHD/.env.example",
+        "FHD/scripts/migrate_sqlite_to_postgres.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_db_mod_isolation_flag.py",
+        "FHD/tests/test_mod_database_isolation.py",
+        "FHD/tests/test_desktop_runtime.py",
+        "FHD/tests/test_desktop_runtime_phase3.py",
+        "FHD/tests/test_desktop/test_desktop_runtime_cov.py",
+        "FHD/tests/test_infrastructure/test_db_engine_routing.py",
+        "FHD/tests/test_infrastructure/test_desktop_runtime_db.py",
+        "FHD/tests/test_infrastructure/test_desktop_runtime_db_zero.py",
+        "FHD/tests/test_phase6_p19_backend.py",
+        "FHD/tests/test_phase55_backend.py",
+        "FHD/tests/routes/test_desktop_runtime_status.py",
+        "FHD/tests/test_db/test_init_db.py",
+        "FHD/tests/test_db/test_init_db_extended.py",
+        "FHD/tests/test_db/test_init_db_ext2.py",
+        "FHD/tests/test_phase6_p16_backend.py",
+        "FHD/tests/test_shell/test_mod_database_gate.py",
+        "FHD/tests/test_dev/test_ssot_plugins.py",
+        "FHD/tests/test_db/test_init_db_cov.py",
+        "FHD/tests/test_db/test_ensure_mod_postgres.py",
+        "FHD/tests/test_security/test_desktop_deployment_authorization.py",
+        "FHD/tests/test_scripts/test_migrate_sqlite_to_postgres.py"
+      ]
+    },
+    {
+      "name": "charter-settings-consumers",
+      "reason": "Existing settings consumers must display independent configuration axes and preserve the actual database selection; generated names do not change release claims.",
+      "paths": [
+        "FHD/frontend/src/composables/settings/useSettingsBasics.ts",
+        "FHD/frontend/src/composables/settings/utils.ts",
+        "FHD/frontend/src/views/settings-view/SettingsBasicCard.vue",
+        "FHD/frontend/src/views/SettingsView.vue",
+        "FHD/frontend/src/constants/deploymentModes.generated.ts",
+        "FHD/frontend/src/constants/databaseStorageModes.generated.ts",
+        "FHD/mobile-flutter-poc/lib/src/data/deployment_modes_ssot.dart",
+        "FHD/frontend/src/i18n/locales/zh-CN/settings.json",
+        "FHD/frontend/src/i18n/locales/en-US/settings.json",
+        "FHD/config/visual_regression_approvals.json"
+      ],
+      "frontend": [
+        "FHD/frontend/src/composables/settings/useSettingsBasics.test.ts",
+        "FHD/frontend/src/views/SettingsView.coverage.test.ts"
+      ]
+    },
+    {
+      "name": "charter-relay-admission",
+      "reason": "Desktop liveness and encrypted request identity are enforced through the existing relay port and original resume/ownership tests.",
+      "paths": [
+        "FHD/app/application/mobile_relay_ports.py"
+      ],
+      "backend": [
+        "FHD/tests/test_services/test_mobile_relay_request_identity.py",
+        "FHD/tests/test_services/test_mobile_relay_e2ee_enforcement.py",
+        "FHD/tests/test_services/test_mobile_relay_queue_components.py",
+        "FHD/tests/test_mobile_relay_service.py",
+        "FHD/tests/test_mobile_relay_http_e2e.py",
+        "FHD/tests/test_mobile_relay_utils_port.py"
+      ]
+    },
+    {
+      "name": "charter-membership-fulfilment",
+      "reason": "Approved immutable order contracts, source-separated allowance, renewal/upgrade/expiry/refund and original callback atomicity; legacy plans and verified-email gift remain unchanged.",
+      "paths": [
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/membership_contract.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/membership_wallet.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/payment_fulfilment.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/payment_orders.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/payment_common.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/account_lifecycle.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/quota_middleware.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/subscription_renewer.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/account_api.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/api/payment_checkout_routes.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/api/payment_account_routes.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/api/payment_routes.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/billing.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/identity.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/db_base.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py",
+        "成都修茈科技有限公司/MODstore_deploy/alembic/versions/20261130_membership_contracts.py"
+      ],
+      "modstore": [
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_fulfilment_atomicity.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_core_unit.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_orders_store.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_order_projection_atomicity.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_account_registration_lifecycle.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_personal_plan_allowance.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_market_ai_wallet.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_contract.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_webhook_subscription_boundaries.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_notify_python.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_billing_unified.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_ensure_columns_frozen.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_upgrade_database.py"
+      ]
+    },
+    {
+      "name": "charter-java-payment-contract",
+      "reason": "Java payment model/service migration shares the original orders and transaction ledger; the existing Payment Java workflow owns Maven compilation, service integration and PostgreSQL migration evidence.",
+      "paths": [
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/service/EntitlementService.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/service/WalletService.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/service/OrderService.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/service/RefundService.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/service/MembershipContract.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/service/MembershipLedger.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/model/PlanTemplate.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/model/UserPlan.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/model/Order.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/model/Transaction.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/TransactionRepository.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/controller/PaymentController.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/controller/WalletController.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/resources/db/migration/V22__membership_cycle_ledger.sql",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/service/*Test.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/WalletConcurrencyTest.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/LlmWalletServiceIntegrationTest.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/FlywayPostgresMigrationTest.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/UserRepository.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/WalletRepository.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/controller/LlmWalletServiceController.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/controller/LlmWalletServiceControllerContractTest.java"
+      ],
+      "modstore": [
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_contract.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_notify_python.py"
+      ]
+    },
+    {
+      "name": "charter-product-line-projections",
+      "reason": "Product role names are derived from the existing product-lines catalog without changing version, capability or release evidence.",
+      "paths": [
+        "FHD/config/product_lines.yaml",
+        "FHD/metrics/product_lines_status.generated.json"
+      ],
+      "backend": [
+        "FHD/tests/test_dev/test_release_inventory_contract.py",
+        "FHD/tests/test_dev/test_ssot_plugins.py",
+        "FHD/tests/scripts/test_dora_metrics_pipeline.py"
       ]
     }
   ]
