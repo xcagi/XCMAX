@@ -125,6 +125,7 @@
       "name": "plan-graph-failure-continuity",
       "reason": "PlanGraph admission, dependency data contracts, resource-constrained scheduling and LangGraph routing/checkpoints share authoritative tool policies and settled results; verify typed state, concurrency, preserved progress and unknown outcomes.",
       "paths": [
+        "FHD/app/infrastructure/workflow/checkpoint_bridge.py",
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
         "FHD/app/infrastructure/workflow/langgraph_execution.py",
         "FHD/app/application/workflow/planning_graph_policy.py",
@@ -428,6 +429,7 @@
         "FHD/app/infrastructure/llm/client.py",
         "FHD/app/infrastructure/llm/invoke.py",
         "FHD/app/infrastructure/llm/model_*.py",
+        "FHD/app/infrastructure/llm/response_completion.py",
         "FHD/app/infrastructure/llm/structured_output.py",
         "FHD/app/infrastructure/llm/token_estimator.py"
       ],
