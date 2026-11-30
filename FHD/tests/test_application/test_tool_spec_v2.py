@@ -102,6 +102,59 @@ def test_dataset_query_read_only_contract_comes_from_authoritative_registry(
     assert spec.idempotent is metadata["idempotent"]
 
 
+def test_inventory_transaction_query_reads_empty_sql_without_claiming_a_write(
+    trusted_actor, monkeypatch
+):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from app.application.agent_orchestrator.business_action_ledger import BusinessActionLedger
+
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(permissions=["tool.inventory.query_transactions"])
+    denied = trusted_actor(role="no-inventory", permissions=[])
+
+    def dump():
+        with actor.factory.kw["bind"].connect() as db:
+            return list(db.connection.driver_connection.iterdump())
+
+    def reject_claim(*args, **kwargs):
+        pytest.fail("A reviewed inventory query must not claim a business write")
+
+    def read_sql_only(connection, cursor, statement, parameters, context, executemany):
+        assert statement.lstrip().split()[0].upper() in {"SELECT", "PRAGMA"}, statement
+
+    def query(context, **params):
+        return AgentToolExecutor().execute(
+            AgentStep(
+                node_id="inventory-query",
+                tool_id="inventory",
+                action="query_transactions",
+                params=params,
+            ),
+            runtime_context=context,
+        )
+
+    monkeypatch.setattr(BusinessActionLedger, "claim", reject_claim)
+    before = dump()
+    event.listen(Engine, "before_cursor_execute", read_sql_only)
+    try:
+        for _ in range(2):
+            assert query(actor.context) == {
+                "success": True,
+                "data": [],
+                "total": 0,
+                "page": 1,
+                "per_page": 20,
+            }
+        assert query(denied.context)["error_code"] == "tool_permission_denied"
+        assert query({})["error_code"] == "tool_identity_required"
+        assert query(actor.context, tenant_id=8)["error_code"] == "tool_identity_override"
+    finally:
+        event.remove(Engine, "before_cursor_execute", read_sql_only)
+    assert dump() == before
+
+
 def test_build_tool_specs_v2_exposes_business_db_and_employee_contracts() -> None:
     specs = build_tool_specs_v2()
 
@@ -179,6 +232,12 @@ def test_build_tool_specs_v2_exposes_business_db_and_employee_contracts() -> Non
     inventory_event_spec = contract("business_event", "inventory_update", "high")
     assert inventory_event_spec.input_schema["required"] == ["product_id"]
     assert inventory_event_spec.test_fixtures[0]["output"]["event"] == "inventory.changed"
+
+    inventory_query_spec = contract("inventory", "query_transactions", "low")
+    assert inventory_query_spec.read_only and inventory_query_spec.idempotent
+    assert inventory_query_spec.permission == "tool.inventory.query_transactions"
+    for action in ("stock_in", "stock_out", "inventory_count"):
+        assert not specs[("inventory", action)].is_read_only_call({})
 
     stock_in_spec = contract("inventory", "stock_in", "high")
     assert stock_in_spec.input_schema["required"] == ["quantity"]

@@ -24,6 +24,7 @@ from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
+    WAITING_STATES,
     canonical_execution_state,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -530,6 +531,45 @@ class SQLAlchemyTaskExecutionRepository:
                 return None
             if canonical_execution_state(str(existing.state)) == requested:
                 return self._to_model(existing)
+            if require_claim and requested in WAITING_STATES and body.get("effects"):
+                from sqlalchemy import inspect
+
+                from app.application.agent_orchestrator.resume_transaction import (
+                    unresolved_effects,
+                )
+                from app.application.agent_orchestrator.run_record_mapping import (
+                    _record_to_run,
+                )
+                from app.application.agent_orchestrator.task_execution_models import (
+                    dispatched_run_state,
+                )
+                from app.db.models.agent import AgentRunRecord
+
+                # Keep the existing queue -> run lock order. Standalone queues
+                # may not have run storage, and their effects remain unresolved.
+                saved = (
+                    db.query(AgentRunRecord)
+                    .filter(AgentRunRecord.run_id == existing.run_id)
+                    .with_for_update()
+                    .one_or_none()
+                    if inspect(db.connection()).has_table(AgentRunRecord.__tablename__)
+                    else None
+                )
+                persisted = _record_to_run(saved) if saved is not None else None
+                if (
+                    saved is not None
+                    and persisted is not None
+                    and persisted.run_id == existing.run_id
+                    and persisted.user_id == saved.user_id == existing.user_id
+                    and persisted.status == saved.status
+                    and tenant_id_of_run(persisted) == str(existing.tenant_id or "")
+                    and persisted.metadata.get("runtime_type") != "xiaox"
+                    and dispatched_run_state(persisted)[0] == requested
+                ):
+                    # Read independently verified original SQL receipts only.
+                    # Do not acquire delegated child locks or publish this
+                    # reduction before the worker's queue CAS wins below.
+                    body["effects"] = unresolved_effects(db, persisted, clear_confirmed=False)
             visible, error_code = settle_target(
                 state,
                 error_code,
