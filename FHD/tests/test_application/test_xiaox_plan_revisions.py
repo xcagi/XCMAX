@@ -312,7 +312,7 @@ def test_revoked_parent_cannot_publish_an_alternative(bridge_setup, monkeypatch)
     assert dispatched == ["unavailable"] and notifications == []
 
 
-def _time_budget_bridge(trusted_actor, monkeypatch, tmp_path):
+def _time_budget_bridge(trusted_actor, monkeypatch, tmp_path, *, ledger_factory=None):
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
     from app.application.agent_runtime.verification_budget import initialize_verification_budget
     from tests.test_application.test_xiaox_binding import make_binding
@@ -321,7 +321,13 @@ def _time_budget_bridge(trusted_actor, monkeypatch, tmp_path):
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "time-budget-usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     actor = trusted_actor(permissions=["customer.edit", "customer.view", "business_db.read"])
-    store, run, grant = make_binding(actor, runtime_config={"max_active_seconds": 40.0})
+    ledger_actor = SimpleNamespace(
+        user_id=actor.user_id, context=actor.context,
+        factory=ledger_factory if ledger_factory is not None else actor.factory,
+    )
+    # Authorization remains backed by trusted_actor's real host sessions. Only
+    # the original task ledger and queue use the independently selected database.
+    store, run, grant = make_binding(ledger_actor, runtime_config={"max_active_seconds": 40.0})
     store.update(
         run.run_id,
         lambda parent, metadata: initialize_verification_budget(

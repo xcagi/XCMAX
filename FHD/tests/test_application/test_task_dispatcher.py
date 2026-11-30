@@ -13,6 +13,7 @@ from app.application.agent_orchestrator.task_execution_repository import (
 )
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_agent_task_admission import admission_sessions as admission_sessions
 
 
 @pytest.fixture
@@ -521,6 +522,18 @@ def test_xiaox_queue_outcome_preserves_receipt_state(receipt, expected):
     assert xiaox_queue_outcome(receipt) == expected
 
 
+
+def _assert_time_ledger_dialect(setup, request):
+    selected = request.node.callspec.params["admission_sessions"]
+    expected = "postgresql" if selected == "postgres" else "sqlite"
+    with setup.store.repository.transaction(read_only=True) as db:
+        assert db.get_bind().dialect.name == expected
+    # The authenticated actor and its real host permissions keep their original
+    # SQLite isolation even while task/queue transactions exercise PostgreSQL.
+    with setup.actor.factory() as db:
+        assert db.get_bind().dialect.name == "sqlite"
+
+
 def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
     from tests.test_application.test_xiaox_tools import _invoke
 
@@ -567,7 +580,7 @@ def _start_original_timed_attempt(repository, queue, child, *, owner, lease_seco
 
 
 def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail(
-    trusted_actor, monkeypatch, tmp_path
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):
     import copy
 
@@ -589,10 +602,13 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
 
     clock = _controlled_runtime_clock(monkeypatch)
     started = clock[0]
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
     child = _admit_deferred_timed_child(setup, monkeypatch)
     repository = setup.store.repository
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
     first, deadline = _start_original_timed_attempt(
         repository, queue, child, owner="crashed-worker"
     )
@@ -609,8 +625,8 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
     # The process does not report a finish. Reclaiming a lease cannot prove the
     # already-started invocation stopped at lease expiry rather than its deadline.
     clock[0] = started + 10.0
-    reopened = SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
-    recovered_queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    recovered_queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
     replacement = recovered_queue.claim(
         "replacement-worker", lease_seconds=90.0, run_id=child.run_id
     )
@@ -661,7 +677,7 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
 
 
 def test_unrelated_live_worker_cannot_supply_child_time_authority(
-    trusted_actor, monkeypatch, tmp_path
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):
     import copy
 
@@ -676,12 +692,15 @@ def test_unrelated_live_worker_cannot_supply_child_time_authority(
     )
 
     _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
     child = _admit_deferred_timed_child(setup, monkeypatch)
     original = setup.store.repository.get(child.run_id).to_dict()
     unrelated = _queued_run(setup.actor, "different-root-same-owner")
     setup.store.repository.save(unrelated)
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
     queue.enqueue(unrelated, requested_by=unrelated.user_id)
     claim = queue.claim("other-root-worker", lease_seconds=60.0, run_id=unrelated.run_id)
     assert claim is not None
@@ -696,7 +715,7 @@ def test_unrelated_live_worker_cannot_supply_child_time_authority(
 
 
 def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read(
-    trusted_actor, monkeypatch, tmp_path
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):
     from app.application.agent_orchestrator.budget import finish_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
@@ -712,10 +731,13 @@ def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read
 
     clock = _controlled_runtime_clock(monkeypatch)
     started = clock[0]
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
     child = _admit_deferred_timed_child(setup, monkeypatch)
     repository = setup.store.repository
-    queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
     claim, _deadline = _start_original_timed_attempt(
         repository, queue, child, owner="finishing-worker", lease_seconds=60.0
     )
@@ -727,7 +749,7 @@ def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read
         if run_id == child.run_id and not interleaved:
             interleaved.append(True)
             fresh = SQLAlchemyAgentRunRepository(
-                session_factory=setup.actor.factory, auto_create=False
+                session_factory=admission_sessions, auto_create=False
             )
             finished = fresh.get(child.run_id)
             clock[0] = started + 5.0
@@ -758,7 +780,7 @@ def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read
 
 @pytest.mark.parametrize("old_evidence", ["started_attempt", "completed_call"])
 def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_parent(
-    trusted_actor, monkeypatch, tmp_path, old_evidence
+    trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request
 ):
     import copy
     import json
@@ -777,7 +799,10 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
     )
 
     clock = _controlled_runtime_clock(monkeypatch)
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
     # The old scalar can include the synchronous child's time already. Missing
     # interval provenance cannot establish which part of this seven seconds did.
     setup.store.update(
@@ -785,7 +810,7 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
     )
     child = _admit_deferred_timed_child(setup, monkeypatch)
     if old_evidence == "started_attempt":
-        queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+        queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
         _start_original_timed_attempt(
             setup.store.repository, queue, child, owner="pre-upgrade-worker"
         )
@@ -814,7 +839,7 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
         payload = json.loads(row.payload_json)
         payload["metadata"]["execution"].pop("active_time")
         row.payload_json = json.dumps(payload, ensure_ascii=False)
-    reopened = SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
     store = XiaoxBindingStore(reopened)
     settled = store.reconcile_active_time(setup.run.run_id)
     accounting = settled.metadata["active_budget"]
