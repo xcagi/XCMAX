@@ -244,7 +244,7 @@ replace(
 
 replace(
     "tests/test_change_merge.py",
-    '''def test_llm_error_does_not_return_the_later_version(monkeypatch):
+    r'''def test_llm_error_does_not_return_the_later_version(monkeypatch):
     from modstore_server.change_merge import llm_merge_contents
 
     async def unavailable(**kwargs):
@@ -270,7 +270,7 @@ def test_llm_candidate_receives_complete_versions(monkeypatch):
     assert llm_merge_contents(text, text, text, "note.txt") == "review candidate\n"
     assert seen[0][0]["content"].count("END_OF_VALID_WORK") == 3
 ''',
-    '''def test_llm_error_does_not_return_the_later_version(monkeypatch):
+    r'''def test_llm_error_does_not_return_the_later_version(monkeypatch):
     from modstore_server.change_merge import llm_merge_contents
 
     async def unavailable(*args, **kwargs):
