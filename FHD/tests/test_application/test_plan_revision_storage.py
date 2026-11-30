@@ -824,10 +824,7 @@ def test_late_conflict_returns_unknown_and_fences_current_version_admission(sql)
     assert repo.get(original.run_id).to_dict() == current.to_dict()
 
 
-@pytest.mark.parametrize("no_effect", [False, True])
-def test_only_original_bound_no_effect_receipt_settles_dispatcher_marker(sql, no_effect):
-    repo, queue, _factory = sql
-    original = _failed_run(repo, no_effect=no_effect)
+def _finish_with_open_effect(queue, original):
     queue.enqueue(original)
     execution = queue.claim("worker", run_id=original.run_id, lease_seconds=60)
     assert queue.mark_open_effect(
@@ -838,6 +835,13 @@ def test_only_original_bound_no_effect_receipt_settles_dispatcher_marker(sql, no
     )
     queue.finish(original.run_id, "worker", "failed", execution_count=execution.execution_count)
     assert queue.get(original.run_id).state == "unknown"
+
+
+@pytest.mark.parametrize("no_effect", [False, True])
+def test_only_original_bound_no_effect_receipt_settles_dispatcher_marker(sql, no_effect):
+    repo, queue, _factory = sql
+    original = _failed_run(repo, no_effect=no_effect)
+    _finish_with_open_effect(queue, original)
     before = queue.lifecycle(original.run_id)
     assert (
         repo.commit_plan_revision(prepare_plan_revision(original, _proposal(original)), original)
@@ -863,15 +867,7 @@ def test_only_original_bound_no_effect_receipt_settles_dispatcher_marker(sql, no
 def test_no_effect_marker_settlement_rolls_back_with_conflicting_progress(sql):
     repo, queue, _factory = sql
     original = _failed_run(repo, no_effect=True)
-    queue.enqueue(original)
-    execution = queue.claim("worker", run_id=original.run_id, lease_seconds=60)
-    assert queue.mark_open_effect(
-        original.run_id,
-        original.steps[0].step_id,
-        owner_id="worker",
-        execution_count=execution.execution_count,
-    )
-    queue.finish(original.run_id, "worker", "failed", execution_count=execution.execution_count)
+    _finish_with_open_effect(queue, original)
     before = queue.lifecycle(original.run_id)
     changed = copy.deepcopy(original)
     changed.add_event("business.receipt_updated", "concurrent evidence")

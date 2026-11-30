@@ -16,12 +16,12 @@
     "FHD/app/application/agent_orchestrator/orchestrator.py": {
       "base_file": "FHD/app/application/agent_orchestrator/orchestrator.py",
       "base_blob": "f3045779e77df06af1ad0cde0c78ca722bd20446",
-      "head_blob": "0ead451e8ed3c8a45132fda1022d210f141deb29",
+      "head_blob": "64d6c858e84699c9d6b2b2e908fce96a119c1b02",
       "before_lines": 1851,
-      "after_lines": 1885,
-      "reason": "在原编排入口冻结每节点授权合同并消费当前有效图，统一初始和修订步骤的风险、幂等与审批策略；仅请求本次精确增长评审。",
+      "after_lines": 1888,
+      "reason": "在原编排入口冻结每节点授权合同并消费当前有效图，统一初始和修订步骤的风险、幂等与审批策略；仅请求本次精确增长评审。 正式范围CI发现权限投影变动生成新执行身份，继续沿原入口以提交图绑定稳定幂等键，实际授权冻结图仍独立持久化。",
       "boundary": "只将原start/resume入口接入PlanGraph修订守卫、原权限策略及补偿范围，不增加Runtime、规划器、执行循环或调度器。",
-      "validation": "冻结产品提交6ddb14f的图执行、检查点和策略8模块249 passed；真实文件重拆、原父自动续跑正负控和目标来源消费49 passed。生产ERP及真实模型质量尚未验收。",
+      "validation": "正式CI的原9个编排/执行/撤权回归先复现失败，修复后原断言全部通过；编排、执行、审批范围与费用预算4模块112 passed，注册能力78 passed，原HTTP审批/重放模块141 passed。当前精确源blob待新HEAD正式CI及原架构审阅，未改变实时权限、副作用或证据核验门禁。",
       "follow_up": "由原维护者按精确base/head blob核对权限、原目标证据及事务边界，并完成既有架构评审。此登记不代表批准；正式CI、主线合并和生产身份分别验收。",
       "review_owner": "@42433422"
     },
@@ -33,7 +33,7 @@
       "after_lines": 1570,
       "reason": "在原SQL事务内原子切换计划、队列资格与父预算，并拒绝旧版本新增调用，保留迟到回执；补齐已证明未执行的效果标记对账。此记录仅请求评审。",
       "boundary": "沿原run/task/event账本和SQLAlchemy事务，统一queue到child到parent锁顺序；复用原dispatcher租约，不增加新表、任务事实源或恢复引擎。",
-      "validation": "冻结产品提交6ddb14f的原9个SQL/审批/租约/调度模块和修订合同/存储共341 collected：336 passed、5 PostgreSQL环境跳过。新增修订并发CAS与flush后回滚已进入既有PG专项文件；PG实际结果待对应CI。",
+      "validation": "冻结产品提交6ddb14f的原9个SQL/审批/租约/调度模块和修订合同/存储共341 collected：336 passed、5 PostgreSQL环境跳过。新增修订并发CAS与flush后回滚已进入既有PG专项文件；PG实际结果待对应CI。 已取得6d5094正式PostgreSQL16原生JUnit：新增并发CAS唯一胜者及flush后原子回滚两个postgres参数均PASS；该SQL源blob保持一致。后续最终HEAD继续独立核验。",
       "follow_up": "由原维护者按精确base/head blob核对权限、原目标证据及事务边界，并完成既有架构评审。此登记不代表批准；正式CI、主线合并和生产身份分别验收。",
       "review_owner": "@42433422"
     },
@@ -563,18 +563,6 @@
       "boundary": "保持现役SQLAlchemy事务、原任务和执行证据归属；不恢复通用RuntimeError捕获，不重放未知或已部分写入的业务，不增加执行入口。",
       "validation": "原真实SQL并发终结回归未改断言，修前失败；修后五个相关原完整模块共454项通过、零跳过。正式公开集成head仍须通过原后端、覆盖率与mutation门禁，历史运行不替代最终CI。",
       "follow_up": "由 @42433422 结合本次精确base/head/blob和最终CI评审；此记录只登记实际增长的架构评审请求，不代表人工批准。",
-      "review_owner": "@42433422"
-    },
-    "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
-      "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
-      "base_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
-      "head_blob": "299f9cb7eb2a8c4853d9e07037330eac5e19ca91",
-      "before_lines": 900,
-      "after_lines": 907,
-      "reason": "允许多步修订计划中的唯一当前reader提供原目标文件证据，修复真实工作簿辅助读取导致正确来源丢失；仅请求本次增长评审。",
-      "boundary": "只扩展原runtime_file_evidence的来源选择，仍绑定active operation、原请求文件路径、独立核验与产物摘要；辅助模板和歧义来源不能替代目标文件，不增加第二证据账本。",
-      "validation": "真实多步工作簿回归已用旧函数消费相同结果复现失败；修复后动态闭环、旧reader正负控及goal_source_evidence共49 passed。篡改实际调用文件路径仍拒绝；未宣称Calc重算通过。",
-      "follow_up": "由原维护者按精确base/head blob核对权限、原目标证据及事务边界，并完成既有架构评审。此登记不代表批准；正式CI、主线合并和生产身份分别验收。",
       "review_owner": "@42433422"
     },
     "FHD/app/fastapi_routes/ai_open.py": {
@@ -1211,6 +1199,18 @@
       "boundary": "仅扩展既有事务内状态与事件写入，不新增并行存储或放宽原 claim/租约校验；未绑定候选的 life 状态变更不得替代已批准执行的 portfolio 停止。",
       "validation": "覆盖原状态 CAS、重复事件幂等、授权过期与跨进程恢复回归，并在原生 PostgreSQL 工作流中执行；全仓原生测试与客户签收仍待完成。",
       "follow_up": "请 @42433422 复核 revision 比较、事件不可变性与 SLO 证据回读的边界；后续评估状态存取与治理职责拆分；本记录是评审请求，不代表人工审批。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
+      "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
+      "base_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
+      "head_blob": "299f9cb7eb2a8c4853d9e07037330eac5e19ca91",
+      "before_lines": 900,
+      "after_lines": 907,
+      "reason": "允许多步修订计划中的唯一当前reader提供原目标文件证据，修复真实工作簿辅助读取导致正确来源丢失；仅请求本次增长评审。",
+      "boundary": "只扩展原runtime_file_evidence的来源选择，仍绑定active operation、原请求文件路径、独立核验与产物摘要；辅助模板和歧义来源不能替代目标文件，不增加第二证据账本。",
+      "validation": "真实多步工作簿回归已用旧函数消费相同结果复现失败；修复后动态闭环、旧reader正负控及goal_source_evidence共49 passed。篡改实际调用文件路径仍拒绝；未宣称Calc重算通过。 原文件投影函数的提取采用并行修复19126中的既有revised_reader_calls，保留所有筛选条件；合并后再次执行原消费范围回归，最终HEAD CI继续核验。",
+      "follow_up": "由原维护者按精确base/head blob核对权限、原目标证据及事务边界，并完成既有架构评审。此登记不代表批准；正式CI、主线合并和生产身份分别验收。",
       "review_owner": "@42433422"
     }
   }

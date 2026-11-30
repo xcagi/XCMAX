@@ -6,6 +6,9 @@ from app.domain.task_lifecycle.results import execution_result_proven_not_execut
 from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
+from tests.test_application.test_tool_execution_deadline import (
+    isolated_circuit_state as isolated_circuit_state,
+)
 from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 

@@ -22,6 +22,9 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_tool_execution_deadline import (
+    isolated_circuit_state as isolated_circuit_state,
+)
 from tests.test_application.test_xiaox_tools import _bind_goal, _invoke
 
 
@@ -173,7 +176,15 @@ def test_customer_replacement_keeps_one_business_write_and_requires_new_approval
                 == 0
             )
         completed = approve(failed.run_id)
-        assert completed.status == "completed", completed.to_dict()
+        assert completed.status == "completed", (
+            completed.status,
+            completed.error,
+            [
+                (step.node_id, step.error, step.output)
+                for step in completed.steps
+                if step.status == "failed"
+            ],
+        )
         [row] = store.receipt_snapshot(parent.run_id)
         assert receipt_verified(row), row
         assert completed.tool_calls[0].to_dict() == original_call

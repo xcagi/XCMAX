@@ -286,6 +286,22 @@ def test_rejected_alternatives_do_not_execute_or_reset_attempts(
     assert dispatched == ["unavailable"] and notifications == []
 
 
+@pytest.mark.parametrize("attempt_id", [1, True, ["alternative"], {"attempt": "alternative"}])
+def test_revision_attempt_identity_cannot_be_coerced_into_a_new_request(
+    bridge_setup, monkeypatch, attempt_id
+):
+    setup = bridge_setup
+    child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+    args["attempt_id"] = attempt_id
+    with pytest.raises(XiaoxBindingError) as error:
+        setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", args)
+    assert error.value.code == "revision_attempt_invalid"
+    saved = setup.store.repository.get(child.run_id)
+    assert saved.metadata["plan"] == child.metadata["plan"]
+    assert saved.metadata.get("plan_revision") == child.metadata.get("plan_revision")
+    assert dispatched == ["unavailable"] and notifications == []
+
+
 def test_revoked_parent_cannot_publish_an_alternative(bridge_setup, monkeypatch):
     setup = bridge_setup
     child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)

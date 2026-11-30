@@ -344,6 +344,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
         plan = copy.deepcopy(plan)
         self._apply_approval_risk_policy(plan)
+        # Live capability projection can change after revocation. It must not
+        # mint a new execution identity for the same submitted operation.
+        submitted_plan_sha256 = canonical_hash(plan_to_dict(plan))
         from app.application.agent_orchestrator.plan_revision_execution import freeze_plan_contracts
 
         freeze_plan_contracts(plan, context)
@@ -351,7 +354,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         idempotency_key = canonical_hash(
             {
                 "plan_id": str(plan.plan_id or ""),
-                "plan_sha256": plan_sha256,
+                "plan_sha256": submitted_plan_sha256,
                 "user_id": str(user_id or ""),
                 "tenant_id": str(context.get("tenant_id") or ""),
                 "session_id": str(
