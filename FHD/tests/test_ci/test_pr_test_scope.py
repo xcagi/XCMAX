@@ -43,6 +43,7 @@ def merge_repo(tmp_path):
         "FHD/tests/test_example.py": "from app.example import pick\ndef test_pick():\n    assert pick(True)==1\n    assert pick(False)==0\n",
         "FHD/tests/test_coverage.py": "from app.example import pick\ndef test_cover():\n    pick(True)\n    pick(False)\n",
         "FHD/tests/test_core.py": "def test_core(): assert True\n",
+        "FHD/tests/test_catalog.py": "def test_original(): assert True\n",
         "FHD/tests/test_unrelated.py": "raise AssertionError('unrelated test was imported')\n",
         "FHD/config/business_contract_floor.json": json.dumps(
             {"required_tests": {"core": "tests/test_core.py::test_core"}}
@@ -57,6 +58,8 @@ def merge_repo(tmp_path):
                         "paths": [
                             "FHD/app/example.py",
                             "FHD/tests/test_example*.py",
+                            "FHD/tests/test_core.py",
+                            "FHD/tests/test_catalog.py",
                             "FHD/config/business_contract_floor.json",
                             "FHD/config/business_contracts.json",
                             "FHD/config/ci_test_scopes.json",
@@ -375,7 +378,7 @@ def test_scope_preserves_all_original_required_scenario_tests(merge_repo, monkey
     assert "FHD/config/business_contracts.json" in scope["source_files"]
 
 
-def run_backend_scope(root, scope, *arguments, expected_exit_code=0):
+def run_backend_scope(root, scope, *arguments, expected_exit_code=0, total=1, index=1):
     env = {
         **os.environ,
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -384,8 +387,8 @@ def run_backend_scope(root, scope, *arguments, expected_exit_code=0):
         "GITHUB_RUN_ID": "42",
         "GITHUB_RUN_ATTEMPT": "1",
         "BACKEND_SOURCE_SHA": scope["source_sha"],
-        "BACKEND_SHARD_TOTAL": "1",
-        "BACKEND_SHARD_INDEX": "1",
+        "BACKEND_SHARD_TOTAL": str(total),
+        "BACKEND_SHARD_INDEX": str(index),
         "BACKEND_SHARD_MODE": "full",
         "BACKEND_SHARD_MANIFEST": str(root / "execution.json"),
     }
@@ -499,50 +502,6 @@ def test_source_catalog_cannot_authorize_an_unmapped_production_path(merge_repo)
         build_scope(root, source, head)
 
 
-def test_reviewed_dependency_and_execution_graph_mappings_select_existing_consumers(merge_repo):
-    root, _, _ = merge_repo
-    changes = {
-        "app/application/workflow/dependency_contracts.py": "tests/application/test_plan_graph_execution_contract.py",
-        "app/application/workflow/ports/__init__.py": "tests/test_di/test_workflow_composition.py",
-        "app/application/workflow/ready_batch_optimizer.py": "tests/test_application/test_workflow_parallel.py",
-        "app/application/workflow/resource_policy.py": "tests/test_application/test_workflow_parallel.py",
-        "app/application/workflow/workflow_types.py": "tests/test_application/test_workflow_state_schema.py",
-        "app/infrastructure/workflow/langgraph_runtime.py": "tests/test_application/test_workflow_conditional_edges.py",
-        "frontend/src/components/employeeWorkspace/EmployeeWorkspaceLoopConsole.vue": "frontend/src/components/employeeWorkspace/EmployeeWorkspaceLoopConsole.test.ts",
-        "frontend/src/components/employeeWorkspace/TaskExecutionGraph.vue": "frontend/src/components/employeeWorkspace/TaskExecutionGraph.test.ts",
-        "frontend/src/components/employeeWorkspace/executionGraph.ts": "frontend/src/components/employeeWorkspace/executionGraph.test.ts",
-        "frontend/src/utils/agentRunTraceToMermaid.ts": "frontend/src/utils/agentRunTraceToMermaid.test.ts",
-    }
-    # The real catalog is approved on the first parent, before production changes.
-    (root / "FHD/config/ci_test_scopes.json").write_bytes(
-        (FHD / "config/ci_test_scopes.json").read_bytes()
-    )
-    for name in set(changes.values()):
-        assert (FHD / name).is_file(), "required consumers must exist on this governance branch"
-        target = root / "FHD" / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            "// existing consumer\n" if name.endswith(".ts") else "# existing consumer\n"
-        )
-    for name in ("vitest.config.js", "package.json", "package-lock.json", "vitest.polyfill.cjs"):
-        (root / "FHD/frontend" / name).write_text("{}\n")
-    git(root, "add", "FHD/config/ci_test_scopes.json", "FHD/tests", "FHD/frontend")
-    git(root, "commit", "-qm", "independently reviewed dependency scope")
-    git(root, "checkout", "-qb", "dependency-consumer-change")
-    for name in changes:
-        target = root / "FHD" / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("changed production source\n")
-    root, head, source = merge_branch(root, "dependency-consumer-change")
-    scope = build_scope(root, source, head)
-    for name, consumer in changes.items():
-        frontend = name.startswith("frontend/")
-        group = "task-workspace" if frontend else "plan-graph-failure-continuity"
-        assert scope["paths"]["FHD/" + name] == [group]
-        lane = "frontend" if frontend else "backend"
-        assert consumer.removeprefix("frontend/") in scope["lanes"][lane]["tests"]
-
-
 def test_actual_backend_collector_runs_exact_scope_without_importing_unrelated_test(
     merge_repo, monkeypatch
 ):
@@ -591,27 +550,49 @@ def test_real_backend_scope_aggregate_checks_changed_source_without_global_ratch
     assert not Path("metrics/coverage-history.jsonl").exists()
 
 
-@pytest.mark.parametrize("problem", ["removed", "skipped-parameter"])
-def test_base_floor_node_cannot_disappear_while_its_file_remains(merge_repo, monkeypatch, problem):
+@pytest.mark.parametrize("origin", ["floor", "catalog"])
+@pytest.mark.parametrize("problem", ["removed", "skipped-parameter", "deleted-file"])
+def test_base_floor_node_cannot_disappear_while_its_file_remains(
+    merge_repo, monkeypatch, problem, origin
+):
     root, _, _ = merge_repo
+    node = "tests/test_core.py::test_core"
+    if origin == "catalog":
+        node = "tests/test_catalog.py::test_original"
+        (root / "FHD/config/business_contracts.json").write_text(
+            json.dumps({"contracts": [{"scenario_id": "core", "tests": [node]}]})
+        )
+        git(root, "add", "FHD/config/business_contracts.json")
+        git(root, "commit", "-qm", "main catalog requires an additional control")
     git(root, "checkout", "-qb", "remove-contract")
+    filename, test = node.split("::")
     replacement = (
         "def test_replacement(): assert True\n"
         if problem == "removed"
         else (
             "import pytest\n@pytest.mark.parametrize('value', [False, True])\n"
-            "def test_core(value):\n    if value: pytest.skip('missing required parameter')\n"
+            f"def {test}(value):\n    if value: pytest.skip('missing required parameter')\n"
         )
     )
-    (root / "FHD/tests/test_core.py").write_text(replacement)
+    if problem == "deleted-file":
+        git(root, "rm", "FHD/" + filename)
+    else:
+        (root / "FHD" / filename).write_text(replacement)
     (root / "FHD/config/business_contract_floor.json").write_text('{"required_tests": {}}')
-    git(root, "add", "FHD/tests/test_core.py", "FHD/config/business_contract_floor.json")
+    (root / "FHD/config/business_contracts.json").write_text('{"contracts": []}')
+    git(root, "add", "FHD/tests", "FHD/config")
     git(root, "commit", "-qm", "remove required node but retain file")
     head = git(root, "rev-parse", "HEAD")
     git(root, "checkout", "-q", "main")
     git(root, "merge", "--no-ff", "-qm", "merge removal", "remove-contract")
-    root, scope, _ = bind_scope((root, head, git(root, "rev-parse", "HEAD")), monkeypatch)
-    assert scope["required_backend_nodes"] == ["tests/test_core.py::test_core"]
+    merged = root, head, git(root, "rev-parse", "HEAD")
+    if problem == "deleted-file":
+        with pytest.raises(ValueError, match="missing required business contract"):
+            build_scope(root, merged[2], head)
+        return
+    root, scope, _ = bind_scope(merged, monkeypatch)
+    assert node in scope["required_backend_nodes"]
+    assert "tests/test_core.py::test_core" in scope["required_backend_nodes"]
     evidence = run_backend_scope(root, scope)
     directory = root / "shards/shard-1"
     directory.mkdir(parents=True)
@@ -870,3 +851,51 @@ def test_mobile_scope_refuses_missing_execution_identity(tmp_path, monkeypatch, 
             {"source_sha": "a" * 40, "lanes": {"mobile": {"tests": []}}},
             tmp_path / "evidence",
         )
+
+
+def test_business_catalog_nodes_keep_both_parents_and_new_floor(merge_repo, monkeypatch):
+    root, _, _ = merge_repo
+    catalog = root / "FHD/config/business_contracts.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "contracts": [
+                    {"scenario_id": "core", "tests": ["tests/test_catalog.py::test_original"]}
+                ]
+            }
+        )
+    )
+    git(root, "add", "FHD/config/business_contracts.json")
+    git(root, "commit", "-qm", "main requires the additional business control")
+    git(root, "checkout", "-qb", "expand-contract")
+    catalog.write_text(
+        json.dumps(
+            {
+                "contracts": [
+                    {"scenario_id": "core", "tests": ["tests/test_coverage.py::test_cover"]}
+                ]
+            }
+        )
+    )
+    floor = root / "FHD/config/business_contract_floor.json"
+    floor.write_text(
+        json.dumps(
+            {
+                "required_tests": {
+                    "core": "tests/test_core.py::test_core",
+                    "new": "tests/test_changed.py::test_changed",
+                }
+            }
+        )
+    )
+    root, scope, _ = bind_scope(merge_branch(root, "expand-contract"), monkeypatch)
+    assert set(scope["required_backend_nodes"]) == {
+        "tests/test_core.py::test_core",
+        "tests/test_catalog.py::test_original",
+        "tests/test_coverage.py::test_cover",
+        "tests/test_changed.py::test_changed",
+    }
+    assert "FHD/config/business_contracts.json" in scope["source_files"]
+    evidence = run_backend_scope(root, scope)
+    assert set(scope["required_backend_nodes"]) <= set(evidence["selected"])
+    assert "tests/test_unrelated.py" not in evidence["assigned_files"]

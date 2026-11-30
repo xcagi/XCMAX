@@ -34,16 +34,18 @@ class ShardEvidence:
         mode = os.environ.get("BACKEND_SHARD_MODE", "full")
         roots = {(self.root / directory).resolve() for directory in configuration["roots"]}
         expected_config = configuration["config"]
+        trusted = bool(configuration.get("trusted_control_base_sha"))
+        config_root = Path(os.environ["CI_TRUSTED_PYTEST_CONFIG_ROOT"]) if trusted else self.root
         if (
             mode not in ("full", "behavior")
             or (config.inipath.resolve() if config.inipath else None)
-            != ((self.root / expected_config["path"]).resolve() if expected_config else None)
+            != ((config_root / expected_config["path"]).resolve() if expected_config else None)
             or {Path(arg).resolve() for arg in config.args} != roots
             or config.getini("python_files") != configuration["python_files"]
             or config.getini("norecursedirs") != configuration["norecursedirs"]
             or config.option.markexpr.strip() != ("not coverage_ramp" if mode == "behavior" else "")
             or any(
-                getattr(config.option, name, None)
+                getattr(config.option, name, None) and not (trusted and name == "inifilename")
                 for name in (
                     "keyword",
                     "deselect",

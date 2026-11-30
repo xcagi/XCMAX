@@ -164,6 +164,18 @@ class StepExecution:
         runtime_context: dict[str, Any],
         node_outputs: dict[str, Any],
     ) -> None:
+        from app.application.agent_orchestrator.plan_revision_execution import check_step_revision
+
+        check_step_revision(self.repository, run, step)
+        schema_digest = (
+            ((run.metadata.get("plan") or {}).get("metadata") or {})
+            .get("tool_schema_digests", {})
+            .get(step.node_id)
+        )
+        if schema_digest:
+            # Frozen by the host when the replacement graph is published. Keep
+            # the executor's schema-change check for each actual capability.
+            runtime_context = {**runtime_context, "tool_schema_digest": schema_digest}
         prior = latest_step_call(run, step)
         continuation: ToolCall | None = None
         if (
@@ -424,6 +436,14 @@ class StepExecution:
             trace_flags=run_trace.get("trace_flags"),
             trace_state=run_trace.get("trace_state"),
         ) as span:
+            if span is not None:
+                try:
+                    span.set_attribute(
+                        "xcagi.plan.version",
+                        (run.metadata.get("plan_revision") or {}).get("version", 0),
+                    )
+                except BOUNDARY_ERRORS:
+                    pass
             tool_call.metadata.update(
                 {
                     **get_trace_context(),
@@ -612,6 +632,7 @@ class StepExecution:
             "trace_state": metadata.get("trace_state", ""),
             "step_id": step.step_id,
             "node_id": step.node_id,
+            "plan_version": (run.metadata.get("plan_revision") or {}).get("version", 0),
             "call_id": tool_call.call_id,
             "action": step.action,
             "attempt": step.attempt_count,
