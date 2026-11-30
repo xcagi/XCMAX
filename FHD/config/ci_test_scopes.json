@@ -61,7 +61,8 @@
         "FHD/app/security/secrets_redactor.py",
         "FHD/tests/fixtures/goal_verification_task.py",
         "FHD/tests/fixtures/xiaox_goal_review.py",
-        "FHD/app/domain/neuro/cognition/plan_constraints.py"
+        "FHD/app/domain/neuro/cognition/plan_constraints.py",
+        "FHD/app/domain/app_pure/git_workspace_manager.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -166,7 +167,8 @@
         "FHD/tests/test_infrastructure/test_checkpoint_reference_validation.py",
         "FHD/tests/test_infrastructure/test_xiaox_receipt_definite_failure.py",
         "FHD/tests/test_application/test_plan_selection*.py",
-        "FHD/tests/test_application/test_recovery_strategy*.py"
+        "FHD/tests/test_application/test_recovery_strategy*.py",
+        "FHD/tests/test_application/test_git_workspace_manager.py"
       ]
     },
     {
@@ -288,7 +290,10 @@
         "FHD/tests/test_ci/conftest.py",
         "FHD/.github/workflows/ci-mobile-flutter.yml",
         ".github/workflows/fhd-ci-mobile-flutter.yml",
-        "FHD/scripts/dev/para_issue_dispatch.py"
+        "FHD/scripts/dev/para_issue_dispatch.py",
+        "FHD/scripts/ci/self_heal_freshness.py",
+        "FHD/tests/test_ci/test_self_heal_freshness.py",
+        "FHD/app/domain/shared_services/gate.py"
       ],
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
@@ -311,7 +316,13 @@
         "FHD/tests/test_ci/test_shard_order_contracts.py",
         "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_dev/test_para_issue_dispatch.py",
-        "FHD/tests/test_dev/test_original_pr_promotion.py"
+        "FHD/tests/test_dev/test_original_pr_promotion.py",
+        "FHD/tests/test_ci/test_automation_workflow_contract.py",
+        "FHD/tests/test_ci/test_self_heal_freshness.py",
+        "FHD/tests/test_ci/test_original_pr_recovery.py",
+        "FHD/tests/test_ci/test_self_heal_repository_transfer.py",
+        "FHD/tests/test_services/test_work_order_remote.py",
+        "FHD/tests/test_dev/test_self_heal_loop.py"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRuns.test.ts",
@@ -594,7 +605,8 @@
         "FHD/tests/test_infrastructure/test_dataset*.py",
         "FHD/tests/test_document*.py",
         "FHD/tests/test_routes/test_dataset_access.py",
-        "FHD/tests/test_routes/test_knowledge*.py"
+        "FHD/tests/test_routes/test_knowledge*.py",
+        "FHD/tests/test_application/test_web_fetch.py"
       ]
     },
     {
@@ -1093,7 +1105,11 @@
       ],
       "backend": [
         "FHD/tests/test_scripts/test_intent_benchmark_contract.py",
-        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+        "FHD/tests/test_dev/test_publish_ci_workflows.py",
+        "FHD/tests/benchmarks/test_ai_title_routing.py",
+        "FHD/tests/test_application/test_holdout_response_evidence.py",
+        "FHD/tests/scripts/test_dora_metrics_pipeline.py",
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
       ]
     },
     {
@@ -1105,7 +1121,8 @@
       ],
       "backend": [
         "FHD/tests/test_legacy_usage_report.py",
-        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+        "FHD/tests/test_dev/test_publish_ci_workflows.py",
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
       ]
     },
     {
@@ -1154,7 +1171,8 @@
       "FHD/tests/test_ci/test_para_pr_integration.py",
       "FHD/tests/test_ci/test_ai_self_heal_sla.py",
       "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
-      "FHD/tests/test_dev/test_push_preflight.py"
+      "FHD/tests/test_dev/test_push_preflight.py",
+      "FHD/tests/test_ci/test_automation_workflow_contract.py"
     ],
     "postgresql": [
       "FHD/tests/test_application/test_approval_persistence.py"
