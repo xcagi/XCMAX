@@ -133,6 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest tests/test_ci/test_para_pr_cli.py -q \
+            --confcutdir=tests/test_ci \
             -k 'same_second_server_date or response_interval_can_explain or unexplained_older_server_date or authenticated_date'
 
       - name: Commit product repair
