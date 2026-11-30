@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 35
     env:
       SOURCE_SHA: 973bb3e4c43ab5d4263b882ee68054163c457776
+      RESULT_BRANCH: codex/repair-3872-ci-result-20261201
     steps:
       - name: Checkout trigger commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -30,7 +31,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           git reset --hard "$SOURCE_SHA"
           python - <<'PY'
           from pathlib import Path
@@ -175,6 +176,6 @@ jobs:
           git diff --cached --check
           test -z "$(git status --porcelain=v1 --untracked-files=all | grep '^??' || true)"
           git commit -m 'fix(runtime): close browser workers with bounded proof window'
-          remote_head="$(git ls-remote origin refs/heads/codex/repair-3872-ci-20261201 | cut -f1)"
-          test "$remote_head" = "$GITHUB_SHA"
-          git push origin HEAD:codex/repair-3872-ci-20261201
+          remote_head="$(git ls-remote origin "refs/heads/$RESULT_BRANCH" | cut -f1)"
+          test -z "$remote_head"
+          git push origin "HEAD:$RESULT_BRANCH"
