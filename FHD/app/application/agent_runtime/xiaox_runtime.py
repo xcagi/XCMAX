@@ -788,16 +788,6 @@ async def run_xiaox_agent(
                 )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
-                for call in (metadata.get("model_requests") or {}).values():
-                    if call.get("state") == "reserved":
-                        # A call left reserved when the turn closes never produced a
-                        # receipt; it must not poison the whole turn as unknown.
-                        call.update(
-                            state="failed",
-                            error_code="aborted_unsettled",
-                            cost_units=0,
-                            failure_reason="模型调用在轮次结束时仍未回执，按未计费中止处理",
-                        )
                 if started_at := metadata.pop("active_started_at", None):
                     metadata["active_seconds"] = float(metadata.get("active_seconds", 0)) + max(
                         0.0, time.time() - float(started_at)

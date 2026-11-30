@@ -9,7 +9,9 @@ from app.application.workflow.clarification_node import build_clarify_node, need
 from app.application.workflow.tool_profile import RETIRED_PLANNER_TOOLS
 from app.application.workflow.workflow_types import (
     PlanGraph,
+    RiskLevel,
     WorkflowNode,
+    normalize_workflow_risk,
     validate_plan_graph,
 )
 from app.utils.deployment import env_flag
@@ -122,6 +124,27 @@ def apply_clarification(
     return plan
 
 
+def effective_execution_policy(
+    tool_id: str,
+    action: str,
+    params: dict[str, Any],
+    *,
+    risk: object,
+    idempotent: bool,
+    approval_required: bool = False,
+) -> tuple[RiskLevel, bool]:
+    """Use the same host policy before publication, resume and actual dispatch."""
+    normalized = normalize_workflow_risk(risk, default="high")
+    if approval_required:
+        return "high", bool(idempotent)
+    if (tool_id, action) == ("employee", "execute"):
+        from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
+
+        if trusted_workbook_reader(params):
+            return "low", True
+    return normalized, bool(idempotent)
+
+
 def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> str | None:
     """Preflight every node against the current registry before graph execution."""
     clarification_by_target: dict[str, list[dict[str, Any]]] = {}
@@ -160,10 +183,15 @@ def validate_required_params(plan: PlanGraph, tool_registry: dict[str, Any]) -> 
         action_meta = actions.get(str(node.action) or "")
         if not isinstance(action_meta, dict):
             return f"节点 {node.node_id} 使用未授权动作: {node.tool_id}.{node.action}"
-        from app.application.workflow.workflow_types import normalize_workflow_risk
-
-        node.risk = normalize_workflow_risk(str(action_meta.get("risk") or "high"))
-        node.idempotent = bool(action_meta.get("idempotent", False))
+        node.risk, node.idempotent = effective_execution_policy(
+            node.tool_id,
+            node.action,
+            node.params or {},
+            risk=action_meta.get("risk") or "high",
+            idempotent=bool(action_meta.get("idempotent", False)),
+            approval_required=node.node_id
+            in (plan.metadata.get("approval_required_node_ids") or []),
+        )
         required_params = action_meta.get("required_params") or []
         if not isinstance(required_params, list):
             required_params = []

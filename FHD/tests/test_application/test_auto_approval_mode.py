@@ -44,11 +44,8 @@ def test_auto_mode_uses_shared_autonomy_policy_for_registered_medium_action(tmp_
     assert decision["risk"] == "medium"
 
 
-def test_auto_mode_is_fully_automatic_even_without_registered_allow_auto():
-    # 自动审批 = 全自动：注册过的 medium 动作即使未登记 allow_auto_execute 也放行。
-    decision = RunRepair.auto_execution_decision(_step(), {"chat_approval_mode": "auto"})
-    assert decision is not None
-    assert decision["decision"] == "auto_approved"
+def test_auto_mode_preserves_registered_human_approval_requirement():
+    assert RunRepair.auto_execution_decision(_step(), {"chat_approval_mode": "auto"}) is None
 
 
 def test_auto_mode_never_bypasses_hard_boundary():

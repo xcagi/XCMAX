@@ -367,6 +367,18 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
+        if name == "task_recovery_context":
+            from app.infrastructure.xiaox.plan_revisions import recovery_context
+
+            return recovery_context(self, binding, str(arguments.get("call_id") or ""))
+        if name == "revise_task_plan":
+            from app.infrastructure.xiaox.plan_revisions import submit_revision
+
+            return submit_revision(self, binding, arguments)
+        if name == "propose_task_strategies":
+            from app.infrastructure.xiaox.strategy_proposals import propose_strategies
+
+            return propose_strategies(self, binding, arguments)
         if name == "execute_action":
             from app.application.tool_execution_deadline import invocation_deadline
 
@@ -490,14 +502,7 @@ class XiaoxToolBridge:
         call_id = args.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
-        # An ELT preview only stages a run; it writes no business record and must
-        # not compete with the approved execute receipt as an uncovered write.
-        safe_read = (
-            spec.is_read_only_call(params) and spec.risk == "low"
-        ) or (spec.tool_id, spec.action) == (
-            "elt_import",
-            "preview",
-        )
+        safe_read = spec.is_read_only_call(params) and spec.risk == "low"
         review, approval_preview = {}, ""
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):

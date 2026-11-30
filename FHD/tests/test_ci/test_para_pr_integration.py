@@ -52,6 +52,15 @@ def _pull(number, *, head=SHA, labels=(), merged=False):
 
 @pytest.mark.parametrize("head", [SHA, "f" * 40])
 def test_queue_cannot_skip_an_unready_or_changed_head(monkeypatch, head):
+    from contextlib import nullcontext
+
+    # These unit cases isolate shared-state I/O; they do not validate a lease.
+    monkeypatch.setattr(
+        integration,
+        "integration_lease",
+        lambda *_args, **_kwargs: nullcontext(),
+        raising=False,
+    )
     monkeypatch.setattr(integration, "integration_window_open", lambda: True)
     get_pr = MagicMock(side_effect=[_pull(3, merged=True), _pull(2, head=head)])
     handler = MagicMock(return_value="skipped")
@@ -108,6 +117,15 @@ def test_integration_respects_unresolved_review_veto(monkeypatch):
 def test_scheduled_workflow_uses_only_the_ordered_queue(
     monkeypatch, window_open, hold_first, behind_second, merge_order
 ):
+    from contextlib import nullcontext
+
+    # These unit cases isolate shared-state I/O; they do not validate a lease.
+    monkeypatch.setattr(
+        integration,
+        "integration_lease",
+        lambda *_args, **_kwargs: nullcontext(),
+        raising=False,
+    )
     monkeypatch.setenv("GITHUB_TOKEN", "fake")
     monkeypatch.setenv("GITHUB_REPOSITORY", integration.REPOSITORY)
     monkeypatch.setenv(
@@ -120,6 +138,7 @@ def test_scheduled_workflow_uses_only_the_ordered_queue(
     monkeypatch.setattr(sla, "_append_stale", MagicMock())
     client = MagicMock(spec=sla.GitHubClient)
     client.repo = integration.REPOSITORY
+    client.verify_managed_repository = MagicMock(return_value=(True, "ok"))
     client.get_pr.side_effect = lambda number: _pull(
         number, labels=["hold-merge"] if hold_first and number == 9 else []
     )
