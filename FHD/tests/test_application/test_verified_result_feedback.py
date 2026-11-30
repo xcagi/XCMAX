@@ -202,3 +202,218 @@ def test_feedback_retry_keeps_one_original_conversation_receipt(monkeypatch, sto
     assert len(vector_writes) == 2
     assert vector_writes[0][0] == vector_writes[1][0] == "42"
     assert vector_writes[0][1][0].chunk_id == vector_writes[1][1][0].chunk_id
+
+
+def _classified_runtime(*, business=False):
+    """Host receipt fixture; no assertion of a live model or semantic accuracy."""
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_runtime.goal_verification_task import _identity
+    from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        GOAL_PROTOCOL,
+        build_goal_contract,
+        canonical_digest,
+        goal_evidence_snapshot,
+        validate_goal_review,
+    )
+
+    run = AgentRun(
+        user_id="71", message="写入日期" if business else "解释库存含义", status="completed"
+    )
+    contract = build_goal_contract(run)
+    output = "已完成写入日期" if business else "库存是企业持有的可供使用或出售的物品。"
+    rows = []
+    if business:
+        from tests.test_domain.test_agent_runtime_contract import _batch_write_row
+
+        rows = [{"call_id": "original-call", **_batch_write_row("original-child", 1)}]
+    run.metadata.update(
+        runtime_goal_contract=contract,
+        xiaox_runtime={
+            "calls": {row["call_id"]: row for row in rows},
+        },
+    )
+    snapshot = goal_evidence_snapshot(contract, rows, output)
+    raw = {
+        "goals": [
+            {
+                "goal_id": "reply",
+                "source_id": "request",
+                "source": run.message,
+                "kind": "write" if business else "reply",
+                "status": "satisfied",
+                "evidence_ids": ["original-child" if business else "response"],
+                "reason": "答复解释了原问题",
+            }
+        ],
+        "violations": [],
+        "uncovered_sources": [],
+        "feedback": "",
+    }
+    review, errors = validate_goal_review(raw, contract, snapshot, output)
+    assert errors == []
+    report = {
+        "protocol": GOAL_PROTOCOL,
+        "goal_digest": contract["digest"],
+        "evidence_digest": snapshot["digest"],
+        "response_digest": canonical_digest(output),
+        "verifier_version": VERIFIER_VERSION,
+        "status": "verified",
+        "accepted": True,
+        "review": review,
+    }
+    report["report_digest"] = canonical_digest(report)
+    job = {
+        **_identity(run, rows, output),
+        "state": "verified",
+        "output": output,
+        "report_digest": report["report_digest"],
+    }
+    run.metadata[JOB_KEY] = job
+    run.metadata["runtime_goal_verification"] = report
+    run.metadata["xiaox_runtime"]["model_requests"] = {
+        "verifier-original": {
+            "state": "completed",
+            "purpose": "verification",
+            "verification_job_id": job["job_id"],
+            "verification_input_digest": job["input_digest"],
+            "verification_version": VERIFIER_VERSION,
+            "verification_response": review,
+            "verification_response_digest": canonical_digest(review),
+        }
+    }
+    assessment = {
+        "protocol": "xcmax.task-complexity.v1",
+        "run_id": run.run_id,
+        "goal_digest": contract["digest"],
+        "status": "assessed",
+        "level": "C1" if business else "C0",
+        "strategy": "single_tool" if business else "direct_answer",
+        "assessment_id": "original-assessment",
+        "policy_version": "001.1",
+    }
+    run.metadata["task_complexity"] = assessment
+    run.add_event(
+        "runtime.complexity.assessed", "识别已保存", {"assessment": copy.deepcopy(assessment)}
+    )
+    run.final_output = {"output": output}
+    return run
+
+
+def test_complexity_feedback_preserves_original_receipt_without_inventing_correct_label(
+    monkeypatch,
+):
+    observations = []
+    monkeypatch.setattr(
+        "app.neuro_bus.routing.routing_log.append_routing_decision",
+        lambda **kw: observations.append(kw),
+    )
+    run = _classified_runtime()
+    repository = InMemoryAgentRunRepository()
+    repository.save(run)
+    knowledge = RunKnowledge(repository)
+    previous = repository.get(run.run_id)
+    feedback = knowledge.observe_complexity_outcome_for(run)
+    assert feedback["status"] == "observed"
+    assert feedback["classification_verdict"] == "unlabelled"
+    assert feedback["goal_success"] is True
+    assert feedback["business_success"] is None and feedback["verification_mode"] == "reply"
+    assert feedback["run_id"] == run.run_id
+    assert feedback["assessment_id"] == "original-assessment"
+    assert feedback["online_label_update"] is False
+    assert observations[0]["reward"] is None and observations[0]["features"] == []
+    assert observations[0]["success"] is None
+    assert knowledge.observe_complexity_outcome_for(run) == feedback
+    assert len(observations) == 1
+    assert repository.save_if_unchanged(run, previous)
+    restarted = repository.get(run.run_id)
+    assert knowledge.observe_complexity_outcome_for(restarted) == feedback
+    assert len(observations) == 1
+
+
+def test_complexity_observation_preserves_business_evidence_and_rejects_changed_receipt():
+    from app.application.agent_orchestrator.run_knowledge import complexity_outcome_projection
+
+    run = _classified_runtime(business=True)
+    report = complexity_outcome_projection(run)
+    assert report["status"] == "observed" and report["business_success"] is True
+    assert report["verification_mode"] == "business"
+    run.metadata["xiaox_runtime"]["calls"]["original-call"]["receipt"]["verified"] = False
+    assert complexity_outcome_projection(run)["status"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "uncommitted",
+        "uncommitted_output",
+        "goal",
+        "assessment",
+        "event",
+        "job",
+        "job_input",
+        "review",
+        "missing_model",
+        "foreign_model",
+        "unknown_model",
+        "failed",
+        "unclassified",
+    ],
+)
+def test_complexity_feedback_requires_original_committed_independent_evidence(monkeypatch, broken):
+    from app.application.agent_runtime.verification_budget import JOB_KEY
+
+    observations = []
+    monkeypatch.setattr(
+        "app.neuro_bus.routing.routing_log.append_routing_decision",
+        lambda **kw: observations.append(kw),
+    )
+    run = _classified_runtime()
+    if broken == "goal":
+        run.metadata["runtime_goal_contract"]["request"]["text"] = "forged"
+    elif broken == "assessment":
+        run.metadata["task_complexity"]["level"] = "C5"
+    elif broken == "event":
+        run.events = []
+    elif broken == "job":
+        run.metadata[JOB_KEY]["report_digest"] = "0" * 64
+    elif broken == "job_input":
+        run.metadata[JOB_KEY]["input_digest"] = "0" * 64
+    elif broken == "review":
+        run.metadata["runtime_goal_verification"]["review"]["goals"][0]["source"] = "forged"
+    elif broken == "missing_model":
+        run.metadata["xiaox_runtime"]["model_requests"] = {}
+    elif broken == "foreign_model":
+        run.metadata["xiaox_runtime"]["model_requests"]["verifier-original"][
+            "verification_job_id"
+        ] = "foreign"
+    elif broken == "unknown_model":
+        run.metadata["xiaox_runtime"]["model_requests"]["verifier-original"]["state"] = "unknown"
+    elif broken == "failed":
+        run.status = "failed"
+    elif broken == "unclassified":
+        run.metadata["task_complexity"]["status"] = "unknown"
+    repository = InMemoryAgentRunRepository()
+    if broken != "uncommitted":
+        repository.save(run)
+    if broken == "uncommitted_output":
+        run.final_output["output"] = "a different, unverified answer"
+    result = RunKnowledge(repository).observe_complexity_outcome_for(run)
+    assert result["status"] == "blocked"
+    assert not observations
+    assert "task_complexity_feedback" not in run.metadata
+
+
+def test_complexity_observation_failure_preserves_original_task_and_can_retry(monkeypatch):
+    def unavailable(**_kw):
+        raise OSError("observation sink unavailable")
+
+    monkeypatch.setattr("app.neuro_bus.routing.routing_log.append_routing_decision", unavailable)
+    run = _classified_runtime()
+    repository = InMemoryAgentRunRepository()
+    repository.save(run)
+    before = copy.deepcopy(run.final_output)
+    result = RunKnowledge(repository).observe_complexity_outcome_for(run)
+    assert result == {"status": "blocked", "reason": "observation_export_unavailable"}
+    assert run.status == "completed" and run.final_output == before
+    assert "task_complexity_feedback" not in run.metadata

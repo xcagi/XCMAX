@@ -1,6 +1,7 @@
 """The runtime, model gateway and MCP adapter expose the same controlled tools."""
 
 XIAOX_TOOL_NAMES = (
+    "assess_task",
     "capability_search",
     "capability_describe",
     "execute_action",
