@@ -1,6 +1,7 @@
 """Execute the required aggregate gates against success, skip, and failure states."""
 
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -72,6 +73,19 @@ def test_backend_gate_requires_joint_transaction_evidence(path, state, irrelevan
 
 
 @pytest.mark.parametrize(
+    "path", ["FHD/.github/workflows/ci-cd.yml", ".github/workflows/fhd-ci-cd.yml"]
+)
+def test_transaction_suite_paths_exist_in_the_tested_tree(path):
+    jobs = yaml.safe_load((ROOT / path).read_text())["jobs"]
+    commands = "\n".join(
+        step.get("run", "") for step in jobs["agent-postgres-transactions"]["steps"]
+    )
+    paths = set(re.findall(r"(?<![\w/])(tests/[A-Za-z0-9_./-]+\.py)", commands))
+    assert paths
+    assert not [name for name in sorted(paths) if not (ROOT / "FHD" / name).is_file()]
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"VALID": ""},
@@ -128,6 +142,78 @@ def test_parallel_work_keeps_cheap_guards_and_publish_dependencies():
         assert (
             prerequisite["env"]["EXPECTED_SOURCE_SHA"] == "${{ inputs.release_sha || github.sha }}"
         )
+
+
+@pytest.mark.parametrize(
+    "path", ["FHD/.github/workflows/ci-cd.yml", ".github/workflows/fhd-ci-cd.yml"]
+)
+def test_pr_and_push_collection_and_aggregation_share_the_original_scope(path):
+    workflow = yaml.safe_load((ROOT / path).read_text())
+    assert "github.event_name == 'pull_request'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "github.event_name == 'push'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "startsWith(github.ref, 'refs/heads/')" in workflow["env"]["CI_TEST_SCOPE"]
+    jobs = workflow["jobs"]
+    guard_commands = "\n".join(step.get("run", "") for step in jobs["guard-temp-scripts"]["steps"])
+    assert '--scope-report "$CI_TEST_SCOPE"' in guard_commands
+    for job in ("backend-test-shard", "backend-test", "frontend-test-shard", "frontend-test"):
+        steps = jobs[job]["steps"]
+        checkout = next(
+            step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+        )
+        assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+        scope = next(
+            step
+            for step in steps
+            if step.get("name") == "Download the original affected test scope"
+        )
+        assert scope["if"] == "env.CI_TEST_SCOPE != ''"
+        assert scope["with"] == {
+            "name": "ci-classification-${{ github.run_attempt }}",
+            "path": "FHD",
+        }
+    global_gate = next(
+        step
+        for step in jobs["frontend-test"]["steps"]
+        if "coverage_ratchet.py" in step.get("run", "")
+    )
+    assert "env.CI_TEST_SCOPE == ''" in global_gate["if"]
+    guard_checkout = next(
+        step
+        for step in jobs["guard-temp-scripts"]["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    )
+    assert (
+        guard_checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["FHD/.github/workflows/ci-mobile-flutter.yml", ".github/workflows/fhd-ci-mobile-flutter.yml"],
+)
+def test_both_mobile_platforms_use_the_same_scope_and_keep_builds(path):
+    workflow = yaml.safe_load((ROOT / path).read_text())
+    assert "github.event_name == 'pull_request'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "github.event_name == 'push'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "startsWith(github.ref, 'refs/heads/')" in workflow["env"]["CI_TEST_SCOPE"]
+    jobs = workflow["jobs"]
+    for name in ("test-and-apk", "test-and-ios"):
+        steps = jobs[name]["steps"]
+        checkout = next(
+            step for step in steps if step.get("uses", "").startswith("actions/checkout@")
+        )
+        assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+        binding = next(step for step in steps if "Bind the shared scope" in step.get("name", ""))
+        assert binding["if"] == "env.CI_TEST_SCOPE != ''"
+        commands = "\n".join(step.get("run", "") for step in steps)
+        assert (
+            'pr_test_scope.py create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"'
+            in commands
+        )
+        assert 'pr_test_scope.py run-mobile --output "${RUNNER_TEMP}/mobile-scope"' in commands
+        assert "flutter test --no-pub" not in commands
+        assert "flutter build " in commands
+    assert any(step.get("run") == "flutter analyze" for step in jobs["test-and-apk"]["steps"])
 
 
 @pytest.mark.parametrize("guard", ["GUARD", "SSOT"])

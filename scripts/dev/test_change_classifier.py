@@ -8,8 +8,8 @@ macOS 不算 Windows）与 fail-open 口径。
 
 from __future__ import annotations
 
-import json
 import copy
+import json
 import os
 import subprocess
 import tempfile
@@ -662,6 +662,12 @@ class CliContractTests(unittest.TestCase):
     def test_source_binding_is_not_silently_ignored_by_legacy_mode(self) -> None:
         with self.assertRaises(SystemExit):
             classifier_main(["--category", "backend", "--source-sha", "a" * 40])
+
+    def test_push_scope_rejects_caller_selected_base_or_pr_head(self) -> None:
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
+            for argument in ("--base", "--head"):
+                with self.subTest(argument=argument), self.assertRaises(SystemExit):
+                    classifier_main(["--all", "--scope-report", "scope.json", argument, "a" * 40])
 
 
 # —— CI 加速专项 2026-10-12 清单回归测试（计划 Task 6，TDD）——
