@@ -7,61 +7,45 @@ clients which use this module; it cannot restrict unrelated GitHub writers.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import copy
 import hashlib
-import json
 import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
 
-REPOSITORY = "xcagi/XCMAX"
-REPOSITORY_ID = 1262665373
-STATE_BRANCH = "automation/engineering-state"
-STATE_PATH = "engineering-state.json"
+from scripts.ci.para_pr_coordination_store import (
+    MAX_STATE_BYTES,
+    REPOSITORY,
+    REPOSITORY_ID,
+    CompareAndSwapConflict,
+    CoordinationBlocked,
+    _GitStateStore,
+    _json,
+    _sha,
+)
+from scripts.ci.para_pr_coordination_store import (
+    STATE_BRANCH as STATE_BRANCH,
+)
+from scripts.ci.para_pr_coordination_store import (
+    STATE_PATH as STATE_PATH,
+)
+from scripts.ci.para_pr_coordination_store import (
+    GitHubAPIError as GitHubAPIError,
+)
+from scripts.ci.para_pr_coordination_store import (
+    StateNotInitialized as StateNotInitialized,
+)
+
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 1800
 MAX_SNAPSHOT_AGE_SECONDS = 300
-MAX_STATE_BYTES = 4_000_000
-_SHA = re.compile(r"[0-9a-f]{40}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _TOKEN = re.compile(r"[0-9a-f]{32,128}")
 
 
-class CoordinationBlocked(RuntimeError):
-    """Missing, invalid, stale or conflicting coordination evidence."""
-
-
 class LeaseConflict(CoordinationBlocked):
     """The task or a containing/contained path has a current owner."""
-
-
-class StateNotInitialized(CoordinationBlocked):
-    """The verified repository has no coordination branch."""
-
-
-class CompareAndSwapConflict(CoordinationBlocked):
-    """A writer must reread and recompute instead of overwriting newer state."""
-
-
-class GitHubAPIError(RuntimeError):
-    """API adapters must preserve the HTTP status, including 403 and 429."""
-
-    def __init__(self, message: str, status_code: int):
-        super().__init__(message)
-        self.status_code = status_code
-
-
-def _json(value: Any) -> str:
-    try:
-        return json.dumps(
-            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
-    except (TypeError, ValueError) as exc:
-        raise CoordinationBlocked("state is not finite JSON") from exc
 
 
 def _identifier(value: Any, label: str) -> str:
@@ -72,12 +56,6 @@ def _identifier(value: Any, label: str) -> str:
         or len(value) > 256
         or any(ord(char) < 32 or ord(char) == 127 for char in value)
     ):
-        raise CoordinationBlocked(f"invalid {label}")
-    return value
-
-
-def _sha(value: Any, label: str = "SHA") -> str:
-    if not isinstance(value, str) or not _SHA.fullmatch(value) or value == "0" * 40:
         raise CoordinationBlocked(f"invalid {label}")
     return value
 
@@ -150,6 +128,15 @@ def validate_snapshot(
         _sha(pull.get("head_sha"), "snapshot PR head SHA")
         if pull.get("github_state") not in {"open", "closed"}:
             raise CoordinationBlocked("snapshot PR state is unknown")
+        if (
+            snapshot["complete"] is True
+            and not snapshot["blockers"]
+            and pull["github_state"] == "open"
+        ):
+            if type(pull.get("github_merged")) is not bool:
+                raise CoordinationBlocked("snapshot PR merge state is unknown")
+            if not pull["github_merged"]:
+                _source_identity(pull)
     if require_complete and (snapshot["complete"] is not True or snapshot["blockers"]):
         raise CoordinationBlocked("live snapshot is incomplete")
     if now is not None:
@@ -189,6 +176,69 @@ def scopes_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def _guard_open_pr_scopes(snapshot: dict, scopes: list[str], source_pr: int | None) -> None:
+    """An unclaimed open PR is still existing work, including drafts and renames."""
+    for pull in snapshot["pulls"]:
+        if (
+            pull["number"] == source_pr
+            or pull["github_state"] != "open"
+            or pull.get("github_merged") is True
+        ):
+            continue
+        files = pull.get("files")
+        if (
+            not isinstance(files, list)
+            or not files
+            or (
+                "changed_files" in pull
+                and (type(pull["changed_files"]) is not int or pull["changed_files"] != len(files))
+            )
+        ):
+            raise CoordinationBlocked(f"open PR #{pull['number']} construction scope is unknown")
+        paths: set[str] = set()
+        filenames: set[str] = set()
+        for row in files:
+            if not isinstance(row, dict):
+                raise CoordinationBlocked("open PR file evidence is invalid")
+            filename = normalize_scope(row.get("filename"))
+            if filename in filenames:
+                raise CoordinationBlocked("open PR file evidence is duplicated")
+            filenames.add(filename)
+            paths.add(filename)
+            if row.get("status") == "renamed" or "previous_filename" in row:
+                paths.add(normalize_scope(row.get("previous_filename")))
+        if any(scopes_overlap(scope, path) for scope in scopes for path in paths):
+            raise LeaseConflict(
+                f"scope overlaps open PR #{pull['number']}; coordinate its source identity"
+            )
+
+
+def _source_identity(pull: dict) -> dict:
+    identity = {"number": pull.get("number")}
+    if type(identity["number"]) is not int or identity["number"] < 1:
+        raise CoordinationBlocked("source PR identity is missing")
+    for field in ("head_sha", "base_sha"):
+        identity[field] = _sha(pull.get(field), f"source {field}")
+    for field in ("head_ref", "head_repository", "base_ref", "base_repository"):
+        identity[field] = _identifier(pull.get(field), f"source {field}")
+    for field in ("head_repository_id", "base_repository_id"):
+        identity[field] = pull.get(field)
+        if type(identity[field]) is not int or identity[field] < 1:
+            raise CoordinationBlocked(f"source {field} is unknown")
+    if "_identity" in pull:
+        mirror = pull["_identity"]
+        if (
+            not isinstance(mirror, list)
+            or len(mirror) < 12
+            or any(
+                type(mirror[index]) is not int or mirror[index] != identity[field]
+                for index, field in ((7, "base_repository_id"), (8, "head_repository_id"))
+            )
+        ):
+            raise CoordinationBlocked("source repository ID mirrors disagree")
+    return identity
+
+
 def _source(snapshot: dict, source_head: str, source_pr: int | None) -> dict | None:
     _sha(source_head, "source head")
     if source_pr is None:
@@ -207,10 +257,13 @@ def _source(snapshot: dict, source_head: str, source_pr: int | None) -> dict | N
     ]
     if not matches:
         raise CoordinationBlocked("source head is not a current main or open PR identity")
-    return matches[0]
+    identity = _source_identity(matches[0])
+    if identity["base_repository"] != REPOSITORY or identity["base_repository_id"] != REPOSITORY_ID:
+        raise CoordinationBlocked("source base repository identity mismatch")
+    return identity
 
 
-def validate_state(state: dict) -> None:
+def validate_state(state: dict, *, _check_size: bool = True) -> None:
     if (
         not isinstance(state, dict)
         or type(state.get("schema_version")) is not int
@@ -228,37 +281,59 @@ def validate_state(state: dict) -> None:
         raise CoordinationBlocked("claims, lifecycle and audit events must be present")
     if type(state.get("epoch")) is not int or state["epoch"] < 0:
         raise CoordinationBlocked("invalid fencing epoch")
-    _time(state.get("created_at"), "state created_at")
-    _time(state.get("updated_at"), "state updated_at")
-    generations = set()
+    if "audit_archive" in state:
+        archive = state["audit_archive"]
+        if (
+            not isinstance(archive, dict)
+            or set(archive) != {"revision", "event_count"}
+            or type(archive["event_count"]) is not int
+            or archive["event_count"] < 1
+        ):
+            raise CoordinationBlocked("invalid audit archive receipt")
+        _sha(archive["revision"], "audit archive revision")
+    created_at = _time(state.get("created_at"), "state created_at")
+    updated_at = _time(state.get("updated_at"), "state updated_at")
+    if created_at > updated_at:
+        raise CoordinationBlocked("state time regressed")
+    active: list[dict] = []
+    generations: set[int] = set()
     for task_id, lease in state["claims"].items():
         _identifier(task_id, "task ID")
         if not isinstance(lease, dict) or lease.get("task_id") != task_id:
             raise CoordinationBlocked("invalid task lease")
         _identifier(lease.get("owner"), "owner")
         _identifier(lease.get("session"), "session")
-        if lease.get("status") not in {"ACTIVE", "RELEASED"}:
+        if lease.get("status") not in {"ACTIVE", "RELEASED", "REVOKED"}:
             raise CoordinationBlocked("unknown lease status")
         if (
             type(lease.get("generation")) is not int
             or not 1 <= lease["generation"] <= state["epoch"]
         ):
             raise CoordinationBlocked("invalid lease generation")
+        if lease["generation"] in generations:
+            raise CoordinationBlocked("duplicate lease generation")
+        generations.add(lease["generation"])
         if not isinstance(lease.get("token"), str) or not _TOKEN.fullmatch(lease["token"]):
             raise CoordinationBlocked("invalid lease token")
         if lease.get("scopes") != normalize_scopes(lease.get("scopes")):
             raise CoordinationBlocked("lease scopes are not canonical")
         _sha(lease.get("main_sha"), "lease main SHA")
         _sha(lease.get("source_head"), "lease source head")
-        if lease["generation"] in generations:
-            raise CoordinationBlocked("duplicate lease generation")
-        generations.add(lease["generation"])
-        if lease.get("source_base") is not None:
-            base = lease["source_base"]
-            if not isinstance(base, dict) or set(base) != {"sha", "ref"}:
-                raise CoordinationBlocked("invalid source base binding")
-            _sha(base["sha"], "source base SHA")
-            _identifier(base["ref"], "source base ref")
+        identity = lease.get("source_identity")
+        if lease.get("source_pr") is None:
+            if identity is not None or lease["source_head"] != lease["main_sha"]:
+                raise CoordinationBlocked("invalid main source binding")
+        else:
+            if type(lease["source_pr"]) is not int or lease["source_pr"] < 1:
+                raise CoordinationBlocked("invalid lease source PR")
+            # Legacy records retain ownership but confer no execution authority.
+            if "source_identity" in lease and (
+                not isinstance(identity, dict)
+                or identity != _source_identity(identity)
+                or identity["number"] != lease["source_pr"]
+                or identity["head_sha"] != lease["source_head"]
+            ):
+                raise CoordinationBlocked("source PR identity is not bound to this lease")
         if not isinstance(lease.get("snapshot_id"), str) or not _DIGEST.fullmatch(
             lease["snapshot_id"]
         ):
@@ -268,11 +343,56 @@ def validate_state(state: dict) -> None:
         expiry = _time(lease.get("expires_at"), "lease expires_at")
         if not created <= renewed < expiry or (expiry - renewed).total_seconds() > MAX_TTL_SECONDS:
             raise CoordinationBlocked("invalid lease time interval")
-    if len(_json(state).encode("utf-8")) > MAX_STATE_BYTES:
+        if not created_at <= created <= renewed <= updated_at:
+            raise CoordinationBlocked("lease time is outside the recorded state interval")
+        if lease["status"] == "REVOKED":
+            revoked = _time(lease.get("revoked_at"), "lease revoked_at")
+            if (
+                not renewed <= revoked <= updated_at
+                or lease.get("revocation_reason") not in {"EXPIRED", "SOURCE_CHANGED"}
+                or not isinstance(lease.get("revoked_snapshot_id"), str)
+                or not _DIGEST.fullmatch(lease["revoked_snapshot_id"])
+                or (lease["revocation_reason"] == "EXPIRED" and revoked < expiry)
+            ):
+                raise CoordinationBlocked("invalid revoked lease evidence")
+        elif any(
+            key in lease for key in ("revoked_at", "revocation_reason", "revoked_snapshot_id")
+        ):
+            raise CoordinationBlocked("revoked lease cannot become active again")
+        if lease["status"] in {"ACTIVE", "REVOKED"} and expiry > updated_at:
+            for other in active:
+                if any(
+                    scopes_overlap(left, right)
+                    for left in lease["scopes"]
+                    for right in other["scopes"]
+                ):
+                    raise LeaseConflict("state contains overlapping active scopes")
+                if lease.get("source_pr") is not None and lease["source_pr"] == other.get(
+                    "source_pr"
+                ):
+                    raise LeaseConflict("source PR has multiple current owners")
+            active.append(lease)
+    for event in state["events"]:
+        if isinstance(event, dict) and event.get("kind") == "LEASE_REVOKED":
+            lease = state["claims"].get(event.get("task_id"))
+            if (
+                lease
+                and lease["generation"] == event.get("generation")
+                and (
+                    lease["status"] != "REVOKED"
+                    or lease["revoked_at"] != event.get("at")
+                    or lease["revoked_snapshot_id"] != event.get("snapshot_id")
+                    or lease["revocation_reason"] != event.get("reason")
+                )
+            ):
+                raise CoordinationBlocked("revoked generation cannot be restored")
+    if _check_size and len(_json(state).encode("utf-8")) + 1 > MAX_STATE_BYTES:
         raise CoordinationBlocked("engineering state exceeds the bounded Git blob size")
 
 
 def _event(state: dict, kind: str, now: datetime, **details: Any) -> None:
+    if _time(state["updated_at"], "state updated_at") > _now(now):
+        raise CoordinationBlocked("state timestamp is from the future")
     state["updated_at"] = _stamp(now)
     state["events"].append({"kind": kind, "at": state["updated_at"], **details})
 
@@ -297,7 +417,7 @@ def new_state(snapshot: dict, *, now: datetime) -> dict:
 
 
 def refresh_snapshot(state: dict, snapshot: dict, *, now: datetime) -> dict:
-    """Publish a new projection without replacing leases or lifecycle history."""
+    """Keep history and permanently fence leases disproved by complete facts."""
     validate_state(state)
     validate_snapshot(snapshot, now=now)
     if _time(snapshot["observed_at"], "observed_at") < _time(
@@ -305,7 +425,12 @@ def refresh_snapshot(state: dict, snapshot: dict, *, now: datetime) -> dict:
     ):
         raise CoordinationBlocked("snapshot collection time regressed")
     result = copy.deepcopy(state)
+    # Preserve invalidation already proved by the previous complete projection.
+    # An incomplete observation supplies no evidence to release ownership.
+    if snapshot["complete"] is True and not snapshot["blockers"]:
+        _revoke_invalid_claims(result, result["snapshot"], now)
     result["snapshot"] = copy.deepcopy(snapshot)
+    _revoke_invalid_claims(result, snapshot, now)
     _event(
         result,
         "SNAPSHOT_REFRESHED",
@@ -337,15 +462,42 @@ def _current_binding(lease: dict, snapshot: dict) -> bool:
     if lease["main_sha"] != snapshot["main_sha"]:
         return False
     try:
-        pull = _source(snapshot, lease["source_head"], lease.get("source_pr"))
-        if pull is not None and lease.get("source_base") != {
-            "sha": pull.get("base_sha"),
-            "ref": pull.get("base_ref"),
-        }:
-            return False
+        identity = _source(snapshot, lease["source_head"], lease.get("source_pr"))
     except CoordinationBlocked:
         return False
-    return True
+    return identity == lease.get("source_identity")
+
+
+def _revoke_invalid_claims(state: dict, snapshot: dict, now: datetime) -> None:
+    """Record a terminal generation; later source ABA cannot restore it."""
+    if snapshot["complete"] is not True or snapshot["blockers"]:
+        return
+    for lease in state["claims"].values():
+        if lease["status"] != "ACTIVE":
+            continue
+        if _time(lease["expires_at"], "expires_at") <= _now(now):
+            reason = "EXPIRED"
+        elif lease.get("source_pr") is not None and "source_identity" not in lease:
+            continue
+        elif not _current_binding(lease, snapshot):
+            reason = "SOURCE_CHANGED"
+        else:
+            continue
+        lease.update(
+            status="REVOKED",
+            revoked_at=_stamp(now),
+            revocation_reason=reason,
+            revoked_snapshot_id=snapshot["snapshot_id"],
+        )
+        _event(
+            state,
+            "LEASE_REVOKED",
+            now,
+            task_id=lease["task_id"],
+            generation=lease["generation"],
+            reason=reason,
+            snapshot_id=snapshot["snapshot_id"],
+        )
 
 
 def claim(
@@ -369,34 +521,29 @@ def claim(
         raise CoordinationBlocked("claim needs a fresh hexadecimal token of at least 32 characters")
     ttl = _ttl(ttl_seconds)
     paths = normalize_scopes(scopes)
-    pull = _source(snapshot, source_head, source_pr)
-    source_base = (
-        None
-        if pull is None
-        else {
-            "sha": _sha(pull.get("base_sha"), "source base SHA"),
-            "ref": _identifier(pull.get("base_ref"), "source base ref"),
-        }
-    )
-    for existing in state["claims"].values():
+    identity = _source(snapshot, source_head, source_pr)
+    _guard_open_pr_scopes(snapshot, paths, source_pr)
+    result = copy.deepcopy(state)
+    _revoke_invalid_claims(result, snapshot, now)
+    for existing in result["claims"].values():
         if existing["token"] == token:
             raise CoordinationBlocked("claim token has already been used")
-        if existing["status"] != "ACTIVE" or _time(existing["expires_at"], "expires_at") <= _now(
-            now
-        ):
+        if existing["status"] not in {"ACTIVE", "REVOKED"} or _time(
+            existing["expires_at"], "expires_at"
+        ) <= _now(now):
             continue
         if _time(existing["renewed_at"], "renewed_at") > _now(now):
             raise CoordinationBlocked("existing lease timestamp is from the future")
-        # Drift fences writes but cannot release another task's live scope.
         if existing["task_id"] == task_id:
-            if _current_binding(existing, snapshot):
+            if existing["owner"] != owner:
+                raise LeaseConflict("task is still reserved by its original owner")
+            if existing["status"] == "ACTIVE" and _current_binding(existing, snapshot):
                 raise LeaseConflict("task already has a current owner; renew the existing lease")
             continue
         if any(scopes_overlap(left, right) for left in paths for right in existing["scopes"]):
             raise LeaseConflict(f"scope is owned by task {existing['task_id']}")
         if source_pr is not None and existing.get("source_pr") == source_pr:
             raise LeaseConflict(f"source PR is owned by task {existing['task_id']}")
-    result = copy.deepcopy(state)
     result["epoch"] += 1
     previous = result["claims"].get(task_id)
     result["claims"][task_id] = {
@@ -407,7 +554,7 @@ def claim(
         "main_sha": snapshot["main_sha"],
         "source_head": source_head,
         "source_pr": source_pr,
-        "source_base": source_base,
+        "source_identity": identity,
         "snapshot_id": snapshot_id,
         "generation": result["epoch"],
         "token": token,
@@ -444,6 +591,12 @@ def _owned(
 ) -> dict:
     snapshot = _live_snapshot(state, snapshot_id, now)
     lease = state["claims"].get(task_id)
+    if lease and lease["status"] == "REVOKED":
+        if lease["revocation_reason"] == "EXPIRED":
+            raise CoordinationBlocked("lease expired and revoked; claim a new generation")
+        raise CoordinationBlocked(
+            "main or source changed; lease revoked; reanalyse and claim again"
+        )
     if not lease or lease["status"] != "ACTIVE":
         raise CoordinationBlocked("task has no active lease")
     if type(generation) is not int or any(
@@ -466,6 +619,7 @@ def _owned(
         raise CoordinationBlocked("main or source head changed; reanalyse and claim again")
     if require_bound_snapshot and lease["snapshot_id"] != snapshot_id:
         raise CoordinationBlocked("refresh requires lease renewal against the new snapshot")
+    _guard_open_pr_scopes(snapshot, lease["scopes"], lease.get("source_pr"))
     return lease
 
 
@@ -563,223 +717,101 @@ def release(
     return result
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise CoordinationBlocked("duplicate key in engineering state")
-        result[key] = value
-    return result
-
-
-def _validate_progress(previous: dict, state: dict) -> None:
-    """A fresh ref cannot authorize dropping another worker's history or fence."""
-    old_events = previous["events"]
+def _prepare_update(previous: dict, state: dict, revision: str) -> dict:
+    """Fence every update against its parent, then archive persisted history if needed."""
+    count = len(previous["events"])
+    if state["events"][:count] != previous["events"] or state.get("audit_archive") != previous.get(
+        "audit_archive"
+    ):
+        raise CoordinationBlocked("audit archive requires the exact persisted event prefix")
+    if (
+        len(state["events"]) <= count
+        or not previous["lifecycle"].keys() <= state["lifecycle"].keys()
+    ):
+        raise CompareAndSwapConflict("state audit history or lifecycle records regressed")
     if (
         state["epoch"] < previous["epoch"]
         or state["created_at"] != previous["created_at"]
         or _time(state["updated_at"], "updated_at") < _time(previous["updated_at"], "updated_at")
-        or state["events"][: len(old_events)] != old_events
-        or len(state["events"]) <= len(old_events)
         or _time(state["snapshot"]["observed_at"], "observed_at")
         < _time(previous["snapshot"]["observed_at"], "observed_at")
-        or not previous["claims"].keys() <= state["claims"].keys()
-        or not previous["lifecycle"].keys() <= state["lifecycle"].keys()
     ):
-        raise CompareAndSwapConflict("state epoch, records or audit history regressed")
-    mutable = {"expires_at", "renewed_at", "released_at", "status", "snapshot_id"}
-    for task_id, lease in state["claims"].items():
-        old = previous["claims"].get(task_id)
-        if old and lease["generation"] == old["generation"]:
-            immutable = (old.keys() | lease.keys()) - mutable
-            if (
-                any(lease.get(key) != old.get(key) for key in immutable)
-                or old["status"] == "RELEASED"
-                and lease["status"] != "RELEASED"
-                or _time(lease["renewed_at"], "renewed_at") < _time(old["renewed_at"], "renewed_at")
-            ):
-                raise CompareAndSwapConflict(
-                    "lease identity or renewal changed without a new fence"
-                )
-        elif lease["generation"] <= previous["epoch"]:
-            raise CompareAndSwapConflict("lease generation was reused or regressed")
+        raise CoordinationBlocked("persisted state epoch or time regressed")
+    mutable = {
+        "expires_at",
+        "renewed_at",
+        "released_at",
+        "status",
+        "snapshot_id",
+        "revoked_at",
+        "revocation_reason",
+        "revoked_snapshot_id",
+    }
+    for task, old in previous["claims"].items():
+        current = state["claims"].get(task)
+        if not current or current["generation"] < old["generation"]:
+            raise CoordinationBlocked("persisted lease cannot be removed or restored")
+        if (
+            current["generation"] != old["generation"]
+            and old["status"] in {"ACTIVE", "REVOKED"}
+            and (
+                _time(old["expires_at"], "expires_at") > _time(current["claimed_at"], "claimed_at")
+            )
+            and (
+                current["owner"] != old["owner"]
+                or (old["status"] == "ACTIVE" and _current_binding(old, state["snapshot"]))
+            )
+        ):
+            raise CoordinationBlocked(
+                "unexpired reservation requires its original owner and a new analysis"
+            )
+        if current["generation"] == old["generation"] and (
+            (old["status"] != "ACTIVE" and current != old)
+            or any(
+                current.get(key) != old.get(key) for key in (old.keys() | current.keys()) - mutable
+            )
+            or _time(current["renewed_at"], "renewed_at") < _time(old["renewed_at"], "renewed_at")
+        ):
+            raise CoordinationBlocked("persisted lease generation cannot change identity or revive")
+    for task, current in state["claims"].items():
+        old = previous["claims"].get(task)
+        if (old is None or old["generation"] != current["generation"]) and current[
+            "generation"
+        ] <= previous["epoch"]:
+            raise CoordinationBlocked("new lease requires an unused fencing generation")
     for number, old in previous["lifecycle"].items():
-        new = state["lifecycle"][number]
-        before, after = old.get("events", []), new.get("events", [])
-        if after[: len(before)] != before or new != old and len(after) <= len(before):
+        current = state["lifecycle"][number]
+        before, after = old.get("events", []), current.get("events", [])
+        if after[: len(before)] != before or (current != old and len(after) <= len(before)):
             raise CompareAndSwapConflict("lifecycle history regressed")
+    if len(_json(state).encode("utf-8")) + 1 <= MAX_STATE_BYTES:
+        return state
+    # Revocations remain live fencing evidence even after their Git history
+    # is archived. All newly produced events must reach this commit intact.
+    fences = [
+        event
+        for event in previous["events"]
+        if isinstance(event, dict) and event.get("kind") == "LEASE_REVOKED"
+    ]
+    archived = count - len(fences)
+    if not archived:
+        raise CoordinationBlocked("no persisted audit events can be archived within the size limit")
+    result = copy.deepcopy(state)
+    result["events"] = fences + result["events"][count:]
+    result["audit_archive"] = {
+        "revision": revision,
+        "event_count": previous.get("audit_archive", {}).get("event_count", 0) + archived,
+    }
+    # Snapshot, lifecycle, active ownership and new evidence are never cut.
+    # If those facts exceed the bound, no Git objects or refs are written.
+    validate_state(result)
+    return result
 
 
-class GitHubStateStore:
-    """A fixed Git ref, with immutable parent commits as a compare-and-swap fence.
-
-    ``api(path, method='GET', body=None)`` is relative to repos/xcagi/XCMAX.
-    Non-fast-forward sibling updates lose atomically at GitHub. No mutation is
-    retried automatically. API errors and uncertain writes require a fresh read.
-    """
+class GitHubStateStore(_GitStateStore):
+    """The single coordination contract over the existing Git persistence adapter."""
 
     def __init__(self, api: Callable[..., Any]):
-        self.api = api
-
-    def _repository(self) -> None:
-        repo = self.api("")
-        if (
-            not isinstance(repo, dict)
-            or repo.get("id") != REPOSITORY_ID
-            or repo.get("full_name") != REPOSITORY
-        ):
-            raise CoordinationBlocked("live GitHub repository identity mismatch")
-
-    def _ref(self) -> str:
-        try:
-            ref = self.api(f"git/ref/heads/{STATE_BRANCH}")
-        except GitHubAPIError as exc:
-            if exc.status_code == 404:
-                raise StateNotInitialized(
-                    "engineering state is absent; explicit initialization is required"
-                ) from exc
-            raise
-        if (
-            not isinstance(ref, dict)
-            or ref.get("ref") != f"refs/heads/{STATE_BRANCH}"
-            or (ref.get("object") or {}).get("type") != "commit"
-        ):
-            raise CoordinationBlocked("unexpected engineering state ref")
-        return _sha(ref["object"].get("sha"), "state revision")
-
-    def read(self) -> tuple[str, dict]:
-        self._repository()
-        revision = self._ref()
-        commit = self.api(f"git/commits/{revision}")
-        if commit.get("sha") != revision:
-            raise CoordinationBlocked("state commit identity mismatch")
-        tree_sha = _sha((commit.get("tree") or {}).get("sha"), "state tree")
-        tree = self.api(f"git/trees/{tree_sha}")
-        if (
-            tree.get("sha") != tree_sha
-            or tree.get("truncated") is not False
-            or not isinstance(tree.get("tree"), list)
-        ):
-            raise CoordinationBlocked("incomplete state tree")
-        entries = [entry for entry in tree["tree"] if entry.get("path") == STATE_PATH]
-        if (
-            len(entries) != 1
-            or entries[0].get("type") != "blob"
-            or entries[0].get("mode") != "100644"
-        ):
-            raise CoordinationBlocked("engineering state file is missing or not a regular file")
-        blob_sha = _sha(entries[0].get("sha"), "state blob")
-        blob = self.api(f"git/blobs/{blob_sha}")
-        if (
-            blob.get("sha") != blob_sha
-            or blob.get("encoding") != "base64"
-            or not isinstance(blob.get("content"), str)
-        ):
-            raise CoordinationBlocked("invalid engineering state blob")
-        if type(blob.get("size")) is not int or not 0 < blob["size"] <= MAX_STATE_BYTES:
-            raise CoordinationBlocked("engineering state blob size is invalid")
-        try:
-            raw = base64.b64decode("".join(blob["content"].split()), validate=True)
-            if (
-                len(raw) != blob["size"]
-                or hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob_sha
-            ):
-                raise CoordinationBlocked("engineering state blob content mismatch")
-            state = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
-        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CoordinationBlocked("engineering state cannot be decoded") from exc
-        validate_state(state)
-        if self._ref() != revision:
-            raise CompareAndSwapConflict("state changed during read; reread it")
-        return revision, state
-
-    def _commit(self, state: dict, parent: str | None) -> str:
-        validate_state(state)
-        content = _json(state) + "\n"
-        raw = content.encode("utf-8")
-        if len(raw) > MAX_STATE_BYTES:
-            raise CoordinationBlocked("engineering state exceeds the bounded Git blob size")
-        blob = self.api("git/blobs", method="POST", body={"content": content, "encoding": "utf-8"})
-        blob_sha = _sha(blob.get("sha"), "created state blob")
-        if hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob_sha:
-            raise CoordinationBlocked("created blob differs from submitted state")
-        tree_body: dict[str, Any] = {
-            "tree": [{"path": STATE_PATH, "mode": "100644", "type": "blob", "sha": blob_sha}]
-        }
-        if parent is not None:
-            previous = self.api(f"git/commits/{parent}")
-            if previous.get("sha") != parent:
-                raise CoordinationBlocked("parent revision changed")
-            tree_body["base_tree"] = _sha((previous.get("tree") or {}).get("sha"), "parent tree")
-        tree = self.api("git/trees", method="POST", body=tree_body)
-        tree_sha = _sha(tree.get("sha"), "created state tree")
-        parents = [parent] if parent is not None else []
-        commit = self.api(
-            "git/commits",
-            method="POST",
-            body={
-                "message": f"chore(coordination): record shared engineering state {uuid4().hex}",
-                "tree": tree_sha,
-                "parents": parents,
-            },
+        super().__init__(
+            api, new_state=new_state, validate_state=validate_state, prepare_update=_prepare_update
         )
-        if (commit.get("tree") or {}).get("sha") != tree_sha or [
-            item.get("sha") for item in commit.get("parents", [])
-        ] != parents:
-            raise CoordinationBlocked("created state commit has unexpected parents or tree")
-        return _sha(commit.get("sha"), "created state commit")
-
-    def initialize(self, snapshot: dict, *, now: datetime) -> str:
-        """Only this explicit operation may create an absent coordination ref."""
-        self._repository()
-        try:
-            self._ref()
-        except StateNotInitialized:
-            pass
-        else:
-            raise CompareAndSwapConflict("engineering state already exists; reread it")
-        state = new_state(snapshot, now=now)
-        commit_sha = self._commit(state, None)
-        try:
-            ref = self.api(
-                "git/refs",
-                method="POST",
-                body={"ref": f"refs/heads/{STATE_BRANCH}", "sha": commit_sha},
-            )
-        except GitHubAPIError as exc:
-            if exc.status_code in {409, 422}:
-                raise CompareAndSwapConflict("concurrent state initialization; reread it") from exc
-            raise
-        if (ref.get("object") or {}).get("sha") != commit_sha:
-            raise CoordinationBlocked("initialization receipt is uncertain; reread state")
-        return self._readback(commit_sha, state)
-
-    def _readback(self, revision: str, state: dict) -> str:
-        observed, contents = self.read()
-        if observed != revision or contents != state:
-            raise CompareAndSwapConflict("write no longer matches its exact readback")
-        return revision
-
-    def write(self, expected_revision: str, state: dict) -> str:
-        _sha(expected_revision, "expected state revision")
-        validate_state(state)
-        current, previous = self.read()
-        if current != expected_revision:
-            raise CompareAndSwapConflict("state revision changed; reread and recompute")
-        _validate_progress(previous, state)
-        commit_sha = self._commit(state, expected_revision)
-        try:
-            ref = self.api(
-                f"git/refs/heads/{STATE_BRANCH}",
-                method="PATCH",
-                body={"sha": commit_sha, "force": False},
-            )
-        except GitHubAPIError as exc:
-            if exc.status_code in {409, 422}:
-                raise CompareAndSwapConflict(
-                    "state compare-and-swap lost; reread and recompute"
-                ) from exc
-            raise
-        if (ref.get("object") or {}).get("sha") != commit_sha:
-            raise CoordinationBlocked("write receipt is uncertain; reread state")
-        return self._readback(commit_sha, state)

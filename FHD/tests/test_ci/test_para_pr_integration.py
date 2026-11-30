@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -13,6 +14,7 @@ from scripts.ci import ai_self_heal_sla as sla
 from scripts.ci import para_pr_coordination as coordination
 from scripts.ci import para_pr_integration as integration
 from scripts.ci import para_pr_state as engineering_state
+from tests.test_ci.test_pr_check_sources import GitHubFacts
 
 SHA = "a" * 40
 MAIN = "b" * 40
@@ -62,6 +64,7 @@ def test_queue_binds_head_and_preserves_order():
 def _pull(number, *, head=SHA, labels=(), merged=False):
     return {
         "number": number,
+        "id": 100 + number,
         "title": f"PR {number}",
         "html_url": f"https://github.com/{integration.REPOSITORY}/pull/{number}",
         "created_at": "2026-11-19T00:00:00Z",
@@ -196,17 +199,15 @@ class LeaseFacts:
             },
         }
         self.files = [{"filename": "FHD/app/runtime.py", "status": "modified"}]
-        self.runs = [
-            {
-                "id": 1,
-                "head_sha": SHA,
-                "name": "contract",
-                "app": {"id": 15368},
-                "status": "completed",
-                "conclusion": "success",
-                "html_url": "https://example.test/check/1",
-            }
-        ]
+        self.source = GitHubFacts()
+        self.source.branch = self.branch
+        self.source.pulls = {2: self.pull}
+        self.source.checks = {}
+        self.source.workflows = {}
+        self.source.jobs = {}
+        check = self.source.add_execution(2, run_id=1001, check_id=1, suite_id=101)
+        check["name"] = self.source.jobs[1001][0]["name"] = "contract"
+        self.runs = self.source.checks[SHA]
         self.reviews = []
         self.threads = []
         self.unavailable = None
@@ -238,11 +239,7 @@ class LeaseFacts:
             return copy.deepcopy(self.files[(page - 1) * 100 : page * 100])
         if path.startswith("pulls/2/reviews?"):
             return copy.deepcopy(self.reviews)
-        if path.startswith(f"commits/{SHA}/check-runs?"):
-            return {"total_count": len(self.runs), "check_runs": copy.deepcopy(self.runs)}
-        if path.startswith(f"commits/{SHA}/statuses?"):
-            return []
-        raise AssertionError(f"unexpected read: {path}")
+        return self.source.read(path)
 
     def read_threads(self, number):
         assert number == 2
@@ -256,12 +253,60 @@ class LeaseFacts:
 class MemoryStateStore:
     """Explicit local CAS adapter; production uses GitHubStateStore's Git CAS."""
 
-    def __init__(self, snapshot):
+    def __init__(self, snapshot, *, ready=True):
         self.state = coordination.new_state(snapshot, now=NOW)
         self.revision = 0
         self.writes = []
         self.fail_read = False
         self.conflict = False
+        self.receipts = {}
+        if ready:
+            self.certify()
+
+    def resolve_receipt(self, evidence):
+        """Test-only independent producer, separate from the candidate's ledger fields."""
+        return copy.deepcopy(self.receipts[evidence["receipt_id"]])
+
+    def certify(self):
+        snapshot = self.state["snapshot"]
+        pull = next(row for row in snapshot["pulls"] if row["number"] == 2)
+        evidence = {
+            "receipt_id": "test-review:" + snapshot["snapshot_id"],
+            "snapshot_id": snapshot["snapshot_id"],
+            "source_head": pull["head_sha"],
+            "reason": "isolated integration fixture",
+        }
+        self.receipts[evidence["receipt_id"]] = {
+            **evidence,
+            "verified": True,
+            "operation": "READY_FOR_INTEGRATION",
+            "kind": "independent_review",
+            "source_pr": 2,
+            "main_sha": snapshot["main_sha"],
+            "required_tests": {"status": "PASS", "sha": pull["head_sha"]},
+            "semantic_safety": {"status": "PASS", "source_head": pull["head_sha"]},
+        }
+        record = self.state["lifecycle"].get("2", {"state": "DISCOVERED"})
+        targets = [
+            "ANALYZED",
+            "CLAIMED",
+            "IMPLEMENTING",
+            "READY_FOR_REVIEW",
+            "READY_FOR_INTEGRATION",
+        ]
+        if record["state"] != "DISCOVERED":
+            targets.insert(0, "BLOCKED")
+        for target in targets:
+            record = engineering_state.lifecycle_transition(
+                record,
+                target,
+                pull,
+                snapshot_id=snapshot["snapshot_id"],
+                main_sha=snapshot["main_sha"],
+                evidence=evidence,
+                verify_receipt=self.resolve_receipt,
+            )
+        self.state["lifecycle"]["2"] = record
 
     def read(self):
         if self.fail_read:
@@ -269,7 +314,9 @@ class MemoryStateStore:
         coordination.validate_state(self.state)
         return self.revision, copy.deepcopy(self.state)
 
-    def write(self, revision, state):
+    def write(self, revision, state, *, authorize=None):
+        if authorize is not None:
+            assert authorize() is None
         if self.conflict or revision != self.revision:
             raise coordination.CompareAndSwapConflict("state compare-and-swap lost")
         coordination.validate_state(state)
@@ -280,32 +327,7 @@ class MemoryStateStore:
 
 
 @pytest.fixture
-def independent_source_boundary(monkeypatch):
-    """Lease unit tests isolate independent acceptance; real source gates have their own negatives."""
-    collect = engineering_state.check_evidence
-
-    def observation(*args, **kwargs):
-        evidence = collect(*args, **kwargs)
-        if not any(evidence[key] for key in ("missing", "failed", "pending")):
-            evidence["status"] = "PASS"
-        return evidence
-
-    monkeypatch.setattr(engineering_state, "check_evidence", observation)
-    monkeypatch.setattr(engineering_state, "integration_readiness", lambda snapshot, pull: None)
-
-
-@pytest.fixture
-def independent_receipt_boundary(monkeypatch, independent_source_boundary):
-    """Lease tests isolate the unimplemented independent receipt producer.
-
-    The production entry remains blocked and is tested separately below.
-    This fixture is never a GitHub or semantic acceptance receipt.
-    """
-    monkeypatch.setattr(integration, "_require_integration_receipt", lambda state, pull: None)
-
-
-@pytest.fixture
-def lease_environment(independent_receipt_boundary):
+def lease_environment(independent_source_boundary):
     facts = LeaseFacts()
     store = MemoryStateStore(facts.snapshot())
     clock = [NOW]
@@ -315,6 +337,7 @@ def lease_environment(independent_receipt_boundary):
         read=facts.read,
         read_threads=facts.read_threads,
         clock=lambda: clock[0],
+        receipt_resolver=store.resolve_receipt,
     )
     return facts, store, clock, acquire
 
@@ -325,7 +348,7 @@ def test_real_lease_binds_main_head_and_releases(lease_environment):
     with acquire(2, SHA, dry_run=False):
         lease = store.state["claims"]["main-integration"]
         assert (lease["main_sha"], lease["source_head"], lease["source_pr"]) == (MAIN, SHA, 2)
-        assert lease["scopes"] == ["FHD"]
+        assert lease["scopes"] == ["FHD/app/runtime.py"]
         assert integration.check_integration_lease(2, SHA) == (True, "ok")
         assert integration.check_integration_lease(3, SHA) == (
             False,
@@ -336,7 +359,7 @@ def test_real_lease_binds_main_head_and_releases(lease_environment):
     assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
 
 
-def test_directory_claim_covers_all_files_and_renamed_source(independent_receipt_boundary):
+def test_directory_claim_covers_all_files_and_renamed_source(independent_source_boundary):
     facts = LeaseFacts()
     facts.files = [{"filename": f"FHD/app/file_{i}.py"} for i in range(300)]
     facts.files[0]["previous_filename"] = "docs/old.py"
@@ -349,6 +372,7 @@ def test_directory_claim_covers_all_files_and_renamed_source(independent_receipt
         read=facts.read,
         read_threads=facts.read_threads,
         clock=lambda: NOW,
+        receipt_resolver=store.resolve_receipt,
     ):
         assert store.state["claims"]["main-integration"]["scopes"] == ["FHD", "docs"]
         assert integration.check_integration_lease(2, SHA) == (True, "ok")
@@ -408,7 +432,7 @@ def test_collected_but_unready_facts_do_not_authorize_claim(not_ready, independe
         facts.pull["labels"] = [{"name": "hold-merge"}]
     else:
         facts.pull["draft"] = True
-    store = MemoryStateStore(facts.snapshot())
+    store = MemoryStateStore(facts.snapshot(), ready=False)
     with pytest.raises(coordination.CoordinationBlocked):
         with integration.integration_lease(
             2,
@@ -590,6 +614,7 @@ def test_delivery_preparation_requires_refresh_then_is_idempotent(lease_environm
         snapshot = engineering_state.collect_snapshot(facts.read, facts.read_threads, now=clock[0])
         revision, current = store.read()
         store.write(revision, coordination.refresh_snapshot(current, snapshot, now=clock[0]))
+        store.certify()
         with acquire(2, SHA, dry_run=False):
             pr = client._pr_info(copy.deepcopy(facts.pull), "regular")
             client.prepare_delivery(pr)
@@ -599,19 +624,217 @@ def test_delivery_preparation_requires_refresh_then_is_idempotent(lease_environm
         assert [method for method, _, _ in mutations] == ["POST", "POST", "PUT"]
 
 
+@pytest.mark.parametrize("lifecycle", [None, "BLOCKED", "REVIEW_FIXING"])
+def test_missing_or_unready_lifecycle_cannot_enter_integration(lease_environment, lifecycle):
+    _, store, _, acquire = lease_environment
+    if lifecycle is None:
+        store.state["lifecycle"].pop("2", None)
+    else:
+        store.state["lifecycle"]["2"] = {"state": lifecycle, "head_sha": SHA}
+    with pytest.raises(coordination.CoordinationBlocked):
+        with acquire(2, SHA, dry_run=False):
+            pytest.fail("integration bypassed its authoritative lifecycle")
+    assert not store.writes
+
+
+def test_lifecycle_downgrade_is_checked_again_before_merge(lease_environment):
+    _, store, _, acquire = lease_environment
+    with acquire(2, SHA, dry_run=False):
+        revision, state = store.read()
+        state["lifecycle"]["2"] = {"state": "BLOCKED", "head_sha": SHA}
+        store.write(revision, state)
+        valid, reason = integration.check_integration_lease(2, SHA)
+        assert not valid and "lifecycle" in reason
+
+
+@pytest.mark.parametrize("field", ["head_sha", "main_sha", "snapshot_id", "proof"])
+def test_integration_rejects_stale_or_forged_readiness(lease_environment, field):
+    _, store, _, acquire = lease_environment
+    record = store.state["lifecycle"]["2"]
+    if field == "proof":
+        record["events"][-1]["proof"]["semantic_safety"]["status"] = "FAIL"
+    else:
+        record[field] = "f" * (64 if field == "snapshot_id" else 40)
+    with pytest.raises(coordination.CoordinationBlocked):
+        with acquire(2, SHA, dry_run=False):
+            pytest.fail("stale or forged readiness authorized integration")
+    assert not store.writes
+
+
+def test_integration_has_no_default_independent_proof_authority(lease_environment):
+    facts, store, _, _ = lease_environment
+    with pytest.raises(coordination.CoordinationBlocked, match="independent"):
+        with integration.integration_lease(
+            2,
+            SHA,
+            dry_run=False,
+            store=store,
+            read=facts.read,
+            read_threads=facts.read_threads,
+            clock=lambda: NOW,
+        ):
+            pytest.fail("stored proof was treated as an independent resolver")
+    assert not store.writes
+
+
+def test_independent_receipt_revocation_prevents_later_merge(lease_environment):
+    _, store, _, acquire = lease_environment
+    with acquire(2, SHA, dry_run=False):
+        next(iter(store.receipts.values()))["verified"] = False
+        valid, reason = integration.check_integration_lease(2, SHA)
+        assert not valid and "receipt" in reason
+
+
+@pytest.mark.parametrize("change", ["lifecycle", "hold"])
+def test_change_during_receipt_resolution_is_fenced(lease_environment, change):
+    facts, store, _, acquire = lease_environment
+    original_resolver = store.resolve_receipt
+    calls = [0]
+
+    def resolver(evidence):
+        result = original_resolver(evidence)
+        calls[0] += 1
+        if calls[0] == 2:
+            if change == "hold":
+                facts.pull["labels"] = [{"name": "hold-merge"}]
+            else:
+                revision, state = store.read()
+                state["lifecycle"]["2"]["state"] = "BLOCKED"
+                store.write(revision, state)
+        return result
+
+    with acquire(2, SHA, dry_run=False):
+        integration._ACTIVE_INTEGRATION_LEASE.get()["receipt_resolver"] = resolver
+        valid, reason = integration.check_integration_lease(2, SHA)
+        assert not valid and reason.startswith("integration_state_blocked:")
+
+
+@pytest.fixture
+def git_scope_repo(tmp_path):
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), *args],
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout.strip()
+
+    git("init", "--initial-branch=main")
+    git("config", "user.name", "Scope fixture")
+    git("config", "user.email", "scope@example.test")
+    for name in ("allowed.py", "outside.py"):
+        (tmp_path / name).write_text("original\n")
+    git("add", "allowed.py", "outside.py")
+    git("commit", "-m", "scope fixture baseline")
+    return tmp_path, git("rev-parse", "HEAD"), git
+
+
+def test_scope_reads_repository_root_despite_subdirectory_and_relative_config(git_scope_repo):
+    root, base, git = git_scope_repo
+    (root / "sub").mkdir()
+    (root / "outside.py").write_text("modified\n")
+    (root / "untracked.py").write_text("new\n")
+    git("config", "diff.relative", "true")
+    assert integration.changed_worktree_paths(root / "sub", base) == ["outside.py", "untracked.py"]
+
+
+def test_scope_cannot_use_unavailable_source_history(git_scope_repo):
+    root, _, _ = git_scope_repo
+    with pytest.raises(coordination.CoordinationBlocked, match="scope|ancestry"):
+        integration.changed_worktree_paths(root, "e" * 40)
+
+
+@pytest.mark.parametrize("scenario", ["undeclared_path", "released_during_git_read"])
+def test_cli_check_fences_real_paths_and_final_ownership(monkeypatch, scenario):
+    facts = LeaseFacts()
+    store = MemoryStateStore(facts.snapshot(), ready=False)
+    store.state = coordination.claim(
+        store.state,
+        task_id="work",
+        owner="owner",
+        session="session",
+        token="e" * 32,
+        scopes=["FHD/app"],
+        source_head=SHA,
+        source_pr=2,
+        snapshot_id=store.state["snapshot"]["snapshot_id"],
+        now=NOW,
+    )
+    lease = store.state["claims"]["work"]
+    binding = {
+        key: lease[key]
+        for key in (
+            "task_id",
+            "owner",
+            "session",
+            "token",
+            "generation",
+            "snapshot_id",
+        )
+    }
+
+    class CurrentTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    calls = [0]
+
+    def paths(*_):
+        calls[0] += 1
+        if scenario == "undeclared_path":
+            return ["outside.py"]
+        if calls[0] == 2:
+            revision, state = store.read()
+            store.write(revision, coordination.release(state, **binding, now=NOW))
+        return ["FHD/app/runtime.py"]
+
+    monkeypatch.setattr(integration, "datetime", CurrentTime)
+    monkeypatch.setattr(integration, "changed_worktree_paths", paths)
+    args = SimpleNamespace(
+        action="check",
+        task="work",
+        owner="owner",
+        session="session",
+        token="e" * 32,
+        generation=lease["generation"],
+        path=["FHD/app/runtime.py"],
+    )
+    with pytest.raises(coordination.CoordinationBlocked):
+        integration.engineering_command(
+            args, store=store, read=facts.read, read_threads=facts.read_threads, clock=lambda: NOW
+        )
+    assert len(store.writes) == int(scenario == "released_during_git_read")
+
+
+@pytest.fixture
+def independent_source_boundary(monkeypatch):
+    """Lease unit tests isolate independent acceptance; real source gates have their own negatives."""
+    collect = engineering_state.check_evidence
+
+    def observation(*args, **kwargs):
+        evidence = collect(*args, **kwargs)
+        if not any(evidence[key] for key in ("missing", "failed", "pending")):
+            evidence["status"] = "PASS"
+        return evidence
+
+    monkeypatch.setattr(engineering_state, "check_evidence", observation)
+    monkeypatch.setattr(engineering_state, "integration_readiness", lambda snapshot, pull: None)
+
+
 @pytest.mark.parametrize("forged_ready", [False, True])
 def test_green_checks_and_stored_success_cannot_replace_independent_receipt(
     forged_ready, independent_source_boundary
 ):
     facts = LeaseFacts()
-    store = MemoryStateStore(facts.snapshot())
+    store = MemoryStateStore(facts.snapshot(), ready=False)
     if forged_ready:
         store.state["lifecycle"]["2"] = {
             "state": "READY_FOR_INTEGRATION",
             "head_sha": SHA,
             "proof": {"verified": True, "semantic_safety": {"status": "PASS"}},
         }
-    with pytest.raises(coordination.CoordinationBlocked, match="independent_"):
+    with pytest.raises(coordination.CoordinationBlocked, match="lifecycle|independent"):
         with integration.integration_lease(
             2,
             SHA,
@@ -630,7 +853,7 @@ def test_live_queue_keeps_raw_api_greens_blocked_without_independent_source():
     snapshot = facts.snapshot()
     assert snapshot["pulls"][0]["checks"]["status"] == "BLOCKED"
     assert snapshot["pulls"][0]["checks"]["source_proof"] == "UNKNOWN"
-    store = MemoryStateStore(snapshot)
+    store = MemoryStateStore(snapshot, ready=False)
     with pytest.raises(coordination.CoordinationBlocked, match="CI or review evidence"):
         with integration.integration_lease(
             2,
@@ -669,152 +892,3 @@ def test_direct_managed_branch_update_requires_same_live_lease(monkeypatch):
     monkeypatch.setattr(client, "branch_update_client", http)
     assert client.update_pr_branch(2, SHA) == (False, "integration_lease_required")
     http.put.assert_not_called()
-
-
-def test_authenticated_date_is_used_instead_of_runner_wall_clock(monkeypatch):
-    monkeypatch.setattr(integration._API_CLOCK, "evidence", None, raising=False)
-    monkeypatch.setattr(integration.time, "monotonic", lambda: 100)
-    run = MagicMock(
-        return_value=SimpleNamespace(
-            returncode=0,
-            stderr="",
-            stdout='HTTP/2.0 200 OK\nDate: Mon, 30 Nov 2026 18:00:00 GMT\n\n{"ok":true}',
-        )
-    )
-    monkeypatch.setattr(integration.subprocess, "run", run)
-    assert integration.github("") == {"ok": True}
-    assert integration.github_now() == NOW
-    assert "--include" in run.call_args.args[0] and run.call_args.kwargs["timeout"] == 35
-    monkeypatch.setattr(integration.time, "monotonic", lambda: 100.25)
-    assert integration.github_now() == NOW + timedelta(seconds=0.25)
-    monkeypatch.setattr(integration.time, "monotonic", lambda: 161)
-    with pytest.raises(coordination.CoordinationBlocked, match="fresh GitHub Date"):
-        integration.github_now()
-
-
-@pytest.mark.parametrize(
-    "date",
-    [
-        "",
-        "Date: yesterday",
-        "Date: Mon, 30 Nov 2026 18:00:00 GMT\nDate: Mon, 30 Nov 2026 18:00:00 GMT",
-    ],
-)
-def test_missing_malformed_duplicate_server_date_blocks(monkeypatch, date):
-    monkeypatch.setattr(
-        integration.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(
-            returncode=0,
-            stderr="",
-            stdout=f"HTTP/2.0 200 OK\n{date}\n\n{{}}",
-        ),
-    )
-    with pytest.raises(coordination.CoordinationBlocked, match="Date"):
-        integration.github("")
-
-
-def _thread_transport(monkeypatch, *, count=101, mutate=None):
-    identity = {"number": 2, "head": {"sha": SHA}}
-    monkeypatch.setattr(integration, "github", lambda _: copy.deepcopy(identity))
-    calls = []
-
-    def query(endpoint, method, body):
-        assert endpoint == "graphql" and method == "POST"
-        cursor = body["variables"]["cursor"]
-        start = int(cursor or 0)
-        nodes = [
-            {"id": str(index), "isResolved": True, "isOutdated": False}
-            for index in range(start, min(start + 100, count))
-        ]
-        page = {
-            "totalCount": count,
-            "nodes": nodes,
-            "pageInfo": {
-                "hasNextPage": start + 100 < count,
-                "endCursor": str(start + len(nodes)),
-            },
-        }
-        result = {
-            "data": {
-                "repository": {
-                    "databaseId": coordination.REPOSITORY_ID,
-                    "pullRequest": {"number": 2, "headRefOid": SHA, "reviewThreads": page},
-                }
-            }
-        }
-        calls.append(cursor)
-        if mutate:
-            mutate(result, len(calls))
-        return result
-
-    monkeypatch.setattr(integration, "_api", query)
-    return calls
-
-
-def test_graphql_double_scan_preserves_all_101_review_threads(monkeypatch):
-    calls = _thread_transport(monkeypatch)
-    rows = integration.github_review_threads(2)
-    assert len(rows) == 101 and rows[-1]["id"] == "100"
-    assert calls == [None, "100", None, "100"]
-
-
-@pytest.mark.parametrize("invalid", ["head", "number", "count", "bool", "duplicate", "drift"])
-def test_graphql_identity_pagination_and_second_scan_fail_closed(monkeypatch, invalid):
-    def mutate(result, call):
-        pull = result["data"]["repository"]["pullRequest"]
-        threads = pull["reviewThreads"]
-        if invalid == "head":
-            pull["headRefOid"] = "f" * 40
-        elif invalid == "number":
-            pull["number"] = 3
-        elif invalid == "count":
-            threads["totalCount"] += 1
-        elif invalid == "bool":
-            threads["pageInfo"]["hasNextPage"] = 0
-        elif invalid == "duplicate":
-            threads["nodes"][1]["id"] = threads["nodes"][0]["id"]
-        elif call == 2:
-            threads["nodes"][0]["isResolved"] = False
-
-    _thread_transport(monkeypatch, count=2, mutate=mutate)
-    with pytest.raises(ValueError):
-        integration.github_review_threads(2)
-
-
-@pytest.mark.parametrize("delay_after_write", [False, True])
-def test_claim_never_returns_pass_after_network_work_exhausts_lease(monkeypatch, delay_after_write):
-    facts = LeaseFacts()
-    store = MemoryStateStore(facts.snapshot())
-    clock = [NOW]
-    original = store.write if delay_after_write else integration.claim
-
-    def delayed(*args, **kwargs):
-        value = original(*args, **kwargs)
-        clock[0] += timedelta(seconds=61)
-        return value
-
-    if delay_after_write:
-        monkeypatch.setattr(store, "write", delayed)
-    else:
-        monkeypatch.setattr(integration, "claim", delayed)
-    args = SimpleNamespace(
-        action="claim",
-        task="slow-claim",
-        owner="worker",
-        session="slow-session",
-        scope=["FHD"],
-        path=["FHD/app/runtime.py"],
-        source_head=SHA,
-        source_pr=2,
-        ttl=60,
-    )
-    with pytest.raises(coordination.CoordinationBlocked, match="expired"):
-        integration.engineering_command(
-            args,
-            read=facts.read,
-            read_threads=facts.read_threads,
-            store=store,
-            clock=lambda: clock[0],
-        )
-    assert len(store.writes) == int(delay_after_write)

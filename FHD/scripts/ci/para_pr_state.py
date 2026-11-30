@@ -15,6 +15,7 @@ from scripts.ci.measure_required_checks import collect_pr_checks
 from scripts.ci.para_pr_coordination import (
     REPOSITORY,
     REPOSITORY_ID,
+    CoordinationBlocked,
     GitHubAPIError,
     snapshot_digest,
     validate_snapshot,
@@ -81,6 +82,11 @@ def pull_identity(pull: dict) -> list:
         raise SnapshotBlocked("invalid PR identity or state")
     full_sha(pull["head"]["sha"])
     full_sha(pull["base"]["sha"])
+    labels = pull.get("labels")
+    if not isinstance(labels, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in labels
+    ):
+        raise SnapshotBlocked("PR label identity unavailable")
     return [
         pull["number"],
         pull["head"]["sha"],
@@ -94,6 +100,7 @@ def pull_identity(pull: dict) -> list:
         pull["head"].get("ref"),
         (pull["base"].get("repo") or {}).get("full_name"),
         (pull["head"].get("repo") or {}).get("full_name"),
+        sorted(row["name"] for row in labels),
         pull.get("merged_at"),
         pull.get("merge_commit_sha") if pull["state"] == "closed" else None,
     ]
@@ -168,7 +175,9 @@ def protection_rules(read, required):
     return result
 
 
-def check_evidence(read, sha, required, *, number=None, base_sha=None, verify_runs=False):
+def check_evidence(
+    read, sha, required, *, number=None, base_sha=None, verify_runs=False, pull=None, main_sha=None
+):
     """Observe exact API facts; checkout proof is a separate, currently blocked gate."""
     try:
         return collect_pr_checks(
@@ -180,6 +189,9 @@ def check_evidence(read, sha, required, *, number=None, base_sha=None, verify_ru
             number=number,
             base_sha=base_sha,
             verify_runs=verify_runs,
+            pull=pull,
+            main_sha=main_sha,
+            repository_id=REPOSITORY_ID,
         )
     except (KeyError, TypeError, ValueError, AttributeError) as error:
         raise SnapshotBlocked(str(error)) from error
@@ -249,7 +261,9 @@ def _read_pull(read, read_threads, number, main, required):
     if len(files) != pull.get("changed_files"):
         raise SnapshotBlocked(f"PR #{number} file list is incomplete")
     reviews = review_evidence(read, read_threads, number)
-    checks = check_evidence(read, head, required, number=number, base_sha=pull["base"]["sha"])
+    checks = check_evidence(
+        read, head, required, number=number, base_sha=pull["base"]["sha"], pull=pull, main_sha=main
+    )
     merge_sha = pull.get("merge_commit_sha") if pull.get("merged") is True else None
     in_main = included(read, merge_sha, main) if merge_sha else False
     observed = "ANALYZED" if pull["state"] == "open" else "BLOCKED"
@@ -271,9 +285,11 @@ def _read_pull(read, read_threads, number, main, required):
         "head_sha": head,
         "head_ref": pull["head"]["ref"],
         "head_repository": (pull["head"].get("repo") or {}).get("full_name"),
+        "head_repository_id": (pull["head"].get("repo") or {}).get("id"),
         "base_ref": pull["base"]["ref"],
         "base_sha": full_sha(pull["base"]["sha"]),
         "base_repository": pull["base"]["repo"]["full_name"],
+        "base_repository_id": pull["base"]["repo"]["id"],
         "draft": pull["draft"],
         "author": (pull.get("user") or {}).get("login"),
         "owner_ai": None,
@@ -454,7 +470,8 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
     pulls = {row["number"]: row for row in snapshot["pulls"]}
     for number in numbers:
         row = pulls[number]
-        if pull_identity(read(f"pulls/{number}")) != row["_identity"]:
+        live_pull = read(f"pulls/{number}")
+        if pull_identity(live_pull) != row["_identity"]:
             raise SnapshotBlocked(f"PR #{number} changed")
         if (
             check_evidence(
@@ -463,6 +480,8 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
                 snapshot["required_checks"],
                 number=number,
                 base_sha=row["base_sha"],
+                pull=live_pull,
+                main_sha=snapshot["main_sha"],
             )
             != row["checks"]
         ):
@@ -607,6 +626,10 @@ def lifecycle_transition(record, target, pull, *, snapshot_id, main_sha, evidenc
     Integration receipts name target_pr and integrated_sha; main receipts bind
     merge_sha. Verification and closure also require main_verification PASS at
     the actual main SHA. This function does not perform GitHub mutations.
+
+    The resolver's operational contract is limited to GitHubAPIError,
+    CoordinationBlocked, OSError and ValueError. Unexpected programming errors
+    propagate without advancing the lifecycle.
     """
     if not all(isinstance(value, dict) for value in (record, pull, evidence)):
         raise SnapshotBlocked("lifecycle record, snapshot pull and evidence are required")
@@ -660,7 +683,7 @@ def lifecycle_transition(record, target, pull, *, snapshot_id, main_sha, evidenc
             raise SnapshotBlocked("independent receipt identity required")
         try:
             proof = verify_receipt(copy.deepcopy(evidence))
-        except (TypeError, ValueError, KeyError, OSError, RuntimeError) as error:
+        except (GitHubAPIError, CoordinationBlocked, OSError, ValueError) as error:
             raise SnapshotBlocked("independent receipt resolution failed") from error
         bindings = {
             "receipt_id": receipt_id,

@@ -322,6 +322,9 @@ def test_adapter_keeps_http_status_for_explicit_initialization(monkeypatch):
 
 def cli_state(monkeypatch, *, owned=False, action="claim"):
     source = GitHubFacts()
+    monkeypatch.setattr(
+        integration, "changed_worktree_paths", lambda *_args, **_kwargs: ["FHD/app/modified.py"]
+    )
     now = NOW
     snapshot = facts.collect_snapshot(source.read, source.read_threads, now=now)
     state = coordination.new_state(snapshot, now=now)
@@ -742,3 +745,96 @@ def test_unknown_review_state_is_not_silently_ignored():
     source.reviews[1] = [{"id": 2, "user": {"login": "reviewer"}, "state": "UNRECOGNIZED"}]
     with pytest.raises(facts.SnapshotBlocked, match="review identity or state"):
         source.snapshot()
+
+
+def test_hold_label_change_at_same_timestamp_invalidates_snapshot():
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    previous_time = source.pulls[1]["updated_at"]
+    source.pulls[1]["labels"] = [{"name": "hold-merge"}]
+    assert source.pulls[1]["updated_at"] == previous_time
+    with pytest.raises(facts.SnapshotBlocked, match="changed"):
+        facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["other_label", "head_ref", "head_repository", "base_repository"]
+)
+def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    if mutation == "other_label":
+        source.pulls[1]["labels"] = [{"name": "do-not-merge"}]
+    elif mutation == "head_ref":
+        source.pulls[1]["head"]["ref"] = "changed-ref"
+    else:
+        side = "head" if mutation == "head_repository" else "base"
+        source.pulls[1][side]["repo"] = {**source.repo, "full_name": "changed/XCMAX"}
+    with pytest.raises(facts.SnapshotBlocked, match="changed"):
+        facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
+
+
+def test_label_order_does_not_invalidate_an_unchanged_identity():
+    source = GitHubFacts()
+    source.pulls[1]["labels"] = [{"name": "b"}, {"name": "a"}]
+    snapshot = source.snapshot()
+    source.pulls[1]["labels"].reverse()
+    facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
+
+
+@pytest.mark.parametrize("labels", [None, {}, [{}], [{"name": False}]])
+def test_missing_label_facts_are_not_an_empty_label_set(labels):
+    source = GitHubFacts()
+    source.pulls[1]["labels"] = labels
+    with pytest.raises(facts.SnapshotBlocked, match="label"):
+        source.snapshot()
+
+
+def test_snapshot_explicit_repository_ids_match_the_original_live_fence():
+    source = GitHubFacts()
+    source.pulls[1]["head"]["repo"] = {"id": 123, "full_name": "fork/XCMAX"}
+    observed = source.snapshot()
+    first = observed["pulls"][0]
+    assert first["head_repository_id"] == first["_identity"][8] == 123
+    assert first["base_repository_id"] == first["_identity"][7] == facts.REPOSITORY_ID
+
+
+@pytest.mark.parametrize("side,index", [("base", 7), ("head", 8)])
+def test_flat_repository_id_cannot_disagree_with_original_snapshot_identity(side, index):
+    snapshot = GitHubFacts().snapshot()
+    row = snapshot["pulls"][0]
+    assert row[f"{side}_repository_id"] == row["_identity"][index]
+    row["_identity"][index] = 999
+    snapshot["snapshot_id"] = facts.snapshot_digest(snapshot)
+    with pytest.raises(coordination.CoordinationBlocked):
+        coordination.validate_snapshot(snapshot, now=NOW, require_complete=True)
+
+
+def test_open_deleted_source_repository_is_unknown_not_a_released_owner():
+    source = GitHubFacts()
+    source.pulls[1]["head"]["repo"] = None
+    with pytest.raises(coordination.CoordinationBlocked):
+        source.snapshot()
+
+
+def test_closed_deleted_source_repository_remains_a_historical_observation():
+    source = GitHubFacts()
+    source.pulls[2]["head"]["repo"] = None
+    snapshot = source.snapshot()
+    closed = snapshot["pulls"][1]
+    assert closed["github_state"] == "closed"
+    assert closed["head_repository_id"] is None and closed["head_repository"] is None
+    assert closed["base_repository_id"] == facts.REPOSITORY_ID
+    with pytest.raises(coordination.CoordinationBlocked):
+        coordination.claim(
+            coordination.new_state(snapshot, now=NOW),
+            task_id="closed-source",
+            owner="agent",
+            session="run",
+            scopes=["FHD/app/other.py"],
+            source_head=CHILD,
+            source_pr=2,
+            snapshot_id=snapshot["snapshot_id"],
+            token="c" * 32,
+            now=NOW,
+        )

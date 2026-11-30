@@ -98,7 +98,15 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
             raise ValueError("Date must be UTC")
     except (TypeError, ValueError) as exc:
         raise CoordinationBlocked("invalid GitHub Date header") from exc
-    _API_CLOCK.evidence = observed, time.monotonic()
+    received = time.monotonic()
+    previous = getattr(_API_CLOCK, "evidence", None)
+    if previous is not None:
+        elapsed = received - previous[1]
+        projected = previous[0] + timedelta(seconds=elapsed)
+        if elapsed < 0 or observed + timedelta(seconds=1) < projected:
+            raise CoordinationBlocked("GitHub Date moved backwards")
+        observed = max(observed, projected)
+    _API_CLOCK.evidence = observed, received
     return json.loads(payload) if payload.strip() else None
 
 
@@ -262,7 +270,48 @@ _INTEGRATION_STATE_ERRORS = (
 )
 
 
-def _integration_pull(state, number, head_sha, read, read_threads, now):
+def _integration_readiness(state, pull, receipt_resolver):
+    """Re-resolve the independent receipt; stored working-agent JSON is not proof."""
+    from scripts.ci.para_pr_state import lifecycle_transition
+
+    snapshot = state["snapshot"]
+    record = state["lifecycle"].get(str(pull["number"]))
+    if (
+        not isinstance(record, dict)
+        or record.get("state") != "READY_FOR_INTEGRATION"
+        or record.get("head_sha") != pull["head_sha"]
+        or record.get("main_sha") != snapshot["main_sha"]
+        or record.get("snapshot_id") != snapshot["snapshot_id"]
+        or not isinstance(record.get("events"), list)
+        or not record["events"]
+    ):
+        raise CoordinationBlocked("integration lifecycle is not ready for the current facts")
+    event = record["events"][-1]
+    if (
+        not isinstance(event, dict)
+        or event.get("from") != "READY_FOR_REVIEW"
+        or event.get("to") != "READY_FOR_INTEGRATION"
+        or not isinstance(event.get("evidence"), dict)
+        or not isinstance(event.get("proof"), dict)
+        or not callable(receipt_resolver)
+    ):
+        raise CoordinationBlocked("integration lifecycle requires an independent receipt resolver")
+    checked = lifecycle_transition(
+        {"state": "READY_FOR_REVIEW", "head_sha": pull["head_sha"]},
+        "READY_FOR_INTEGRATION",
+        pull,
+        snapshot_id=snapshot["snapshot_id"],
+        main_sha=snapshot["main_sha"],
+        evidence=event["evidence"],
+        verify_receipt=receipt_resolver,
+    )
+    if checked["events"][-1]["proof"] != event["proof"]:
+        raise CoordinationBlocked(
+            "integration lifecycle receipt changed; independent review required"
+        )
+
+
+def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_resolver=None):
     from scripts.ci.para_pr_state import assert_live_snapshot, integration_readiness
 
     snapshot = state["snapshot"]
@@ -292,16 +341,8 @@ def _integration_pull(state, number, head_sha, read, read_threads, now):
     if pull.get("draft") is not False or "hold-merge" in pull.get("labels", []):
         raise CoordinationBlocked("integration PR is draft or held")
     integration_readiness(snapshot, pull)
+    _integration_readiness(state, pull, receipt_resolver)
     return pull
-
-
-def _require_integration_receipt(state, pull):
-    # No trusted producer/resolver currently maps the original task and semantic
-    # acceptance into the lifecycle contract. Stored JSON is not that authority.
-    record = state["lifecycle"].get(str(pull["number"]), {})
-    if record.get("state") != "READY_FOR_INTEGRATION":
-        raise CoordinationBlocked("independent_ready_for_integration_receipt_required")
-    raise CoordinationBlocked("independent_integration_receipt_adapter_unavailable")
 
 
 def _integration_paths(pull):
@@ -316,7 +357,8 @@ def _integration_paths(pull):
         if "previous_filename" in row:
             paths.add(normalize_scope(row["previous_filename"]))
     # A directory lease covers large changes without truncating the file list.
-    return sorted(paths), normalize_scopes({path.split("/", 1)[0] for path in paths})
+    scopes = paths if len(paths) <= 256 else {path.split("/", 1)[0] for path in paths}
+    return sorted(paths), normalize_scopes(scopes)
 
 
 def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, str]:
@@ -329,22 +371,38 @@ def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, 
     try:
         _, state = active["store"].read()
         check_claim(state, **active["binding"], paths=active["paths"], now=active["clock"]())
-        pull = _integration_pull(
+        _integration_pull(
             state,
             number,
             expected_head_sha,
             active["read"],
             active["read_threads"],
             active["clock"](),
+            active["receipt_resolver"],
         )
-        _require_integration_receipt(state, pull)
         # Network reads above may overlap a lease takeover or snapshot refresh.
         _, latest = active["store"].read()
-        lease = check_claim(
-            latest, **active["binding"], paths=active["paths"], now=active["clock"]()
+        check_claim(latest, **active["binding"], paths=active["paths"], now=active["clock"]())
+        latest_pull = next(row for row in latest["snapshot"]["pulls"] if row["number"] == number)
+        _integration_readiness(latest, latest_pull, active["receipt_resolver"])
+        # Receipt lookup can overlap a live hold/HEAD change as well as a ledger
+        # downgrade. Resolve proof before this final live-facts and lease fence.
+        from scripts.ci.para_pr_state import assert_live_snapshot
+
+        assert_live_snapshot(
+            latest["snapshot"],
+            active["read"],
+            active["read_threads"],
+            numbers=(number,),
+            clock=active["clock"],
         )
-        remaining = datetime.fromisoformat(lease["expires_at"]) - active["clock"]()
-        if remaining < timedelta(seconds=45):
+        _, final = active["store"].read()
+        if final != latest:
+            raise CoordinationBlocked("integration lifecycle changed during receipt verification")
+        lease = check_claim(
+            final, **active["binding"], paths=active["paths"], now=active["clock"]()
+        )
+        if datetime.fromisoformat(lease["expires_at"]) - active["clock"]() < timedelta(seconds=45):
             raise CoordinationBlocked("lease lacks a bounded write interval; renew explicitly")
     except _INTEGRATION_STATE_ERRORS as exc:
         return False, f"integration_state_blocked:{exc}"
@@ -361,6 +419,7 @@ def integration_lease(
     read=None,
     read_threads=None,
     clock=None,
+    receipt_resolver=None,
 ):
     """Use the shared ledger, with no implicit initialization or dry-run writes."""
     read = github if read is None else read
@@ -368,12 +427,11 @@ def integration_lease(
     store = GitHubStateStore(read) if store is None else store
     clock = github_now if clock is None else clock
     revision, state = store.read()
-    pull = _integration_pull(state, number, head_sha, read, read_threads, clock())
+    pull = _integration_pull(state, number, head_sha, read, read_threads, clock(), receipt_resolver)
     paths, scopes = _integration_paths(pull)
     if dry_run:
         yield
         return
-    _require_integration_receipt(state, pull)
     claimed = claim(
         state,
         task_id="main-integration",
@@ -387,7 +445,20 @@ def integration_lease(
         now=clock(),
         ttl_seconds=300,
     )
-    store.write(revision, claimed)
+
+    def authorize_claim():
+        observed_revision, observed = store.read()
+        if observed_revision != revision or observed != state:
+            raise CoordinationBlocked("coordination changed before integration claim")
+        _integration_pull(observed, number, head_sha, read, read_threads, clock(), receipt_resolver)
+        lease = claimed["claims"]["main-integration"]
+        binding = {
+            key: lease[key]
+            for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
+        }
+        check_claim(claimed, **binding, paths=paths, now=clock())
+
+    store.write(revision, claimed, authorize=authorize_claim)
     lease = claimed["claims"]["main-integration"]
     binding = {
         key: lease[key]
@@ -403,6 +474,7 @@ def integration_lease(
             "clock": clock,
             "paths": paths,
             "binding": binding,
+            "receipt_resolver": receipt_resolver,
         }
     )
     try:
@@ -416,7 +488,14 @@ def integration_lease(
         try:
             revision, current = store.read()
             released = release(current, **binding, now=clock())
-            store.write(revision, released)
+
+            def authorize_release():
+                observed_revision, observed = store.read()
+                if observed_revision != revision or observed != current:
+                    raise CoordinationBlocked("coordination changed before lease release")
+                release(observed, **binding, now=clock())
+
+            store.write(revision, released, authorize=authorize_release)
         except _INTEGRATION_STATE_ERRORS as cleanup_error:
             if original_error is None:
                 raise
@@ -503,10 +582,80 @@ def report_yesterday() -> None:
             stream.write("\n".join(summary) + "\n")
 
 
+def changed_worktree_paths(worktree: Path, source_head: str) -> list[str]:
+    """Read committed, staged, unstaged and untracked paths, including rename sources."""
+    from scripts.ci.para_pr_coordination import normalize_scope
+
+    if not re.fullmatch(r"[0-9a-f]{40}", source_head or ""):
+        raise CoordinationBlocked("worktree source HEAD is invalid")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+
+    def git(*arguments):
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "diff.relative=false",
+                    "--no-optional-locks",
+                    "-C",
+                    str(worktree),
+                    *arguments,
+                ],
+                capture_output=True,
+                check=False,
+                timeout=30,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise CoordinationBlocked("actual worktree scope cannot be read") from error
+        if result.returncode:
+            raise CoordinationBlocked("actual worktree scope or source ancestry is unavailable")
+        return result.stdout
+
+    worktree = Path(os.fsdecode(git("rev-parse", "--show-toplevel")).removesuffix("\n"))
+    git("merge-base", "--is-ancestor", source_head, "HEAD")
+    paths = set()
+    for arguments in ((source_head, "HEAD"), ("--cached", "HEAD"), ()):
+        fields = git(
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "--find-renames",
+            *arguments,
+            "--",
+        ).split(b"\0")
+        if fields[-1] == b"":
+            fields.pop()
+        index = 0
+        while index < len(fields):
+            status = fields[index].decode("ascii")
+            if not re.fullmatch(r"(?:[ADMT]|[CR][0-9]+)", status):
+                raise CoordinationBlocked("unresolved or unknown worktree change")
+            count = 2 if status[0] in "CR" else 1
+            if index + count >= len(fields):
+                raise CoordinationBlocked("incomplete worktree change inventory")
+            for field in fields[index + 1 : index + 1 + count]:
+                paths.add(normalize_scope(os.fsdecode(field)))
+            index += count + 1
+    for field in git("ls-files", "--full-name", "--others", "--exclude-standard", "-z").split(
+        b"\0"
+    ):
+        if field:
+            paths.add(normalize_scope(os.fsdecode(field)))
+    return sorted(paths)
+
+
 def engineering_command(
     args, *, read=github, read_threads=github_review_threads, store=None, clock=None
 ):
-    """Refresh full facts once; consumers fence the shared view against GitHub."""
+    """Read live facts and the original lease again before calculating any mutation."""
+    from scripts.ci.para_pr_coordination import validate_snapshot
     from scripts.ci.para_pr_state import (
         assert_live_snapshot,
         collect_snapshot,
@@ -526,35 +675,67 @@ def engineering_command(
     if args.action == "check" and not args.path:
         raise CoordinationBlocked("scope validation requires at least one changed path")
     store = store or GitHubStateStore(read)
-    revision, state = None, None
     try:
-        revision, state = store.read()
-        now = clock()
+        revision, original = store.read()
     except StateNotInitialized:
         if args.action != "refresh" or not args.initialize:
             raise
         assert_live_snapshot(snapshot, read, read_threads, clock=clock)
-        revision = store.initialize(snapshot, now=clock())
+        now = clock()
+        validate_snapshot(snapshot, now=now, require_complete=True)
+
+        def authorize_initialization():
+            assert_live_snapshot(snapshot, read, read_threads, clock=clock)
+            validate_snapshot(snapshot, now=clock(), require_complete=True)
+
+        revision = store.initialize(snapshot, now=now, authorize=authorize_initialization)
+        validate_snapshot(snapshot, now=clock(), require_complete=True)
         return {
             "status": "INITIALIZED",
             "revision": revision,
             "snapshot_id": snapshot["snapshot_id"],
         }
-    prior_state = state
-    if args.action == "refresh":
-        state = refresh_snapshot(state, snapshot, now=now)
-    else:
-        snapshot = state["snapshot"]
+
+    if args.action != "refresh":
+        snapshot = original["snapshot"]
         source_pr = (
             args.source_pr
             if args.action == "claim"
-            else state["claims"].get(args.task, {}).get("source_pr")
+            else original["claims"].get(args.task, {}).get("source_pr")
         )
-        assert_live_snapshot(
-            snapshot, read, read_threads, numbers=[source_pr] if source_pr else [], clock=clock
+    else:
+        source_pr = None
+    numbers = [source_pr] if source_pr else []
+    assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+    paths = list(getattr(args, "path", []) or [])
+    if args.action == "check":
+        paths.extend(
+            changed_worktree_paths(
+                Path(getattr(args, "worktree", Path.cwd())),
+                original["claims"][args.task]["source_head"],
+            )
         )
+    assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+    if args.action == "check":
+        paths.extend(
+            changed_worktree_paths(
+                Path(getattr(args, "worktree", Path.cwd())),
+                original["claims"][args.task]["source_head"],
+            )
+        )
+        assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+    latest_revision, state = store.read()
+    if latest_revision != revision or state != original:
+        raise CoordinationBlocked(
+            "coordination changed during live validation; reread before acting"
+        )
+    # Time is sampled after all network/Git reads. Never use an uncommitted
+    # renewal candidate to prove that its original, possibly expired lease is live.
     now = clock()
-    if args.action == "claim":
+    validate_snapshot(snapshot, now=now, require_complete=True)
+    if args.action == "refresh":
+        state = refresh_snapshot(state, snapshot, now=now)
+    elif args.action == "claim":
         state = claim(
             state,
             task_id=args.task,
@@ -578,10 +759,9 @@ def engineering_command(
             "snapshot_id": snapshot["snapshot_id"],
             "now": now,
         }
-        # Only explicit renewal rebinds a still-owned lease; check remains read-only.
         if args.action == "renew":
             state = renew(state, **credentials, ttl_seconds=args.ttl)
-        check_claim(state, **credentials, paths=args.path)
+        check_claim(state, **credentials, paths=paths)
         if args.action == "release":
             state = release(state, **credentials)
         elif args.action == "transition":
@@ -617,40 +797,37 @@ def engineering_command(
                     "state": args.target,
                 }
             )
-    affected = [state["claims"][args.task]["source_pr"]] if args.action != "refresh" else []
-    assert_live_snapshot(
-        snapshot, read, read_threads, numbers=[n for n in affected if n], clock=clock
-    )
-    if args.action == "check":
-        latest_revision, latest = store.read()
-        if latest_revision != revision:
-            raise CoordinationBlocked(
-                "coordination changed during live validation; reread before acting"
-            )
-        check_claim(latest, **{**credentials, "now": clock()}, paths=args.path)
-    else:
-        if args.action != "refresh":
-            lease = state["claims"][args.task]
-            final_binding = {
-                key: lease[key]
-                for key in (
-                    "task_id",
-                    "owner",
-                    "session",
-                    "token",
-                    "generation",
-                    "snapshot_id",
-                )
-            }
-            check_claim(
-                prior_state if args.action == "release" else state,
-                **final_binding,
-                paths=args.path,
-                now=clock(),
-            )
-        revision = store.write(revision, state)
+    if args.action != "check":
+
+        def authorize():
+            assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+            observed_revision, observed = store.read()
+            if observed_revision != revision or observed != original:
+                raise CoordinationBlocked("coordination changed before state publication")
+            validate_snapshot(snapshot, now=clock(), require_complete=True)
+            if args.action != "refresh":
+                lease = state["claims"][args.task]
+                binding = {
+                    key: lease[key]
+                    for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
+                }
+                if args.action == "renew":
+                    # Renewal may bind a refreshed snapshot, but only its persisted
+                    # original holder and still-live TTL can authorize that change.
+                    renew(original, **binding, now=clock(), ttl_seconds=args.ttl)
+                    check_claim(state, **binding, paths=paths, now=clock())
+                else:
+                    authority = state if args.action == "claim" else original
+                    check_claim(authority, **binding, paths=paths, now=clock())
+
+        revision = store.write(revision, state, authorize=authorize)
         if args.action not in {"refresh", "release"}:
-            check_claim(state, **final_binding, paths=args.path, now=clock())
+            lease = state["claims"][args.task]
+            binding = {
+                key: lease[key]
+                for key in ("task_id", "owner", "session", "token", "generation", "snapshot_id")
+            }
+            check_claim(state, **binding, paths=paths, now=clock())
     result = {
         "status": "PASS",
         "action": args.action,
@@ -660,6 +837,8 @@ def engineering_command(
     }
     if args.action != "refresh":
         result["lease"] = state["claims"][args.task]
+    if args.action == "check":
+        result["checked_paths"] = sorted(set(paths))
     if args.action == "transition":
         result["lifecycle"] = record
     return result
@@ -679,6 +858,8 @@ def main(argv=None) -> int:
             command.add_argument("--session", required=True)
             command.add_argument("--ttl", type=int, default=600)
             command.add_argument("--path", action="append", default=[], required=action == "check")
+            if action == "check":
+                command.add_argument("--worktree", type=Path, default=Path.cwd())
             if action == "claim":
                 command.add_argument("--scope", action="append", required=True)
                 command.add_argument("--source-head", required=True)

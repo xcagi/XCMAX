@@ -16,25 +16,29 @@
 |---|---|
 | `snapshot` | 只读全量采集，供首次预览；不读取或写入共享台账。 |
 | `refresh` / `refresh --initialize` | 全量采集并 CAS 发布共享快照；仅显式 `--initialize` 可创建缺失台账，已有台账不会被重置。 |
-| `claim` | 登记任务、owner、session、source HEAD/base 与范围；非 main HEAD 必须指定 `--source-pr`，同一 PR 只有一个当前责任任务，重叠范围不得重复认领。 |
-| `renew` | 当前持有者凭 token 与 generation 续约；main、source PR、HEAD 或 base SHA/ref 改变时须重新分析并认领。来源暂时失配不会释放其他任务的有效范围。 |
-| `check --path <路径>` | 只读核验租约与所报修改范围，最终回读台账版本及有效期；必须提供路径，可重复 `--path`，不隐式续约。 |
+| `claim` | 登记任务、owner、session、完整 source 身份与相对路径范围；非 main HEAD 必须显式给出 `--source-pr`，同 SHA 的不同 PR 不能互相替代，同一 PR 只有一个当前责任任务。 |
+| `renew` | 当前持有者凭 token 与 generation 续约；main、source PR 或 HEAD 已变时须重新分析、认领，旧执行权永久撤销，原 TTL 内仍保留范围占用。 |
+| `check --path <路径>` | 核验声明路径及实际 Git 已提交、暂存、未暂存、未跟踪修改；`--worktree` 指定工作区，默认当前目录并归一到仓库根。重命名检查两端，最终回读台账及当前时刻，不隐式续约。 |
 | `release` | 释放当前持有者的租约；不关闭 PR，也不删除分支。 |
 | `transition --target <工作状态> --reason <依据>` | 持有效 PR 租约按合法顺序记录工作状态，保留审计；不执行 GitHub 合并或关闭。 |
 
 `snapshot` 与 `refresh` 读取全部开放 PR（包括 Draft）、最近 30 个已关闭 PR（包括已合入项）、准确 HEAD/base、文件清单、必需检查及评审，并核对 main 和权威文档来源。其余命令消费同一共享快照，再回源核对相关事实，不各自另采一份全量状态。分页不全、身份缺失、CI/评审/开放 PR 清单变化或网络及权限阻塞均不得当作通过。
 
-快照有效期为 **300 秒**；施工租约为 **60–1800 秒，默认 600 秒**。生产协调 CLI 使用认证 GitHub 响应的 Date 与单调时间计时，在最后回源及写入回读后复验租约，不采信各 AI 的本机时钟。保留 task、owner、session、token 和 generation；开始或恢复任务、修改、提交、更新 PR 前必须核验全部改动路径，重命名包含旧、新路径。来源、代际或有效期不符即停止；历史聊天 SHA、旧绿灯和本地快照不能授权施工。
+快照有效期为 **300 秒**；施工租约为 **60–1800 秒，默认 600 秒**。保留 `claim` 返回的 task、owner、session、token 和 generation。开始或恢复任务、修改源码、提交、更新 PR 和集成前必须核验当前范围；路径清单须覆盖本轮全部修改，重命名包含旧、新路径。来源身份包含 PR、head/base 的 SHA、ref、仓库名称和稳定 ID；已证实失效的租约永久记为 `REVOKED`，来源恢复也必须领取新 generation；原 TTL 内保留范围及同 PR 占用，其他 task 到期或受控交接后才能接管，未知来源不能授权接管。开放 PR 的存量修改范围和 Draft 同样受保护，空 claims 不代表无人施工。生产 CLI 使用认证 GitHub Date 加单调时间，连续响应不得回拨时钟；所有可变引用写入前从最后读取的原状态与当前时间重新计算，不能用未落库的续约候选为旧执行权授权。
 
 既有 hygiene 工作流每 15 分钟及 PR 开放、重开、同步、编辑、就绪、关闭事件先调用 `refresh --initialize`；所有事件固定检出本仓 `main`，不执行 PR 源码。写台账与提醒标签分属最小权限 job，刷新失败保存 `BLOCKED` 回执并阻断后续标签写入；15 分钟调度不延长 300 秒鲜度限制。
 
+CI 来源复用既有 `measure_required_checks` 的 PR/base、workflow、run、attempt、job/check-suite 核验；缺少来源、新 run 尚无 job、异 PR 或旧 base 都不能沿用旧绿灯。只有可证明的同一 run 后续 attempt 才能替换旧尝试；这些来源核验不替代可信测试内容及独立业务回执。实际全仓刷新耗时、API 额度和线上并发仍须单独验收，合成测试耗时不能证明 300 秒生产预算已满足。
+
 依赖图使用实际 base 分支及修改文件形成关系和潜在冲突。**文件重叠不等于业务重复或功能完整覆盖**；函数、接口、迁移顺序和语义关系未获证据时保留 `UNKNOWN`，不能仅凭标题、重叠文件或 PR 数量关闭工作。
 
-既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护仍是必要边界。**当前独立集成回执 producer 与受信解析器尚未接通，实际 merge 入口保持 BLOCKED，即使 CI 全绿也不自动集成。**接通后仍须 `main-integration` 租约、完整路径、最终事实复验和足够的请求有效期，不能跳过队首或沿用旧 main。详见[自治闭环](#自治闭环autonomy)。
+既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护继续生效。队列仅接受当前事实对应的 `READY_FOR_INTEGRATION`，并重新解析独立回执后领取 `main-integration` 租约；当前可信 tested-source producer 与独立集成回执解析器均未接通，真实 merge 入口保持 BLOCKED。实际写入前再次核对 GitHub veto、生命周期、完整路径与执行权，回执解析期间的 hold 或状态降级也不得遗漏，并保留至少 45 秒有界写入窗口。合入引起 main 变化后，下一轮先 `refresh` 再分析和认领，不沿用旧快照。详见[自治闭环](#自治闭环autonomy)。
 
 GitHub 实际开闭/合入事实与工程验收状态分别记录。CLI 只开放 `ANALYZED`、`CLAIMED`、`IMPLEMENTING`、`BLOCKED`、`READY_FOR_REVIEW`、`REVIEW_FIXING` 的合法转换，不接受本地 `--proof` 自报成功。集成、成功、关闭及替代处置需要独立回执 producer 与受信解析器；尚未接通时保持 **BLOCKED**。生命周期合同要求回执绑定 PR 编号、HEAD、main、snapshot、操作与回执身份，并核验对应测试、语义和主线复验；AI Review workflow success、机器人评论或 `ci_passed` 不能替代这些证据。
 
-PR 年龄只触发积压提醒，旧按年龄关闭入口不再发起关闭；hygiene 仅报告或在明确授权下维护提醒标签，不关闭 PR 或删除分支。子 PR 的有效改动只有进入指定集成目标、通过独立核验并在 main 复验后，才具备后续关闭依据；进入父 PR 的记录不能冒充主线完成。删除规则见[分支生命周期](#分支生命周期策略branch-lifecycle)。
+PR 年龄只触发按 HEAD 与风险类型去重的积压提醒，评论读取失败不得当作未提醒；首次提醒改变 inventory 后仍需统一刷新。旧按年龄关闭入口不再发起关闭；hygiene 仅报告或在明确授权下维护提醒标签，不关闭 PR 或删除分支。子 PR 的有效改动只有进入指定集成目标、通过独立核验并在 main 复验后，才具备后续关闭依据；进入父 PR 的记录不能冒充主线完成。删除规则见[分支生命周期](#分支生命周期策略branch-lifecycle)。
+
+台账保持 **4,000,000 字节**上限。普通写入也必须保全已持久事件前缀；容量归档仅移走已核验父提交的历史事件，`audit_archive` 保存 Git revision 与累计数量，全部新增事件、撤销事实和活动状态保留。不能归档的真实活动事实仍超限时继续 `BLOCKED`，不提高上限或静默删除审计。
 
 **接入边界**：当前租约限制已接入的 Para/CLI 调用者，不能限制所有持有 GitHub 写权限的外部程序。台账摘要和公开租约 token 不提供独立身份认证；外部写入者尚未全部接入，现有连接也没有管理员分支规则权限。台账 ref 的写入限制、防强推/删除和可信 CI 独立保护仍须由有权限的维护入口核验；未完成前不得宣称全体写入者已被硬约束，缺少权限或真实验收数据时记录 `BLOCKED` / `UNKNOWN`。
 

@@ -679,6 +679,156 @@ class TestProcessAiGeneratedPr:
         audit.assert_not_called()
 
 
+class TestBacklogReminderIdempotency:
+    @staticmethod
+    def process(client, pr):
+        return sla.process_pr(
+            client,
+            pr,
+            r0_hours=12,
+            r1_hours=48,
+            r2_stale_days=7,
+            r2_close_days=14,
+            r3_stale_days=7,
+            r3_close_days=30,
+        )
+
+    @pytest.fixture
+    def reminder_api(self, monkeypatch):
+        import json
+
+        import httpx
+
+        state = {"comments": [], "updated_at": 0, "pages": []}
+
+        def respond(request):
+            assert request.url.path == "/repos/test/repo/issues/100/comments"
+            if request.method == "GET":
+                page = int(request.url.params["page"])
+                state["pages"].append(page)
+                start = (page - 1) * 100
+                return httpx.Response(200, json=state["comments"][start : start + 100])
+            assert request.method == "POST"
+            state["comments"].append(json.loads(request.content))
+            state["updated_at"] += 1
+            if state.pop("lose_post_response", False):
+                raise httpx.ReadTimeout("response lost after comment creation")
+            return httpx.Response(201, json={"id": len(state["comments"])})
+
+        audit = MagicMock()
+        monkeypatch.setattr(sla, "_append_stale", audit)
+        client = _make_real_client()
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            client.client = transport
+            yield client, state, audit
+
+    @pytest.mark.parametrize("risk", ["r2", "r3"])
+    def test_same_head_retry_keeps_comment_count_and_inventory_timestamp(self, reminder_api, risk):
+        client, state, audit = reminder_api
+        pr = _make_pr(labels=[f"risk:{risk}"])
+        pr.created_at = time.time() - 31 * 86400
+
+        assert self.process(client, pr) == "stale_warned"
+        snapshot_updated_at = state["updated_at"]
+        repeated = self.process(client, pr)
+
+        assert (len(state["comments"]), state["updated_at"]) == (1, snapshot_updated_at)
+        assert repeated == "stale_already_warned"
+        assert pr.head_sha in state["comments"][0]["body"]
+        assert audit.call_args.args[0]["action"] == "stale_already_warned"
+
+    @pytest.mark.parametrize("change", ["head", "risk"])
+    def test_old_head_or_other_reminder_type_does_not_suppress_new_notice(
+        self, reminder_api, change
+    ):
+        client, state, _ = reminder_api
+        pr = _make_pr(labels=["risk:r2"])
+        pr.created_at = time.time() - 31 * 86400
+        assert self.process(client, pr) == "stale_warned"
+        if change == "head":
+            pr.head_sha = "e" * 40
+        else:
+            pr.labels = ["risk:r3"]
+        assert self.process(client, pr) == "stale_warned"
+        assert len(state["comments"]) == 2
+        assert state["updated_at"] == 2
+
+    def test_matching_notice_beyond_five_pages_is_not_reposted(self, reminder_api):
+        client, state, _ = reminder_api
+        pr = _make_pr(labels=["risk:r2"])
+        pr.created_at = time.time() - 31 * 86400
+        assert self.process(client, pr) == "stale_warned"
+        state["comments"][:0] = [{"body": "historical review"} for _ in range(500)]
+        state["pages"].clear()
+
+        assert self.process(client, pr) == "stale_already_warned"
+        assert state["pages"] == [1, 2, 3, 4, 5, 6]
+        assert state["updated_at"] == 1
+
+    @pytest.mark.parametrize("failure", [403, 429, 500, "shape", "timeout", "limit"])
+    def test_incomplete_comment_lookup_cannot_authorize_another_notice(self, monkeypatch, failure):
+        import httpx
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            assert request.method == "GET"
+            if isinstance(failure, int):
+                return httpx.Response(failure, json={"message": "read blocked"})
+            if failure == "timeout":
+                raise httpx.ReadTimeout("read unavailable")
+            payload = [{"body": "unrelated"}] * 100 if failure == "limit" else {"invalid": []}
+            return httpx.Response(200, json=payload)
+
+        audit = MagicMock()
+        monkeypatch.setattr(sla, "_append_stale", audit)
+        client = _make_real_client()
+        pr = _make_pr(labels=["risk:r2"])
+        pr.created_at = time.time() - 31 * 86400
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            client.client = transport
+            assert self.process(client, pr) == "stale_warning_failed"
+
+        assert requests
+        assert all(request.method == "GET" for request in requests)
+        assert audit.call_args.args[0]["action"] == "stale_warning_failed"
+
+    def test_lost_comment_response_is_reconciled_without_reposting(self, reminder_api):
+        client, state, _ = reminder_api
+        pr = _make_pr(labels=["risk:r3"])
+        pr.created_at = time.time() - 31 * 86400
+        state["lose_post_response"] = True
+
+        assert self.process(client, pr) == "stale_warning_failed"
+        assert self.process(client, pr) == "stale_already_warned"
+        assert (len(state["comments"]), state["updated_at"]) == (1, 1)
+
+    @pytest.mark.parametrize("head", ["", "abbreviated", None])
+    def test_missing_head_cannot_send_an_unbound_reminder(self, monkeypatch, head):
+        client = _mock_client()
+        pr = _make_pr(labels=["risk:r2"], head_sha=head)
+        pr.created_at = time.time() - 31 * 86400
+        monkeypatch.setattr(sla, "_append_stale", MagicMock())
+
+        assert self.process(client, pr) == "stale_warning_failed"
+        client.has_issue_comment_containing.assert_not_called()
+        client.comment.assert_not_called()
+
+    @pytest.mark.parametrize("veto", ["draft", "hold-merge"])
+    def test_reminder_deduplication_preserves_existing_vetoes(self, reminder_api, veto):
+        client, state, _ = reminder_api
+        pr = _make_pr(labels=["risk:r2"])
+        pr.created_at = time.time() - 31 * 86400
+        if veto == "draft":
+            pr.draft = True
+        else:
+            pr.labels.append(veto)
+
+        assert self.process(client, pr) == "skipped"
+        assert state["comments"] == state["pages"] == []
+
+
 class TestMergeFailureHelpers:
     def test_merge_failure_comment_distinguishes_conflict_vs_permission(self) -> None:
         conflict = sla._merge_failure_comment("conflict")

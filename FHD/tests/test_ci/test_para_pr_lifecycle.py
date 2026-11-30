@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from scripts.ci.para_pr_coordination import CoordinationBlocked, GitHubAPIError
 from scripts.ci.para_pr_state import SnapshotBlocked, lifecycle_transition
 
 HEAD, MAIN, MERGE, INTEGRATED = (character * 40 for character in "1234")
@@ -169,9 +170,41 @@ def test_absent_receipt_identity_does_not_call_resolver(receipt_id):
     resolver.assert_not_called()
 
 
-def test_receipt_resolution_error_is_blocked():
-    with pytest.raises(SnapshotBlocked, match="receipt"):
-        transition("MERGED", case("MERGED"), resolver=Mock(side_effect=RuntimeError("offline")))
+@pytest.mark.parametrize(
+    "failure",
+    [
+        GitHubAPIError("offline", status_code=503),
+        CoordinationBlocked("receipt unavailable"),
+        OSError("receipt transport unavailable"),
+        ValueError("malformed receipt"),
+    ],
+    ids=["github_503", "coordination_blocked", "io_error", "invalid_receipt"],
+)
+def test_receipt_resolution_error_is_blocked(failure):
+    data = case("MERGED")
+    original = deepcopy(data)
+    with pytest.raises(SnapshotBlocked, match="receipt") as raised:
+        transition("MERGED", data, resolver=Mock(side_effect=failure))
+    assert raised.value.__cause__ is failure
+    assert data == original
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("unexpected resolver failure"),
+        AssertionError("resolver invariant violated"),
+        ZeroDivisionError("resolver arithmetic bug"),
+    ],
+    ids=["runtime_error", "assertion_error", "arithmetic_error"],
+)
+def test_unexpected_receipt_programming_errors_propagate(failure):
+    data = case("MERGED")
+    original = deepcopy(data)
+    with pytest.raises(type(failure)) as raised:
+        transition("MERGED", data, resolver=Mock(side_effect=failure))
+    assert raised.value is failure
+    assert data == original
 
 
 def test_unexpected_receipt_failure_propagates_instead_of_returning_an_advanced_state():

@@ -938,26 +938,13 @@ class GitHubClient:
             )
 
     def has_issue_comment_containing(self, pr_number: int, needle: str) -> bool:
-        """是否已有包含 needle 的 issue/PR 评论（用于合并失败评论去重）。"""
+        """Find a notice in the complete comment inventory; failed reads raise."""
         if not needle:
             return False
-        url = f"{GITHUB_API}/repos/{self.repo}/issues/{pr_number}/comments"
-        page = 1
-        while page <= 5:
-            resp = self.client.get(url, params={"per_page": 100, "page": page})
-            if resp.status_code != 200:
-                return False
-            items = resp.json() or []
-            if not items:
-                break
-            for item in items:
-                body = str(item.get("body") or "")
-                if needle in body:
-                    return True
-            if len(items) < 100:
-                break
-            page += 1
-        return False
+        return any(
+            needle in str(item.get("body") or "")
+            for item in self._pages(f"issues/{pr_number}/comments")
+        )
 
     def close_pr(self, pr_number: int) -> bool:
         """Retired compatibility entry: a number alone cannot prove safe closure."""
@@ -1578,22 +1565,40 @@ def process_pr(
         print(f"  超 {stale_threshold}d，发 stale 提醒")
         if dry_run:
             return "stale_warning_dry"
-        posted = (
-            client.comment(
-                pr.number,
-                f"⏰ 该 PR 已积压 {int(age_days)} 天（risk:{risk}），请核对施工责任及集成阻塞。"
-                "有效工作保持开放；关闭须另行核验最新改动、集成提交和主线复验等证据。",
-            )
-            is True
-        )
-        action = "stale_warned" if posted else "stale_warning_failed"
+        marker = f"<!-- ai-self-heal-sla:stale:{risk}:head={pr.head_sha} -->"
+        action = "stale_warning_failed"
+        try:
+            if (
+                not isinstance(pr.head_sha, str)
+                or len(pr.head_sha) != 40
+                or any(char not in "0123456789abcdef" for char in pr.head_sha)
+            ):
+                raise ValueError("stale reminder requires an exact HEAD")
+            already = client.has_issue_comment_containing(pr.number, marker)
+            if already is True:
+                action = "stale_already_warned"
+            elif already is False:
+                posted = client.comment(
+                    pr.number,
+                    f"{marker}\n"
+                    f"⏰ 该 PR 已积压 {int(age_days)} 天（risk:{risk}），请核对施工责任及集成阻塞。"
+                    "有效工作保持开放；关闭须另行核验最新改动、集成提交和主线复验等证据。",
+                )
+                if posted is True:
+                    action = "stale_warned"
+            else:
+                raise ValueError("stale reminder lookup returned an unknown result")
+        except RECOVERABLE_ERRORS as exc:
+            print(f"  stale reminder blocked: {exc}", file=sys.stderr)
         _append_stale(
             {
                 "pr": pr.number,
                 "head_sha": pr.head_sha,
                 "kind": pr.kind,
                 "risk": risk,
-                "action": f"stale_warned_{stale_threshold}d" if posted else action,
+                "action": f"stale_warned_{stale_threshold}d"
+                if action == "stale_warned"
+                else action,
             }
         )
         return action
