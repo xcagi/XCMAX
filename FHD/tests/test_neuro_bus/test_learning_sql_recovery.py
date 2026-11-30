@@ -520,6 +520,8 @@ def test_parallel_legacy_importers_never_regress_checkpoint(ledger, tmp_path):
 
 def test_torch_candidate_never_mutates_live_weights(ledger):
     torch = pytest.importorskip("torch")
+    # Service suites may install a torch import stub without a real NN backend.
+    pytest.importorskip("torch.nn", reason="Real PyTorch NN backend is required")
     from app.neuro_bus.routing.online_learner import OnlineLearner
     from app.neuro_bus.routing.policy_nn import RoutingMLP
 
