@@ -117,6 +117,22 @@ async function fetchBlob(file: AgentArtifactDownload): Promise<Blob> {
   return verifiedArtifactDownload(response, file)
 }
 
+type SaveFileHandle = {
+  name: string
+  createWritable: () => Promise<{
+    write: (data: Blob) => Promise<void>
+    close: () => Promise<void>
+    abort?: () => Promise<void>
+  }>
+}
+
+function saveFilePicker(): ((options: { suggestedName?: string }) => Promise<SaveFileHandle>) | null {
+  const picker = (window as unknown as {
+    showSaveFilePicker?: (options: { suggestedName?: string }) => Promise<SaveFileHandle>
+  }).showSaveFilePicker
+  return typeof picker === 'function' ? picker.bind(window) : null
+}
+
 async function download(file: AgentArtifactDownload): Promise<void> {
   if (busyId.value || !props.files.includes(file)) return
   const requestedScope = scopeKey()
@@ -127,8 +143,31 @@ async function download(file: AgentArtifactDownload): Promise<void> {
   downloadError.value = ''
   downloadMessage.value = ''
   try {
+    // Ask for the destination first: the native save dialog needs this click's
+    // user activation, which a slow network request can consume.
+    let handle: SaveFileHandle | null = null
+    const picker = saveFilePicker()
+    if (picker) {
+      try {
+        handle = await picker({ suggestedName: file.name })
+      } catch (error) {
+        if ((error as DOMException)?.name === 'AbortError') return
+        handle = null
+      }
+    }
     const blob = await fetchBlob(file)
-    if (isCurrent()) {
+    if (!isCurrent()) return
+    if (handle) {
+      const writable = await handle.createWritable()
+      try {
+        await writable.write(blob)
+        await writable.close()
+      } catch (error) {
+        await writable.abort?.().catch(() => undefined)
+        throw error
+      }
+      downloadMessage.value = `已保存到「${handle.name}」。`
+    } else {
       downloadBlob(blob, file.name)
       downloadMessage.value = `已下载 ${file.name}，保存在系统「下载」目录。`
     }

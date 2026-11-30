@@ -23,7 +23,43 @@ function response(bytes = content): Response {
 }
 
 describe('verified artifact delivery', () => {
-  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    delete (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker
+  })
+
+  it('lets the user choose a custom save location', async () => {
+    const chunks: Blob[] = []
+    const picker = vi.fn().mockResolvedValue({
+      name: '我的报表.xlsx',
+      createWritable: async () => ({
+        write: async (blob: Blob) => { chunks.push(blob) },
+        close: async () => undefined,
+      }),
+    })
+    Object.assign(window, { showSaveFilePicker: picker })
+    const save = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
+    vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockResolvedValue(response())
+    const wrapper = mount(AgentArtifactDownloadList, { props: { files: [file], scope: 'turn-1' } })
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await vi.waitFor(() => expect(chunks).toHaveLength(1))
+    expect(picker).toHaveBeenCalledWith({ suggestedName: file.name })
+    expect(save).not.toHaveBeenCalled()
+    expect(wrapper.get('.agent-download-result').text()).toContain('已保存到「我的报表.xlsx」')
+  })
+
+  it('does not fetch when the user cancels the save dialog', async () => {
+    Object.assign(window, {
+      showSaveFilePicker: vi.fn().mockRejectedValue(new DOMException('canceled', 'AbortError')),
+    })
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl')
+    const wrapper = mount(AgentArtifactDownloadList, { props: { files: [file], scope: 'turn-1' } })
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await flushPromises()
+    expect(request).not.toHaveBeenCalled()
+    expect(wrapper.get('.agent-artifact-download').text()).toBe('下载')
+  })
 
   it('retains the custom download address and verified checksum through the file projection', () => {
     expect(readAgentArtifactDownloads([file])).toEqual([file])
