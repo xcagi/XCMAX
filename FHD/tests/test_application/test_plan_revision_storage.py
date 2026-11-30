@@ -1,4 +1,4 @@
-"""Atomic revisions exercise the real SQL snapshot, queue and lease boundaries."""
+"""SQL plan revision tests."""
 
 from __future__ import annotations
 

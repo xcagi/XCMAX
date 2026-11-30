@@ -86,7 +86,8 @@ def settle_revision_no_effects(db: Any, previous: AgentRun, candidate: AgentRun)
     book, tenant = SessionBook(db), tenant_id_of_run(previous)
     body = book.get("agent", tenant, previous.run_id)
     effects = set(body.get("effects") or [])
-    settled, receipts = set(), []
+    settled: set[str] = set()
+    receipts: list[dict[str, Any]] = []
     for step in previous.steps:
         if step.node_id not in replaced or step.step_id not in effects:
             continue

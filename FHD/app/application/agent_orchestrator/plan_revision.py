@@ -638,7 +638,7 @@ def validate_and_apply_revision(
             dict.fromkeys(revision.output_sources.get(source, source) for source in node.depends_on)
         )
         node.params = _map_references(node.params, revision.output_sources)
-        node.next = entries.get(node.next, node.next)
+        node.next = entries.get(node.next, node.next) if node.next is not None else None
         for branch in node.branches:
             branch.target = entries.get(branch.target, branch.target)
         if error := validate_plan_references(node.params, set(node.depends_on)):

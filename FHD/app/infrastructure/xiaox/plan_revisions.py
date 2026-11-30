@@ -146,7 +146,7 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
         reserved = copy.deepcopy(child)
         reserve_redecomposition_attempt(
             reserved,
-            attempt_id=args.get("attempt_id"),
+            attempt_id=str(args.get("attempt_id") or ""),
             expected_version=revision.base_version,
             proposal=proposal,
         )

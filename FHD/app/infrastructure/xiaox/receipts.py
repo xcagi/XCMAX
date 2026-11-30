@@ -354,7 +354,8 @@ def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
     for artifact in child.artifacts:
-        record = calls.get((artifact.metadata or {}).get("call_id"))
+        artifact_call_id = (artifact.metadata or {}).get("call_id")
+        record = calls.get(artifact_call_id) if isinstance(artifact_call_id, str) else None
         if (
             record is None
             or settled[record.call_id] != "read"

@@ -143,7 +143,9 @@ def run_compensations(
         try:
             # A pending undo may only read its original receipt. The execution
             # callback is never reused to guess whether the first undo happened.
-            result = (reconcile if rechecking else execute)(tool_id, action, params)
+            handler = reconcile if rechecking else execute
+            assert handler is not None
+            result = handler(tool_id, action, params)
             record["execution_succeeded"] = (result or {}).get("success") is True
             record["success"] = bool(
                 record["execution_succeeded"]
@@ -295,9 +297,10 @@ def execute_authorized_compensation(
         scoped = authorized_tool_specs(
             context, include_aiopen=True, specs={(tool_id, spec.action): spec}
         )
-        spec = scoped.get((tool_id, spec.action))
-        if spec is None:
+        scoped_spec = scoped.get((tool_id, spec.action))
+        if scoped_spec is None:
             return {"success": False, "error_code": "compensation_contract_invalid"}
+        spec = scoped_spec
     context["tool_schema_digest"] = spec.schema_digest
     identity = canonical_hash(
         {"run_id": run.run_id, "tool_id": tool_id, "action": spec.action, "params": concrete}
