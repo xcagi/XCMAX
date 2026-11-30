@@ -408,6 +408,16 @@ describe('ChatView functions – sendMessage', () => {
     wrapper.unmount()
   })
 
+  it('即时卸载等待原编辑器帧结束且不再派发消息', async () => {
+    const { wrapper } = await mountChatView()
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    ;(wrapper.vm as any).messageInput = '未发送草稿'
+    await nextTick()
+    wrapper.unmount()
+    await vi.waitFor(() => expect(typeof sender.getText).toBe('undefined'))
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+  })
+
   it('从编辑器读取尚未发出 change 的消息并清空原输入', async () => {
     const { wrapper } = await mountChatView()
     const vm = wrapper.vm as any

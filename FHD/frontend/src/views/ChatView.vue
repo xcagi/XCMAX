@@ -639,11 +639,40 @@ const { approveTaskWithFeedback, approveRunFromChat } = useTaskApprovalFeedback(
 
 const messageInput = ref('')
 const chatSender = ref<InstanceType<typeof XSender> | null>(null)
+const boundSenders = new WeakSet<object>()
+function bindSenderLifecycle(component: InstanceType<typeof XSender>) {
+  const sender = component.getSender()
+  if (!sender || boundSenders.has(sender)) return
+  boundSenders.add(sender)
+  const nextFrame = sender.nextTick.bind(sender)
+  const destroy = sender.destroy.bind(sender)
+  let pendingFrames = 0
+  let retiring = false
+  sender.nextTick = async (...args) => {
+    pendingFrames += 1
+    try { await nextFrame(...args) } finally { pendingFrames -= 1 }
+  }
+  sender.destroy = () => {
+    if (retiring) return
+    retiring = true
+    // 1.4.6 reset/change work spans frames. Detach its listeners now, then let
+    // in-flight work settle before the upstream destructor deletes its state.
+    sender.bus.emit(component.getPlugin().EventSet.EVENT_COMMON_DESTROY)
+    sender.bus.emit = () => {} // The Vue owner has unmounted; no more notifications.
+    const finish = () => {
+      if (pendingFrames) requestAnimationFrame(finish)
+      else destroy()
+    }
+    requestAnimationFrame(finish)
+  }
+}
 function readComposerText() {
   messageInput.value = chatSender.value?.getModelValue().text || ''
 }
 watch([chatSender, messageInput], async ([component, text]) => {
-  const sender = component?.getSender()
+  if (!component) return
+  bindSenderLifecycle(component)
+  const sender = component.getSender()
   if (!sender) return
   const input = sender.chatElement.richText
   input.id = 'messageInput'
@@ -1036,7 +1065,10 @@ function chooseAllWorksheetTemplates() {
 const sendQuick = (text: string) => {
   // 顶部快捷按钮只填入输入框，由用户确认后再发送，避免误触直接执行。
   messageInput.value = text
-  void nextTick(() => chatSender.value?.focus('last'))
+  void nextTick(() => {
+    chatSender.value?.getSender()?.chatElement.richText.focus()
+    chatSender.value?.focus('last')
+  })
 }
 
 function protectComposerEnter(event: KeyboardEvent) {

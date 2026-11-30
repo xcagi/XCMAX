@@ -959,13 +959,10 @@ describe('useChatVoiceInput – coverage ramp', () => {
       text: async () => JSON.stringify({ success: true, data: { text: '测试' } }),
     } as unknown as Response)
 
-    // 创建一个 mock DOM 元素
-    const mockInput = {
-      focus: vi.fn(),
-      value: '',
-      setSelectionRange: vi.fn(),
-    }
-    const getElementSpy = vi.spyOn(document, 'getElementById').mockReturnValue(mockInput as unknown as HTMLTextAreaElement)
+    const mockInput = document.createElement('div')
+    mockInput.contentEditable = 'true'
+    vi.spyOn(mockInput, 'focus')
+    const getElementSpy = vi.spyOn(document, 'getElementById').mockReturnValue(mockInput)
 
     const messageInput = ref('')
     const api = useChatVoiceInput({ messageInput, isLoading: ref(false) })
@@ -981,7 +978,7 @@ describe('useChatVoiceInput – coverage ramp', () => {
 
     expect(getElementSpy).toHaveBeenCalledWith('messageInput')
     expect(mockInput.focus).toHaveBeenCalled()
-    expect(mockInput.setSelectionRange).toHaveBeenCalled()
+    expect(messageInput.value).toBe('测试')
 
     getElementSpy.mockRestore()
   })

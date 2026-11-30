@@ -46,7 +46,7 @@ test.describe('Measured performance budgets', () => {
       await expect(page).toHaveURL(url => url.pathname === '/')
       await expect(page.getByTestId('startup-workspace')).not.toHaveAttribute('inert')
       await page.locator('#messageInput').fill('SLA readiness probe')
-      await expect(page.locator('#messageInput')).toHaveValue('SLA readiness probe')
+      await expect(page.locator('#messageInput')).toHaveText('SLA readiness probe')
       elapsed = performance.now() - started
       if (!isFullStack()) {
         // Optional account linking can finish after readiness; verify its actual
