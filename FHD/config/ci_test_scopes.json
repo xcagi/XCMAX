@@ -134,7 +134,8 @@
         "FHD/app/application/workflow/ready_batch_optimizer.py",
         "FHD/app/application/workflow/resource_policy.py",
         "FHD/app/application/workflow/workflow_types.py",
-        "FHD/app/infrastructure/workflow/langgraph_runtime.py"
+        "FHD/app/infrastructure/workflow/langgraph_runtime.py",
+        "FHD/tests/langgraph_absorption/fixtures/langgraph_runtime_contract.json"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
@@ -679,6 +680,29 @@
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
         "FHD/tests/test_application/test_xiaox_runtime.py",
         "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
+      ]
+    },
+    {
+      "name": "backend-root-conftest",
+      "reason": "Root conftest defines shared autouse tenant, environment and schema fixtures plus collection and session hooks for the only backend suite. Changes select every existing test_*.py module under FHD/tests, including nested consumers, without changing collection or coverage gates.",
+      "paths": [
+        "FHD/tests/conftest.py"
+      ],
+      "backend": [
+        "FHD/tests/test_*.py",
+        "FHD/tests/*/test_*.py"
+      ]
+    },
+    {
+      "name": "result-verification-shared-fixture",
+      "reason": "The receipt and independent readback fixture feeds the original result verification engine and its verified-result feedback and terminal writeback consumers through re-exported helpers; retain all three consumers and their existing approval, unknown-result and receipt assertions.",
+      "paths": [
+        "FHD/tests/fixtures/result_verification.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_result_verification_engine.py",
+        "FHD/tests/test_application/test_verified_result_feedback.py",
+        "FHD/tests/test_application/test_agent_runtime_pipeline.py"
       ]
     }
   ]
