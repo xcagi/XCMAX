@@ -46,20 +46,14 @@ def _wallet(session: Session, user_id: int) -> Wallet:
 
 
 def _find(session: Session, user_id: int, key: str) -> Transaction | None:
-    return (
-        session.query(Transaction)
-        .filter_by(user_id=user_id, idempotency_key=key)
-        .first()
-    )
+    return session.query(Transaction).filter_by(user_id=user_id, idempotency_key=key).first()
 
 
 def _grant_key(user_id: int, order_no: str) -> str:
     return f"member:grant:{user_id}:{order_no}"
 
 
-def _close_grant(
-    session: Session, grant: Transaction, at: datetime, reason: str
-) -> None:
+def _close_grant(session: Session, grant: Transaction, at: datetime, reason: str) -> None:
     key = f"member:close:{grant.id}"
     if _find(session, grant.user_id, key) is not None:
         return
@@ -82,16 +76,12 @@ def _close_grant(
     )
 
 
-def refresh_period_allowances(
-    session: Session, user_id: int, now: datetime | None = None
-) -> None:
+def refresh_period_allowances(session: Session, user_id: int, now: datetime | None = None) -> None:
     at = utc_naive(now or datetime.now(UTC))
     lock_account(session, user_id)
     grants = (
         session.query(Transaction)
-        .filter_by(
-            user_id=user_id, txn_type="membership_allowance", credit_source="membership"
-        )
+        .filter_by(user_id=user_id, txn_type="membership_allowance", credit_source="membership")
         .all()
     )
     active = session.query(UserPlan).filter_by(user_id=user_id, is_active=True).all()
@@ -161,9 +151,7 @@ def revoke_period_allowance(
         _close_grant(session, grant, utc_naive(now), reason)
 
 
-def _available_grants(
-    session: Session, user_id: int, at: datetime
-) -> list[Transaction]:
+def _available_grants(session: Session, user_id: int, at: datetime) -> list[Transaction]:
     return (
         session.query(Transaction)
         .filter(
@@ -178,9 +166,7 @@ def _available_grants(
     )
 
 
-def balances(
-    session: Session, user_id: int, now: datetime | None = None
-) -> dict[str, Decimal]:
+def balances(session: Session, user_id: int, now: datetime | None = None) -> dict[str, Decimal]:
     at = utc_naive(now or datetime.now(UTC))
     wallet = _wallet(session, user_id)
     refresh_period_allowances(session, user_id, at)
@@ -203,9 +189,7 @@ def preview_balances(
     at = utc_naive(now or datetime.now(UTC))
     allowance = ZERO
     with session.no_autoflush:
-        cash = _amount(
-            session.query(Wallet.balance).filter_by(user_id=user_id).scalar() or ZERO
-        )
+        cash = _amount(session.query(Wallet.balance).filter_by(user_id=user_id).scalar() or ZERO)
         rows = (
             session.query(
                 UserPlan.plan_id,

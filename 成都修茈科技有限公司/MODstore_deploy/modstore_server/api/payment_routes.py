@@ -119,9 +119,14 @@ def api_my_plan(user: User = Depends(_get_current_user)):
     with sf() as session:
         row = active_membership_plan(session, int(user.id))
         if not row:
-            return {"plan": None, "quotas": [], "membership": {
-                **_membership_meta(None), **membership_rights(session, int(user.id), None)
-            }}
+            return {
+                "plan": None,
+                "quotas": [],
+                "membership": {
+                    **_membership_meta(None),
+                    **membership_rights(session, int(user.id), None),
+                },
+            }
         plan = session.query(PlanTemplate).filter(PlanTemplate.id == row.plan_id).first()
         membership = _membership_meta(row.plan_id)
         membership.update(membership_rights(session, int(user.id), row))

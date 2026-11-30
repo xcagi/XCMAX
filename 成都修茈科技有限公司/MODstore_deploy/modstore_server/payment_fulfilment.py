@@ -286,9 +286,13 @@ class PlanFulfilStrategy(FulfilStrategy):
             from modstore_server.membership_contract import activate_membership
 
             activate_membership(
-                session, user_id=ctx.user_id, plan_id=ctx.plan_id,
-                order_no=ctx.out_trade_no, amount=ctx.order["total_amount"],
-                snapshot=ctx.order["membership_contract"], now=now,
+                session,
+                user_id=ctx.user_id,
+                plan_id=ctx.plan_id,
+                order_no=ctx.out_trade_no,
+                amount=ctx.order["total_amount"],
+                snapshot=ctx.order["membership_contract"],
+                now=now,
             )
             return
 
@@ -493,7 +497,9 @@ def fulfill_order_atomic(
         ctx.kind,
     ]
     if "membership_contract" in order:
-        identity.append(json.dumps(order["membership_contract"], sort_keys=True, separators=(",", ":")))
+        identity.append(
+            json.dumps(order["membership_contract"], sort_keys=True, separators=(",", ":"))
+        )
     fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
     strategy = select_strategy(ctx)
     with factory() as session:

@@ -45,9 +45,7 @@ def terms(level=2, price=1900):
 
 @pytest.fixture
 def db(tmp_path):
-    engine = create_engine(
-        "sqlite:///" + str(tmp_path / "member.db"), connect_args={"timeout": 30}
-    )
+    engine = create_engine("sqlite:///" + str(tmp_path / "member.db"), connect_args={"timeout": 30})
     models.Base.metadata.create_all(engine)
     sf = sessionmaker(bind=engine)
     with sf.begin() as session:
@@ -68,9 +66,7 @@ def db(tmp_path):
                     price=Decimal("49"),
                     membership_contract_json=json.dumps(terms(3, 4900)),
                 ),
-                models.PlanTemplate(
-                    id="plan_basic", name="Original VIP", price=Decimal("9.90")
-                ),
+                models.PlanTemplate(id="plan_basic", name="Original VIP", price=Decimal("9.90")),
             ]
         )
     yield sf
@@ -114,9 +110,7 @@ def test_approved_period_grant_never_enters_cash_and_replay_is_once(db):
         }
         assert session.query(models.UserPlan).count() == 1
         assert (
-            session.query(models.Transaction)
-            .filter_by(txn_type="membership_allowance")
-            .count()
+            session.query(models.Transaction).filter_by(txn_type="membership_allowance").count()
             == 1
         )
         period = session.query(models.UserPlan).one()
@@ -129,13 +123,9 @@ def test_legacy_contract_retains_original_credit_and_expiry(db):
     with db.begin() as session:
         assert balances(session, 991, AT)["cash"] == Decimal("110")
         assert balances(session, 991, AT)["membership"] == 0
-        assert session.query(models.UserPlan).one().expires_at == AT + timedelta(
-            days=30
-        )
+        assert session.query(models.UserPlan).one().expires_at == AT + timedelta(days=30)
         with pytest.raises(ValueError, match="legacy"):
-            quote_membership(
-                session, 991, session.get(models.PlanTemplate, "test_l2"), now=AT
-            )
+            quote_membership(session, 991, session.get(models.PlanTemplate, "test_l2"), now=AT)
 
 
 def test_early_same_level_renewal_keeps_current_grant_then_starts_next_cycle(db):
@@ -143,9 +133,7 @@ def test_early_same_level_renewal_keeps_current_grant_then_starts_next_cycle(db)
     pay(db, "renew", at=AT + timedelta(days=10))
     with db.begin() as session:
         assert balances(session, 991, AT + timedelta(days=10))["membership"] == 38
-        periods = (
-            session.query(models.UserPlan).order_by(models.UserPlan.started_at).all()
-        )
+        periods = session.query(models.UserPlan).order_by(models.UserPlan.started_at).all()
         assert periods[1].started_at == AT + timedelta(days=30)
         assert periods[1].expires_at == AT + timedelta(days=60)
         assert balances(session, 991, AT + timedelta(days=30))["membership"] == 38
@@ -162,9 +150,7 @@ def test_upgrade_resets_thirty_days_grants_full_new_price_and_preserves_cash(db)
     with db.begin() as session:
         assert balances(session, 991, AT + timedelta(days=10))["membership"] == 98
         assert balances(session, 991, AT + timedelta(days=10))["cash"] == 100
-        period = (
-            session.query(models.UserPlan).filter_by(source_order_id="upgrade").one()
-        )
+        period = session.query(models.UserPlan).filter_by(source_order_id="upgrade").one()
         assert period.expires_at == AT + timedelta(days=40)
         with pytest.raises(ValueError, match="downgraded"):
             quote_membership(
@@ -259,9 +245,7 @@ def test_commit_failure_rolls_back_period_grant_and_receipt(db):
             raise RuntimeError("synthetic failure")
 
     with pytest.raises(RuntimeError, match="synthetic"):
-        fulfill_order_atomic(
-            "rollback", body, sessionmaker(bind=db.kw["bind"], class_=Failing)
-        )
+        fulfill_order_atomic("rollback", body, sessionmaker(bind=db.kw["bind"], class_=Failing))
     with db() as session:
         assert session.query(models.UserPlan).count() == 0
         assert session.query(models.Transaction).count() == 0
@@ -275,18 +259,14 @@ def test_concurrent_paid_callbacks_only_grant_one_period(db):
     with db() as session:
         assert session.query(models.UserPlan).count() == 1
         assert (
-            session.query(models.Transaction)
-            .filter_by(txn_type="membership_allowance")
-            .count()
+            session.query(models.Transaction).filter_by(txn_type="membership_allowance").count()
             == 1
         )
 
 
 def test_reordered_json_replay_keeps_original_receipt(db):
     body = pay(db, "reordered")
-    body["membership_contract"] = dict(
-        reversed(list(body["membership_contract"].items()))
-    )
+    body["membership_contract"] = dict(reversed(list(body["membership_contract"].items())))
     fulfill_order_atomic("reordered", body, db)
     with db() as session:
         assert session.query(models.PaymentFulfilmentReceipt).count() == 1
@@ -296,9 +276,7 @@ def test_rights_require_current_owner_period_and_matching_entitlement(db):
     pay(db, "first")
     pay(db, "renew", at=AT + timedelta(days=10))
     with db.begin() as session:
-        current = (
-            session.query(models.UserPlan).filter_by(source_order_id="first").one()
-        )
+        current = session.query(models.UserPlan).filter_by(source_order_id="first").one()
         future = session.query(models.UserPlan).filter_by(source_order_id="renew").one()
         verified = membership_rights(session, 991, current, now=AT)
         assert verified == dict(
@@ -310,27 +288,18 @@ def test_rights_require_current_owner_period_and_matching_entitlement(db):
             valid_from="2026-01-01T12:00:00Z",
             valid_until="2026-01-31T12:00:00Z",
         )
-        assert (
-            membership_rights(session, 992, current, now=AT)["subscription_level"]
-            is None
-        )
-        assert (
-            membership_rights(session, 991, future, now=AT)["subscription_level"]
-            is None
-        )
+        assert membership_rights(session, 992, current, now=AT)["subscription_level"] is None
+        assert membership_rights(session, 991, future, now=AT)["subscription_level"] is None
         assert (
             membership_rights(session, 991, current, now=AT + timedelta(days=30))[
                 "subscription_level"
             ]
             is None
         )
-        entitlement = (
-            session.query(models.Entitlement).filter_by(source_order_id="first").one()
-        )
+        entitlement = session.query(models.Entitlement).filter_by(source_order_id="first").one()
         entitlement.is_active = False
         assert (
-            membership_rights(session, 991, current, now=AT)["authorization_status"]
-            == "unverified"
+            membership_rights(session, 991, current, now=AT)["authorization_status"] == "unverified"
         )
 
 
@@ -338,22 +307,15 @@ def test_legacy_name_never_assigns_a_subscription_level(db):
     pay(db, "legacy", "plan_basic")
     with db() as session:
         row = session.query(models.UserPlan).one()
-        assert (
-            membership_rights(session, 991, row, now=AT)["authorization_status"]
-            == "legacy"
-        )
-        assert (
-            membership_rights(session, 991, row, now=AT)["subscription_level"] is None
-        )
+        assert membership_rights(session, 991, row, now=AT)["authorization_status"] == "legacy"
+        assert membership_rights(session, 991, row, now=AT)["subscription_level"] is None
 
 
 def test_revoked_inflight_allowance_cannot_be_restored(db):
     pay(db, "first")
     with db.begin() as session:
         debit = charge_ai(session, 991, "40", request_id="held", now=AT)
-        session.query(models.UserPlan).filter_by(
-            source_order_id="first"
-        ).one().is_active = False
+        session.query(models.UserPlan).filter_by(source_order_id="first").one().is_active = False
         refund_ai(
             session,
             991,
@@ -404,15 +366,13 @@ def test_concurrent_consumption_and_refund_serialize_original_sources(db):
         assert actual["membership"] == 0
         assert actual["cash"] in {Decimal(90), Decimal(100)}
         assert (
-            session.query(models.Transaction)
-            .filter_by(txn_type="llm_wallet_charge")
-            .count()
-            == 1
+            session.query(models.Transaction).filter_by(txn_type="llm_wallet_charge").count() == 1
         )
 
 
 def test_versioned_period_cannot_enter_unapproved_automatic_debit(db, monkeypatch):
     from fastapi import HTTPException
+
     from modstore_server import subscription_renewer as renewer
 
     pay(db, "first")
@@ -446,9 +406,7 @@ def test_refund_projection_failure_replays_committed_ledger_once(db, monkeypatch
     admin = models.User(id=1000, username="admin", is_admin=True)
     with pytest.raises(OSError, match="projection"):
         routes.api_payment_refund(RefundDTO(out_trade_no="refundable"), admin)
-    assert routes.api_payment_refund(RefundDTO(out_trade_no="refundable"), admin) == {
-        "ok": True
-    }
+    assert routes.api_payment_refund(RefundDTO(out_trade_no="refundable"), admin) == {"ok": True}
     with db() as session:
         assert session.query(models.Wallet).one().balance == 100
         refunds = session.query(models.Transaction).filter_by(txn_type="refund").all()
@@ -473,9 +431,7 @@ def test_unapproved_or_unsupported_terms_cannot_create_checkout(db, change):
         plan = session.get(models.PlanTemplate, "test_l2")
         plan.membership_contract_json = json.dumps({**terms(), **change})
         with pytest.raises(Exception, match="unsupported"):
-            _resolve_checkout_fields(
-                session, SignCheckoutBody(plan_id="test_l2"), user_id=991
-            )
+            _resolve_checkout_fields(session, SignCheckoutBody(plan_id="test_l2"), user_id=991)
 
 
 def _original_admin_credit(db, monkeypatch):
@@ -518,25 +474,19 @@ def test_preflight_projects_next_cycle_without_minting_or_mutating_it(db):
         assert preview_balances(session, 991, AT + timedelta(days=31)) == expected
         assert not session.new and not session.dirty
         assert (
-            session.query(models.Transaction)
-            .filter_by(txn_type="membership_allowance")
-            .count()
+            session.query(models.Transaction).filter_by(txn_type="membership_allowance").count()
             == 1
         )
         assert balances(session, 991, AT + timedelta(days=31)) == expected
 
 
 @pytest.mark.asyncio
-async def test_original_llm_wait_does_not_lock_recharge_or_flush_caller_work(
-    db, monkeypatch
-):
+async def test_original_llm_wait_does_not_lock_recharge_or_flush_caller_work(db, monkeypatch):
     from modstore_server import llm_chat_proxy, llm_key_resolver
     from modstore_server.services.llm import chat_dispatch_via_session
 
     credit = _original_admin_credit(db, monkeypatch)
-    monkeypatch.setattr(
-        llm_key_resolver, "resolve_api_key", lambda *_: ("synthetic", "test")
-    )
+    monkeypatch.setattr(llm_key_resolver, "resolve_api_key", lambda *_: ("synthetic", "test"))
     entered, release = asyncio.Event(), asyncio.Event()
     statements = []
 
@@ -553,9 +503,7 @@ async def test_original_llm_wait_does_not_lock_recharge_or_flush_caller_work(
     event.listen(engine, "before_cursor_execute", observe)
     try:
         with db() as session:
-            pending = models.User(
-                id=993, username="uncommitted-business", password_hash="unused"
-            )
+            pending = models.User(id=993, username="uncommitted-business", password_hash="unused")
             session.add(pending)
             call = asyncio.create_task(
                 chat_dispatch_via_session(session, 991, "synthetic", "test", [])
@@ -569,9 +517,7 @@ async def test_original_llm_wait_does_not_lock_recharge_or_flush_caller_work(
                 )
                 assert pending in session.new
                 recharge = asyncio.create_task(asyncio.to_thread(credit))
-                assert (await asyncio.wait_for(asyncio.shield(recharge), 2))[
-                    "balance"
-                ] == "150.00"
+                assert (await asyncio.wait_for(asyncio.shield(recharge), 2))["balance"] == "150.00"
                 assert not call.done()
                 with db() as verifier:
                     assert verifier.get(models.User, 993) is None

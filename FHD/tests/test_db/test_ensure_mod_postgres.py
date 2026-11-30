@@ -86,6 +86,7 @@ def test_existing_legacy_file_is_not_cloned_or_deleted(tmp_path, monkeypatch):
 def test_retired_cli_returns_nonzero_without_touching_data_or_config(
     tmp_path, monkeypatch, capsys, script
 ):
+    monkeypatch.chdir(tmp_path)
     customer = tmp_path / "products__sales.db"
     customer.write_bytes(b"existing customer data")
     configuration = tmp_path / "database.json"

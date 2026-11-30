@@ -371,30 +371,29 @@ def test_known_import_error_keeps_open_effect_unresolved(tmp_path, monkeypatch):
 def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
     tmp_path, monkeypatch, scenario
 ):
-    from sqlalchemy.orm import sessionmaker
     from starlette.requests import Request
 
     from app import db as db_module
+    from app.application.agent_orchestrator import cross_module_execution as execution
     from app.application.agent_orchestrator.cross_module_chain import project_rejected_approval
     from app.application.agent_orchestrator.cross_module_execution import (
         execute_claimed_cross_module,
         load_cross_module_http_result,
     )
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
-    from app.application.elt.preview_confirmation import publish_preview
-    from app.db.db_base import Base
-    from app.db.models.approval import ApprovalFlow
     from app.db.models.elt import EltRun, EltRunRow
     from app.db.models.user import Session as UserSession
-    from app.db.models.user import User
     from app.domain.task_lifecycle.control import SessionBook
-    from app.http.request_context import reset_current_http_request, set_current_http_request
+    from app.http.request_context import (
+        get_current_http_request,
+        reset_current_http_request,
+        set_current_http_request,
+    )
     from app.infrastructure.auth.agent_mod_scope import (
         AgentModAuthorizationError,
         agent_mod_execution_scope,
         bind_agent_mod_scope,
     )
-    from app.infrastructure.tenant_scope import tenant_scope
     from app.request_active_mod_ctx import (
         get_request_active_mod_id,
         reset_request_active_mod_id,
@@ -402,157 +401,200 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
     )
     from tests.test_application.test_core_execution_reliability import _approval_id
 
+    def snapshot(row):
+        return {column.name: getattr(row, column.name) for column in row.__table__.columns}
+
     with _execution_database(tmp_path, monkeypatch, "sqlite") as host:
         host_body = _task_body(host, "host-preview", _models("HOST"))
-        engine = create_engine(f"sqlite:///{tmp_path / 'mod.sqlite3'}")
-        Base.metadata.create_all(engine)
-        factory = sessionmaker(bind=engine, expire_on_commit=False)
-        try:
-            with factory.begin() as db:
-                db.add(
-                    User(
-                        id=host["user_id"],
-                        username="owner-copy",
-                        password="unused",
-                        tenant_id=1,
-                        role="admin",
-                    )
-                )
+        host_created = _post_task(host, "host-preview")
+        host_approval_id = _approval_id(host_created)
+        host_preview_id = host_body["params"]["run_id"]
+        with host["factory"].begin() as db:
+            db.query(UserSession).one().entitled_mod_ids_json = '["private-products"]'
+            sentinel_product = host["product_model"](
+                tenant_id=1,
+                unit="host",
+                model_number="HOST-SENTINEL",
+                name="宿主原行",
+                price=7,
+            )
+            db.add(sentinel_product)
+            db.flush()
+            host_product_before = snapshot(sentinel_product)
+            host_preview_before = snapshot(db.get(EltRun, host_preview_id))
+            host_rows_before = [
+                snapshot(row)
+                for row in db.query(EltRunRow)
+                .filter_by(run_id=host_preview_id)
+                .order_by(EltRunRow.id)
+            ]
+            host_approval_before = snapshot(db.get(host["approval_model"], host_approval_id))
+        binding = bind_agent_mod_scope(
+            session_id="sid-reliability",
+            user_id=str(host["user_id"]),
+            mod_id="private-products",
+        )
+        # Mods share the enterprise database; identity and authorization still
+        # come from the original bound task, not the ambient approval request.
+        monkeypatch.setenv("DATABASE_URL", str(host["engine"].url))
+        monkeypatch.delenv("XCAGI_MOD_DATABASE_URLS", raising=False)
+        monkeypatch.setattr(db_module, "_get_test_db_manager", lambda: None)
+        # _client supplies the queue's enterprise Engine. Production resolves
+        # both factories through this cache, so use that same Engine here too.
+        monkeypatch.setitem(
+            db_module._engine_cache,
+            db_module._database_url_cache_key(str(host["engine"].url)),
+            host["engine"],
+        )
+        monkeypatch.setattr("app.db.session.SessionLocal", db_module.SessionLocal)
+        monkeypatch.setattr("app.application.elt.service.SessionLocal", db_module.SessionLocal)
+        with db_module.HostSessionLocal() as owner_db, db_module.SessionLocal() as business_db:
+            assert owner_db.get_bind() is business_db.get_bind() is host["engine"]
+        with agent_mod_execution_scope(binding):
+            body = _task_body(host, "mod-transaction", _models("MOD"))
+        assert host_preview_id != body["params"]["run_id"]
+        host["client"].headers["X-XCAGI-Active-Mod-Id"] = "private-products"
+        created = _post_task(host, "mod-transaction")
+        approval_id = _approval_id(created)
+        assert approval_id != host_approval_id
+        run = host["runs"].get(created["data"]["run_id"])
+        context = run.metadata["runtime_context"]
+        checkpoint = context["cross_module_checkpoint"]
+        assert context["_mod_authorization"] == binding
+        sentinel_key = "host-sentinel:" + checkpoint["idempotency_key"]
+        with host["factory"].begin() as db:
+            SessionBook(db).put(
+                "cross_module_http_response", "1", sentinel_key, {"body": {"sentinel": "host"}}
+            )
+        execution_scopes = []
+        original_execute = execution._execute_elt_import
+
+        def observe_execution(*args, **kwargs):
+            execution_scopes.append((get_request_active_mod_id(), get_current_http_request()))
+            return original_execute(*args, **kwargs)
+
+        monkeypatch.setattr(execution, "_execute_elt_import", observe_execution)
+        assert get_request_active_mod_id() == ""
+        if scenario == "approval_projection":
             with host["factory"].begin() as db:
-                db.query(UserSession).one().entitled_mod_ids_json = '["private-products"]'
-                db.add(
-                    host["product_model"](
-                        tenant_id=1,
-                        unit="host",
-                        model_number="HOST-SENTINEL",
-                        name="宿主原行",
-                        price=7,
-                    )
-                )
-            binding = bind_agent_mod_scope(
-                session_id="sid-reliability",
-                user_id=str(host["user_id"]),
-                mod_id="private-products",
-            )
-            monkeypatch.setenv("DATABASE_URL", str(host["engine"].url))
-            monkeypatch.setenv(
-                "XCAGI_MOD_DATABASE_URLS", json.dumps({"private-products": str(engine.url)})
-            )
-            monkeypatch.setattr(db_module, "_get_test_db_manager", lambda: None)
-            monkeypatch.setattr("app.db.session.SessionLocal", db_module.SessionLocal)
-            monkeypatch.setattr("app.application.elt.service.SessionLocal", db_module.SessionLocal)
-            mod = {**host, "factory": factory, "engine": engine, "bodies": {}}
+                sentinel = db.get(host["approval_model"], host_approval_id)
+                sentinel.status = "rejected"
+                db.flush()
+                host_approval_before = snapshot(sentinel)
             with agent_mod_execution_scope(binding):
-                body = _task_body(mod, "mod-transaction", _models("MOD"))
-            # The same authenticated owner, tenant and ELT id exist in both physical stores.
-            with host["factory"]() as db, tenant_scope(1):
-                old_id = host_body["params"]["run_id"]
-                preview = db.get(EltRun, old_id)
-                preview.id = body["params"]["run_id"]
-                db.query(EltRunRow).filter_by(run_id=old_id).update({"run_id": preview.id})
-                publish_preview(db, preview)
-                db.commit()
-            host["client"].headers["X-XCAGI-Active-Mod-Id"] = "private-products"
-            created = _post_task(mod, "mod-transaction")
-            run = host["runs"].get(created["data"]["run_id"])
-            context = run.metadata["runtime_context"]
-            checkpoint = context["cross_module_checkpoint"]
+                assert project_rejected_approval(run).status == "waiting_user"
             with host["factory"].begin() as db:
-                SessionBook(db).put(
-                    "cross_module_http_response",
-                    "1",
-                    checkpoint["idempotency_key"],
-                    {"body": {"sentinel": "host"}},
+                sentinel = db.get(host["approval_model"], host_approval_id)
+                assert snapshot(sentinel) == host_approval_before
+                db.get(host["approval_model"], approval_id).status = "rejected"
+                sentinel.status = "pending"
+                db.flush()
+                host_approval_before = snapshot(sentinel)
+            with agent_mod_execution_scope(binding):
+                assert project_rejected_approval(run).status == "rejected"
+            assert host["queue"].get(run.run_id).state == "rejected"
+            assert _product_models(host) == ["HOST-SENTINEL"]
+            assert execution_scopes == []
+        elif scenario == "revoked":
+            run = _queue_for_execution(host, created)
+            assert (claim := host["queue"].claim("worker", lease_seconds=60, run_id=run.run_id))
+            with host["factory"].begin() as db:
+                db.query(UserSession).one().entitled_mod_ids_json = "[]"
+            with pytest.raises(AgentModAuthorizationError):
+                execute_claimed_cross_module(
+                    AgentOrchestrator(),
+                    run,
+                    owner="worker",
+                    queue=host["queue"],
+                    request_id=str(run.metadata["approval_request_id"]),
+                    finish=True,
+                    execution=claim,
                 )
-            assert get_request_active_mod_id() == ""
-            if scenario == "approval_projection":
-                with host["factory"]() as db:
-                    approval = db.get(host["approval_model"], _approval_id(created))
-                    data = {
-                        column.name: getattr(approval, column.name)
-                        for column in approval.__table__.columns
-                    }
-                    flow = db.get(ApprovalFlow, approval.flow_id)
-                    flow_data = {
-                        column.name: getattr(flow, column.name) for column in flow.__table__.columns
-                    }
-                with factory.begin() as db:
-                    db.execute(ApprovalFlow.__table__.insert().values(flow_data))
-                    db.execute(
-                        host["approval_model"]
-                        .__table__.insert()
-                        .values({**data, "status": "rejected"})
-                    )
-                with agent_mod_execution_scope(binding):
-                    assert project_rejected_approval(run).status == "waiting_user"
-                with host["factory"].begin() as db:
-                    db.get(host["approval_model"], _approval_id(created)).status = "rejected"
-                with factory.begin() as db:
-                    db.get(host["approval_model"], _approval_id(created)).status = "pending"
-                with agent_mod_execution_scope(binding):
-                    assert project_rejected_approval(run).status == "rejected"
-                assert host["queue"].get(run.run_id).state == "rejected"
-                assert _product_models(mod) == []
-            elif scenario == "revoked":
-                run = _queue_for_execution(host, created)
-                assert (claim := host["queue"].claim("worker", lease_seconds=60, run_id=run.run_id))
-                with host["factory"].begin() as db:
-                    db.query(UserSession).one().entitled_mod_ids_json = "[]"
-                with pytest.raises(AgentModAuthorizationError):
-                    execute_claimed_cross_module(
-                        AgentOrchestrator(),
-                        run,
-                        owner="worker",
-                        queue=host["queue"],
-                        request_id=str(run.metadata["approval_request_id"]),
-                        finish=True,
-                        execution=claim,
-                    )
-                assert _product_models(mod) == []
-            else:
-                # Approval is a host API; its ambient request must not redirect business reads.
-                request_token = set_current_http_request(
-                    Request(
-                        {"type": "http", "path": "/api/approval/requests/1/approve", "headers": []}
-                    )
+            assert _product_models(host) == ["HOST-SENTINEL"]
+            assert execution_scopes == []
+        else:
+            receipt_scopes = []
+            original_get = SessionBook.get
+
+            def observe_receipt(book, module, tenant, task_id):
+                if (
+                    module == "cross_module_http_response"
+                    and task_id == checkpoint["idempotency_key"]
+                ):
+                    receipt_scopes.append((get_request_active_mod_id(), get_current_http_request()))
+                return original_get(book, module, tenant, task_id)
+
+            ambient_request = Request(
+                {"type": "http", "path": "/api/approval/requests/1/approve", "headers": []}
+            )
+            request_token = set_current_http_request(ambient_request)
+            mod_token = set_request_active_mod_id("unrelated-ambient-mod")
+            try:
+                approved = host["client"].post(
+                    f"/api/approval/requests/{approval_id}/approve",
+                    json={"opinion": "确认原预演"},
                 )
-                mod_token = set_request_active_mod_id("unrelated-ambient-mod")
-                try:
-                    approved = host["client"].post(
-                        f"/api/approval/requests/{_approval_id(created)}/approve",
-                        json={"opinion": "确认原预演"},
-                    )
-                    assert approved.status_code == 200, approved.text
-                    assert approved.json()["success"] is True, approved.text
-                    assert get_request_active_mod_id() == "unrelated-ambient-mod"
-                finally:
-                    reset_current_http_request(request_token)
-                    reset_request_active_mod_id(mod_token)
-                assert _product_models(mod) == ["MOD-1", "MOD-2"]
+                assert approved.status_code == 200, approved.text
+                assert approved.json()["success"] is True, approved.text
+                assert execution_scopes == [("private-products", None)]
+                assert get_request_active_mod_id() == "unrelated-ambient-mod"
+                assert get_current_http_request() is ambient_request
+                monkeypatch.setattr(SessionBook, "get", observe_receipt)
                 receipt = load_cross_module_http_result(
                     "1", checkpoint["idempotency_key"], runtime_context=context
                 )
                 assert receipt["body"]["data"]["run_id"] == run.run_id
                 assert receipt["body"]["data"]["stored_count"] == 2
-                with factory() as db:
-                    assert db.get(EltRun, body["params"]["run_id"]).executed_rows == 2
-                    assert db.query(host["approval_model"]).count() == 0
+                assert receipt_scopes == [("private-products", None)]
+                assert get_request_active_mod_id() == "unrelated-ambient-mod"
+                assert get_current_http_request() is ambient_request
                 with host["factory"].begin() as db:
                     db.query(UserSession).one().entitled_mod_ids_json = "[]"
                 with pytest.raises(AgentModAuthorizationError):
                     load_cross_module_http_result(
                         "1", checkpoint["idempotency_key"], runtime_context=context
                     )
-                assert _product_models(mod) == ["MOD-1", "MOD-2"]
-            assert get_request_active_mod_id() == ""
-            assert _product_models(host) == ["HOST-SENTINEL"]
-            with host["factory"]() as db:
-                assert db.get(EltRun, body["params"]["run_id"]).executed_rows == 0
-                assert SessionBook(db).get(
-                    "cross_module_http_response", "1", checkpoint["idempotency_key"]
-                )["body"] == {"sentinel": "host"}
-        finally:
-            engine.dispose()
+                assert receipt_scopes == [("private-products", None)]
+                assert get_request_active_mod_id() == "unrelated-ambient-mod"
+                assert get_current_http_request() is ambient_request
+            finally:
+                reset_current_http_request(request_token)
+                reset_request_active_mod_id(mod_token)
+            assert _product_models(host) == ["HOST-SENTINEL", "MOD-1", "MOD-2"]
+        assert get_request_active_mod_id() == ""
+        with host["factory"]() as db:
+            assert snapshot(db.get(EltRun, host_preview_id)) == host_preview_before
+            assert [
+                snapshot(row)
+                for row in db.query(EltRunRow)
+                .filter_by(run_id=host_preview_id)
+                .order_by(EltRunRow.id)
+            ] == host_rows_before
+            assert (
+                snapshot(db.get(host["product_model"], host_product_before["id"]))
+                == host_product_before
+            )
+            assert (
+                snapshot(db.get(host["approval_model"], host_approval_id)) == host_approval_before
+            )
+            assert db.get(EltRun, body["params"]["run_id"]).executed_rows == (
+                2 if scenario == "execute" else 0
+            )
+            assert db.query(host["approval_model"]).count() == 2
+            assert SessionBook(db).get("cross_module_http_response", "1", sentinel_key)["body"] == {
+                "sentinel": "host"
+            }
+            if scenario != "execute":
+                assert (
+                    db.query(TaskLifecycleRecord)
+                    .filter_by(
+                        module="cross_module_http_response",
+                        tenant_id="1",
+                        task_id=checkpoint["idempotency_key"],
+                    )
+                    .count()
+                    == 0
+                )
 
 
 @pytest.mark.parametrize("dialect", _dialects())

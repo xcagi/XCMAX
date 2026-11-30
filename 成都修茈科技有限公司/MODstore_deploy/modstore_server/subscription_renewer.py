@@ -102,7 +102,10 @@ def renew_expiring_plans() -> dict:
             .filter(
                 UserPlan.is_active == True,  # noqa: E712
                 UserPlan.auto_renew == True,  # noqa: E712
-                or_(UserPlan.membership_contract_json.is_(None), UserPlan.membership_contract_json == ""),
+                or_(
+                    UserPlan.membership_contract_json.is_(None),
+                    UserPlan.membership_contract_json == "",
+                ),
                 UserPlan.expires_at != None,  # noqa: E711
                 UserPlan.expires_at >= now,
                 UserPlan.expires_at <= window_end,

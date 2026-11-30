@@ -114,10 +114,18 @@ def api_payment_refund(body: RefundDTO, user: User = Depends(_get_current_user))
 
         lock_account(session, user_id)
         refund_key = f"refund:{user_id}:" + hashlib.sha256(body.out_trade_no.encode()).hexdigest()
-        prior = session.query(Transaction).filter_by(user_id=user_id, idempotency_key=refund_key).first()
+        prior = (
+            session.query(Transaction)
+            .filter_by(user_id=user_id, idempotency_key=refund_key)
+            .first()
+        )
         ledger_amount = Decimal(0) if contracted else -amount
         if prior is not None:
-            if prior.txn_type != "refund" or prior.amount != ledger_amount or json.loads(prior.allocation_json).get("refund_amount") != str(amount):
+            if (
+                prior.txn_type != "refund"
+                or prior.amount != ledger_amount
+                or json.loads(prior.allocation_json).get("refund_amount") != str(amount)
+            ):
                 raise HTTPException(409, "退款回执与原订单不一致")
             payment_orders.merge_fields(body.out_trade_no, refunded=True, refund_reason=body.reason)
             return {"ok": True}
@@ -154,7 +162,9 @@ def api_payment_refund(body: RefundDTO, user: User = Depends(_get_current_user))
                 txn_type="refund",
                 idempotency_key=refund_key,
                 credit_source="membership" if contracted else "cash",
-                allocation_json=json.dumps({"source_order_id": body.out_trade_no, "refund_amount": str(amount)}),
+                allocation_json=json.dumps(
+                    {"source_order_id": body.out_trade_no, "refund_amount": str(amount)}
+                ),
                 status="completed",
                 description=f"退款 {body.out_trade_no}: {body.reason}",
             )

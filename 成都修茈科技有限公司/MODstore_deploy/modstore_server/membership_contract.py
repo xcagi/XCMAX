@@ -25,11 +25,7 @@ def utc_naive(value: datetime) -> datetime:
 
 def cents(value: Any) -> int:
     amount = Decimal(str(value))
-    if (
-        not amount.is_finite()
-        or amount < 0
-        or amount != amount.quantize(Decimal("0.01"))
-    ):
+    if not amount.is_finite() or amount < 0 or amount != amount.quantize(Decimal("0.01")):
         raise ValueError("invalid membership amount")
     return int(amount * 100)
 
@@ -91,10 +87,7 @@ def quote_membership(
     contract = read_contract(plan.membership_contract_json)
     if contract is None:
         return None
-    if (
-        is_account_license_plan_id(plan.id)
-        or cents(plan.price) != contract["monthly_price_cents"]
-    ):
+    if is_account_license_plan_id(plan.id) or cents(plan.price) != contract["monthly_price_cents"]:
         raise ValueError("membership contract does not match catalog price")
     at = utc_naive(now or datetime.now(UTC))
     current = periods(session, user_id, at)
@@ -109,21 +102,15 @@ def quote_membership(
             raise ValueError("active membership cannot be downgraded")
         if contract["level"] == old["level"]:
             if any(row.plan_id != plan.id for row in current):
-                raise ValueError(
-                    "same-level plan replacement requires reviewed settlement"
-                )
+                raise ValueError("same-level plan replacement requires reviewed settlement")
             action = "renew"
         else:
             if len(current) != 1 or utc_naive(current[0].started_at) > at:
-                raise ValueError(
-                    "prepaid membership upgrade requires reviewed settlement"
-                )
+                raise ValueError("prepaid membership upgrade requires reviewed settlement")
             action, previous = "upgrade", current[0].source_order_id
             amount -= old["monthly_price_cents"]
             if not previous or amount <= 0:
-                raise ValueError(
-                    "membership upgrade price requires reviewed settlement"
-                )
+                raise ValueError("membership upgrade price requires reviewed settlement")
     return {
         **contract,
         "user_id": user_id,
@@ -180,9 +167,7 @@ def activate_membership(
                 raise ValueError("membership renewal level mismatch")
             start = max(start, utc_naive(row.expires_at))
     elif action == "upgrade":
-        if len(current) != 1 or current[0].source_order_id != contract.get(
-            "previous_order_id"
-        ):
+        if len(current) != 1 or current[0].source_order_id != contract.get("previous_order_id"):
             raise ValueError("membership upgrade changed; reconciliation required")
         old = read_contract(current[0].membership_contract_json)
         if (
@@ -195,9 +180,7 @@ def activate_membership(
             raise ValueError("membership upgrade contract mismatch")
         from modstore_server.membership_wallet import revoke_period_allowance
 
-        revoke_period_allowance(
-            session, user_id, current[0].source_order_id, at, "upgrade"
-        )
+        revoke_period_allowance(session, user_id, current[0].source_order_id, at, "upgrade")
         current[0].is_active = False
         session.query(Entitlement).filter_by(
             user_id=user_id,
@@ -222,9 +205,7 @@ def activate_membership(
             user_id=user_id,
             entitlement_type="plan",
             source_order_id=order_no,
-            metadata_json=json.dumps(
-                {"plan_id": plan_id, "membership_contract": contract}
-            ),
+            metadata_json=json.dumps({"plan_id": plan_id, "membership_contract": contract}),
             granted_at=at,
             expires_at=row.expires_at,
             is_active=True,
@@ -237,25 +218,19 @@ def activate_membership(
     return row
 
 
-def revoke_membership(
-    session: Session, user_id: int, order_no: str, now: datetime
-) -> bool:
+def revoke_membership(session: Session, user_id: int, order_no: str, now: datetime) -> bool:
     """Remove only this approved contract's unused grant; never debit cash."""
     lock_account(session, user_id)
-    row = (
-        session.query(UserPlan)
-        .filter_by(user_id=user_id, source_order_id=order_no)
-        .first()
-    )
+    row = session.query(UserPlan).filter_by(user_id=user_id, source_order_id=order_no).first()
     if row is None or read_contract(row.membership_contract_json) is None:
         return False
     from modstore_server.membership_wallet import revoke_period_allowance
 
     revoke_period_allowance(session, user_id, order_no, now, "refund")
     row.is_active = False
-    session.query(Entitlement).filter_by(
-        user_id=user_id, source_order_id=order_no
-    ).update({"is_active": False}, synchronize_session=False)
+    session.query(Entitlement).filter_by(user_id=user_id, source_order_id=order_no).update(
+        {"is_active": False}, synchronize_session=False
+    )
     return True
 
 
