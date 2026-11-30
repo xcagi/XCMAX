@@ -1,5 +1,5 @@
 {
-  "lines": 2849579,
+  "lines": 2849581,
   "updated": "2026-11-30",
-  "note": "修复 PR #3800 mypy 类型注解错误 (+1 行)"
+  "note": "修复 PR #3800 伪造权限字段应在循环停止前返回 identity_override (+2 行)"
 }
