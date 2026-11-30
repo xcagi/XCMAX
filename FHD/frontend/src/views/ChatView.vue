@@ -129,10 +129,10 @@
       class="input-area chat-input-area"
       data-tour="chat-input-area"
       :class="{ 'input-area--dragover': composerDragOver }"
-      @dragenter.prevent="onComposerDragEnter"
-      @dragover.prevent="onComposerDragOver"
-      @dragleave.prevent="onComposerDragLeave"
-      @drop.prevent="onComposerDrop"
+      @dragenter.capture.prevent="onComposerDragEnter"
+      @dragover.capture.prevent="onComposerDragOver"
+      @dragleave.capture.prevent="onComposerDragLeave"
+      @drop.capture.prevent="onComposerDrop"
     >
       <div v-if="composerDragOver" class="composer-drop-overlay" role="status">松开以上传附件</div>
       <ChatModelRecovery :scope-key="messageSessionKey" />
@@ -237,6 +237,7 @@
         @compositionend.capture="composerIme.compositionEnd"
         @keydown.capture="protectComposerEnter"
         @beforeinput.capture="protectComposerLineBreak"
+        @input.capture="onComposerInput"
         @change="onComposerChange"
         @submit="sendMessage"
       >
@@ -641,18 +642,29 @@ const { approveTaskWithFeedback, approveRunFromChat } = useTaskApprovalFeedback(
 const messageInput = ref('')
 const chatSender = ref<InstanceType<typeof XSender> | null>(null)
 const composerInput = () => chatSender.value?.getSender()?.chatElement.richText
+function readComposerText(): string {
+  const input = composerInput()
+  if (!input) return ''
+  return Array.from(input.children, row => (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, '')).join('\n')
+}
 function syncComposerText(text: string) {
   const sender = chatSender.value?.getSender()
-  if (!sender || sender.getText() === text) return
+  const normalized = text.replace(/\r\n?/g, '\n')
+  if (!sender || readComposerText() === normalized) return
   // reset replaces the native plain-text model synchronously; its promise owns
   // the editor's subsequent selection/change work, including disposal.
   void sender.reset({
     clearHistory: true,
-    chatNode: text.split('\n').map(text => [{ type: 'Write', text }]),
+    chatNode: normalized.split('\n').map(text => [{ type: 'Write', text }]),
   })
 }
 function onComposerChange() {
   messageInput.value = chatSender.value?.getModelValue().text ?? ''
+}
+function onComposerInput(event: Event) {
+  // The native model publishes after a frame; Enter may arrive before it.
+  // Read the original editor DOM without replacing its live selection.
+  if (event.target === composerInput()) messageInput.value = readComposerText()
 }
 watch(chatSender, () => {
   const input = composerInput()
@@ -835,7 +847,10 @@ const {
   stopVoiceRecording,
   cleanupVoiceInput,
   warmVoiceModel,
-} = useChatVoiceInput({ messageInput, isLoading, sessionId: currentSessionId })
+} = useChatVoiceInput({
+  messageInput, isLoading, sessionId: currentSessionId,
+  focusInput: () => chatSender.value?.focus('last'),
+})
 
 // Best-effort ASR warm so first push-to-talk is not a 6–7s cold load (item 4 latency).
 let voiceWarmTimer: number | undefined
@@ -993,11 +1008,12 @@ const composerVoiceIcons = {
 const composerIme = createChatComposerImeGuard()
 const sendMessage = async () => {
   if (isRecalling.value || composerIme.composing) return
-  const raw = messageInput.value || chatSender.value?.getModelValue().text || ''
+  const raw = composerInput() ? readComposerText() : messageInput.value
   const message = raw.trim()
   if (!message) return
   restoreGeneration += 1
   messageInput.value = ''
+  syncComposerText('')
   await chatSendMessage(message)
 }
 

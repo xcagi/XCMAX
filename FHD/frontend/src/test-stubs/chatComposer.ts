@@ -18,5 +18,6 @@ export async function fillChatComposer(wrapper: VueWrapper, text: string): Promi
 
 /** Read rendered paragraph text, including line breaks and empty final rows. */
 export function chatComposerText(input: Element): string {
+  if (input instanceof HTMLTextAreaElement || input instanceof HTMLInputElement) return input.value
   return Array.from(input.children, row => (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, '')).join('\n')
 }

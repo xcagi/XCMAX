@@ -309,7 +309,10 @@ export async function imUserHeaders(request: APIRequestContext, userId: string):
 
 /** Preserve exact text assertions when the native editor uses paragraph nodes. */
 export function readChatComposerText(input: Locator): Promise<string> {
-  return input.evaluate(element => Array.from(element.children, row =>
-    (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, ''),
-  ).join('\n'))
+  return input.evaluate(element => {
+    if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) return element.value
+    return Array.from(element.children, row =>
+      (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, ''),
+    ).join('\n')
+  })
 }

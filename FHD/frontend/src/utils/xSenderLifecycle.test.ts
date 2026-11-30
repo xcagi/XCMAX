@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import XSender from 'x-sender'
+import { XSender as VueXSender } from 'vue-element-plus-x'
 
 describe('native XSender lifecycle', () => {
   const cleanup: Array<() => void> = []
@@ -17,6 +18,22 @@ describe('native XSender lifecycle', () => {
     cleanup.push(() => { destroy(); container.remove() })
     return { sender, container, destroy }
   }
+
+  it('uses the locked native implementation in the original Vue wrapper and retires its pending reset', async () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const changed = vi.fn()
+    const wrapper = mount(VueXSender, { attachTo: container, props: { tipConfig: false, onChange: changed } })
+    cleanup.push(() => { wrapper.unmount(); container.remove() })
+    expect(wrapper.vm.getPlugin()).toBe(XSender)
+    const sender = wrapper.vm.getSender()!
+    const pending = sender.reset({ chatNode: [[{ type: 'Write', text: '原 Vue 草稿' }]], clearHistory: true })
+    wrapper.unmount()
+    await expect(pending).resolves.toBeUndefined()
+    await flushPromises()
+    expect(changed).not.toHaveBeenCalled()
+    expect(typeof sender.getText).toBe('undefined')
+  })
 
   it('preserves live plain-text reset, line breaks, change events and the caret', async () => {
     const { sender } = create()

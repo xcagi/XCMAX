@@ -4,6 +4,7 @@ import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { defineComponent, h, nextTick, ref } from 'vue'
+import { XSender } from 'vue-element-plus-x'
 import { writeAiSessionIdToStorage } from '@/utils/chatStorageKeys'
 import { invalidateTenantStorageScopeCache } from '@/utils/tenantStorageScope'
 import { setRuntimeTenantStorageScopeInput } from '@/utils/tenantStorageScopeRuntime'
@@ -407,6 +408,17 @@ describe('ChatView functions – sendMessage', () => {
     wrapper.unmount()
   })
 
+  it('即时卸载终止原编辑器在途帧且不再派发消息', async () => {
+    const { wrapper } = await mountChatView()
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    ;(wrapper.vm as any).messageInput = '未发送草稿'
+    await nextTick()
+    wrapper.unmount()
+    expect(typeof sender.getText).toBe('undefined')
+    await flushPromises()
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+  })
+
   it('从 DOM 获取消息内容', async () => {
     const { wrapper } = await mountChatView()
     const vm = wrapper.vm as any
@@ -418,6 +430,8 @@ describe('ChatView functions – sendMessage', () => {
     await vm.sendMessage()
     expect(mockChatSendMessage).toHaveBeenCalledWith('DOM消息')
     await pending
+    expect(chatComposerText(wrapper.get('#messageInput').element)).toBe('')
+    expect(vm.messageInput).toBe('')
     wrapper.unmount()
   })
 })

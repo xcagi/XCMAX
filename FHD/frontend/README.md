@@ -24,3 +24,10 @@ npm run test:e2e
 npm pack x-sender@1.4.6 --ignore-scripts
 python3 scripts/vendor_x_sender.py x-sender-1.4.6.tgz compat-x-sender.tgz
 ```
+
+`compat-vue-element-plus-x.tgz` 保留官方 `2.0.3` Vue 组件、样式、类型与其余发布文件，版本元数据为 `2.0.3+xcagi.1`。原 ES/UMD 包内嵌了 `x-sender@1.3.3`，没有使用已声明的依赖；补丁仅移除此旧副本，让原组件导入锁定的 `x-sender@1.4.6` 生命周期修复。未更换 Vue 组件或延迟卸载，也不屏蔽其事件或异常。原包缺少的 MIT 文件从官方 `v2.0.3/LICENSE` 原文补入；脚本固定其来源 Git blob 和原 npm SHA-512。UMD 独立脚本消费者须先加载同一 `x-sender` 依赖。两种格式的过期 source-map 引用已移除，原 map 文件仍保留。
+
+```bash
+npm pack vue-element-plus-x@2.0.3 --ignore-scripts
+python3 scripts/vendor_x_sender.py vue-element-plus-x-2.0.3.tgz compat-vue-element-plus-x.tgz --vue-package
+```

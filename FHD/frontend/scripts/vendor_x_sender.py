@@ -17,6 +17,30 @@ import tarfile
 from pathlib import Path
 
 UPSTREAM_SRI = "sha512-B2aKDunizbkaBHan0MX3cu0Kv6kT7eSRqVQzc2r+7ZqwuiMjOfhz3hyvM+jEvpuQWu5fhTZORWHqtzt368mctw=="
+VUE_UPSTREAM_SRI = "sha512-rWsIvozmZkJQLo0aV84YDQkfBf73AlooDZYWskg7I0EMJfLtau5CoPJkJaT76Qkbr9LUCnFIhLiAEFP/bOV/8w=="
+# Exact v2.0.3/LICENSE, upstream Git blob 725d560b278c6ef838074be723f2bcf296d3bac8.
+VUE_UPSTREAM_LICENSE = """MIT License
+
+Copyright (c) 2025 HeJiaYue520
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
 PATCHES = [
     {
         "label": "Retire pending frame tasks before releasing the instance",
@@ -92,22 +116,19 @@ def patch_source(source: str, module: bool) -> str:
     return source[:match.start()] + match[0].replace(old, new) + source[match.end():]
 
 
-def build(source: Path, output: Path) -> str:
+def read_archive(source: Path, expected_sri: str) -> dict[str, bytes]:
     archive = source.read_bytes()
     sri = "sha512-" + base64.b64encode(hashlib.sha512(archive).digest()).decode()
-    if sri != UPSTREAM_SRI:
-        raise ValueError("Input must be the unmodified npm x-sender@1.4.6 tarball")
+    if sri != expected_sri:
+        raise ValueError("Input must match the exact unmodified upstream npm tarball")
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as upstream:
-        files = {
+        return {
             member.name: upstream.extractfile(member).read()
             for member in upstream.getmembers() if member.isfile()
         }
-    for suffix, module in (("mjs", True), ("umd.js", False)):
-        name = f"package/lib/XSender.{suffix}"
-        files[name] = patch_source(files[name].decode(), module).encode()
-    package = json.loads(files["package/package.json"])
-    package["version"] = "1.4.6-xcagi.1"
-    files["package/package.json"] = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode()
+
+
+def write_archive(files: dict[str, bytes], output: Path) -> str:
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as bundle:
@@ -118,9 +139,72 @@ def build(source: Path, output: Path) -> str:
     return "sha512-" + base64.b64encode(hashlib.sha512(output.read_bytes()).digest()).decode()
 
 
+def build(source: Path, output: Path) -> str:
+    files = read_archive(source, UPSTREAM_SRI)
+    for suffix, module in (("mjs", True), ("umd.js", False)):
+        name = f"package/lib/XSender.{suffix}"
+        files[name] = patch_source(files[name].decode(), module).encode()
+    package = json.loads(files["package/package.json"])
+    package["version"] = "1.4.6-xcagi.1"
+    files["package/package.json"] = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode()
+    return write_archive(files, output)
+
+
+def replace_exact(source: str, before: str, after: str) -> str:
+    if source.count(before) != 1:
+        raise ValueError(f"Expected one upstream boundary: {before[:80]}")
+    return source.replace(before, after, 1)
+
+
+def externalize_core(source: str, start: str, end: str, replacement: str) -> str:
+    """Remove only the embedded 1.3.3 core; the original Vue component stays byte-identical."""
+    if source.count(start) != 1 or source.count(end) != 1:
+        raise ValueError("Expected exactly one original embedded editor block")
+    first, last = source.index(start), source.index(end)
+    if first >= last or '"version","1.3.3"' not in source[first:last].replace(" ", ""):
+        raise ValueError("The original embedded editor is not the expected 1.3.3 copy")
+    return source[:first] + replacement + source[last:]
+
+
+def build_vue(source: Path, output: Path) -> str:
+    files = read_archive(source, VUE_UPSTREAM_SRI)
+    # The published npm archive omitted the upstream MIT notice.
+    files["package/LICENSE"] = VUE_UPSTREAM_LICENSE.encode()
+    esm = "package/dist/es/XSender/index.js"
+    esm_source = externalize_core(
+        files[esm].decode(),
+        "var _Events, _MentionDialog_instances,",
+        "const _sfc_main$4 = /* @__PURE__ */ defineComponent({",
+        '\nimport XSender$1 from "x-sender";\n',
+    )
+    # Original maps are retained as provenance, but no longer describe this packaging.
+    files[esm] = replace_exact(esm_source, "//# sourceMappingURL=index.js.map\n", "").encode()
+    umd = "package/dist/umd/index.js"
+    script = files[umd].decode()
+    script = externalize_core(
+        script, "var Vu,$u,Au,Du,", "const uf=Uc(t.defineComponent({",
+        "const df=xcagiNativeXSender;",
+    )
+    for before, after in (
+        ('require("@element-plus/icons-vue"))', 'require("@element-plus/icons-vue"),require("x-sender"))'),
+        ('["exports","vue","@element-plus/icons-vue"]', '["exports","vue","@element-plus/icons-vue","x-sender"]'),
+        (".ElementPlusX={},e.Vue,e.iconsVue)", ".ElementPlusX={},e.Vue,e.iconsVue,e.XSender)"),
+        ('function(e,t,o){"use strict";', 'function(e,t,o,xcagiNativeXSender){"use strict";'),
+    ):
+        script = replace_exact(script, before, after)
+    files[umd] = replace_exact(script, "//# sourceMappingURL=index.js.map\n", "").encode()
+    package = json.loads(files["package/package.json"])
+    package["version"] = "2.0.3+xcagi.1"
+    files["package/package.json"] = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode()
+    return write_archive(files, output)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="npm pack x-sender@1.4.6 --ignore-scripts")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--vue-package", action="store_true", help="Bind Vue 2.0.3 to its declared locked x-sender dependency")
     args = parser.parse_args()
-    print(json.dumps({"version": "1.4.6-xcagi.1", "integrity": build(args.source, args.output)}))
+    builder = build_vue if args.vue_package else build
+    version = "2.0.3+xcagi.1" if args.vue_package else "1.4.6-xcagi.1"
+    print(json.dumps({"version": version, "integrity": builder(args.source, args.output)}))
