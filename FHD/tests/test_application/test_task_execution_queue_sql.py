@@ -115,7 +115,7 @@ def _finish(case, **kwargs):
 
 def _one_business_write(case):
     with sqlite3.connect(case.business_database) as db:
-        assert db.execute("SELECT id,name FROM effects").fetchall() == [(1, "A")]
+        assert db.execute("SELECT id,name FROM effects ORDER BY id LIMIT 2").fetchall() == [(1, "A")]
 
 
 @pytest.mark.parametrize("target", ["waiting_approval", "waiting_input", "paused"])
