@@ -556,7 +556,8 @@ def execution_tool_identity(tool_id: str, action: str, params: dict[str, Any]) -
         return tool_id, action
     alias = spec.policy.get("execution_alias")
     if isinstance(alias, dict):
-        selector = params.get(alias.get("when_param"))
+        when_param = alias.get("when_param")
+        selector = params.get(when_param) if isinstance(when_param, str) else None
         if isinstance(selector, str) and selector.strip():
             target = get_tool_action_spec(alias["tool_id"], alias["action"])
             if target is None:

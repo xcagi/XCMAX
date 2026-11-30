@@ -235,16 +235,16 @@ class ToolStuckDetector:
         if type(left) is not type(right):
             return False
         if isinstance(left, ToolActionEvent):
-            return (
+            return bool(
                 left.thought == right.thought
                 and left.tool_name == right.tool_name
                 and left.action == right.action
             )
         if isinstance(left, ToolObservationEvent):
-            return left.tool_name == right.tool_name and left.observation == right.observation
+            return bool(left.tool_name == right.tool_name and left.observation == right.observation)
         if isinstance(left, ToolErrorEvent):
-            return left.error == right.error
-        return left == right
+            return bool(left.error == right.error)
+        return bool(left == right)
 
 
 def events_from_history(history: list[dict[str, Any]]) -> list[Any]:
