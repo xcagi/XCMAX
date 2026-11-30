@@ -26,7 +26,9 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+from app.application.capability_catalog import authorized_tool_specs
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
+from app.infrastructure.auth.agent_mod_scope import _bound_actor, bind_agent_actor_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
@@ -92,6 +94,18 @@ def development_runtime(trusted_actor, monkeypatch, tmp_path, request, isolated_
         tier="enterprise" if boundary == "non_admin" else "admin",
         permissions=["employee.execute"],
     )
+    if boundary != "non_admin":
+        # Keep the real host administrator account. The original approval
+        # ledger additionally requires a server-signed execution tenant.
+        binding = bind_agent_actor_scope(
+            session_id=actor.session_id,
+            user_id=str(actor.user_id),
+            execution_tenant_id="7",
+        )
+        assert binding["tenant_id"] == "" and binding["role"] == binding["tier"] == "admin"
+        actor.context.update(tenant_id=binding["execution_tenant_id"], _actor_authorization=binding)
+    assert _bound_actor(actor.context).tenant_id == (7 if boundary == "non_admin" else None)
+    assert ("employee", "execute") in authorized_tool_specs(actor.context)
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
     parent = AgentRun(

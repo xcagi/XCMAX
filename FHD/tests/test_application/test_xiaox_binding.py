@@ -515,18 +515,35 @@ def test_split_child_identities_block_replay_without_mutation(trusted_actor):
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_unmigrated_binding_cannot_be_recreated_or_closed(trusted_actor, mixed):
-    store, run, grant = make_binding(trusted_actor())
-    legacy = store.repository.get(run.run_id)
-    legacy.intent = "codex.runtime"
-    legacy.metadata["runtime_type"] = "codex"
-    legacy.metadata["codex_runtime"] = copy.deepcopy(legacy.metadata["xiaox_runtime"])
-    if not mixed:
-        legacy.metadata.pop("xiaox_runtime")
-    store.repository.save(legacy)
+    import hashlib
+    import secrets
+
+    actor = trusted_actor()
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    run = AgentRun(user_id=str(actor.user_id), message="旧版本在途任务", status="running")
+    run.intent = "codex.runtime"
+    run.metadata.update(runtime_context=dict(actor.context), runtime_type="codex")
+    token = f"{run.run_id}.{secrets.token_urlsafe(32)}"
+    legacy = {
+        "version": 1,
+        "generation": 1,
+        "coordinator_active": True,
+        "revoked": False,
+        "expires_at": time.time() + 900,
+        "token_hashes": {"mcp": hashlib.sha256(token.encode()).hexdigest()},
+        "calls": {},
+    }
+    # The row starts in the pre-migration representation. Removing a live
+    # binding from an already persisted current run is correctly forbidden.
+    run.metadata["codex_runtime"] = copy.deepcopy(legacy)
+    if mixed:
+        run.metadata["xiaox_runtime"] = copy.deepcopy(legacy)
+    repository.save(run)
+    store = XiaoxBindingStore(repository)
     before = store.repository.get(run.run_id).to_dict()
     for operation in (
         lambda: store.get(run.run_id),
-        lambda: store.authenticate(grant.mcp_token),
+        lambda: store.authenticate(token),
         lambda: store.create(run.run_id),
         lambda: store.close(run.run_id),
     ):
@@ -610,3 +627,202 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
     with pytest.raises(XiaoxBindingError) as error:
         store.create(run.run_id)
     assert error.value.code == "owner_changed"
+
+
+def _binding_with_observed_time(actor, *, legacy=False):
+    """Use the original host callbacks; these records contain no business verdict."""
+    from app.application.agent_orchestrator.budget import record_runtime_time
+    from app.application.agent_runtime.verification_budget import initialize_verification_budget
+
+    store, run, grant = make_binding(actor, runtime_config={"max_active_seconds": 40.0})
+
+    def observed(parent, metadata):
+        initialize_verification_budget(
+            parent, metadata, context_window=32000, max_model_calls=24, total_seconds=40.0
+        )
+        if legacy:
+            # This is the pre-upgrade representation written by the original
+            # runtime; its accumulated use must survive the first new fold.
+            metadata["active_seconds"] = 7.0
+        else:
+            record_runtime_time(metadata, 100.0, 107.0)
+
+    store.update(run.run_id, observed)
+    return store, run, grant
+
+
+@pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "usage",
+        "history",
+        "limit",
+        "verification",
+        "ancestry",
+        "active_start_deleted",
+        "active_start_advanced",
+        "deadline",
+        "execution_deadline",
+    ],
+)
+def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
+    trusted_actor, save_kind, damage
+):
+    store, run, _grant = _binding_with_observed_time(trusted_actor())
+    started = time.time() - 1.0
+    store.update(
+        run.run_id,
+        lambda _run, metadata: metadata.update(
+            active_started_at=started,
+            deadline_at=started + 33.0,
+            execution_deadline_at=started + 23.0,
+        ),
+    )
+    original = store.repository.get(run.run_id)
+    changed = copy.deepcopy(original)
+    metadata = changed.metadata["xiaox_runtime"]
+    if damage == "usage":
+        metadata["active_seconds"] = 0.0
+    elif damage == "history":
+        metadata.pop("active_budget")
+    elif damage == "limit":
+        metadata["runtime_config"]["max_active_seconds"] = 80.0
+    elif damage == "verification":
+        metadata["verification_budget"]["seconds"] = 0.0
+    elif damage == "ancestry":
+        changed.metadata["runtime_context"]["root_run_id"] = "unrelated-original-task"
+    elif damage == "active_start_deleted":
+        metadata.pop("active_started_at")
+    elif damage == "active_start_advanced":
+        metadata["active_started_at"] = started + 1.0
+    elif damage == "deadline":
+        metadata["deadline_at"] += 100.0
+    else:
+        metadata["execution_deadline_at"] += 100.0
+    with pytest.raises(ValueError):
+        if save_kind == "save":
+            store.repository.save(changed)
+        else:
+            store.repository.save_if_unchanged(changed, original)
+    assert store.repository.get(run.run_id).to_dict() == original.to_dict()
+
+
+@pytest.mark.parametrize(
+    "damage", ["usage", "removed_usage", "verification", "removed_verification", "removed_limit"]
+)
+def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
+    trusted_actor, damage
+):
+    from app.application.agent_orchestrator.budget import runtime_time_remaining
+
+    store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
+    original = store.repository.get(run.run_id)
+    assert "active_budget" not in original.metadata["xiaox_runtime"]
+    changed = copy.deepcopy(original)
+    metadata = changed.metadata["xiaox_runtime"]
+    if damage == "usage":
+        metadata["active_seconds"] = 0.0
+    elif damage == "removed_usage":
+        metadata.pop("active_seconds")
+    elif damage == "verification":
+        metadata["verification_budget"]["seconds"] = 0.0
+    elif damage == "removed_verification":
+        metadata.pop("verification_budget")
+    else:
+        metadata["runtime_config"].pop("max_active_seconds")
+    with pytest.raises(ValueError):
+        store.repository.save(changed)
+    assert store.repository.get(run.run_id).to_dict() == original.to_dict()
+
+    # The ordinary host fold can migrate the representation, never the balance.
+    binding = store.reconcile_active_time(run.run_id)
+    assert binding.metadata["active_seconds"] == 7.0
+    assert binding.metadata["active_budget"]["initial_seconds"] == 7.0
+    assert runtime_time_remaining(binding.run, binding.metadata) == 23.0
+    assert runtime_time_remaining(binding.run, binding.metadata, verification=True) == 33.0
+
+
+def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_actor):
+    store, run, grant = _binding_with_observed_time(trusted_actor())
+    narrowed = store.repository.get(run.run_id)
+    narrowed.metadata["xiaox_runtime"]["runtime_config"]["max_active_seconds"] = 0.0
+    store.repository.save(narrowed)
+    before = store.repository.get(run.run_id)
+    with pytest.raises(XiaoxBindingError) as error:
+        store.check_current(run.run_id, generation=grant.binding.metadata["generation"])
+    assert error.value.code == "runtime_budget_exhausted"
+    assert store.repository.get(run.run_id).metadata["xiaox_runtime"]["active_seconds"] == 7.0
+    assert store.repository.get(run.run_id).metadata["xiaox_runtime"]["calls"] == {}
+    assert before.metadata["xiaox_runtime"]["verification_budget"]["seconds"] == 10.0
+
+
+def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
+    from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+    from tests.test_application.test_task_dispatcher import _admit_deferred_timed_child
+    from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge
+
+    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    with time_budget_write(child.run_id):
+        prepare_child_time(setup.store.repository, child)
+        setup.store.repository.save(child)
+    assert child.metadata["execution"]["active_time"]["segments"] == []
+    return setup, child
+
+
+@pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
+@pytest.mark.parametrize("change", ["delete_call", "child_run", "child_task", "child_source"])
+def test_original_time_child_binding_cannot_be_removed_or_reassigned_by_sql_save(
+    trusted_actor, monkeypatch, tmp_path, save_kind, change
+):
+    setup, child = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
+    repository = setup.store.repository
+    original = repository.get(child.run_id if change == "child_source" else setup.run.run_id)
+    changed = copy.deepcopy(original)
+    if change == "child_source":
+        changed.metadata["runtime_context"]["source"] = "agent"
+    else:
+        calls = changed.metadata["xiaox_runtime"]["calls"]
+        if change == "delete_call":
+            calls.pop("deferred-read")
+        elif change == "child_run":
+            calls["deferred-read"]["child_run_id"] = "another-original-run"
+        else:
+            calls["deferred-read"]["child_task_id"] = "another-original-task"
+        assert (
+            changed.metadata["xiaox_runtime"]["active_budget"]
+            == (original.metadata["xiaox_runtime"]["active_budget"])
+        )
+    with pytest.raises(ValueError):
+        if save_kind == "save":
+            repository.save(changed)
+        else:
+            repository.save_if_unchanged(changed, original)
+    assert repository.get(original.run_id).to_dict() == original.to_dict()
+
+
+def test_original_time_call_binding_allows_receipt_progress_and_next_admission(
+    trusted_actor, monkeypatch, tmp_path
+):
+    from tests.test_application.test_task_dispatcher import _admit_deferred_timed_child
+
+    setup, child = _original_timed_call(trusted_actor, monkeypatch, tmp_path)
+    store = setup.store
+    first = store.receipt_snapshot(setup.run.run_id)[0]
+    assert first["child_run_id"] == child.run_id
+    cancelled = setup.bridge.orchestrator.cancel_run(child.run_id, requested_by=setup.run.user_id)
+    assert cancelled.status == "cancelled"
+    progress = store.receipt_snapshot(setup.run.run_id)[0]
+    assert progress["state"] == "cancelled"
+    assert progress["receipt"]["child_updated_at"] == store.repository.get(child.run_id).updated_at
+    assert progress["child_task_id"] == first["child_task_id"]
+    assert progress["child_run_id"] == first["child_run_id"]
+    later = _admit_deferred_timed_child(setup, monkeypatch, call_id="next-admission")
+    assert later.run_id != child.run_id
+    binding = store.reconcile_active_time(setup.run.run_id)
+    assert set(binding.metadata["calls"]) == {"deferred-read", "next-admission"}
+    assert binding.metadata["calls"]["deferred-read"]["child_run_id"] == child.run_id
+    assert binding.metadata["calls"]["next-admission"]["child_run_id"] == later.run_id
+    assert binding.metadata["active_seconds"] == 0.0
+    assert binding.metadata["active_reserved_seconds"] == 0.0

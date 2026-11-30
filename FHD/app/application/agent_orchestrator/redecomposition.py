@@ -128,7 +128,12 @@ def _budget_check(
     # Existing native runs freeze the execution deadline separately from review.
     # A new plan cannot acquire a new wall-clock envelope.
     deadline = runtime.get("execution_deadline_at", runtime.get("deadline_at"))
-    if deadline is not None:
+    if runtime.get("active_budget"):
+        from app.application.agent_orchestrator.budget import runtime_time_remaining
+
+        if estimated_duration_ms / 1000 >= runtime_time_remaining(run, runtime):
+            raise RedecompositionBlocked("runtime_budget_exhausted", "原任务剩余时长不足以重拆")
+    elif deadline is not None:
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise RedecompositionBlocked("revision_budget_invalid", "原任务时限无效")
         if time.time() + estimated_duration_ms / 1000 >= deadline:
