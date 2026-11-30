@@ -293,7 +293,8 @@
         "FHD/scripts/dev/para_issue_dispatch.py",
         "FHD/scripts/ci/self_heal_freshness.py",
         "FHD/tests/test_ci/test_self_heal_freshness.py",
-        "FHD/app/domain/shared_services/gate.py"
+        "FHD/app/domain/shared_services/gate.py",
+        "FHD/scripts/ci/measure_required_checks.py"
       ],
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
@@ -322,7 +323,8 @@
         "FHD/tests/test_ci/test_original_pr_recovery.py",
         "FHD/tests/test_ci/test_self_heal_repository_transfer.py",
         "FHD/tests/test_services/test_work_order_remote.py",
-        "FHD/tests/test_dev/test_self_heal_loop.py"
+        "FHD/tests/test_dev/test_self_heal_loop.py",
+        "FHD/tests/test_ci/test_required_check_metrics.py"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRuns.test.ts",
