@@ -1027,9 +1027,7 @@ async def run_xiaox_agent(
                 _run,
                 metadata,
                 context_window=config.context_window,
-                max_model_calls=min(
-                    int(pinned.get("max_model_calls", 24)), model_call_ceiling()
-                ),
+                max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
                 total_seconds=limit,
             )
             metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)

@@ -22,7 +22,12 @@ from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
-from app.infrastructure.xiaox.stuck_detection import ToolStuckDetector, events_from_history
+from app.infrastructure.xiaox.stuck_detection import (
+    ToolStuckDetector,
+    build_observation_record,
+    events_from_history,
+    record_loop_stop,
+)
 
 _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
@@ -98,25 +103,6 @@ def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
             for row in result.get("tool_calls") or []
         ],
     }
-
-
-def _record_loop_stop(
-    run: AgentRun, metadata: dict[str, Any], history: list[dict[str, Any]], extra: dict[str, Any]
-) -> None:
-    """Persist the readable stop reason once; later observations keep the first one."""
-    if metadata.get("tool_call_limit"):
-        return
-    metadata["tool_call_limit"] = {
-        "reason": "tool_loop_detected",
-        "used_tool_calls": metadata.get("tool_invocation_count", 0),
-        "observations": len(history),
-        **extra,
-    }
-    run.add_event(
-        "runtime.tool.stopped",
-        _TOOL_STOP_MESSAGES["tool_loop_detected"],
-        {"reason": "tool_loop_detected", **extra},
-    )
 
 
 def _identity(run: AgentRun) -> str:
@@ -489,24 +475,8 @@ class XiaoxBindingStore:
             or result.get("status") in {"claimed", "running", "waiting_user", "waiting_approval"}
         )
         observation = _tool_observation(name, result)
-        error = (
-            str(result.get("error_code") or result.get("error") or result.get("status") or "")
-            if result.get("success") is False
-            or str(result.get("status") or "") in {"failed", "error"}
-            else ""
-        )
-        # 结果侧指纹不看参数：换了查询词但拿到的业务事实完全一样，仍无进展。
         outcome = canonical_digest([name, observation])
-        record = {
-            "action": {
-                "tool": name,
-                "arguments": {k: v for k, v in arguments.items() if k != "call_id"},
-                "call_id": str(arguments.get("call_id") or ""),
-                "group": str(result.get("request_group") or arguments.get("call_id") or ""),
-            },
-            "observation": observation,
-            "error": error,
-        }
+        record = build_observation_record(name, arguments, result, observation)
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
             from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
@@ -537,9 +507,9 @@ class XiaoxBindingStore:
                 )
                 return
             history = (history + [record])[-_TOOL_OBSERVATION_WINDOW:]
-            pattern = ToolStuckDetector(events_from_history(history)).detect()
-            if pattern:
-                _record_loop_stop(run, metadata, history, {"signal": pattern})
+            stop_msg = _TOOL_STOP_MESSAGES["tool_loop_detected"]
+            if pattern := ToolStuckDetector(events_from_history(history)).detect():
+                record_loop_stop(run, metadata, history, {"signal": pattern}, stop_msg)
                 return
             seen = list(metadata.get("tool_observation_seen") or [])
             stalled = stalled + 1 if outcome in seen else 0
@@ -551,10 +521,8 @@ class XiaoxBindingStore:
                 tool_observation_seen=seen[-_TOOL_OBSERVATION_SEEN:],
                 tool_observation_stalled=stalled,
             )
-            # 上游只比较调用是否完全相同；参数在变、业务事实却没变的空转没有成熟
-            # 实现可复用，因此由宿主以“结果指纹不再出现新值”补充判定。
             if stalled >= _TOOL_NO_PROGRESS_REPETITIONS:
-                _record_loop_stop(run, metadata, history, {"signal": "no_progress"})
+                record_loop_stop(run, metadata, history, {"signal": "no_progress"}, stop_msg)
 
         self.update(run_id, observe, generation=generation)
 

@@ -28,7 +28,9 @@ def test_repeated_discovery_stops_without_claiming_business_success(
     for index in range(8 * period):
         try:
             result = state.bridge.invoke(
-                state.grant.mcp_token, "capability_search", {"query": f"missing-tool-{index % period}"}
+                state.grant.mcp_token,
+                "capability_search",
+                {"query": f"missing-tool-{index % period}"},
             )
         except XiaoxBindingError as error:
             stopped = error
