@@ -1,5 +1,5 @@
 {
-  "lines": 2850060,
+  "lines": 2851234,
   "updated": "2026-11-30",
-  "note": "汇合全部可信范围来源并补3849三项生产入口与两项学习消费者；较主干净增仅为目录、原件CSV夹具、Dart/映射合同和说明，原断言、权限、业务地板及架构阈值全部保留。"
+  "note": "Combine all reviewed scope-source candidates (#3836/#3852 and #3848/#3846/#3847/#3851) while preserving every original path, consumer and mandatory control. Keep the full original recovery/goal tests in existing modules below 40KB, include RP10 future consumers and both OpenAPI groups, and retain real CSV owner controls; no source-governance or coverage threshold changes."
 }

@@ -157,10 +157,13 @@ def case_nodeid(classname: str, name: str) -> str:
     return f"{module}::{body}"
 
 
-def required_node_ids(data: dict | None = None) -> dict[str, list[str]]:
+def required_node_ids(
+    data: dict | None = None, *, floor: dict | None = None
+) -> dict[str, list[str]]:
     """Required scenarios keep their gate test and every test the catalog lists."""
     catalog = data if data is not None else load_catalog()
-    nodes = {key: [value] for key, value in REQUIRED_TESTS.items()}
+    required = REQUIRED_TESTS if floor is None else floor["required_tests"]
+    nodes = {key: [value] for key, value in required.items()}
     for item in catalog.get("contracts") or []:
         if not isinstance(item, dict):
             continue
