@@ -268,6 +268,7 @@ def configure_runtime_health_monitor(
     from app.desktop_runtime.desktop_runtime_paths import get_desktop_data_dir
 
     monitor = get_health_monitor()
+    monitor.register_check("observation_feedback", monitor._check_feedback_consumers)
     # 先显式注销固定自愈动作，再尝试持久化存储构建。这样即使本次调用失败，先前已成功
     # 接线留下的 handler 也不会残留为可调用状态（单例复用前提下，避免一个进程先成功后
     # 失败时仍保留可触发的自动修复）。

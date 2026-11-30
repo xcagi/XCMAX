@@ -6,6 +6,7 @@ import logging
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,14 @@ class RunKnowledge:
 
     def remember_run_outcome_for(self, run: AgentRun) -> None:
         """Write accepted results back through the existing memory namespace."""
+        # Learning has its own durable acknowledgement. It remains active when
+        # the optional memory/RAG projection is disabled or unavailable.
+        try:
+            from app.application.neuro_learning import record_verified_run_feedback
+
+            record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+        except RECOVERABLE_ERRORS as exc:
+            logger.warning("verified learning feedback deferred: %s", type(exc).__name__)
         try:
             from app.application.agent_orchestrator.business_action_ledger import canonical_hash
             from app.application.agent_orchestrator.result_verification import (
@@ -32,13 +41,19 @@ class RunKnowledge:
             if not agent_runtime_hooks_enabled():
                 return
             report = summarize_verification(run)
-            completed = run.status == "completed"
+            completed = run.status in SUCCEEDED_STATES
             reason = (
                 "execution_not_terminal"
-                if run.status not in {"completed", "failed", "cancelled", "rejected"}
+                if run.status not in AGENT_TERMINAL_STATES
                 else "result_not_verified"
-                if completed
-                and (report.get("accepted") is not True or execution_result_error(run.final_output))
+                if run.status == "timed_out"
+                or (
+                    completed
+                    and (
+                        report.get("accepted") is not True
+                        or execution_result_error(run.final_output)
+                    )
+                )
                 else ""
             )
             if reason:

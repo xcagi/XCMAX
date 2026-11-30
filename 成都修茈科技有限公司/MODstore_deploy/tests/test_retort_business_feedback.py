@@ -588,8 +588,11 @@ def test_commercial_evidence_uses_successful_job_bound_not_poll_time(monkeypatch
     assert len(observed) == 1
 
 
+@pytest.mark.parametrize(
+    "exam_source", [None, "a" * 40, "b" * 40], ids=["legacy-no-exam", "same-source", "wrong-source"]
+)
 def test_training_service_submits_frozen_candidate_only_to_original_approval(
-    setup, tmp_path, monkeypatch
+    setup, tmp_path, monkeypatch, exam_source
 ):
     import base64
     import hashlib
@@ -603,6 +606,20 @@ def test_training_service_submits_frozen_candidate_only_to_original_approval(
     monkeypatch.setenv(
         "MODSTORE_PARA_DISPATCH_TOKEN_SHA256", hashlib.sha256(token.encode()).hexdigest()
     )
+    monkeypatch.delenv("XCAGI_TRAINING_DISCOVERY_FILE", raising=False)
+    if exam_source is not None:
+        for key, value in {
+            "XCAGI_LLM_API_KEY": "synthetic-training-model-key",
+            "DISPATCH_TOKEN": token,
+            "API_BASE": "https://service.test",
+            "GITHUB_SHA": exam_source,
+        }.items():
+            monkeypatch.setenv(key, value)
+        discovered = trainer.discover_exams(source_sha=exam_source)
+        assert discovered["status"] == "READY"
+        inventory = tmp_path / "discovery.json"
+        inventory.write_text(json.dumps(discovered))
+        monkeypatch.setenv("XCAGI_TRAINING_DISCOVERY_FILE", str(inventory))
     built = trainer.build_config(
         out_dir=tmp_path / "bundle",
         baseline_prompt="baseline",
@@ -694,6 +711,14 @@ def test_training_service_submits_frozen_candidate_only_to_original_approval(
     client, endpoint = setup["client"], "/api/service/mac-control/training/candidates"
     auth = {"Authorization": f"Bearer {token}"}
     assert client.post(endpoint, json=body).status_code == 401
+    if exam_source not in {None, body["source_sha"]}:
+        rejected = client.post(endpoint, headers=auth, json=body)
+        assert rejected.status_code == 409, rejected.text
+        assert "training_exam_source_unbound" in rejected.text
+        with get_session_factory()() as db:
+            assert db.query(RetortEvolutionRun).count() == 0
+        assert calls == setup["calls"] == []
+        return
     assert (
         client.post(
             endpoint, headers=auth, json={**body, "failure_run_ids": ["invented"]}

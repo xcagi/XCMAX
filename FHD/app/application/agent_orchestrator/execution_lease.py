@@ -9,6 +9,7 @@ from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import observe_run_phase
+from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
@@ -58,7 +59,12 @@ class DurableExecutionLeaseMixin:
             run.__dict__.update(copy.deepcopy(current.__dict__))
             return
 
+        lost_ownership = False
+
         def release_browser(error_type: Any, _error: Any, _traceback: Any) -> None:
+            # Browser scopes belong to the original run, including its new owner.
+            if lost_ownership or isinstance(_error, WorkerLeaseLost):
+                return
             try:
                 self._release_browser_run_resources(run, runtime_context=runtime_context)
             except BOUNDARY_ERRORS:
@@ -75,15 +81,23 @@ class DurableExecutionLeaseMixin:
                         runtime_context=runtime_context,
                         approved_step_id=approved_step_id,
                     )
+            except WorkerLeaseLost:
+                lost_ownership = True
+                raise
             finally:
-                try:
-                    self._apply_requested_control(run)
-                finally:
-                    now = utc_now_iso()
-                    execution = dict(run.metadata.get("execution") or {})
-                    execution.update(state="idle", updated_at=now, finished_at=now)
-                    run.metadata["execution"] = execution
-                    self._repo.save(run)
+                if not lost_ownership:
+                    try:
+                        self._apply_requested_control(run)
+                    except WorkerLeaseLost:
+                        lost_ownership = True
+                        raise
+                    finally:
+                        if not lost_ownership:
+                            now = utc_now_iso()
+                            execution = dict(run.metadata.get("execution") or {})
+                            execution.update(state="idle", updated_at=now, finished_at=now)
+                            run.metadata["execution"] = execution
+                            self._repo.save(run)
 
     @staticmethod
     def _release_browser_run_resources(

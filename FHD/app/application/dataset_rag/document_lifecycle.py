@@ -368,6 +368,8 @@ class DocumentLifecycle:
         version_label: str = "",
         idempotency_key: str = "",
         expected_source_version: int | None = None,
+        expected_document_snapshot: dict[str, Any] | None = None,
+        source_write_guard: Callable[[], None] | None = None,
         allow_duplicate: bool = False,
         access_context: DatasetAccessContext | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -411,6 +413,22 @@ class DocumentLifecycle:
         )
         if denied is not None:
             return denied
+        from app.application.dataset_rag.source_authority import retain_source_authority
+
+        retain_source_authority(
+            base_metadata,
+            storage_path=self._repository.storage_path,
+            dataset_id=dataset_key,
+            tenant_id=tenant_key,
+            access_context=access_context,
+        )
+        if source_write_guard is not None and expected_document_snapshot is not None:
+            from app.application.dataset_rag.source_authority import AUTHORITY_KEY
+
+            if base_metadata.get(AUTHORITY_KEY) != expected_document_snapshot["metadata"].get(
+                AUTHORITY_KEY
+            ):
+                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
         try:
             if text.strip():
                 extracted_text = text.strip()
@@ -534,6 +552,12 @@ class DocumentLifecycle:
                 for chunk in retrieved_chunks:
                     chunk.metadata = {**(chunk.metadata or {}), "document_id": doc_id}
                 previous = state.documents.get(doc_id)
+                if source_write_guard is not None:
+                    source_write_guard()
+                if expected_document_snapshot is not None and (
+                    previous is None or previous.to_dict() != expected_document_snapshot
+                ):
+                    return {"success": False, "error_code": "dataset_source_changed_during_refresh"}
                 if previous is not None:
                     # Explicit IDs are dataset-wide; admin permission does not
                     # authorize overwriting another tenant's document identity.
@@ -626,6 +650,8 @@ class DocumentLifecycle:
                 self._renumber_chunks(state)
                 self._vector._sync_vector_index_locked(state)
                 self._vector._refresh_index_metadata(state)
+                if source_write_guard is not None:
+                    source_write_guard()
                 self._repository._persist_locked()
             return document_output(document)
         except _DATASET_DOWNLOAD_ERRORS as exc:

@@ -40,6 +40,7 @@ from app.application.agent_orchestrator.task_background import AgentOrchestrator
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.tool_spec import get_tool_action_spec, validate_tool_call
+from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.application.workflow.workflow_types import (
     PlanGraph,
     WorkflowNode,
@@ -1563,7 +1564,13 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 if step.status == "completed":
                     node_outputs[step.node_id] = verified_step_output(run, step)
                     return verified_step_output(run, step)
-                if self._prepare_repair_or_retry(run, step, runtime_context=runtime_context):
+                retry_prepared = self._prepare_repair_or_retry(
+                    run, step, runtime_context=runtime_context
+                )
+                if self._apply_requested_control(run):
+                    stopped_for_interaction = True
+                    return {"success": True, "requires_confirmation": True}
+                if retry_prepared:
                     if not sync_step_plan(step, "受控修复后的参数已写回完整计划"):
                         return {
                             "success": False,
@@ -1607,6 +1614,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     max_retries=0,
                     parallel=parallel,
                 )
+        except WorkerLeaseLost:
+            raise
         except (ValueError, RuntimeError):
             logger.exception("agent workflow graph rejected run_id=%s", run.run_id)
             run.status, run.error = "blocked", "计划图校验或执行失败"
@@ -1752,30 +1761,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         tool_call: ToolCall,
         success: bool,
     ) -> dict[str, Any]:
-        output_message = str(step.output.get("message") or "")
-        output_error = str(
-            step.output.get("message")
-            or step.output.get("error")
-            or step.output.get("error_code")
-            or ""
-        )
-        observation = {
-            "observation_id": f"obs_{tool_call.call_id}",
-            "step_id": step.step_id,
-            "node_id": step.node_id,
-            "tool_id": step.tool_id,
-            "action": step.action,
-            "call_id": tool_call.call_id,
-            "attempt_count": step.attempt_count,
-            "success": success,
-            "message": output_message,
-            "error": "" if success else output_error,
-            "status": "completed" if success else "failed",
-        }
-        step.observations.append(observation)
-        run.metadata["observation_count"] = sum(len(item.observations) for item in run.steps)
-        run.add_event("observation.recorded", f"记录 {step.node_id} 执行观察", observation)
-        return observation
+        from app.application.agent_orchestrator.observation_contract import record_tool_observation
+
+        return record_tool_observation(run, step, tool_call=tool_call, success=success)
 
     def _remember_run_outcome_for(self, run: AgentRun) -> None:
         return self._knowledge.remember_run_outcome_for(run)

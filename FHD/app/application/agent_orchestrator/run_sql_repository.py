@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.application.agent_orchestrator import run_terminal_metrics
+from app.application.agent_orchestrator.run_events import events_after, sequence_run_events
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     LLMCall,
@@ -314,6 +315,7 @@ def preserve_run_evidence(
         _preserve_llm_receipts(run, None)
         return
     _validate_run_status(previous.status)
+    events_after(previous.run_id, previous.events)
     old = previous.metadata
     settled_xiaox = bool(
         allow_verified_xiaox_recovery
@@ -502,7 +504,12 @@ def preserve_run_evidence(
         setattr(run, field, list(combined.values()))
     events = {event.event_id: copy.deepcopy(event) for event in previous.events}
     for event in run.events:
-        events.setdefault(event.event_id, event)
+        if event.event_id not in events:
+            # Only the locked SQL history assigns committed order. A new
+            # local event may carry a provisional sequence from a failed
+            # transaction or a stale concurrent snapshot; it has no SQL slot.
+            event.sequence = 0
+            events[event.event_id] = event
     run.events = list(events.values())
     if not (allow_safe_retry or settled_xiaox) and (
         (previous.status in terminal and run.status != previous.status)
@@ -760,6 +767,7 @@ class SQLAlchemyAgentRunRepository:
             original_output=original_output,
         )
         run_terminal_metrics.record_terminal_transition(run, previous, db)
+        sequence_run_events(run)
         run.touch()
         payload = json.dumps(run.to_dict(), ensure_ascii=False, default=str)
         if record is None:
@@ -1232,15 +1240,7 @@ class SQLAlchemyAgentRunRepository:
 
     def list_events(self, run_id: str, *, after_event_id: str | None = None) -> list[RunEvent]:
         run = self.get(run_id)
-        if run is None:
-            return []
-        events = run.events
-        if after_event_id:
-            for idx, event in enumerate(events):
-                if event.event_id == after_event_id:
-                    events = events[idx + 1 :]
-                    break
-        return events
+        return events_after(run_id, run.events if run else [], after_event_id)
 
     def clear(self) -> None:
         self._ensure_schema()

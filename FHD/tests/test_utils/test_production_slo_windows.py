@@ -98,3 +98,37 @@ def test_collection_jitter_uses_existing_scrape_resolution(
         assert any(
             blocker.startswith("formal_continuous_seconds:") for blocker in result["blockers"]
         )
+
+
+@pytest.mark.parametrize("days", [30, 90])
+def test_recollection_keeps_earlier_same_day_coverage(tmp_path, monkeypatch, days):
+    collector = _complete_observation(tmp_path, monkeypatch, count=days, window=f"{days}d")
+    end = datetime(2026, 11, 1, 12, tzinfo=UTC) + timedelta(days=days - 1, seconds=30)
+    _collect(collector, tmp_path / "recollected.json", window=f"{days}d", now=end)
+    result = _verifier_module().verify_window(
+        tmp_path, release_id="release-a", required_days=days, now=end
+    )
+    assert result["passed"] is True
+    assert result["continuous_seconds"] == days * 86400 + 30
+    assert result["collection_gaps"] == []
+
+
+@pytest.mark.parametrize("days", [30, 90])
+def test_small_collection_gaps_do_not_replace_unmeasured_seconds(tmp_path, monkeypatch, days):
+    collector = _complete_observation(tmp_path, monkeypatch, count=days - 2, window=f"{days}d")
+    end = datetime(2026, 11, 1, 12, tzinfo=UTC) + timedelta(days=days - 1)
+    # The penultimate sample overlaps by ten seconds, then the last sample
+    # leaves a ten-second hole. The envelope is long enough; measured time is not.
+    _collect(
+        collector,
+        tmp_path / "penultimate.json",
+        window=f"{days}d",
+        now=end - timedelta(days=1, seconds=10),
+    )
+    _collect(collector, tmp_path / "final.json", window=f"{days}d", now=end)
+    result = _verifier_module().verify_window(
+        tmp_path, release_id="release-a", required_days=days, now=end
+    )
+    assert result["passed"] is False
+    assert result["continuous_seconds"] == days * 86400 - 10
+    assert result["collection_gaps"][-1]["seconds"] == 10

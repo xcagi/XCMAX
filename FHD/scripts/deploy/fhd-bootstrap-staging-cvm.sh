@@ -307,6 +307,13 @@ with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False) as s
 os.replace(stream.name, target)
 PY
 chmod 644 "$STAGING_DIR/$ARTIFACT" "$STAGING_DIR/fhd-manifest.json"
+# Retire only this deployment's previously managed learning cron after commit.
+# Failure here must not retry or roll back an already verified release.
+if ! FHD_INSTALL_VIA_SSH=0 FHD_DEPLOY_ROOT="$DEPLOY_ROOT" \
+    FHD_ONLINE_UPDATE_SCRIPT="$DEPLOY_ROOT/scripts/deploy/online_update_daemon.py" \
+    bash "$DEPLOY_ROOT/scripts/deploy/fhd-install-online-update-cron.sh"; then
+  echo "[warn] 旧学习 cron 清理失败；staging 已成功，需重试退役维护命令" >&2
+fi
 echo "[ok] staging bootstrap complete"
 echo "     env=$ENV_FILE"
 echo "     root=$DEPLOY_ROOT"

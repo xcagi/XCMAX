@@ -33,7 +33,11 @@ from app.domain.task_lifecycle.results import (
     execution_result_requires_reconciliation,
     execution_result_wait_reason,
 )
-from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
+from app.utils.operational_errors import (
+    BOUNDARY_ERRORS,
+    RECOVERABLE_ERRORS,
+    operational_failure_category,
+)
 
 _SQL_TENANT_SCOPED_TOOL_IDS = frozenset(
     {
@@ -862,6 +866,9 @@ class AgentToolExecutor:
                         read_only=call_read_only,
                         uncertain=invocation_requires_reconciliation(),
                     )
+                    category = operational_failure_category(exc)
+                    if failure["retryable"] and category != "transient":
+                        failure.update(retryable=False, recovery_action="stop")
                     result = {
                         "success": False,
                         "error_code": "tool_unavailable"
@@ -869,8 +876,22 @@ class AgentToolExecutor:
                         else "tool_exception",
                         "message": "工具执行失败",
                         "exception_type": type(exc).__name__,
+                        "failure_category": "unknown_side_effects"
+                        if failure["reconciliation_required"]
+                        else category,
+                        "recovery_strategy": "reconcile"
+                        if failure["reconciliation_required"]
+                        else "retry"
+                        if failure["retryable"]
+                        else "stop",
                         **failure,
                     }
+                    if failure["retryable"]:
+                        from app.utils.resilience.retry import retry_after_seconds
+
+                        headers = getattr(getattr(exc, "response", None), "headers", {})
+                        if (delay := retry_after_seconds(headers.get("retry-after"))) is not None:
+                            result["retry_after_seconds"] = delay
                     if isinstance(exc, PermissionError):
                         if idem_key:
                             finish_idempotent_replay(idem_key, result)
@@ -1059,6 +1080,21 @@ def execute_with_tool_deadline(
 
     started = time.monotonic()
     ceiling = started + remaining_invocation_seconds(math.inf)
+    for repair in step.repair_history:
+        if repair.get("source") != "tool_spec.automatic_retry":
+            continue
+        value = repair.get("deadline_at")
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+        ):
+            return {
+                "success": False,
+                "error_code": "invalid_tool_retry_deadline",
+                "retryable": False,
+            }
+        ceiling = min(ceiling, started + value - time.time())
     deadline = min(started + timeout, ceiling)
     if deadline <= started:
         return {

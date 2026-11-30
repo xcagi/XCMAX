@@ -21,19 +21,21 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 from collections.abc import Callable
 from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 from app.application.workflow.workflow_types import PlanGraph
 from app.domain.task_lifecycle.failure_protocol import failure_details, recovery_decision
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
-ExecuteFn = Callable[[str, str, dict[str, Any]], dict[str, Any]]
+ExecuteFn = Callable[[str, str, dict[str, Any], str], dict[str, Any]]
 
 _MISSING = object()
 
@@ -128,17 +130,29 @@ def run_compensations(
             continue
         prior = latest.get(step.node_id) or {}
         receipt_step = _bound_compensation(
-            run, prior.get("compensation_step_id"), prior.get("tool_id"), prior.get("action")
+            run,
+            prior.get("compensation_step_id"),
+            prior.get("tool_id"),
+            prior.get("action"),
+            step.step_id,
         )
+        if receipt_step is None and not prior:
+            frozen, _ = _saved_compensation(run, step.step_id)
+            if frozen is not None:
+                receipt_step = _bound_compensation(
+                    run, frozen.step_id, frozen.tool_id, frozen.action, step.step_id
+                )
         record: dict[str, Any] = {
             "node_id": step.node_id,
+            "step_id": step.step_id,
             "tool_id": prior.get("tool_id", step.tool_id),
             "action": prior.get("action", ""),
         }
         dispatched = False
         try:
             if receipt_step is not None:
-                result = _compensation_result(run, receipt_step, runtime_context)
+                record.update(tool_id=receipt_step.tool_id, action=receipt_step.action)
+                result = _compensation_result(run, receipt_step, runtime_context, refresh=True)
             elif prior and prior.get("outcome") != "not_started":
                 # A lost receipt cannot turn a prior attempt into replay authority.
                 if prior.get("success") is not True:
@@ -168,10 +182,10 @@ def run_compensations(
                 params = _compensation_params(compensate, dict(step.params or {}), step.output)
                 params["_runtime_context"] = dict(runtime_context or {})
                 dispatched = True
-                result = execute(tool_id, action, params)
+                result = execute(tool_id, action, params, step.step_id)
                 if result.get("success") is True:
                     receipt_step = _bound_compensation(
-                        run, result.get("compensation_step_id"), tool_id, action
+                        run, result.get("compensation_step_id"), tool_id, action, step.step_id
                     )
                     if receipt_step is not None and receipt_step.params != {
                         key: value for key, value in params.items() if key != "_runtime_context"
@@ -182,6 +196,8 @@ def run_compensations(
                         if receipt_step is not None
                         else _unverified_compensation()
                     )
+        except WorkerLeaseLost:
+            raise
         except RECOVERABLE_ERRORS as exc:
             logger.warning("补偿未完成 error_type=%s", type(exc).__name__)
             result = {
@@ -195,6 +211,14 @@ def run_compensations(
             success=result.get("success") is True,
             error_code=str(result.get("error_code") or ""),
             compensation_step_id=str(result.get("compensation_step_id") or ""),
+            call_id=str(result.get("call_id") or ""),
+            verification_status=str(
+                (result.get("verification") or {}).get("status") or "not_verified"
+            ),
+            verification_report_sha256=str(
+                (result.get("verification") or {}).get("report_sha256") or ""
+            ),
+            outcome_unknown=recovery_decision(result)["outcome"] == "unknown",
             **recovery_decision(result),
         )
         if record["success"]:
@@ -248,14 +272,26 @@ def _original_unsettled(run: AgentRun) -> bool:
     )
 
 
-def _bound_compensation(run: AgentRun, step_id: Any, tool_id: Any, action: Any) -> AgentStep | None:
+def _bound_compensation(
+    run: AgentRun, step_id: Any, tool_id: Any, action: Any, source_step_id: str = ""
+) -> AgentStep | None:
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
 
     for step in run.steps:
         if step.step_id == step_id and (step.tool_id, step.action) == (tool_id, action):
-            identity = canonical_hash(
-                {"run_id": run.run_id, "tool_id": tool_id, "action": action, "params": step.params}
-            )
+            original_identity = {
+                "run_id": run.run_id,
+                "tool_id": tool_id,
+                "action": action,
+                "params": step.params,
+            }
+            if step.depends_on:
+                if len(step.depends_on) != 1 or (
+                    source_step_id and step.depends_on != [source_step_id]
+                ):
+                    return None
+                original_identity["source_step_id"] = step.depends_on[0]
+            identity = canonical_hash(original_identity)
             if (step.node_id, step.step_id) == (
                 f"compensation_{identity}",
                 f"step_compensation_{identity}",
@@ -264,17 +300,47 @@ def _bound_compensation(run: AgentRun, step_id: Any, tool_id: Any, action: Any) 
     return None
 
 
-def _compensation_result(run: AgentRun, step: AgentStep, context: dict[str, Any]) -> dict[str, Any]:
+def _compensation_result(
+    run: AgentRun, step: AgentStep, context: dict[str, Any], *, refresh: bool = False
+) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import (
+        latest_step_call,
+        project_verification,
         verified_effect_receipt,
         verified_step_output,
+        verify_step_result,
     )
+    from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
+    denial = actor_tool_denial(step.tool_id, step.action, context, step.params)
+    call = latest_step_call(run, step)
+    if (
+        refresh
+        and denial is None
+        and call is not None
+        and call.metadata.get("verification_contract")
+        and not verified_effect_receipt(run, step)
+    ):
+        # Only unsettled evidence needs another readback. Reissuing an accepted
+        # report would change its hash and append duplicate compensation history.
+        # Present authority is still checked above for every observation.
+        verify_step_result(
+            run=run,
+            step=step,
+            call=call,
+            context={
+                **context,
+                "run_id": run.run_id,
+                "step_id": step.step_id,
+                "node_id": step.node_id,
+                **task_execution_context(run, step),
+            },
+        )
+        project_verification(run)
     result = verified_step_output(run, step)
     if not result or (result.get("success") is True and not verified_effect_receipt(run, step)):
         result = _unverified_compensation()
-    denial = actor_tool_denial(step.tool_id, step.action, context, step.params)
     if denial is not None:
         uncertain = recovery_decision(result)["recovery_action"] == "reconcile"
         result = {
@@ -283,13 +349,42 @@ def _compensation_result(run: AgentRun, step: AgentStep, context: dict[str, Any]
             "outcome": "unknown" if uncertain else "failed",
             "reconciliation_required": uncertain,
         }
-    return {**result, "compensation_step_id": step.step_id, "retryable": False}
+    return {
+        **result,
+        "compensation_step_id": step.step_id,
+        "retryable": False,
+        "call_id": call.call_id if call else "",
+        "verification": copy.deepcopy(call.metadata.get("verification") or {}) if call else {},
+    }
 
 
 def plan_parallel_enabled() -> bool:
     """只读且幂等的独立节点允许同层并行；写节点仍由读写闸门与串行调度约束。"""
     raw = str(os.environ.get("XCAGI_PLAN_PARALLEL") or "").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+def _saved_compensation(run: AgentRun, source_step_id: str) -> tuple[AgentStep | None, str]:
+    """Find the original undo even when the registry or its parameters changed."""
+    if not source_step_id:
+        return None, ""
+    saved_id = next(
+        (
+            str(row["compensation_step_id"])
+            for row in reversed(run.metadata.get("compensation_results") or [])
+            if row.get("step_id") == source_step_id and row.get("compensation_step_id")
+        ),
+        "",
+    )
+    matches = [
+        step
+        for step in run.steps
+        if step.node_id.startswith("compensation_")
+        and (step.step_id == saved_id if saved_id else step.depends_on == [source_step_id])
+    ]
+    if len(matches) == 1:
+        return matches[0], matches[0].step_id
+    return None, saved_id or ("ambiguous_original_compensation" if matches else "")
 
 
 def execute_authorized_compensation(
@@ -300,6 +395,7 @@ def execute_authorized_compensation(
     params: dict[str, Any],
     *,
     runtime_context: dict[str, Any],
+    source_step_id: str = "",
 ) -> dict[str, Any]:
     """Undo is a new action, not authority inherited from an approved create."""
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
@@ -307,6 +403,39 @@ def execute_authorized_compensation(
     from app.application.agent_orchestrator.tool_spec import validate_tool_call
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
+    if run.status != "failed":
+        return {
+            "success": False,
+            "error_code": "compensation_parent_not_failed",
+            "retryable": False,
+            "execution": {"outcome": "not_executed", "committed": False},
+        }
+    parent = orchestrator._repo.get(run.run_id)
+    if parent is None:
+        raise WorkerLeaseLost("original task missing before compensation")
+    if parent.status == "failed" and parent.error != run.error:
+        run.__dict__.update(copy.deepcopy(parent.__dict__))
+        raise WorkerLeaseLost("original task changed before compensation")
+    # Publish the workflow failure before normal tool checkpoints. The original
+    # snapshot CAS and worker lease remain authoritative; compensation cannot
+    # create a parent, replace a newer failure, or reopen another terminal state.
+    if not orchestrator._repo.save_if_unchanged(run, parent):
+        current = orchestrator._repo.get(run.run_id) or parent
+        run.__dict__.update(copy.deepcopy(current.__dict__))
+        raise WorkerLeaseLost("original task changed before compensation")
+    original_status, original_error = run.status, run.error
+
+    previous, saved_id = _saved_compensation(run, source_step_id)
+    if saved_id and previous is None:
+        return {
+            "success": False,
+            "outcome": "unknown",
+            "reconciliation_required": True,
+            "error_code": "compensation_receipt_missing",
+            "compensation_step_id": saved_id,
+        }
+    if previous is not None:
+        tool_id, action, params = previous.tool_id, previous.action, previous.params
     concrete = dict(params)
     concrete.pop("_runtime_context", None)
     original = next(
@@ -315,13 +444,16 @@ def execute_authorized_compensation(
             for item in run.steps
             if (item.tool_id, item.action, item.params) == (tool_id, action, concrete)
             and item.node_id.startswith("compensation_")
+            and (not source_step_id or not item.depends_on or item.depends_on == [source_step_id])
         ),
         None,
     )
     if original is not None:
-        if _bound_compensation(run, original.step_id, tool_id, action) is None:
+        if _bound_compensation(run, original.step_id, tool_id, action, source_step_id) is None:
             return _unverified_compensation()
-        return _compensation_result(run, original, runtime_context)
+        result = _compensation_result(run, original, runtime_context, refresh=True)
+        orchestrator._repo.save(run)
+        return result
     validation = validate_tool_call(tool_id, action, concrete)
     if not validation.ok or validation.spec is None:
         return {
@@ -331,9 +463,15 @@ def execute_authorized_compensation(
         }
     spec = validation.spec
     context = dict(runtime_context)
-    identity = canonical_hash(
-        {"run_id": run.run_id, "tool_id": tool_id, "action": spec.action, "params": concrete}
-    )
+    original_identity = {
+        "run_id": run.run_id,
+        "tool_id": tool_id,
+        "action": spec.action,
+        "params": concrete,
+    }
+    if source_step_id:
+        original_identity["source_step_id"] = source_step_id
+    identity = canonical_hash(original_identity)
     step = AgentStep(
         node_id=f"compensation_{identity}",
         step_id=f"step_compensation_{identity}",
@@ -342,13 +480,16 @@ def execute_authorized_compensation(
         params=concrete,
         risk=spec.risk,
         idempotent=bool(spec.idempotent),
+        depends_on=[source_step_id] if source_step_id else [],
     )
     previous = next((item for item in run.steps if item.node_id == step.node_id), None)
     if previous is not None:
         # The original evidence still checks present authority, without recharging.
         if previous.step_id != step.step_id or previous.params != concrete:
             return _unverified_compensation()
-        return _compensation_result(run, previous, context)
+        result = _compensation_result(run, previous, context, refresh=True)
+        orchestrator._repo.save(run)
+        return result
     denial = actor_tool_denial(tool_id, spec.action, context, concrete)
     if denial is not None:
         return {**denial, "outcome": "not_started", "reconciliation_required": False}
@@ -362,6 +503,8 @@ def execute_authorized_compensation(
             "outcome": "not_started",
             "pending_approval": True,
             "reconciliation_required": False,
+            "execution_state": "waiting_approval",
+            "execution": {"outcome": "not_executed", "committed": False},
         }
     budget = budget_exceeded_payload(
         run,
@@ -372,14 +515,19 @@ def execute_authorized_compensation(
         return {"success": False, "error_code": "budget_exceeded", "outcome": "not_started"}
     run.steps.append(step)
     original_status, original_error = run.status, run.error
+    lost_parent = False
     try:
         # Same billing, cancellation, deadline, idempotency and audit path as
         # ordinary steps, using a distinct deterministic execution identity.
         orchestrator._execute_step(run, step, runtime_context=context, node_outputs={})
         return _compensation_result(run, step, context)
+    except WorkerLeaseLost:
+        lost_parent = True
+        raise
     finally:
-        run.status, run.error = original_status, original_error
-        orchestrator._repo.save(run)
+        if not lost_parent:
+            run.status, run.error = original_status, original_error
+            orchestrator._repo.save(run)
 
 
 def apply_failure_compensations(
@@ -393,12 +541,20 @@ def apply_failure_compensations(
         run_compensations(
             run,
             plan=plan,
-            execute=lambda tool_id, action, params: execute_authorized_compensation(
-                orchestrator, run, tool_id, action, params, runtime_context=runtime_context
+            execute=lambda tool_id, action, params, source_step_id: execute_authorized_compensation(
+                orchestrator,
+                run,
+                tool_id,
+                action,
+                params,
+                runtime_context=runtime_context,
+                source_step_id=source_step_id,
             ),
             runtime_context=runtime_context,
             persist=orchestrator._repo.save,
         )
+    except WorkerLeaseLost:
+        raise
     except RECOVERABLE_ERRORS as exc:
         run.metadata["compensation_failure"] = failure_details(exc, read_only=False, uncertain=True)
         logger.warning("失败补偿未完成 error_type=%s", type(exc).__name__)

@@ -105,6 +105,7 @@ def dataset_access_context_from_request(
             permissions=frozenset(permissions),
             is_admin=is_admin,
             mod_id=_session_mod_id(request),
+            source_authorization=_source_authorization(request, actor_id, tenant),
         )
 
     if not _trusted_dataset_headers_enabled(request):
@@ -150,6 +151,20 @@ def dataset_access_context_from_request(
             is_admin=False,
         )
     return DatasetAccessContext()
+
+
+def _source_authorization(request: Request, actor_id: str, tenant_id: str) -> dict[str, Any]:
+    """Keep the original sealed session only for an authenticated host principal."""
+    from app.infrastructure.auth.agent_principal import require_agent_principal
+
+    authority_errors: tuple[type[Exception], ...] = (HTTPException,) + RECOVERABLE_ERRORS
+    try:
+        principal = require_agent_principal(request, x_user_id=None)
+        if (principal.user_id, principal.tenant_id) == (actor_id, tenant_id):
+            return dict(principal.actor_authorization or {})
+    except authority_errors:
+        pass
+    return {}
 
 
 def _gateway_mod_id(request: Request) -> str:

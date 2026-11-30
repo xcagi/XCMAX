@@ -164,6 +164,9 @@ def test_write_uses_original_approval_and_stable_task_for_repeated_model_calls(b
     assert first["pending_approval"] is True
     assert first["verified"] is False
     assert first["tool_calls"] == []
+    assert first["feedback"]["disposition"] == "await_approval"
+    assert first["feedback"]["allowed_actions"] == ["task_evidence"]
+    assert first["feedback"]["replay_original_call"] is False
     again = _invoke(
         setup.bridge, setup.grant.mcp_token, "execute_action", {**args, "call_id": "fresh-model-id"}
     )
@@ -239,6 +242,8 @@ def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monk
         },
     )
     assert first["verified"] is True, first.get("verification")
+    assert first["feedback"]["disposition"] == "continue_remaining_plan"
+    assert "execute_action" in first["feedback"]["allowed_actions"]
     failed_args = {
         "tool_id": "customers",
         "action": "query",
@@ -247,6 +252,26 @@ def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monk
     }
     failed = _invoke(setup.bridge, grant.mcp_token, "execute_action", failed_args)
     assert failed["status"] == "failed" and failed["verified"] is False
+    feedback = failed["feedback"]
+    assert feedback["parent_run_id"] == run.run_id
+    assert feedback["call_id"] == "remaining"
+    assert feedback["disposition"] == "replan_remaining"
+    assert feedback["result_state"] == "failed"
+    assert feedback["reason"]
+    assert feedback["preserve_completed_steps"] is True
+    assert feedback["authority_recheck_required"] is True
+    assert feedback["allowed_actions"] == [
+        "task_evidence",
+        "capability_search",
+        "capability_describe",
+        "execute_action",
+    ]
+    # Advice never grants access to another employee/account capability.
+    with pytest.raises(XiaoxBindingError):
+        setup.bridge.authorized_action_spec(
+            setup.store.get(run.run_id),
+            {"tool_id": "finance", "action": "ledger_query", "params": {}},
+        )
     assert failed["execution"] == {
         "outcome": "not_executed",
         "committed": False,
@@ -468,6 +493,7 @@ def test_original_child_receipt_never_follows_a_replacement_attempt(bridge_setup
     original = setup.store.repository.get(receipt["run_id"])
     replacement = copy.deepcopy(original)
     replacement.run_id = AgentRun(user_id=original.user_id, message="replacement").run_id
+    replacement.events = []  # A different run cannot reuse the original event identities.
     replacement.metadata["task_context"]["attempt"] = 2
     setup.store.repository.save(replacement)
     with setup.actor.factory.begin() as db:
@@ -490,6 +516,12 @@ def test_original_child_receipt_never_follows_a_replacement_attempt(bridge_setup
     assert snapshot["receipt"]["status"] == "unknown"
     assert snapshot["child_run_id"] == call["child_run_id"]
     assert reopened.get(setup.run.run_id).run.metadata["non_retryable"] is True
+    from app.infrastructure.xiaox.receipts import call_feedback
+
+    feedback = call_feedback(reopened.get(setup.run.run_id), "original")
+    assert feedback["disposition"] == "reconcile_original"
+    assert feedback["allowed_actions"] == ["task_evidence"]
+    assert feedback["replay_original_call"] is False
 
 
 @pytest.mark.parametrize("field", ["run_id", "task_id"])

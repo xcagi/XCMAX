@@ -84,6 +84,12 @@ def record_state_transition(
     ]
     retained = {event.event_id for event in run.events}
     run.events[:0] = [copy.deepcopy(event) for key, event in audited.items() if key not in retained]
+    from app.application.agent_orchestrator.trace_observation import (
+        reconcile_appended_events,
+        stamp_event,
+    )
+
+    reconcile_appended_events(run, previous)
     if previous is not None and previous.status == run.status:
         return
     cause = next(
@@ -132,6 +138,7 @@ def record_state_transition(
             else None,
         },
     )
+    stamp_event(run, audit_event)
     run.events.append(audit_event)
     if session is not None:
         _transaction_observations(session)["audits"].append(

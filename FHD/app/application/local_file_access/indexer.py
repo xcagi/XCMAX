@@ -10,14 +10,17 @@ import hashlib
 import logging
 import queue
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
+
+from sqlalchemy import func, or_, select
 
 from app.application.local_file_access.extract import extract_text
 from app.application.local_file_access.paths import iter_candidate_files
 from app.application.local_file_access.service import DATASET_ID, LocalFileAccessError
 from app.db.models.local_file import LocalFileDocument, LocalFileGrant
-from app.db.session import get_db
+from app.db.session import get_db, get_host_db
 from app.infrastructure.tenant_scope import tenant_scope
 from app.utils.logging.audit_logger import audit_log
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -43,12 +46,14 @@ def _ensure_worker() -> None:
 def _enqueue(action: str, grant_id: int, owner_id: int, tenant: int) -> bool:
     key = (action, int(grant_id))
     with _LOCK:
-        if key in _PENDING:
-            return False
-        _PENDING.add(key)
-    _QUEUE.put((action, int(grant_id), int(owner_id), int(tenant)))
+        queued = key not in _PENDING
+        if queued:
+            _PENDING.add(key)
+    if queued:
+        _QUEUE.put((action, int(grant_id), int(owner_id), int(tenant)))
+    # A queued item may survive a failed worker thread; retry the same queue.
     _ensure_worker()
-    return True
+    return queued
 
 
 def request_sync(grant_id: int, owner_id: int, tenant: int) -> bool:
@@ -59,6 +64,64 @@ def request_sync(grant_id: int, owner_id: int, tenant: int) -> bool:
 def request_purge(grant_id: int, owner_id: int, tenant: int) -> bool:
     """请求清理某个授权已入库的内容。"""
     return _enqueue("purge", grant_id, owner_id, tenant)
+
+
+def schedule_local_file_observations(*, limit: int = 20) -> dict[str, Any]:
+    """Discover only this desktop's explicit grants on the existing indexer."""
+    from app.db.models.user import User
+    from app.utils.deployment import is_desktop_mode
+    from app.utils.device_system.device_identity import get_stable_device_id
+
+    if not is_desktop_mode():
+        return {"status": "not_desktop", "queued": 0}
+    device = get_stable_device_id()
+    if not device:
+        return {"status": "device_binding_required", "queued": 0}
+    from app.application.local_file_access.observation import reconcile_file_observations
+    from app.infrastructure.enterprise_cognition_events import install_source_observer
+
+    install_source_observer()
+    recovered = reconcile_file_observations()
+    # Read routing identities, not file contents, across the current host.
+    # Every worker restores tenant_scope and revalidates the original owner.
+    grants = LocalFileGrant.__table__.c
+    users = User.__table__.c
+    eligible = (
+        (grants.is_active.is_(True))
+        & (grants.tenant_id > 0)
+        & (users.id == grants.owner_user_id)
+        & (users.tenant_id == grants.tenant_id)
+        & (users.is_active.is_(True))
+    )
+    with get_host_db() as db:
+        unbound = db.scalar(
+            select(func.count())
+            .select_from(
+                LocalFileGrant.__table__.join(User.__table__, users.id == grants.owner_user_id)
+            )
+            .where(eligible, grants.device_id == "")
+        )
+        rows = db.execute(
+            select(grants.id, grants.owner_user_id, grants.tenant_id)
+            .join(User.__table__, users.id == grants.owner_user_id)
+            .where(
+                eligible,
+                grants.device_id == device,
+                or_(
+                    grants.last_scan_at.is_(None),
+                    grants.last_scan_at <= utc_now_naive() - timedelta(minutes=5),
+                ),
+            )
+            .order_by(grants.last_scan_at.asc(), grants.id.asc())
+            .limit(max(1, min(int(limit), 100)))
+        ).all()
+    queued = sum(request_sync(int(grant), int(owner), int(tenant)) for grant, owner, tenant in rows)
+    return {
+        "status": "device_binding_required" if unbound else "active",
+        "unbound_grants": int(unbound or 0),
+        "queued": queued,
+        "observations_recovered": recovered,
+    }
 
 
 def _loop() -> None:
@@ -90,6 +153,20 @@ def _load_grant(grant_id: int, owner_id: int, tenant: int) -> LocalFileGrant | N
         )
         if row is None:
             return None
+        if row.device_id:
+            from app.db.models.user import User
+
+            owner = (
+                db.query(User)
+                .filter(
+                    User.id == int(owner_id),
+                    User.tenant_id == int(tenant),
+                    User.is_active.is_(True),
+                )
+                .first()
+            )
+            if owner is None:
+                return None
         db.expunge(row)
         return cast(LocalFileGrant, row)
 
@@ -116,6 +193,8 @@ def _mark_status(
             .first()
         )
         if row is None:
+            return
+        if not row.is_active and status != "revoked":
             return
         row.scan_status = status
         row.scan_error = str(error or "")[:2000]
@@ -165,7 +244,7 @@ def _access_context(owner_id: int, tenant: int):
 
 def _sync_grant(grant_id: int, owner_id: int, tenant: int) -> None:
     grant = _load_grant(grant_id, owner_id, tenant)
-    if grant is None:
+    if grant is None or not _on_current_device(grant):
         return
     if not grant.is_active:
         _purge_grant(grant_id, owner_id, tenant)
@@ -201,6 +280,8 @@ def _sync_grant(grant_id: int, owner_id: int, tenant: int) -> None:
                     skipped += 1
                     continue
                 digest = _sha256(candidate.path)
+                if not _still_active(grant_id, owner_id, tenant):
+                    return
                 if state is not None and state.status == "indexed" and state.sha256 == digest:
                     _touch_document(
                         state.id, owner_id, tenant, candidate.size_bytes, candidate.mtime_ns
@@ -213,6 +294,8 @@ def _sync_grant(grant_id: int, owner_id: int, tenant: int) -> None:
                     else _document_id(grant_id, candidate.relative_path)
                 )
                 text, parser, parser_meta = extract_text(candidate.path)
+                if not _still_active(grant_id, owner_id, tenant):
+                    return
                 with tenant_scope(tenant):
                     result = service.ingest_document(
                         dataset_id=DATASET_ID,
@@ -260,6 +343,8 @@ def _sync_grant(grant_id: int, owner_id: int, tenant: int) -> None:
                     details={"grant_id": int(grant_id), "path": path, "error": str(exc)[:300]},
                 )
 
+    if not _still_active(grant_id, owner_id, tenant):
+        return
     _purge_missing(grant_id, owner_id, tenant, seen, service, access)
     _mark_status(
         grant_id,
@@ -275,7 +360,18 @@ def _sync_grant(grant_id: int, owner_id: int, tenant: int) -> None:
 
 def _still_active(grant_id: int, owner_id: int, tenant: int) -> bool:
     grant = _load_grant(grant_id, owner_id, tenant)
-    return bool(grant and grant.is_active)
+    return bool(grant and grant.is_active and _on_current_device(grant))
+
+
+def _on_current_device(grant: LocalFileGrant) -> bool:
+    from app.utils.deployment import is_desktop_mode
+    from app.utils.device_system.device_identity import get_stable_device_id
+
+    # Legacy unbound grants remain usable through their explicit manual path;
+    # autonomous discovery above never selects them.
+    return not grant.device_id or bool(
+        is_desktop_mode() and grant.device_id == get_stable_device_id()
+    )
 
 
 def _existing_document(

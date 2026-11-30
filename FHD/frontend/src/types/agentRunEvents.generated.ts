@@ -33,6 +33,7 @@ export type AgentRunEventType =
   | 'llm.failed'
   | 'memory.failed'
   | 'memory.recalled'
+  | 'observation.deferred'
   | 'observation.recorded'
   | 'planner.blocked'
   | 'planner.completed'

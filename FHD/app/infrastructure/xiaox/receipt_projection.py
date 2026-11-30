@@ -29,11 +29,11 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
     classification_metadata,
     classify_runtime_result,
-    failure_diagnostics,
     model_unsettled,
     receipt_settled_failure,
     receipt_state,
     receipt_verified,
+    runtime_failure_diagnostics,
 )
 from app.infrastructure.xiaox.binding import (
     _KEY,
@@ -144,7 +144,7 @@ def project_receipt_state(
             error="",
         )
     result["artifacts"] = [artifact.to_dict() for artifact in run.artifacts]
-    result.update(failure_diagnostics(run, result))
+    result.update(runtime_failure_diagnostics(run, result))
     fingerprint = canonical_digest(
         {
             "goal": run.metadata.get("runtime_goal_digest"),

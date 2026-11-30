@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -16,7 +15,7 @@ from app.application.enterprise_cognition.outcomes import (
     reconcile_pending_outcomes,
     recover_terminal_outcome,
 )
-from tests.test_application.test_enterprise_outcomes import NOW, snapshot
+from tests.test_application.test_enterprise_outcomes import NOW, completed_run, snapshot
 from tests.test_application.test_enterprise_outcomes import runtime as runtime
 
 KEY = "enterprise_outcome_recovery"
@@ -69,8 +68,7 @@ def test_sql_due_filter_precedes_limit_and_skips_unrelated_or_malformed_rows(run
 
     with runtime.sessions.begin() as db:
         db.get(AgentRunRecord, ordinary.run_id).payload_json = "not valid JSON"
-    delayed = copy.deepcopy(runtime.run)
-    delayed.run_id = "delayed-outcome"
+    delayed = completed_run()
     delayed.metadata[KEY] = {"status": "pending", "next_attempt_at": 5000}
     runtime.repo.save(delayed)
     assert (
