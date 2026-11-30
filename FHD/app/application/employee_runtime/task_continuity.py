@@ -216,6 +216,17 @@ def _retired(task_id: str = "") -> dict[str, Any]:
     }
 
 
+def retired_continuity_command(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Reject retired commands without reading or revealing any original task."""
+    operation = str(payload.get("op") or "")
+    task_id = str(payload.get("agent_run_id") or payload.get("task_id") or "")
+    if operation not in _CANONICAL_ACTIONS or (
+        task_id and not task_id.startswith("run_") and operation != "read"
+    ):
+        return _retired(task_id)
+    return None
+
+
 class TaskContinuityRuntime:
     """Compatibility reader and thin dispatcher; AgentOrchestrator owns execution."""
 
@@ -315,12 +326,8 @@ class TaskContinuityRuntime:
 
         operation = str(payload.get("op") or "")
         task_id = str(payload.get("agent_run_id") or payload.get("task_id") or "")
-        # Reject retired commands without loading, modifying, or guessing the
-        # identity of any historical receipt. This response reveals no task data.
-        if operation not in _CANONICAL_ACTIONS or (
-            task_id and not task_id.startswith("run_") and operation != "read"
-        ):
-            return _retired(task_id)
+        if rejected := retired_continuity_command(payload):
+            return rejected
         context = dict(self._trusted_context)
         denial = validate_actor_context(context)
         if denial:
@@ -676,6 +683,17 @@ def continuity_requested(task: str, input_data: dict[str, Any] | None) -> bool:
     )
 
 
+def continuity_command(task: str, payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize only explicit continuity input; this performs no I/O or authorization."""
+    body = dict(payload or {})
+    if not continuity_requested(task, body):
+        return None
+    body["op"] = str(body.get("continuity_action") or "").strip() or (
+        "start" if "steps" in body else "resume"
+    )
+    return body
+
+
 def maybe_continue_employee_task(
     employee_id: str,
     task: str,
@@ -688,18 +706,17 @@ def maybe_continue_employee_task(
     gate: Gate | None = None,
 ) -> dict[str, Any] | None:
     """Ordinary chat is untouched; explicit continuity uses the original core."""
-    body = dict(payload or {})
-    action = str(body.get("continuity_action") or "").strip()
-    text = str(task or "").strip()
-    if not continuity_requested(task, body):
+    body = continuity_command(task, payload)
+    if body is None:
         return None
     if not workspace_root:
         return _failure("continuity_workspace_missing", "任务连续性需要受信工作区")
-    body["op"] = action or ("start" if "steps" in body else "resume")
     runtime = TaskContinuityRuntime(
         ledger_path(workspace_root),
         workspace=workspace_root,
         runtime_context=runtime_context,
         gate=gate,
     )
-    return runtime.dispatch(employee_id, text, body, user_id=user_id, session_id=session_id)
+    return runtime.dispatch(
+        employee_id, str(task or "").strip(), body, user_id=user_id, session_id=session_id
+    )

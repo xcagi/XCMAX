@@ -100,16 +100,24 @@ def catalog_bootstrap(changed: list[str], head: str) -> dict | None:
     base_files = set(git("ls-tree", "-rz", "--name-only", base).split("\0")) - {""}
     if SCOPE_CATALOG in base_files:
         return None  # This one-time route cannot authorize catalog updates.
-    actual = set(git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")) - {""}
+    actual = set(
+        git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
+    ) - {""}
     if SCOPE_CATALOG not in actual or not actual <= CATALOG_BOOTSTRAP_PATHS:
-        raise ValueError("catalog bootstrap must be isolated from product and dependency changes")
+        raise ValueError(
+            "catalog bootstrap must be isolated from product and dependency changes"
+        )
     entries = {}
     for line in git("ls-tree", "-r", "HEAD").splitlines():
         mode, _, blob, path = line.split(maxsplit=3)
         entries[path] = (mode, blob)
     if any(path not in entries or entries[path][0] != "100644" for path in actual):
-        raise ValueError("catalog bootstrap cannot delete, redirect or make executable its inputs")
-    raw = subprocess.check_output(["git", "-C", str(REPO_ROOT), "show", f"HEAD:{SCOPE_CATALOG}"])
+        raise ValueError(
+            "catalog bootstrap cannot delete, redirect or make executable its inputs"
+        )
+    raw = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "show", f"HEAD:{SCOPE_CATALOG}"]
+    )
     catalog = json.loads(raw)
     groups = catalog.get("groups")
     if (
@@ -160,7 +168,9 @@ def catalog_bootstrap(changed: list[str], head: str) -> dict | None:
                     if any(fnmatch.fnmatchcase(path, p) for p in patterns)
                 )
     floor = json.loads(git("show", f"{base}:FHD/config/business_contract_floor.json"))
-    required = {"FHD/" + node.split("::", 1)[0] for node in floor["required_tests"].values()}
+    required = {
+        "FHD/" + node.split("::", 1)[0] for node in floor["required_tests"].values()
+    }
     if not required <= base_files or not required <= entries.keys():
         raise ValueError("missing original required business contract")
     if not mapped:
@@ -443,7 +453,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--category", choices=sorted(CATEGORY_MODE))
-    scope.add_argument("--all", action="store_true", help="一次读取 diff 并输出全部分类")
+    scope.add_argument(
+        "--all", action="store_true", help="一次读取 diff 并输出全部分类"
+    )
     parser.add_argument("--base", default="", help="base SHA/ref（PR 用 base.sha）")
     parser.add_argument("--head", default="", help="head SHA/ref（PR 用 head.sha）")
     parser.add_argument("--json", action="store_true", help="打印机器可读结果")
@@ -462,12 +474,16 @@ def main(argv: list[str] | None = None) -> int:
         and args.scope_report is not None
         and (args.base or args.head)
     ):
-        parser.error("push scope uses the original event, not caller-provided base/head")
+        parser.error(
+            "push scope uses the original event, not caller-provided base/head"
+        )
 
     changed = _changed_files(args.base, args.head) if args.base and args.head else []
     bootstrap = (
         catalog_bootstrap(changed, args.head)
-        if args.base and args.head and (args.all or args.category in CATALOG_PRODUCT_CATEGORIES)
+        if args.base
+        and args.head
+        and (args.all or args.category in CATALOG_PRODUCT_CATEGORIES)
         else None
     )
     if args.all:
@@ -504,7 +520,9 @@ def main(argv: list[str] | None = None) -> int:
             "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
             "changed_count": len(changed),
             "decisions": decisions,
-            "reason": ("changed_paths" if changed else "empty_or_unavailable_diff_run_all"),
+            "reason": (
+                "changed_paths" if changed else "empty_or_unavailable_diff_run_all"
+            ),
         }
         if bootstrap:
             report.update(

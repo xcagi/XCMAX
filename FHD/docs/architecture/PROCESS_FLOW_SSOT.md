@@ -606,7 +606,7 @@ Codex 通过原工具目录自动发现 `task_plan_read` 与 `task_plan_revise`�
 | 002.08 | 每个节点保存直接父 ID，经同一原计划追溯根；执行叶绑定原 task/run | 工程接通；拒绝移动已存在分支身份及伪造调用关联 |
 | 002.09 | 原子、复合节点和多层嵌套使用同一严格协议 | 工程接通；三级以上 SQL 集成链路有明确夹具边界 |
 | 002.10 | 目标归属树与叶依赖 DAG 分离，共用 graphlib 和原 PlanGraph 校验 | 工程接通；自引用、祖先依赖、跨分支环和非法引用被拒绝 |
-| 002.11 | 所有当前计划、调用映射和修订保存在原 SQL AgentRun 账本 | 工程接通；不设第二事实源，SQLite 恢复已覆盖，生产 PostgreSQL 另验 |
+| 002.11 | 所有当前计划、调用映射和修订保存在原 SQL AgentRun 账本 | 工程接通；不设第二事实源，SQLite 恢复与首版候选 PostgreSQL 合同已覆盖，生产实例另验 |
 | 002.12 | 保存完整提案、前版本摘要、树摘要、原因和策略 | 工程接通；版本 CAS、同提案重放及陈旧快照保护有回归 |
 | 002.13 | 同一 SDK 可对任意未完成复合节点提交下一层局部细化 | 工程接通；自主递归决策模型待验 |
 | 002.14 | 模型按剩余资源决定深度，宿主限制深度 8、非根节点 128、单次子节点 32、修订 64 | 工程接通；数值为安全上限，不强制模型拆到上限 |
@@ -624,7 +624,7 @@ Codex 通过原工具目录自动发现 `task_plan_read` 与 `task_plan_revise`�
 | 002.26 | 新观察可触发原 SDK 下一轮局部修订，历史效果与剩余缺口保留 | 工程接通；未知效果不重发，不自动替换已提交失败操作 |
 | 002.27 | 未执行直接子节点可替换，移除旧子树时完整重验依赖和覆盖 | 工程接通；不受旧 split_request_sha256 整份冻结清单限制 |
 | 002.28 | 已提交叶及祖先、已消费依赖、原调用身份和原回执不可重解释 | 工程接通；读操作也复用原叶调用，换 call_id 不触发重复业务 |
-| 002.29 | 原 SQL guarded transaction 内局部版本 CAS，根归属与计划提交原子一致 | 工程接通；回滚和重开仓储后恢复有 SQLite 回归，生产并发另验 |
+| 002.29 | 原 SQL guarded transaction 内局部版本 CAS，根归属与计划提交原子一致 | 工程接通；回滚、重开仓储和并发归属有 SQLite/PostgreSQL 回归，生产并发另验 |
 | 002.30 | 修订重验全树覆盖、依赖、当前能力、权限、资源与预算 | 工程接通；旧核验报告不能证明新版本完成 |
 | 002.31 | 复用原根预算、已用量、预留与独立核验额度；后代不新增预算池 | 工程接通；层级额度仅进一步收窄 |
 | 002.32 | 模型可按节点分配预算，子额度总和及单额度不得超过父范围 | 工程接通；跨子树消费按原 SQL 调用去重计算，不以模型成本估计扣账 |
@@ -647,11 +647,11 @@ Codex 通过原工具目录自动发现 `task_plan_read` 与 `task_plan_revise`�
 
 ### 11.3 验收口径与保留边界
 
-最终范围测试使用本任务独立环境和仓库内 vendored LangGraph 来源校验。新增覆盖位于 `tests/domain/test_hierarchical_plan.py`、`tests/test_application/test_xiaox_hierarchy_binding.py`、`test_xiaox_hierarchy_tools.py`、`test_xiaox_hierarchy_authority.py` 与 `tests/test_agent_runtime_hierarchy_integration.py`，并联测受改动影响的现役桥接、预算、SQL 保存、SDK 补偿、核验、恢复和状态消费者。层级 SQL 合同复用原 `admission_sessions` 在 SQLite/PostgreSQL 两种后端参数化，并加入原 `Agent PostgreSQL transactions` CI 作业；原身份、角色及会话证据在账本同一数据库内重验，不 mock 发布授权。最终精确数量、源码摘要与命令在本 PR 冻结验证记录登记；不把重叠子套件通过数相加，也不以旧 #3809 的 PostgreSQL 绿灯替代新增代码的验收。
+范围测试使用本任务独立环境和仓库内 vendored LangGraph 来源校验。新增覆盖位于 `tests/domain/test_hierarchical_plan.py`、`tests/test_application/test_xiaox_hierarchy_binding.py`、`test_xiaox_hierarchy_tools.py`、`test_xiaox_hierarchy_authority.py` 与 `tests/test_agent_runtime_hierarchy_integration.py`，并联测受改动影响的现役桥接、预算、SQL 保存、SDK 补偿、核验、恢复和状态消费者。层级 SQL 合同复用原 `admission_sessions` 在 SQLite/PostgreSQL 两种后端参数化，并加入原 `Agent PostgreSQL transactions` CI 作业；原身份、角色及会话证据在账本同一数据库内重验，不 mock 发布授权。最终精确数量、源码摘要与命令在本 PR 冻结验证记录登记；不把重叠子套件通过数相加，也不以旧 #3809 的 PostgreSQL 绿灯替代新增代码的验收。
 
-2026-11-30 本地联合结果：**771 passed、81 skipped、0 failed，333.19 秒**，27 个去重模块；81 个跳过实例全部为缺少 CI PostgreSQL 服务，其中新层级 SQL 合同 21 个、原生命周期合同 60 个。测试启动提交为 `9f5e77689b01f7a1d87bac4d3709439cfb1d7fe1`，同时合并主干 `6c0e5720fe44bf3094290227d4d2e54ccc67cb6f` 的治理更新；46 个受测生产/测试文件执行前后 SHA-256 一致，合并只调整 CI 目录、分类器及文档，最终提交须再核对这份文件身份。解释器 Python 3.12.14；实际依赖 pytest 9.2.0、SQLAlchemy 2.0.52、Pydantic 2.13.5、vendored LangGraph 1.2.10 / checkpoint 4.3.0。未执行完整锁文件同步或全仓覆盖率测试，生产锁版本及正式 CI 独立核对。
+2026-11-30 首轮本地结果：**771 passed、81 skipped、0 failed，333.19 秒**，27 个去重模块；81 个跳过实例全部为缺少 CI PostgreSQL 服务，其中新层级 SQL 合同 21 个、原生命周期合同 60 个。测试启动提交为 `9f5e77689b01f7a1d87bac4d3709439cfb1d7fe1`，同时合并主干 `6c0e5720fe44bf3094290227d4d2e54ccc67cb6f` 的治理更新；46 个受测生产/测试文件执行前后 SHA-256 一致，合并只调整 CI 目录、分类器及文档；首版发布与这组文件一致，后续修正按新的源码快照单独验证。解释器 Python 3.12.14；实际依赖 pytest 9.2.0、SQLAlchemy 2.0.52、Pydantic 2.13.5、vendored LangGraph 1.2.10 / checkpoint 4.3.0。未执行完整锁文件同步或全仓覆盖率测试，生产锁版本及正式 CI 独立核对。
 
-范围命令（cwd=`FHD`）：
+修正后的联合范围命令（cwd=`FHD`）；前 27 模块沿用首轮范围，末 6 模块对应 CI 暴露的现役接缝：
 
 ```bash
 python -m pytest \
@@ -682,13 +682,33 @@ python -m pytest \
   tests/application/test_employee_runtime_tool_scope.py \
   tests/application/test_employee_runtime_write_approval.py \
   tests/application/test_employee_memory_isolation.py \
-  --no-cov -q --junitxml=002-final-scope.xml
+  tests/test_application/test_xiaox_workbook_write.py \
+  tests/test_application/test_xiaox_workbook_receipt_recovery.py \
+  tests/application/test_employee_runtime_scheduler.py \
+  tests/test_application/test_workspace_resume_persistence.py \
+  tests/test_application/test_continuity_canonical.py \
+  tests/test_routes/test_xcmax_admin_cov.py \
+  --no-cov -q --junitxml=002-correction-scope.xml
 ```
 
-主干冲突解决后的独立治理验证：`python -m unittest scripts.dev.test_change_classifier` 55 项通过，`tests/test_ci/test_pr_test_scope.py` 55 项通过；前者的预期参数拒绝信息不是测试失败。此两组不计入上述 771。静态检查、源码增长请求与提交前自检继续按仓库门禁执行；填写增长理由不构成人工架构批准。
+首版发布提交 `0639d7169d596f5132dfb797aea19567b2bcd14c` 的 [Agent PostgreSQL transactions](https://github.com/xcagi/XCMAX/actions/runs/46374359990/job/141698281846) 成功。原始 JUnit 中新增层级 SQL 合同为 42 项：SQLite 21、PostgreSQL 21，均无失败、无跳过；归档 SHA-256 为 `7dc1cbb1343af2d9050e75ef59527ca6ed234f0ac6b04f63699a7e5047e7440b`。这补充了该候选的 PostgreSQL 证据，不替代后续修正提交的 CI。
 
-三级集成用例沿真实隔离 SQL 客户表、可信 actor/审批、LangGraph 和 AgentToolExecutor 创建两个客户，重新构造 repository、binding store 和 bridge 后复用原调用，检查没有第二次业务写入，然后才执行独立原目标评审。模型传输是显式夹具；这证明接缝与本地业务证据链，不证明模型自主能力或企业结果。环境未配置可用的实际模型路由、运行资格回执及真实企业样本，002.46/002.48 保持 BLOCKED_REAL。未安装 PostgreSQL、未配置测试连接的条件用例记录为 skipped，不计成功。
+首版 CI 同时发现实际问题：祖先校验误拒绝宿主自动生成的工作簿子任务身份，5 个可空值类型错误，以及 `goal_verifier.py` 超过既有 40,000 字节结构门槛。本地修正源码提交 `61c86a68aa17fc7ec5025dfc5744ea3545d42a12` 保留原身份校验，仅识别原 SQL 中可证明的宿主默认值；补足类型不变量；将原有纯回执投影原样移入已有 `goal_review_models.py`，没有放宽结构阈值。其 29 模块联合结果为 **815 passed、81 skipped、1 failed，388.86 秒**，49 个受测文件执行前后摘要一致。唯一失败为真实 LibreOfficeDev 26.8 alpha 计算引擎退出 134，原业务回执仍保留、核验保持 blocked；失败不计成功。
+
+完整 CI 又暴露非聊天 Cron 的会话版本误判、旧 continuity 必拒绝结果被层级读取遮盖，以及 #3809 已有 Cron 路由测试的伪造登录 fixture。本地源码提交 `c3ae914c3ab14df8e87eb5c4c4599fe8e40b0a9f` 只对原 SQL 能完整证明的非聊天 Cron 识别相关身份；复用原 continuity 纯拒绝判定，canonical 命令和历史读取仍经过原权限门；路由测试改用原真实 SQL actor/session/tenant 夹具。没有修改生产路由鉴权或新增仓储、进程、调度协议。最终精确范围结果绑定该源码快照登记，不用重叠定向套件的通过数累加。
+
+最终本地修正范围结果为 **1012 passed、81 skipped、1 failed，474.90 秒**，33 个去重模块；54 个受测生产/测试文件在执行前后 SHA-256 完全一致，源码身份为上述 `c3ae914c3ab`。81 个跳过仍全部为未配置本地 PostgreSQL 服务；唯一失败是原真实 Calc 单例，本轮记录引擎退出 137，核验仍为 inconclusive/blocked，没有重发原业务。该结果不是全绿；首版 CI 的其他代码失败场景已在这份同源范围中通过。发布树另行逐文件核对这些摘要，正式 CI 只认新的候选 HEAD 与实际 merge source。
+
+发布前共享分支再次前移，已合并 main `32193320f63fad22d77af4ed99a10b5857c55ec6`（#3827）及 #3809 并行修正 `62d074141457746db24e18522aecba7e4e07dd2b`。本地合解源码为 `a2d8c9b5c6d02d358a1f6ac42862778809767c4a`：上述 54 文件中 50 个保持字节一致，4 个变化文件只涉及纯核验投影复用及 SQL 类型/重复检查收敛。合解后核验 2 模块 **91 passed（55.84 秒）**；SQL/恢复/集成 3 模块 **53 passed、21 PostgreSQL skipped（23.10 秒）**，执行前后源码一致；权限与现役入口另 **87 passed（40.37 秒）**。这些是重叠定向证据，不相加为新一轮全套结果。保留完整 trusted_context 的首次身份检查与真实 SQL 路由认证测试，原并行修复的合法投影搬迁保留且只留一份实现。
+
+真实 Calc 的进一步诊断取得原生 `std::bad_alloc` 和退出码 134；地址空间仍为原 2 GiB，CPU/文件限制未放宽。收敛线程和 allocator 的环境试验同样失败，不能记作修复；初版 CI 对该单例明确为 skipped。这是当前宿主引擎验收阻塞，原层级效果和回执并未重发。引擎入口、限额和测试文件与 #3809 原 `654e0626` 相同，具体原生分配栈未取得，不宣称引擎缺陷已经修复。
+
+新主干合并后的独立治理验证：仓根 `python -m unittest scripts.dev.test_change_classifier` **56 passed**；FHD 的 `test_pr_test_scope`、`test_backend_shards`、`test_workflow_gate_contracts`、`test_business_contract_evidence` 共 **440 passed（36.63 秒）**，其中范围模块从 55 增至 79 项。前端分片原生测试为 **3 passed、3 环境失败**（本地未安装 Vitest），未计成功；正式 CI 用其原依赖环境另验。恢复两条层级领域/集成测试的未来映射，不修改本次 PR 的受信第一父目录或缩减范围。静态检查、源码增长请求与提交前自检继续按仓库门禁执行，填写增长理由不构成人工架构批准。
+
+三级集成用例沿真实隔离 SQL 客户表、可信 actor/审批、LangGraph 和 AgentToolExecutor 创建两个客户，重新构造 repository、binding store 和 bridge 后复用原调用，检查没有第二次业务写入，然后才执行独立原目标评审。模型传输是显式夹具；这证明接缝与本地业务证据链，不证明模型自主能力或企业结果。环境未配置可用的实际模型路由、运行资格回执及真实企业样本，002.46/002.48 保持 BLOCKED_REAL。本地未配置 PostgreSQL 测试连接的条件用例记录为 skipped，不计成功；远端 CI 的实际回执按各自提交单独登记。
 
 当前已提交叶均保留原语义。明确未产生效果的失败可沿原精确重试规则处理，但“不改动失败历史而以另一业务操作替代该叶”尚无层级替代协议；这类情况安全阻塞。未知效果不得重新派发。复合目标的语义充分性仍由原目标评审判定，字符串去重、原文引文和声明覆盖不能证明所有自然语言条件已经识别。经验读取仅在相同授权范围内提供去除业务正文的策略摘要，失败、阻塞和无完整独立报告的历史不会标记为 verified。
+
+[独立安全评审 P2](https://github.com/xcagi/XCMAX/pull/3809#discussion_r4736211247) 仍为未决：#3827 加强受信目录、push 身份及必需节点保留，但同路径测试内容哈希仍来自候选源码，不证明断言没有被削弱。该边界在 002 之前已存在，不能因归属较早或 CI 通过而宣布解决；保留原独立评审与主序列合入要求，不用自填豁免替代批准。
 
 建议验收指标保持原定义：不必要拆分率 ≤5%，必要子目标覆盖 100%，循环/非法依赖/越权拦截 100%，全局预算突破、重启后已提交任务丢失、已完成业务重复执行及父任务虚假成功均为 0，多层递归真实验收成功率 ≥95%。这些数字不是当前实测值。真实评估须预先冻结样本及成功标准，分母包含失败、阻塞和跳过；样本身份、代码提交、模型/路由、原任务与业务回执必须能逐一对应。缺样本或环境时保留未验，不以本地断言推导生产百分比。

@@ -50,14 +50,14 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     model_unsettled,
     receipt_state,
 )
-from app.domain.task_lifecycle.agent_runtime_results import (
-    review_evidence_view as _review_evidence_view,
-)
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     preserves_source_bindings as _preserves_source_bindings,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    review_evidence_view as _review_evidence_view,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     review_judgments as _review_judgments,

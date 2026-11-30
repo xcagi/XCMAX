@@ -281,6 +281,18 @@ class EmployeeAgent:
             payload["workspace_root"] = workspace_root
         logger.info("employee_agent_run task_len=%s", len(task or ""))
         try:
+            from app.application.employee_runtime.task_continuity import (
+                continuity_command,
+                retired_continuity_command,
+            )
+
+            # A retired command has no execution or data-read path. Preserve its
+            # original explicit rejection before asking about any parent ledger;
+            # canonical commands and historical reads still need every gate.
+            if not scoped_workbook and workspace_root:
+                command = continuity_command(task, payload)
+                if command is not None and (rejected := retired_continuity_command(command)):
+                    return rejected
             from app.application.employee_runtime.agent_runner import _employee_runtime_context
             from app.infrastructure.xiaox.hierarchy_tools import (
                 narrow_hierarchy_actions,
@@ -288,7 +300,7 @@ class EmployeeAgent:
             )
 
             _, _, context_keys = narrow_hierarchy_actions(
-                _employee_runtime_context(employee_id, runtime_context, workspace_root), None, None
+                _employee_runtime_context(employee_id, trusted_context, workspace_root), None, None
             )
             trusted_context = scoped_hierarchy_data(trusted_context, context_keys) or {}
             payload = scoped_hierarchy_data(payload, context_keys) or {}
