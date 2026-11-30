@@ -671,7 +671,7 @@ function onComposerInput(event: Event) {
   // Read the original editor DOM without replacing its live selection.
   if (event.target === composerInput()) messageInput.value = readComposerText()
 }
-watch(chatSender, () => {
+watch(chatSender, (_sender, _previous, onCleanup) => {
   const input = composerInput()
   if (!input) return
   input.id = 'messageInput'
@@ -679,6 +679,28 @@ watch(chatSender, () => {
   input.setAttribute('aria-multiline', 'true')
   input.setAttribute('aria-label', '消息')
   input.setAttribute('aria-describedby', 'chat-composer-status')
+  // Preserve the original textarea's integer outer height while the native
+  // editor keeps its fractional line boxes, live selection and automatic wrap.
+  const paddingBottom = Number.parseFloat(getComputedStyle(input).paddingBottom)
+  if (typeof ResizeObserver !== 'undefined' && Number.isFinite(paddingBottom)) {
+    let frame: number | undefined
+    const observer = new ResizeObserver(([entry]) => {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        frame = undefined
+        const currentPadding = Number.parseFloat(getComputedStyle(input).paddingBottom)
+        const height = entry.borderBoxSize?.[0]?.blockSize ?? input.getBoundingClientRect().height
+        const contentHeight = height - currentPadding
+        const nextPadding = Math.round(contentHeight + paddingBottom) - contentHeight
+        if (nextPadding !== currentPadding) input.style.paddingBottom = `${nextPadding}px`
+      })
+    })
+    observer.observe(input, { box: 'border-box' })
+    onCleanup(() => {
+      observer.disconnect()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    })
+  }
   syncComposerText(messageInput.value)
 }, { flush: 'post' })
 // Host fills, restored drafts, voice transcription and send/clear all update
