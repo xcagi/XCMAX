@@ -678,6 +678,29 @@
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
         "FHD/tests/test_services/test_tools_workflow_registered_branch_cov2.py"
       ]
+    },
+    {
+      "name": "xiaox-goal-review-shared-fixture",
+      "reason": "Shared goal-review fixture feeds the original verifier, repair, loop-observation and forward-recovery consumers; keep every existing assertion and scope them from the trusted mainline catalog.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_goal_review.py"
+      ],
+      "backend": [
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_application/test_goal_review_repair.py",
+        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
+        "FHD/tests/test_application/test_goal_review_segments.py",
+        "FHD/tests/test_application/test_loop_observation.py",
+        "FHD/tests/test_application/test_model_quality_feedback.py",
+        "FHD/tests/test_application/test_react_progress_contract.py",
+        "FHD/tests/test_application/test_run_trace_quality.py",
+        "FHD/tests/test_application/test_xiaox_forward_repair.py",
+        "FHD/tests/test_application/test_xiaox_goal_source_evidence.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
+        "FHD/tests/test_application/test_xiaox_runtime.py",
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
+      ]
     }
   ]
 }
