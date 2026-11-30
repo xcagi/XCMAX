@@ -19,12 +19,26 @@ from modstore_server.employee_change_request_submission import (
 from modstore_server.employee_change_request_verification import (
     ChangeConflict,
     ChangeWriteUnconfirmed,
+)
+from modstore_server.employee_change_request_verification import (
     _git_suggestions as _git_suggestions,
+)
+from modstore_server.employee_change_request_verification import (
     _guard_under_workspace as _guard_under_workspace,
+)
+from modstore_server.employee_change_request_verification import (
     _maybe_run_post_apply_consistency as _maybe_run_post_apply_consistency,
+)
+from modstore_server.employee_change_request_verification import (
     _maybe_run_post_apply_pytest as _maybe_run_post_apply_pytest,
+)
+from modstore_server.employee_change_request_verification import (
     _request_post_apply_self_repair as _request_post_apply_self_repair,
+)
+from modstore_server.employee_change_request_verification import (
     _run_post_apply_verification as _run_post_apply_verification,
+)
+from modstore_server.employee_change_request_verification import (
     file_baseline,
     git_workspace_baseline,
     locked_change_target,
@@ -139,6 +153,7 @@ def _persist_attempt(
 ) -> str:
     """Conditional settlement cannot undo another approval or replay an uncertain write."""
     from sqlalchemy import update
+
     from modstore_server.models import EmployeeChangeRequest
 
     blob = json.dumps(data, ensure_ascii=False)
@@ -187,6 +202,7 @@ def apply_employee_change_request(
 ) -> Dict[str, Any]:
     """Claim once, compare the original worktree, apply atomically, then verify."""
     from sqlalchemy import update
+
     from modstore_server.change_merge import change_data, resolve_conflict
     from modstore_server.incident_bus import publish
     from modstore_server.integrations.ops_action_handlers import repo_root
@@ -616,6 +632,7 @@ def reject_employee_change_request(
     rejected_by_user_id: int,
 ) -> Dict[str, Any]:
     from sqlalchemy import update
+
     from modstore_server.models import EmployeeChangeRequest, User, get_session_factory
 
     with get_session_factory()() as session:
