@@ -8,9 +8,9 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { probeTools } from './tool_preflight.mjs';
 import {
@@ -64,6 +64,8 @@ import {
   buildPushedPrRequest,
   describePushedPrFailure,
   ensurePullRequestForPushedBranch,
+  parseGithubRepoFull,
+  readGithubRepositoryIdentity,
   requirePrUrlAfterPush,
   shouldOpenPrForPushedTask,
 } from './pushed_branch_pr.mjs';
@@ -1156,27 +1158,68 @@ async function waitForMeaningfulChanges(taskDir, timeoutMs = 900_000, baseHead =
   return false;
 }
 
-async function pushBranch(taskDir, branch) {
+function publicationDestination(value, cwd) {
+  let url = String(value || '').trim();
+  const github = parseGithubRepoFull(url);
+  if (github) return { url, key: `github:${github.toLowerCase()}` };
+  if (/^file:/i.test(url)) url = fileURLToPath(url);
+  if (isAbsolute(url) || !/^[^/]+:/.test(url)) url = realpathSync(resolve(cwd, url));
+  return { url, key: url };
+}
+
+async function pushBranch(taskDir, branch, repoUrl = '') {
+  const declaredTarget = String(repoUrl || '').trim();
+  let commitSha = '';
   try {
-    await git(taskDir, ['push', '-u', 'origin', branch]);
-    return true;
-  } catch (e) {
-    // origin push may fail for file:// or missing HTTP git daemon / auth
-    console.log(`[e2e-agent] push to origin failed (will try bareRepo): ${String(e).slice(0, 200)}`);
+    commitSha = (await git(taskDir, ['rev-parse', '--verify', 'HEAD^{commit}'])).trim();
+    if (!/^[0-9a-f]{40}$/.test(commitSha)) throw new Error('publication_candidate_missing');
+  } catch {
+    console.error('[e2e-agent] publication_candidate_unconfirmed');
+    return { pushed: false, commit_sha: '' };
+  }
+  const publication = { pushed: false, commit_sha: commitSha, target: '' };
+  const publish = async remote => {
+    const ref = `refs/heads/${branch}`;
+    await git(taskDir, ['push', remote, `${commitSha}:${ref}`]);
+    if ((await git(taskDir, ['ls-remote', '--heads', remote, ref])).trim() !== `${commitSha}\t${ref}`) {
+      throw new Error('publication_remote_head_mismatch');
+    }
+  };
+  try {
+    let target = 'origin';
+    if (declaredTarget) {
+      const expected = publicationDestination(declaredTarget, process.cwd());
+      const urls = (await git(taskDir, ['remote', 'get-url', '--push', '--all', 'origin'])).trim().split(/\r?\n/);
+      if (urls.length !== 1 || !urls[0]) throw new Error('publication_origin_changed');
+      if (publicationDestination(urls[0], taskDir).key !== expected.key) {
+        const oldRepo = parseGithubRepoFull(declaredTarget), currentRepo = parseGithubRepoFull(urls[0]);
+        if (!oldRepo || !currentRepo) throw new Error('publication_origin_changed');
+        const execGh = async args => (await execFileAsync('gh', args, { cwd: taskDir, timeout: 60_000 })).stdout;
+        const oldIdentity = await readGithubRepositoryIdentity(oldRepo, execGh);
+        const currentIdentity = await readGithubRepositoryIdentity(currentRepo, execGh);
+        if (oldIdentity.repository_id !== currentIdentity.repository_id
+            || oldIdentity.repository !== currentIdentity.repository) throw new Error('publication_origin_changed');
+      }
+      target = expected.url;
+    }
+    await publish(target);
+    return { ...publication, pushed: true, target: declaredTarget ? 'declared_repository' : 'origin' };
+  } catch {
+    console.log('[e2e-agent] publication_unconfirmed，将保存本地恢复副本');
   }
   try {
     if (!existsSync(bareRepo)) {
       mkdirSync(bareRepo, { recursive: true });
       await execFileAsync('git', ['init', '--bare', bareRepo]);
     }
-    await git(taskDir, ['push', '-u', bareRepo, `HEAD:${branch}`]);
-    console.log(`[e2e-agent] pushed branch ${branch} to bareRepo ${bareRepo}`);
-    return true;
-  } catch (e) {
+    await publish(publicationDestination(bareRepo, process.cwd()).url);
+    console.log(`[e2e-agent] 本地恢复副本已保存 ${branch}；指定仓库发布状态不会因此改变`);
+    return { ...publication, pushed: !declaredTarget, target: 'local_recovery' };
+  } catch {
     // 无可用远端（origin 与 bareRepo 都不可推）：本地已 commit，
     // 结果通过 task_log 回传，不让整个任务因推送失败而崩。
-    console.error(`[e2e-agent] push to bareRepo ${bareRepo} also failed: ${String(e).slice(0, 300)}`);
-    return false;
+    console.error('[e2e-agent] publication_recovery_unconfirmed，原提交仍保留在工作区');
+    return publication;
   }
 }
 
@@ -1252,9 +1295,9 @@ async function finalizeTask(ws, task, taskDir, baseHead = '') {
     if (await headMovedFromBase(taskDir, baseHead)) {
       await checkTaskControl(task);
       if (candidateMode()) return settleCandidate(ws, task, taskDir, baseHead);
-      const pushedCommitted = await pushBranch(taskDir, task.work_branch);
+      const pushedCommitted = await pushBranch(taskDir, task.work_branch, task.repo_url);
       return settleAfterPush(ws, task, taskDir, baseHead, pushedCommitted,
-        pushedCommitted
+        pushedCommitted.pushed
           ? '[e2e-agent] 工具已自行 commit，分支已 push'
           : '[e2e-agent] 工具已自行 commit（无可用远端，结果见日志/本地分支）');
     }
@@ -1273,9 +1316,9 @@ async function finalizeTask(ws, task, taskDir, baseHead = '') {
   await git(taskDir, ['commit', '-m', `devfleet: ${task.title}`]);
   await checkTaskControl(task);
   if (candidateMode()) return settleCandidate(ws, task, taskDir, baseHead);
-  const pushed = await pushBranch(taskDir, task.work_branch);
+  const pushed = await pushBranch(taskDir, task.work_branch, task.repo_url);
   return settleAfterPush(ws, task, taskDir, baseHead, pushed,
-    pushed
+    pushed.pushed
       ? 'E2E agent 已完成 commit 与 push'
       : 'E2E agent 已完成 commit（无可用远端，结果见日志/本地分支）');
 }
@@ -1291,19 +1334,24 @@ async function settleCandidate(ws, task, taskDir, baseHead) {
 
 // 交付管道硬门：push 后由设备代理（系统侧）开 hold-merge PR，不依赖 Codex/Cursor 自觉。
 // 该开却开不出 → fail-closed（任务 failed，分支保留），禁止静默 completed。
-async function settleAfterPush(ws, task, taskDir, baseHead, pushed, okLog) {
+async function settleAfterPush(ws, task, taskDir, baseHead, publication, okLog) {
   taskSignal(task).throwIfAborted();
-  if (!pushed) {
+  if (publication?.pushed !== true || !/^[0-9a-f]{40}$/.test(publication.commit_sha || '')) {
     await failTask(ws, task, 'publication_not_verified: 原提交仍保留在工作区，未报告完成。');
     return false;
   }
-  const prUrl = pushed ? await openPullRequestAfterPush(ws, task, taskDir) : '';
-  const gate = requirePrUrlAfterPush(task, prUrl);
+  const pr = await openPullRequestAfterPush(ws, task, taskDir, publication.commit_sha);
+  const gate = requirePrUrlAfterPush(task, pr, process.env, publication.commit_sha);
   if (!gate.ok) {
     await failTask(ws, task, `[e2e-agent] FAIL-CLOSED ${gate.reason}`);
     return false;
   }
-  await reportCodeIdentity(task, taskDir, baseHead, pushed, prUrl);
+  try {
+    await reportCodeIdentity(task, taskDir, baseHead, publication, pr);
+  } catch (err) {
+    await failTask(ws, task, `publication_identity_unconfirmed: ${String(err).slice(0, 300)}`);
+    return false;
+  }
   send(ws, {
     type: 'task_progress',
     task_id: task.task_id,
@@ -1318,37 +1366,39 @@ async function settleAfterPush(ws, task, taskDir, baseHead, pushed, okLog) {
     content: okLog,
     level: 'info',
   });
-  if (pushed && task.auto_merge === true) {
+  if (task.auto_merge === true) {
     await requestMergeOnComplete(task, taskDir);
   }
   return true;
 }
 
-async function openPullRequestAfterPush(ws, task, taskDir) {
+async function openPullRequestAfterPush(ws, task, taskDir, expectedHead) {
   const decision = shouldOpenPrForPushedTask(task);
   const log = (content, level) => send(ws, { type: 'task_log', task_id: task.task_id,
     subtask_id: task.subtask_id, content, level });
   if (!decision.open) {
     if (decision.reason !== 'auto_merge_handled_by_merge_worker') log(`[e2e-agent] 未开 PR：${decision.reason}`, 'warn');
-    return '';
+    return null;
   }
   try {
     const execGh = async (args) => (await execFileAsync('gh', args, {
       cwd: taskDir, maxBuffer: 10 * 1024 * 1024, timeout: 60_000 })).stdout;
-    const pr = await ensurePullRequestForPushedBranch(buildPushedPrRequest(task), execGh);
+    const pr = await ensurePullRequestForPushedBranch(buildPushedPrRequest(task, process.env, expectedHead), execGh);
     log(`[e2e-agent] ${pr.created ? '已开 PR' : '复用已有 PR'}（hold-merge，未开 auto-merge）：${pr.url}`, 'info');
-    return pr.url;
+    return pr;
   } catch (err) {
     log(`[e2e-agent] push 成功但开 PR 失败（分支已保留）：${describePushedPrFailure(err)}`, 'error');
-    return '';
+    return null;
   }
 }
 
-async function reportCodeIdentity(task, taskDir, baseHead, pushed, prUrl = '') {
+async function reportCodeIdentity(task, taskDir, baseHead, publication, pr = null) {
   await postTaskReport(task, { status: 'completed', progress: 100,
-    content: JSON.stringify({ ...await sourceIdentity(taskDir), base_sha: baseHead,
-      branch: task.work_branch, pr_url: prUrl || null,
-      pushed, workspace_preserved: true, delivery: 'requires_mainline_and_customer_acceptance' }) });
+    content: JSON.stringify({ ...await sourceIdentity(taskDir, publication.commit_sha), base_sha: baseHead,
+      branch: task.work_branch, pr_url: pr?.url || null, repository_id: pr?.repository_id,
+      repository: pr?.repository,
+      pushed: publication.pushed, publication_target: publication.target,
+      workspace_preserved: true, delivery: 'requires_mainline_and_customer_acceptance' }) });
 }
 
 async function failTask(ws, task, content) {

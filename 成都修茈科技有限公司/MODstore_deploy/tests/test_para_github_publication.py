@@ -704,6 +704,10 @@ def test_publisher_reuses_same_remote_sha_and_pr_and_retains_pending_delivery(
     def command(args, **kw):
         calls.append(args)
         if args[0] == "node":
+            candidate_task = json.loads(args[-1])
+            assert candidate_task["candidate_sha"] == value["commit_sha"]
+            assert candidate_task["work_branch"] == value["branch"]
+            assert candidate_task["repo_url"] == "https://github.com/owner/repo.git"
             pull.append(
                 {
                     "number": 42,

@@ -655,7 +655,7 @@ def publish(env=os.environ, *, command=run_command, opener=read_management):
             script = """import {execFileSync} from 'node:child_process';
 const h = await import(process.argv[1]);
 const task = JSON.parse(process.argv[2]);
-const result = await h.ensurePullRequestForPushedBranch(h.buildPushedPrRequest(task),
+const result = await h.ensurePullRequestForPushedBranch(h.buildPushedPrRequest(task, process.env, task.candidate_sha),
   async args => execFileSync('gh', args, {encoding:'utf8', timeout:60000}));
 process.stdout.write(JSON.stringify(result));"""
             task = {
@@ -665,6 +665,7 @@ process.stdout.write(JSON.stringify(result));"""
                 "work_branch": branch,
                 "base_branch": "main",
                 "auto_merge": False,
+                "candidate_sha": target,
             }
             pr_env = {**execution_env, "PARA_GITHUB_ISSUE_NUMBER": str(state["issue_number"])}
             pr = json.loads(
