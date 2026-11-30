@@ -15,7 +15,6 @@ from typing import Any, Literal
 
 from sqlalchemy.exc import IntegrityError
 
-from app.application.agent_orchestrator.budget import apply_ai_budget_metadata
 from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_repository import get_agent_run_repository
@@ -33,6 +32,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
 )
 from app.domain.task_lifecycle.agent_runtime_results import base_runtime_result
+from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
@@ -44,12 +44,14 @@ from app.infrastructure.xiaox.policy import (
     RuntimeSettings,
     runtime_settings,
 )
+from app.infrastructure.xiaox.queued_runtime import admit_runtime_request
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 _PRIVATE_KEYS = frozenset(
     {
         "runtime_context",
+        "runtime_current_request_key",
         "goal_response",
         "verification_feedback",
         "runtime_goal_verification",
@@ -632,15 +634,8 @@ async def run_runtime_task_async(
                 _xiaox_system_prompt=system_prompt,
                 _xiaox_input_data=copy.deepcopy(input_data),
                 _xiaox_history=copy.deepcopy(history),
-                runtime_requests={
-                    request_key: {
-                        "digest": canonical_digest(requested),
-                        "state": "admitted",
-                        "turn_id": context["turn_id"],
-                        "created_at": utc_now_iso(),
-                    }
-                },
             )
+            admit_runtime_request(parent, request_key, digest, context["turn_id"])
             if start_paused or start_queued:
                 parent.status = "paused" if start_paused else "queued"
                 parent.metadata["xiaox_runtime"] = {
@@ -728,12 +723,7 @@ async def run_runtime_task_async(
                     _metadata["runtime_config"].setdefault(
                         "authorized_model_routes", authorized_routes
                     )
-                requests[request_key] = {
-                    "digest": digest,
-                    "state": "admitted",
-                    "turn_id": context["turn_id"],
-                    "created_at": utc_now_iso(),
-                }
+                admit_runtime_request(run, request_key, digest, context["turn_id"])
                 if queue_resume:
                     stage_queued_request(run, request_key, queued_payload)
                 else:

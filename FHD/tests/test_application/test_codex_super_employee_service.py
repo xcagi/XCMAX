@@ -46,7 +46,7 @@ def test_codex_super_employee_invoke_writes_outbox_when_dispatch_not_configured(
     # here so this test verifies the intended "dispatch not configured -> outbox -> queued"
     # contract deterministically on any machine (CI without a CLI, or a dev box with one).
     monkeypatch.setattr(svc, "_cli_reply_body", lambda text, context: "")
-    result = svc.invoke(user_id=1, message="修复登录问题", context={"source": "test"})
+    result = svc._invoke_native(user_id=1, message="修复登录问题", context={"source": "test"})
 
     dispatch = result["dispatch"]
     assert dispatch["status"] == "queued"
@@ -64,8 +64,8 @@ def test_codex_super_employee_list_messages_is_user_scoped(tmp_path: Path, monke
     monkeypatch.setenv("XCMAX_CODEX_CLI_CHAT_ENABLED", "0")
     monkeypatch.delenv("XCMAX_CODEX_SUPER_EMPLOYEE_WEBHOOK", raising=False)
     svc = CodexSuperEmployeeService(storage_root=tmp_path)
-    svc.invoke(user_id=1, message="任务 A")
-    svc.invoke(user_id=2, message="任务 B")
+    svc._invoke_native(user_id=1, message="任务 A")
+    svc._invoke_native(user_id=2, message="任务 B")
 
     user_one_messages = svc.list_messages(user_id=1)
 
@@ -86,7 +86,7 @@ def test_codex_super_employee_answers_identity_without_dispatch(tmp_path: Path, 
         storage_root=tmp_path,
         codex_cli_runner=fake_codex_runner("我是 Codex，一个真实接入的编程助手。", seen),
     )
-    result = svc.invoke(user_id=1, message="你是谁")
+    result = svc._invoke_native(user_id=1, message="你是谁")
 
     assert result["dispatch"]["status"] == "completed"
     assert result["dispatch"]["dispatcher"] == "codex_direct"
@@ -122,7 +122,7 @@ def test_codex_super_employee_natural_question_uses_codex_cli_without_dispatch(
         codex_cli_runner=fake_codex_runner("我不能查看你的真实账户额度。", seen),
     )
 
-    result = svc.invoke(user_id=1, message="你有多少额度的")
+    result = svc._invoke_native(user_id=1, message="你有多少额度的")
 
     assert result["dispatch"]["dispatcher"] == "codex_cli"
     assert "不能查看你的真实账户额度" in result["assistant_message"]["body"]
@@ -133,7 +133,9 @@ def test_codex_super_employee_natural_question_uses_codex_cli_without_dispatch(
     assert stored["dispatch_receipt"]["queued"] is False
     assert stored["dispatch_receipt"]["safe_to_fallback"] is False
     assert any("你有多少额度的" in part for part in seen[0])
-    replay = svc.invoke(user_id=1, message="你有多少额度的", context={"request_id": request_id})
+    replay = svc._invoke_native(
+        user_id=1, message="你有多少额度的", context={"request_id": request_id}
+    )
     assert replay["dispatch"]["request_id"] == request_id
     assert replay["assistant_message"]["body"] == result["assistant_message"]["body"]
     assert len(seen) == 1
@@ -309,7 +311,7 @@ def test_codex_super_employee_marks_mobile_im_source_in_dispatch_request(
     monkeypatch.setenv("XCMAX_CODEX_CLI_CHAT_ENABLED", "0")
     svc = CodexSuperEmployeeService(storage_root=tmp_path)
 
-    result = svc.invoke(user_id=1, message="手机派工", context={"source": "mobile_im"})
+    result = svc._invoke_native(user_id=1, message="手机派工", context={"source": "mobile_im"})
     outbox_path = Path(result["dispatch"]["outbox_path"])
     payload = json.loads(outbox_path.read_text(encoding="utf-8"))
 
@@ -403,7 +405,7 @@ def test_codex_super_employee_dispatches_to_para_codex_device(tmp_path: Path, mo
         http_client_factory=lambda: httpx.Client(transport=transport),
     )
 
-    result = svc.invoke(user_id=1, message="修复管理端登录问题", context={"source": "test"})
+    result = svc._invoke_native(user_id=1, message="修复管理端登录问题", context={"source": "test"})
 
     dispatch = result["dispatch"]
     assert dispatch["status"] == "accepted"
@@ -453,7 +455,7 @@ def test_codex_public_invoke_preserves_cli_failure_evidence(
     svc = CodexSuperEmployeeService(storage_root=tmp_path, codex_cli_runner=runner)
     monkeypatch.setattr(svc, "_cli_path", lambda: "fixture-codex")
     monkeypatch.setattr(svc, "_cli_workspace", lambda context: str(tmp_path))
-    result = svc.invoke(user_id=7, message="描述当前任务", context={"mode": "chat"})
+    result = svc._invoke_native(user_id=7, message="描述当前任务", context={"mode": "chat"})
 
     assert result["success"] is False
     assert result["error_code"] == code
@@ -483,7 +485,7 @@ def test_codex_public_timeout_takes_precedence_over_text_and_zero_exit(
     monkeypatch.setattr(svc, "_cli_path", lambda: "fixture-codex")
     monkeypatch.setattr(svc, "_cli_workspace", lambda context: str(tmp_path))
     monkeypatch.setattr(svc, "_run_cli_idle", lambda *args: (0, "partial result", "", termination))
-    result = svc.invoke(user_id=1, message="描述当前任务", context={"mode": "chat"})
+    result = svc._invoke_native(user_id=1, message="描述当前任务", context={"mode": "chat"})
     assert result["error_code"] == "cli_timeout"
     assert result["termination_reason"] == termination
     assert result["partial_text"] == "partial result"
@@ -505,7 +507,7 @@ def test_failed_local_fallback_preserves_dispatch_acceptance_and_stops_replay(
     monkeypatch.setattr(
         svc, "_dispatch", lambda request: {"accepted": False, "queued": True, "status": "queued"}
     )
-    result = svc.invoke(user_id=1, message="修复登录问题", context={"mode": "code"})
+    result = svc._invoke_native(user_id=1, message="修复登录问题", context={"mode": "code"})
     assert result["dispatch"]["accepted"] is False
     assert result["dispatch"]["execution_started"] is True
     stored = svc._messages.read_dispatch_request(1, result["dispatch"]["request_id"])

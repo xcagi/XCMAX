@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-REPOSITORY = "42433422/XCMAX"
+REPOSITORY = "xcagi/XCMAX"
 QUEUE_VARIABLE = "XCMAX_MAIN_MERGE_QUEUE"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 WINDOW_CLOSED = "integration_window_closed"

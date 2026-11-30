@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
@@ -15,7 +15,7 @@ from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from app.domain.aiopen.principal import ScreenPrincipal
 
@@ -50,14 +50,8 @@ def _shared_keys(
     def wrapped(
         self: ApiKeyRegistry, *args: _KeyParams.args, **kwargs: _KeyParams.kwargs
     ) -> _KeyResult:
-        with self._lock:
-            path = self._path()
-            if path is None:
-                return method(self, *args, **kwargs)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with FileLock(str(path) + ".lock", timeout=5):
-                self._reload_shared(path)
-                return method(self, *args, **kwargs)
+        with self._shared_scope():
+            return method(self, *args, **kwargs)
 
     return wrapped
 
@@ -109,6 +103,19 @@ class ApiKeyRegistry:
         self._rpm: dict[str, list[float]] = {}
         self._loaded = False
         self._lock = RLock()
+
+    @contextmanager
+    def _shared_scope(self, *, strict_storage: bool = False) -> Iterator[None]:
+        """Hold the existing registry lock across the caller's operation."""
+        with self._lock:
+            path = self._storage() if strict_storage and self._storage is not None else self._path()
+            if path is None:
+                yield
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(path) + ".lock", timeout=5):
+                self._reload_shared(path)
+                yield
 
     # ── 持久化 ────────────────────────────────────────────────────────
 
@@ -385,6 +392,29 @@ class ApiKeyRegistry:
 
     # ── 授权与计量 ────────────────────────────────────────────────────
 
+    def _execution_context_snapshot(self, entry: dict[str, Any]) -> dict[str, Any] | None:
+        """Read credential facts only; live actor authority belongs to its SQL guard."""
+        expires = entry.get("expires_at")
+        if expires is not None and self._client_key_expired(entry, self._clock()):
+            return None
+        context = deepcopy(entry.get("execution_context"))
+        if not isinstance(context, dict) or not entry.get("credential_id"):
+            return None
+        binding = context.get("_actor_authorization")
+        if not isinstance(binding, dict):
+            return None
+        principal = ScreenPrincipal.from_ids(binding.get("user_id"), binding.get("tenant_id"))
+        if principal is None or principal != ScreenPrincipal.from_ids(
+            entry.get("principal_id"), entry.get("tenant_id")
+        ):
+            return None
+        context["_credential_authorization"] = {
+            "kind": "aiopen",
+            "credential_id": entry["credential_id"],
+            "scopes": list(entry.get("scopes") or ["*"]),
+        }
+        return context
+
     def _execution_context(self, entry: dict[str, Any]) -> dict[str, Any] | None:
         from app.infrastructure.auth.agent_mod_scope import _bound_actor
         from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -415,7 +445,9 @@ class ApiKeyRegistry:
         entry = self._entries().get(_storage_key((provided or "").strip()))
         return self._execution_context(entry) if isinstance(entry, dict) else None
 
-    def _matching_execution_context(self, context: dict[str, Any]) -> dict[str, Any] | None:
+    def _matching_execution_context(
+        self, context: dict[str, Any], *, check_actor: bool = True
+    ) -> dict[str, Any] | None:
         """Match the original live authorization under the shared registry lock."""
         credential = context.get("_credential_authorization")
         if not isinstance(credential, dict) or credential.get("kind") != "aiopen":
@@ -424,7 +456,11 @@ class ApiKeyRegistry:
         for entry in self._entries().values():
             if not identifier or entry.get("credential_id") != identifier:
                 continue
-            actual = self._execution_context(entry)
+            actual = (
+                self._execution_context(entry)
+                if check_actor
+                else self._execution_context_snapshot(entry)
+            )
             if actual is None or any(context.get(key) != value for key, value in actual.items()):
                 return None
             return actual
@@ -434,6 +470,24 @@ class ApiKeyRegistry:
     def execution_context_current(self, context: dict[str, Any]) -> bool:
         """Validate a delegated runtime without granting any additional tool scope."""
         return self._matching_execution_context(context) is not None
+
+    @contextmanager
+    def execution_publication_scope(self, context: dict[str, Any]) -> Iterator[bool]:
+        """Fence key revocation until the original result's SQL transaction ends.
+
+        Enter before taking queue/run locks. The caller checks live actor and
+        session authority in that same SQL transaction; this scope opens no DB.
+        """
+        if "_credential_authorization" not in context:
+            yield True
+            return
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._shared_scope(strict_storage=True))
+                current = self._matching_execution_context(context, check_actor=False) is not None
+            except (OSError, Timeout):
+                current = False
+            yield current
 
     @_shared_keys
     def permits_execution(self, context: dict[str, Any], tool_id: str, action: str) -> bool:

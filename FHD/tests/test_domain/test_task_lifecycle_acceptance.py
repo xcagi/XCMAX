@@ -411,7 +411,7 @@ def test_workflow_engine_retry_stops_at_three_attempts() -> None:
     assert len(result.node_results[0].attempts) == 3
 
 
-def test_employee_runner_retries_the_same_run() -> None:
+def test_employee_runner_invokes_the_admitted_run_once() -> None:
     from app.fastapi_routes.admin_control.employee_run import EmployeeRunner, EmployeeWork
 
     class Backend:
@@ -444,19 +444,22 @@ def test_employee_runner_retries_the_same_run() -> None:
     response = EmployeeRunner(backend).run(
         EmployeeWork("worker", "write", {}, 7, 1, "session", None)
     )
-    assert backend.calls == 3
-    assert response["run_id"] == 41 and response["attempts"] == 3
+    assert backend.calls == 1
+    assert response["run_id"] == 41 and response["attempts"] == 1
+    assert response["success"] is False and response["retryable"] is False
+    assert response["data"]["error_code"] == "timeout"
     assert backend.finished["run_id"] == 41
-    assert backend.finished["status"] == "success"
+    assert backend.finished["status"] == "failed"
+    assert backend.finished["error_code"] == ""
 
 
 def test_dispatcher_timeout_requeues_the_same_execution() -> None:
     from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 
+    runs = InMemoryAgentRunRepository()
     repo = InMemoryTaskExecutionRepository(jitter_ratio=0.0)
     run = _run("dispatcher-timeout")
-    runs = InMemoryAgentRunRepository()
     runs.save(run)
     repo.enqueue(run)
     claimed = repo.claim("worker", lease_seconds=30)

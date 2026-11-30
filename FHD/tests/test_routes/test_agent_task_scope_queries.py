@@ -361,9 +361,14 @@ def switching_store(tmp_path):
 async def test_same_repository_stream_separates_switched_database_snapshots(
     monkeypatch, switching_store
 ):
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
     repository, factory, engines = switching_store
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
     monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
-    monkeypatch.setattr(task_routes, "_execution_map", lambda tasks: {})
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
     monkeypatch.setattr(task_routes, "_SNAPSHOTS", task_routes._TaskViewCache[str](60))
     monkeypatch.setattr(task_routes, "_STREAM_INTERVAL_SECONDS", 0)
 
@@ -382,6 +387,63 @@ async def test_same_repository_stream_separates_switched_database_snapshots(
             assert f"database-{1 - index}-task" not in body
     finally:
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_before_bind", [True, False])
+async def test_database_switch_during_stream_build_cannot_poison_cache(
+    monkeypatch, switching_store, switch_before_bind
+):
+    from app.application.agent_orchestrator import worker_repository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.worker_repository import TaskStorageMismatch
+
+    repository, factory, engines = switching_store
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(task_routes, "_SNAPSHOTS", task_routes._TaskViewCache[str](60))
+    factory.configure(bind=engines[0])
+
+    async def authorize():
+        return True
+
+    async def snapshot():
+        response = await task_routes.stream_agent_tasks(
+            once=True, principal=_cache_principal(), authorize=authorize
+        )
+        return "".join([str(part) async for part in response.body_iterator])
+
+    with monkeypatch.context() as race:
+        if switch_before_bind:
+            cached = task_routes._cached_task_snapshot
+
+            def switch_after_key(key, build):
+                factory.configure(bind=engines[1])
+                return cached(key, build)
+
+            race.setattr(task_routes, "_cached_task_snapshot", switch_after_key)
+            with pytest.raises(TaskStorageMismatch, match="缓存键"):
+                await snapshot()
+        else:
+            check = worker_repository.assert_shared_task_storage
+
+            def switch_after_bind(runs, executions):
+                bind = check(runs, executions)
+                factory.configure(bind=engines[1])
+                return bind
+
+            race.setattr(worker_repository, "assert_shared_task_storage", switch_after_bind)
+            body = await snapshot()
+            assert "database-0-task" in body
+            assert "database-1-task" not in body
+    for index in (0, 1, 0):
+        factory.configure(bind=engines[index])
+        body = await snapshot()
+        assert f"database-{index}-task" in body
+        assert f"database-{1 - index}-task" not in body
 
 
 def test_same_repository_backfills_each_switched_database(switching_store):

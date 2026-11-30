@@ -327,6 +327,9 @@ def verify_step_result(
 def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
     from app.application.agent_orchestrator.verification_cognition import plan_admission_receipt
     from app.application.agent_orchestrator.verification_kellai import can_observe_kellai_delivery
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_admission,
+    )
 
     if "_credential_authorization" in context:
         from app.application.aiopen.service import api_key_permits_execution
@@ -338,8 +341,9 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
                 "checks": [],
             }
     delivery_observation = can_observe_kellai_delivery(run, step, call)
-    child_admission = (step.tool_id, step.action) == ("enterprise_cognition", "plan") and (
-        plan_admission_receipt(call.output)
+    child_admission = verified_employee_admission(step, call.output, context) or (
+        (step.tool_id, step.action) == ("enterprise_cognition", "plan")
+        and plan_admission_receipt(call.output)
     )
     pending = pending_execution_receipt(call.output)
     # A settled catalog rejection or historical save still needs signed readback.
@@ -565,6 +569,34 @@ def verified_step_output(run: AgentRun, step: AgentStep) -> dict[str, Any]:
                 error_code="result_verification_required",
             )
         return output
+    if (
+        call is not None
+        and (step.tool_id, step.action) == ("employee", "execute")
+        and _accepted_report_valid(run, step, call)
+    ):
+        admission = next(
+            (
+                check["evidence"]
+                for check in call.metadata["verification"].get("checks", [])
+                if check.get("source") == "canonical_employee_run"
+                and check.get("status") == "passed"
+                and (check.get("evidence") or {}).get("scope") == "task_admission"
+                and check["evidence"].get("current_child_status") == "waiting_approval"
+                and (check.get("evidence") or {}).get("admission_verified") is True
+                and check["evidence"].get("business_effect_verified") is False
+            ),
+            None,
+        )
+        if admission is not None:
+            return {
+                "success": True,
+                "execution_state": "completed",
+                "message": "任务准入已核验；子任务仍须独立审批，业务尚未完成",
+                "data": {"agent_run_id": admission["task_id"]},
+                "admission": copy.deepcopy(admission),
+                "verification": copy.deepcopy(call.metadata["verification"]),
+                "execution_receipt": copy.deepcopy(call.output),
+            }
     if (
         call is not None
         and pending_execution_receipt(call.output)

@@ -254,6 +254,11 @@ def test_unverified_effect_receipt_preserves_known_pending_or_unknown_without_re
     # current host readback; neither variant permits a new dispatch.
     run.final_output["node_outputs"] = {step.node_id: {"success": True}}
     projected = agent_node_output(run, step.node_id)
+    assert projected["state_dimensions"]["execution_status"] == (
+        "running" if pending else "completed"
+    )
+    assert projected["state_dimensions"]["verification_status"] != "passed"
+    assert projected["state_dimensions"]["delivery_status"] != "delivered"
     state = execution_result_pending_state(projected)
     assert state == ("pending" if pending else "unknown")
     payload, status = _capability_http_receipt({**projected, "execution_state": state})

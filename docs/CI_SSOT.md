@@ -178,21 +178,22 @@ PR Fast CI
 
 否则默认继续执行本 SSOT。普通 bug fix 的目标为「修改 → 快测 → PR 验证 → 合并」尽量在分钟级完成，开发速度以**有效修复数量 / 单位时间**衡量，而非「跑了多少次 CI」。
 
-## 分片执行与耗时观测（2026-11-22）
+## 分片执行与耗时观测（2026-11-30）
 
 首次 `FHD/config/ci_test_scopes.json` 只通过独立配置 PR 引导。分类器读取实际两父 merge，确认第一父尚无目录、第二父等于原 head，且只修改目录、分类器与其标准库测试、同步 CI workflow 及明确治理记录；任何产品源码、产品测试、依赖、业务合同或覆盖率门槛变更均阻断此路径。必需 `guard-temp-scripts` 先执行分类器合同，再验证目录结构、测试映射与未变的原业务地板。其回执标记 `catalog_active=false`，未变产品套件记为不适用，不冒报业务测试通过；安全、SSOT、架构及聚合门禁保留。目录内容、环境变量和 workflow 输入不能扩展隔离白名单；目录已在第一父时此路径自动失效。后续范围执行仍须使用已正常合入主干的第一父目录，不能由候选 PR 自授权。
 
-保留现有 11 个 required checks、测试全集及覆盖率基线，调整工作流依赖与报告成本。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
+保留现有 11 个 required checks、非 PR 全量模式及覆盖率数值门槛。PR 只使用实际 merge 第一父提交中的 `FHD/config/ci_test_scopes.json` 映射改动路径与关联测试；本次 PR 对映射的修改在合入后才对后续 PR 生效。主干缺少首版目录、未知路径或缺失范围直接阻断，首版目录须先沿既有主序列审批进入主干，不从 PR 自行初始化。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
 
 | 环节 | 执行与验证口径 |
 | --- | --- |
 | 事件去重 | Flutter、Android smoke、Market E2E 和 Retort 的分支 push 限定 main/develop/master，特性分支由 PR 验证；保留 tag、手动及既有定时入口。源 workflow 与根镜像的触发路径分别保留，生成器仅重写精确的根路径。 |
 | 旧轮取消 | 无副作用的 PR 测试和守卫按 workflow/PR 分组取消旧轮；非 PR 以 run_id 隔离。可信主线的 `cancel-superseded-ci.yml` 在同仓 PR synchronize 后只读元数据：新 head 冲突等原因未触发原生取消时，对同 PR、同主 CI、旧 head 的原始 attempt 请求官方普通 cancel；只有同 attempt 已有 cancelled job 且仍未完成时才使用 force-cancel 收尾。取消前复查事件 head、live PR、run/attempt、时间边界和完整 jobs，身份缺失或漂移即停止；没有取消证据的人工重跑不启动清理。它不检出 PR 内容，也不修改检查结论；当前 head 的 `always()` 聚合仍失败阻断。发布、部署及缓存预热沿用各自策略。Mac 专项分类精确补取 base/head 后读取 diff，缺失时仍保守全跑。 |
-| 统一分类 | `change_classifier.py --all` 只读一次 diff；绑定实际 checkout SHA。PR 使用 merge SHA；base/head 只负责分类。diff 缺失或为空时全跑。 |
-| 后端分片 | 自适应并发：未设 `vars.XCAGI_LINUX_RUNNER` 时默认 8 片跑 `ubuntu-latest`，设置后切至弹性 runner 并默认 32 片（`vars.XCAGI_BACKEND_SHARDS` 或手动 `backend_shards` 可选 4/8/16/24/32/48/64，`max-parallel: 64`）。导入前按当前 pytest 配置枚举文件、按历史模块耗时分配，汇总独立重算全集并逐文件核对收集回执与文件哈希。 |
+| 统一分类 | `change_classifier.py --all` 绑定实际 checkout；PR 由 `pr_test_scope.py` 核实两父 merge、原 head、实际 base/tree，沿受信 base 目录生成唯一范围 manifest。保留 base 中已选测试，源树删除它们时阻断；源树新增的匹配测试及直接变更的测试仍加入范围。每次消费重算范围并校验测试、被测源码和验证脚本哈希；缺失、篡改或未映射路径均失败，不回退全量。同路径测试内容的变更仍须代码审查。非 PR 保留原分类模式。 |
+| 后端分片 | 自适应并发：未设 `vars.XCAGI_LINUX_RUNNER` 时默认 8 片跑 `ubuntu-latest`，设置后切至弹性 runner 并默认 32 片（`vars.XCAGI_BACKEND_SHARDS` 或手动 `backend_shards` 可选 4/8/16/24/32/48/64，`max-parallel: 64`）。导入前按当前 pytest 配置枚举文件；PR 再按 manifest 限定范围，保留 base/source 必需业务节点并集。按历史模块耗时分配，汇总重算应执行集合，逐文件核对收集回执、节点完成及文件哈希。 |
 | 后端安装 | uv 使用同一 Python 安装现有 requirements，并从同一 uv.lock 同时固定 pytest、pytest-cov、coverage；锁缺失或歧义时在安装前停止。缓存绑定 requirements、uv.lock 及本地包声明，安装后校验依赖一致性，每片保存解析版本。其余间接依赖仍以实际清单和回归为准。 |
-| 后端报告 | stdlib 先验证所有证据及工具链，再只安装分片实际使用的 coverage 版本。full/behavior 数据隔离生成 JSON，保留 XML 和两道 ratchet；HTML 仅手动 `--html`。逐阶段耗时保存在 `backend-aggregate-timings.json`。 |
-| 前端分片 | 自适应 Vitest 分片：未设 `vars.XCAGI_LINUX_RUNNER` 时默认 4 片，设置后默认 8 片（`vars.XCAGI_FRONTEND_SHARDS` 可选 4/8/16，`max-parallel: 16`），合并原生 blob/V8 和 JUnit 后执行原全局阈值及 `--require-frontend`，核验全集、片号唯一、身份及原始报告哈希。 |
+| 后端报告 | stdlib 先验证所有证据及工具链，再只安装分片实际使用的 coverage 版本。非 PR 的 full/behavior 数据隔离生成 JSON，保留 XML 和两道 ratchet；PR 对改动源码核对原数值门槛，报告标记 `measurement=pr-scope`、`global_coverage=false`，不写全局 ratchet/history。HTML 仅手动 `--html`。逐阶段耗时保存在 `backend-aggregate-timings.json`。 |
+| 前端分片 | 自适应 Vitest 分片：未设 `vars.XCAGI_LINUX_RUNNER` 时默认 4 片，设置后默认 8 片（`vars.XCAGI_FRONTEND_SHARDS` 可选 4/8/16，`max-parallel: 16`），合并原生 blob/V8 和 JUnit，核验应执行集合、片号唯一、身份及原始报告哈希；PR 对 manifest 中改动源码使用原数值阈值，非 PR 继续全局阈值及 `--require-frontend`。 |
+| 移动端范围 | 两个 OS 的 Flutter 任务消费同一 manifest，保留 analyze/build；实际测试只传入关联文件，逐项核对机器事件、原生组数量、完成状态和原提交。跳过必需实例、缺失、迟到错误均不能成为成功。 |
 | 下游验证 | mock E2E 与打包提前开始；容器扫描等待实际打包产物。镜像发布仍等待前后端聚合、E2E、安全、容器扫描、打包和架构检查。 |
 | 无关变更 | 只有守卫和 SSOT 均成功、有效分类、正确源码、质量任务成功且分片明确 skipped 时，聚合才接受 skip；空输出或未知状态均失败。 |
 

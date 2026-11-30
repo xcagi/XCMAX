@@ -8,7 +8,13 @@ from app.application.agent_orchestrator import (
     InMemoryAgentRunRepository,
     set_agent_run_repository_for_tests,
 )
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
+from app.application.agent_orchestrator.task_background import apply_approved_step
+from app.application.agent_orchestrator.task_context import apply_task_context
+from app.application.agent_orchestrator.task_execution_repository import (
+    InMemoryTaskExecutionRepository,
+    set_task_execution_repository_for_tests,
+)
 from app.application.agent_orchestrator.task_models import AgentTask
 from app.fastapi_routes.mobile_extensions.routes_tasks import TaskRoutes, task_summary
 from app.infrastructure.auth.agent_principal import AgentPrincipal, require_agent_principal
@@ -18,27 +24,52 @@ from app.infrastructure.auth.agent_principal import AgentPrincipal, require_agen
 def native():
     repo = InMemoryAgentRunRepository()
     set_agent_run_repository_for_tests(repo)
+    set_task_execution_repository_for_tests(InMemoryTaskExecutionRepository())
     app = FastAPI()
     app.include_router(TaskRoutes(SimpleNamespace(), lambda: None).router, prefix="/api/mobile/v1")
     app.dependency_overrides[require_agent_principal] = lambda: AgentPrincipal(
         user_id="owner", tenant_id="tenant"
     )
     yield TestClient(app), repo
+    set_task_execution_repository_for_tests(None)
     set_agent_run_repository_for_tests(None)
 
 
 def test_mobile_reads_the_original_desktop_task_and_later_execution_receipt(native):
     client, repo = native
-    original = AgentTask(
-        task_id="shared-task",
-        user_id="owner",
-        tenant_id="tenant",
-        title="跨端库存任务",
-        conversation_id="shared-conversation",
+    step = AgentStep(
+        "update_inventory",
+        "business_db",
+        "write",
+        params={"entity": "products", "operation": "upsert", "payload": {"model": "SKU-1"}},
+        risk="medium",
         status="waiting_user",
-        attention_state="approval_required",
     )
-    repo.save_task(original)
+    original = AgentRun(
+        user_id="owner",
+        message="跨端库存任务",
+        status="waiting_user",
+        steps=[step],
+        metadata={
+            "runtime_context": {
+                "tenant_id": "tenant",
+                "task_id": "shared-task",
+                "conversation_id": "shared-conversation",
+            }
+        },
+    )
+    apply_task_context(original, original.metadata["runtime_context"])
+    original.add_event(
+        "step.waiting_user",
+        data={
+            "step_id": step.step_id,
+            "tool_id": step.tool_id,
+            "action": step.action,
+            "risk": step.risk,
+            "idempotent": step.idempotent,
+        },
+    )
+    repo.save(original)
     waiting = client.get("/api/mobile/v1/workspace/agent/tasks/shared-task")
     assert waiting.status_code == 200
     before = waiting.json()["data"]
@@ -46,12 +77,31 @@ def test_mobile_reads_the_original_desktop_task_and_later_execution_receipt(nati
     assert before["conversation_id"] == "shared-conversation"
     assert before["status"] == "waiting_user"
     assert before["approval_required"] is True
+    assert before["approval_status"] == "pending"
+    assert before["attention_state"] == "approval_required"
+    assert before["active_run_id"] == before["active_run"]["run_id"] == original.run_id
 
     # The original runtime changes state, then both client surfaces read the
     # same persisted identity and result. No mobile task mirror is created.
-    original.status = "completed"
-    original.attention_state = "result_unread"
-    repo.save_task(original)
+    apply_approved_step(original, step, approved_by="owner")
+    repo.save(original)
+    step.status = original.status = "running"
+    repo.save(original)
+    receipt = {"success": True, "execution_status": "committed", "receipt_id": "inventory-1"}
+    step.status = original.status = "completed"
+    step.output = dict(receipt)
+    original.tool_calls.append(
+        ToolCall(
+            step.step_id,
+            step.node_id,
+            step.tool_id,
+            step.action,
+            params=dict(step.params),
+            status="completed",
+            output=dict(receipt),
+        )
+    )
+    repo.save(original)
     completed = client.get("/api/mobile/v1/workspace/agent/tasks/shared-task")
     assert completed.status_code == 200
     after = completed.json()["data"]
@@ -59,6 +109,36 @@ def test_mobile_reads_the_original_desktop_task_and_later_execution_receipt(nati
     assert after["conversation_id"] == before["conversation_id"]
     assert after["status"] == "completed"
     assert after["attention_state"] == "result_unread"
+    assert after["active_run_id"] == before["active_run_id"]
+    assert after["execution_status"] == "completed"
+    assert after["approval_status"] == "approved"
+    assert after["approval_required"] is False
+    assert after["active_run"]["tool_calls"][0]["output"] == receipt
+    assert after["active_run"]["tool_calls"][0]["call_id"] == original.tool_calls[0].call_id
+    assert len(repo.list_tasks(user_id="owner", tenant_id="tenant")) == 1
+
+
+@pytest.mark.parametrize("attention", ["", "approval_required"])
+def test_mobile_does_not_infer_approval_from_a_legacy_waiting_task(native, attention):
+    client, repo = native
+    repo.save_task(
+        AgentTask(
+            task_id="legacy-wait",
+            user_id="owner",
+            tenant_id="tenant",
+            title="旧等待任务",
+            status="waiting_user",
+            attention_state=attention,
+        )
+    )
+    response = client.get("/api/mobile/v1/workspace/agent/tasks/legacy-wait")
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload["status"] == "waiting_user"
+    assert payload["approval_status"] == "unknown"
+    assert payload["approval_required"] is False
+    assert payload["attention_state"] == ""
+    assert payload["capabilities"].get("approve", False) is False
 
 
 def test_mobile_summary_projects_original_attempt_and_run_identity():

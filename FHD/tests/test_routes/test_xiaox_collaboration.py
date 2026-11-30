@@ -18,8 +18,8 @@ from app.infrastructure.xiaox.receipt_projection import (
 )
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
-from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 
 def _second_waiting_child(state):

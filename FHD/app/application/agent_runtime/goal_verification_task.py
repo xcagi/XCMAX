@@ -346,6 +346,7 @@ def begin_verification(
         run.metadata[JOB_KEY] = job
         metadata["active_phase"] = "verification"
         store._validate_current(run, metadata, generation)
+        # Verification-only recovery never enters the SDK's started callback.
         if run.status == "queued":
             run.status = "running"
         run.add_event(

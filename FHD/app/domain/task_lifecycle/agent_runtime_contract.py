@@ -35,6 +35,7 @@ from app.domain.task_lifecycle.goal_review_models import (
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
+    goal_receipt_evidence,
 )
 
 
@@ -302,10 +303,8 @@ def goal_evidence_snapshot(
     for row in rows:
         child = str(row.get("child_run_id") or "")
         task = str(row.get("child_task_id") or "")
-        operation = {key: copy.deepcopy(row.get(key)) for key in ("tool_id", "action", "params")}
+        operation, receipt, has_receipt = goal_receipt_evidence(row)
         fingerprint = canonical_digest(operation)
-        raw_receipt = row.get("receipt")
-        receipt = copy.deepcopy(raw_receipt) if isinstance(raw_receipt, dict) else {}
         item = {
             "evidence_id": child,
             "task_id": task,
@@ -319,7 +318,7 @@ def goal_evidence_snapshot(
         if (
             not child
             or not task
-            or not isinstance(raw_receipt, dict)
+            or not has_receipt
             or row.get("fingerprint") != fingerprint
             or receipt.get("run_id") != child
             or receipt.get("task_id") != task

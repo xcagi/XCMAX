@@ -521,6 +521,9 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       }),
     );
     request.contentLength = bytes.length;
+    var observedRunId = '';
+    var observing = false;
+    final buffer = StringBuffer();
     try {
       request.add(bytes);
 
@@ -541,7 +544,6 @@ abstract class _ApiChatBase extends _ApiWorkBase {
         );
       }
 
-      final buffer = StringBuffer();
       await for (final line
           in response.timeout(_config.timeout).transform(utf8.decoder).transform(const LineSplitter())) {
         await _requireStreamScope(generation, sessionBase);
@@ -566,13 +568,24 @@ abstract class _ApiChatBase extends _ApiWorkBase {
             }
             break;
           case 'status':
+            observedRunId = json['run_id']?.toString() ?? observedRunId;
             final status = json['text']?.toString() ?? '';
             if (status.isNotEmpty) {
               onStatus?.call(status);
             }
             break;
           case 'done':
-            final result = json['result'];
+            final result = _asObjectMap(json['result']);
+            observedRunId = (result['run_id'] ?? result['agent_run_id'])?.toString() ?? observedRunId;
+            if (observedRunId.isNotEmpty && const {
+              'queued', 'running', 'waiting_user', 'waiting_approval', 'waiting_input', 'waiting_auth',
+            }.contains(result['execution_state']?.toString())) {
+              observing = true;
+              return await _observeSuperEmployeeRun(tool, observedRunId,
+                  conversationId: conversationId, turnId: idempotencyKey,
+                  generation: generation, sessionBase: sessionBase, baseUrl: effectiveBaseUrl,
+                  onToken: onToken, onStatus: onStatus, isCancelled: isCancelled);
+            }
             final finalText = chatReceiptText(result, idempotencyKey, buffer.toString());
             return finalText.ifEmpty('（无回复）');
           case 'error':
@@ -585,10 +598,17 @@ abstract class _ApiChatBase extends _ApiWorkBase {
       }
     } catch (error) {
       await _requireStreamScope(generation, sessionBase);
+      if (observing) rethrow;
       if (error is MobileApiException &&
           error.statusCode >= 400 && error.statusCode < 500) {
         rethrow;
       }
+    }
+    if (observedRunId.isNotEmpty) {
+      return _observeSuperEmployeeRun(tool, observedRunId,
+          conversationId: conversationId, turnId: idempotencyKey,
+          generation: generation, sessionBase: sessionBase, baseUrl: effectiveBaseUrl,
+          onToken: onToken, onStatus: onStatus, isCancelled: isCancelled);
     }
     if (conversationId.isNotEmpty && idempotencyKey.isNotEmpty) {
       return _readChatTurn(conversationId, idempotencyKey, generation, effectiveBaseUrl,
@@ -597,6 +617,152 @@ abstract class _ApiChatBase extends _ApiWorkBase {
     throw MobileApiException(statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
         message: '原任务回执待核对，请在任务工作区查看；未重新派发。',
         body: {'turn_id': idempotencyKey, 'execution_state': 'unknown', 'requires_reconciliation': true});
+  }
+
+  Future<String> _observeSuperEmployeeRun(String tool, String runId, {
+    required String conversationId, required String turnId, required int generation,
+    required String sessionBase, required String baseUrl,
+    void Function(String)? onToken, void Function(String)? onStatus,
+    bool Function()? isCancelled,
+  }) async {
+    final path = 'api/agent/runs/${Uri.encodeComponent(runId)}';
+    final expectedTool = XcagiMobileEndpoints.superEmployeeToolId(tool);
+    var cursor = '';
+    var stepId = '';
+    var requestId = '';
+    var callId = '';
+    final seen = <String>{};
+    MobileApiException pending([String state = 'unknown']) => MobileApiException(
+        statusCode: 409, errorCode: 'CHAT_RECEIPT_PENDING',
+        message: '原任务仍在处理，请在任务工作区查看；未重新派发。',
+        body: {'run_id': runId, 'turn_id': turnId, 'execution_state': state,
+          'requires_reconciliation': state == 'unknown'});
+    Future<void> checkScope() async {
+      await _requireStreamScope(generation, sessionBase);
+      if (isCancelled?.call() == true) throw pending();
+    }
+    Future<Map<String, Object?>> readRun() async {
+      await checkScope();
+      final request = await _open('GET', path, baseUrl: baseUrl);
+      await _requireStreamScope(generation, sessionBase, request: request);
+      final response = await _readJsonResponse(request);
+      await checkScope();
+      final run = _asObjectMap(response['data']);
+      final context = _asObjectMap(_asObjectMap(run['metadata'])['runtime_context']);
+      final steps = run['steps'];
+      if (run['run_id'] != runId || steps is! List || steps.length != 1 ||
+          (turnId.isNotEmpty && context['turn_id'] != turnId) ||
+          (conversationId.isNotEmpty && context['conversation_id'] != conversationId)) {
+        throw pending();
+      }
+      final step = _asObjectMap(steps.single);
+      final params = _asObjectMap(step['params']);
+      final nextStepId = step['step_id']?.toString() ?? '';
+      final nextRequestId = params['request_id']?.toString() ?? '';
+      if (step['tool_id'] != 'super_employee' || step['action'] != 'execute' ||
+          params['tool'] != expectedTool || nextStepId.isEmpty || nextRequestId.isEmpty ||
+          (stepId.isNotEmpty && nextStepId != stepId) ||
+          (requestId.isNotEmpty && nextRequestId != requestId)) {
+        throw pending();
+      }
+      stepId = nextStepId;
+      requestId = nextRequestId;
+      return run;
+    }
+    String? finished(Map<String, Object?> run) {
+      final state = run['status']?.toString() ?? 'unknown';
+      if (!const {'completed', 'failed', 'cancelled', 'rejected', 'timed_out'}.contains(state)) return null;
+      final step = _asObjectMap((run['steps'] as List).single);
+      final receipt = _asObjectMap(_asObjectMap(step['output'])['external_receipt']);
+      final dispatch = _asObjectMap(receipt['dispatch']);
+      if ((receipt.isNotEmpty && dispatch['request_id'] != requestId) ||
+          (state == 'completed' && (step['status'] != 'completed' || dispatch['status'] != 'completed'))) {
+        throw pending();
+      }
+      if (receipt['stream_events_complete'] == false) onStatus?.call('部分实时输出未保存，已读取原任务的最终回执');
+      return chatReceiptText({...receipt, 'run_id': runId,
+        'execution_state': state == 'timed_out' ? 'failed' : state,
+        'response': _asObjectMap(receipt['assistant_message'])['body'] ?? run['error']}, turnId, '');
+    }
+    // Only reconnect the existing read stream. This path never submits or approves work.
+    for (var connection = 0; connection < 3; connection++) {
+      HttpClientRequest? request;
+      try {
+        final run = await readRun();
+        final state = run['status']?.toString() ?? 'unknown';
+        final result = finished(run);
+        if (result != null) return result;
+        if (const {'unknown', 'blocked', 'paused'}.contains(state)) throw pending(state);
+        if (state == 'waiting_user' || state == 'waiting_approval') onStatus?.call('等待审批，请在任务工作区确认');
+        request = await _open('GET', '$path/events/stream', baseUrl: baseUrl,
+            query: {if (cursor.isNotEmpty) 'after_event_id': cursor});
+        await _requireStreamScope(generation, sessionBase, request: request);
+        request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+        final response = await request.close().timeout(_config.timeout);
+        await checkScope();
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          if (response.statusCode == 401 || response.statusCode == 403) {
+            throw MobileApiException(statusCode: response.statusCode,
+                errorCode: 'UNAUTHORIZED', message: '原任务的访问授权已失效', body: {});
+          }
+          throw pending();
+        }
+        var eventType = '';
+        // The existing server closes each observer after 60 seconds, even while awaiting approval.
+        await for (final line in response.timeout(const Duration(seconds: 65))
+            .transform(utf8.decoder).transform(const LineSplitter())) {
+          await checkScope();
+          if (line.startsWith('event:')) eventType = line.substring(6).trim();
+          if (!line.startsWith('data:')) continue;
+          if (eventType == 'stream.closed') break;
+          final event = _asObjectMap(jsonDecode(line.substring(5).trim()));
+          if (event['run_id'] != runId) throw pending();
+          final id = event['event_id']?.toString() ?? '';
+          if (id.isEmpty || seen.contains(id)) continue;
+          final data = _asObjectMap(event['data']);
+          final type = event['event_type'];
+          if (type == 'tool.external.token' || type == 'tool.external.status') {
+            if (data['tool'] != expectedTool || data['step_id'] != stepId || data['request_id'] != requestId) throw pending();
+            if (callId.isEmpty) {
+              final current = await readRun();
+              final calls = current['tool_calls'];
+              if (calls is! List || !calls.any((value) {
+                final call = _asObjectMap(value);
+                return call['call_id'] == data['call_id'] && call['step_id'] == stepId &&
+                    call['tool_id'] == 'super_employee' && call['action'] == 'execute' &&
+                    _asObjectMap(call['params'])['request_id'] == requestId;
+              })) {
+                throw pending();
+              }
+              callId = data['call_id']?.toString() ?? '';
+            }
+            if (callId.isEmpty || data['call_id'] != callId) throw pending();
+            final text = data['text']?.toString() ?? '';
+            if (type == 'tool.external.token') { onToken?.call(text); }
+            else { onStatus?.call(text); }
+          }
+          // A failed call lookup must leave this event available on reconnect.
+          seen.add(id);
+          cursor = id;
+          if (const {'run.completed', 'run.failed', 'run.cancelled', 'run.rejected'}.contains(type)) break;
+        }
+        final finalText = finished(await readRun());
+        if (finalText != null) return finalText;
+      } on MobileApiException catch (error) {
+        // A missing observer route cannot authorize a second execution POST.
+        if (error.statusCode == 404 || error.statusCode == 405) throw pending();
+        rethrow;
+      } on SocketException {
+        await checkScope();
+      } on TimeoutException {
+        await checkScope();
+      } on FormatException {
+        throw pending();
+      } finally {
+        request?.abort();
+      }
+    }
+    throw pending();
   }
 
   Future<void> _requireStreamScope(int generation, String base,

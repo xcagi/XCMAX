@@ -47,7 +47,7 @@ def test_invoke_preserves_the_callers_context(tmp_path: Path) -> None:
     service = SuperEmployeeService(CLAUDE_PROFILE, storage_root=tmp_path)
     context = {"mode": "chat", CONTEXT_TOKEN_KEY: "invalid-test-token"}
 
-    service.invoke(user_id=1, message="你好", context=context)
+    service._invoke_native(user_id=1, message="你好", context=context)
 
     assert context == {"mode": "chat", CONTEXT_TOKEN_KEY: "invalid-test-token"}
     assert "invalid-test-token" not in service._messages_path.read_text(encoding="utf-8")
@@ -60,7 +60,9 @@ def test_stream_preserves_the_callers_context(tmp_path: Path) -> None:
     async def consume() -> list[dict]:
         return [
             event
-            async for event in service.invoke_stream(user_id=1, message="你好", context=context)
+            async for event in service._invoke_native_stream(
+                user_id=1, message="你好", context=context
+            )
         ]
 
     assert asyncio.run(consume())[-1]["type"] == "done"
@@ -226,8 +228,6 @@ def test_result_projection_uses_repository_without_fetching_or_running_cli(tmp_p
             task_reply=_unexpected,
             fetch_task=_unexpected,
             direct_reply=_unexpected,
-            should_reply=_unexpected,
-            compose_reply=_unexpected,
             refresh=_unexpected,
             upsert_result=_unexpected,
             write_rows=_unexpected,
@@ -283,7 +283,7 @@ def test_stream_hard_cap_is_checked_even_when_stdout_does_not_stall(
     assert process.killed and process.waited
 
 
-def test_closing_the_public_stream_propagates_cleanup_before_returning(
+def test_closing_the_native_stream_propagates_cleanup_before_returning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SuperEmployeeService(CLAUDE_PROFILE, storage_root=tmp_path)
@@ -297,7 +297,9 @@ def test_closing_the_public_stream_propagates_cleanup_before_returning(
             return process
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
-        stream = service.invoke_stream(user_id=1, message="explain tests", context={"mode": "chat"})
+        stream = service._invoke_native_stream(
+            user_id=1, message="explain tests", context={"mode": "chat"}
+        )
         assert (await anext(stream))["type"] == "status"
         assert (await anext(stream))["type"] == "token"
         await stream.aclose()
@@ -311,7 +313,7 @@ def _unexpected(*args: object, **kwargs: object) -> NoReturn:
 
 
 @pytest.mark.parametrize("profile", [CODEX_PROFILE, CLAUDE_PROFILE])
-def test_public_stream_rejects_nonzero_exit_even_with_final_text(
+def test_native_stream_rejects_nonzero_exit_even_with_final_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile
 ) -> None:
     service = SuperEmployeeService(profile, storage_root=tmp_path)
@@ -334,7 +336,9 @@ def test_public_stream_rejects_nonzero_exit_even_with_final_text(
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
         return await _collect(
-            service.invoke_stream(user_id=1, message="描述当前任务", context={"mode": "chat"})
+            service._invoke_native_stream(
+                user_id=1, message="描述当前任务", context={"mode": "chat"}
+            )
         ), process
 
     events, process = asyncio.run(consume())
@@ -347,7 +351,7 @@ def test_public_stream_rejects_nonzero_exit_even_with_final_text(
     assert process.waited
 
 
-def test_public_stream_requires_a_terminal_receipt(
+def test_native_stream_requires_a_terminal_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path)
@@ -359,7 +363,11 @@ def test_public_stream_requires_a_terminal_receipt(
 
     monkeypatch.setattr(service, "_run_cli_streaming", incomplete)
     events = asyncio.run(
-        _collect(service.invoke_stream(user_id=1, message="描述当前任务", context={"mode": "chat"}))
+        _collect(
+            service._invoke_native_stream(
+                user_id=1, message="描述当前任务", context={"mode": "chat"}
+            )
+        )
     )
     assert events[-1]["type"] == "error"
     assert events[-1]["termination_reason"] == "exit_unknown"
@@ -369,10 +377,10 @@ def test_public_stream_requires_a_terminal_receipt(
 
 @pytest.mark.parametrize(
     "failure_stage",
-    ["initial", "repair", "repair_launch", "verification", "publication", "success"],
+    ["launch", "initial", "verification", "publication", "success"],
 )
 @pytest.mark.parametrize("streaming", [False, True])
-def test_public_development_stages_preserve_failed_work_and_only_clean_success(
+def test_native_development_stages_preserve_failed_work_and_only_clean_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str, streaming: bool
 ) -> None:
     service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path)
@@ -385,16 +393,16 @@ def test_public_development_stages_preserve_failed_work_and_only_clean_success(
 
     def execute(*args):
         calls.append(args)
-        if failure_stage == "repair_launch" and len(calls) > 1:
+        if failure_stage == "launch":
             raise CliExecutionError("Codex", "launch_failed", started=False)
-        if failure_stage == "initial" or (failure_stage == "repair" and len(calls) > 1):
+        if failure_stage == "initial":
             return (7, "partial work", "fixture failure", "")
         return (0, "generated output", "", "")
 
     def verify(*args):
         verifications.append(args)
         return (
-            failure_stage not in {"repair", "repair_launch", "verification"},
+            failure_stage != "verification",
             "verification fixture",
         )
 
@@ -413,39 +421,43 @@ def test_public_development_stages_preserve_failed_work_and_only_clean_success(
     }
     success = failure_stage == "success"
     if streaming:
-        events = asyncio.run(_collect(service.invoke_stream(**kwargs)))
+        events = asyncio.run(_collect(service._invoke_native_stream(**kwargs)))
         assert events[-1]["type"] == ("done" if success else "error")
         assert any("开发任务完成" in event.get("text", "") for event in events) is success
         result = events[-1]
     else:
-        result = service.invoke(**kwargs)
+        result = service._invoke_native(**kwargs)
         assert result["assistant_message"]["status"] == ("completed" if success else "failed")
     if not success:
         assert result["error_code"] == (
             "cli_nonzero_exit"
-            if failure_stage in {"initial", "repair"}
+            if failure_stage == "initial"
             else "cli_launch_failed"
-            if failure_stage == "repair_launch"
+            if failure_stage == "launch"
             else f"development_{failure_stage}_failed"
         )
         assert result["partial_text"] == (
-            "partial work" if failure_stage in {"initial", "repair"} else "generated output"
+            ""
+            if failure_stage == "launch"
+            else "partial work"
+            if failure_stage == "initial"
+            else "generated output"
         )
         assert result["workspace"] == str(tmp_path)
         assert result["branch"] == "fixture"
         assert result["workspace_preserved"] is True
-        assert result["outcome"] == "unknown"
+        assert result["outcome"] == ("failed" if failure_stage == "launch" else "unknown")
         assert result["retryable"] is False
-        assert result["execution_started"] is True
+        assert result["execution_started"] is (failure_stage != "launch")
         if not streaming:
-            assert result["dispatch"]["accepted"] is True
-    assert len(calls) == (2 if failure_stage in {"repair", "repair_launch", "verification"} else 1)
-    assert len(verifications) == {"initial": 0, "verification": 2}.get(failure_stage, 1)
+            assert result["dispatch"]["accepted"] is (failure_stage != "launch")
+    assert len(calls) == 1
+    assert len(verifications) == int(failure_stage not in {"initial", "launch"})
     assert len(publications) == int(failure_stage in {"publication", "success"})
     assert len(cleanups) == int(success)
 
 
-def test_public_conversation_failure_never_replays_or_changes_session(
+def test_native_conversation_failure_never_replays_or_changes_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SuperEmployeeService(CLAUDE_PROFILE, storage_root=tmp_path)
@@ -461,14 +473,14 @@ def test_public_conversation_failure_never_replays_or_changes_session(
         return (23, '{"type":"result","result":"partial","session_id":"unconfirmed"}', "", "")
 
     monkeypatch.setattr(service, "_run_cli_idle", execute)
-    result = service.invoke(user_id=1, message="描述当前任务", context={"mode": "chat"})
+    result = service._invoke_native(user_id=1, message="描述当前任务", context={"mode": "chat"})
     assert result["assistant_message"]["status"] == "failed"
     assert result["partial_text"] == "partial"
     assert result["retryable"] is False
     assert len(calls) == 1
 
 
-def test_public_stream_preserves_successful_stdout_fallback(
+def test_native_stream_preserves_successful_stdout_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path)
@@ -487,13 +499,17 @@ def test_public_stream_preserves_successful_stdout_fallback(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     events = asyncio.run(
-        _collect(service.invoke_stream(user_id=1, message="描述当前任务", context={"mode": "chat"}))
+        _collect(
+            service._invoke_native_stream(
+                user_id=1, message="描述当前任务", context={"mode": "chat"}
+            )
+        )
     )
     assert events[-1]["type"] == "done"
     assert events[-1]["result"]["response"] == "valid final output"
 
 
-def test_public_stream_io_failure_preserves_partial_text_and_unknown_effects(
+def test_native_stream_io_failure_preserves_partial_text_and_unknown_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service = SuperEmployeeService(CLAUDE_PROFILE, storage_root=tmp_path)
@@ -514,7 +530,9 @@ def test_public_stream_io_failure_preserves_partial_text_and_unknown_effects(
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
         return await _collect(
-            service.invoke_stream(user_id=1, message="描述当前任务", context={"mode": "chat"})
+            service._invoke_native_stream(
+                user_id=1, message="描述当前任务", context={"mode": "chat"}
+            )
         ), process
 
     events, process = asyncio.run(consume())
@@ -528,7 +546,7 @@ def test_public_stream_io_failure_preserves_partial_text_and_unknown_effects(
 
 
 @pytest.mark.parametrize(("git_repo", "branch"), [(True, ""), (True, "feature/task"), (False, "")])
-def test_public_development_isolation_failure_does_not_execute_in_git_root(
+def test_native_development_isolation_failure_does_not_execute_in_git_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_repo: bool, branch: str
 ) -> None:
     service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path)
@@ -549,7 +567,7 @@ def test_public_development_isolation_failure_does_not_execute_in_git_root(
         return 0, "non-git task output", "", ""
 
     monkeypatch.setattr(service, "_run_cli_idle", execute)
-    result = service.invoke(
+    result = service._invoke_native(
         user_id=1,
         message="修复登录问题",
         context={
@@ -569,7 +587,7 @@ def test_public_development_isolation_failure_does_not_execute_in_git_root(
 
 
 @pytest.mark.parametrize("inspection_failed", [False, True])
-def test_public_development_never_resets_persistent_unconfirmed_work(
+def test_native_development_never_resets_persistent_unconfirmed_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inspection_failed: bool
 ) -> None:
     service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path)
@@ -598,7 +616,7 @@ def test_public_development_never_resets_persistent_unconfirmed_work(
         )
 
     monkeypatch.setattr(service, "_git", git)
-    result = service.invoke(
+    result = service._invoke_native(
         user_id=1,
         message="修复登录问题",
         context={
@@ -618,7 +636,7 @@ def test_public_development_never_resets_persistent_unconfirmed_work(
 
 
 @pytest.mark.parametrize("stage", ["add", "status"])
-def test_public_git_publication_stops_at_first_failed_command(
+def test_native_git_publication_stops_at_first_failed_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     service = SuperEmployeeService(CODEX_PROFILE, storage_root=tmp_path)
@@ -650,7 +668,7 @@ def test_explicit_reply_kinds_never_reenter_legacy_dispatcher_migration(
 
 
 @pytest.mark.parametrize("marker_type", ["directory", "file"])
-def test_public_git_probe_failure_cannot_downgrade_a_repository_to_raw_execution(
+def test_native_git_probe_failure_cannot_downgrade_a_repository_to_raw_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_type: str
 ) -> None:
     root = tmp_path / "repository"
@@ -673,7 +691,7 @@ def test_public_git_probe_failure_cannot_downgrade_a_repository_to_raw_execution
         ),
     )
     monkeypatch.setattr(service, "_run_cli_idle", _unexpected)
-    result = service.invoke(
+    result = service._invoke_native(
         user_id=1,
         message="修复登录问题",
         context={

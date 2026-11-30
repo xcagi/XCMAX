@@ -445,11 +445,127 @@ def test_task_read_acknowledgement_cannot_replace_a_new_attempt(tmp_path, durabl
         assert (returned.active_run_id, returned.status, returned.attention_state) == (
             newer.run_id,
             "waiting_user",
-            "approval_required",
+            "",
         )
+        assert returned.to_dict()["approval_status"] == "not_required"
         assert "read_at" not in returned.metadata
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("in_session", [False, True])
+def test_sql_snapshot_cas_cannot_publish_another_run(admission_sessions, in_session):
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    original = repo.save(_scope_run("owner", "original-task", "mod"))
+    unrelated = _scope_run("other-owner", "another-task", "mod")
+    if in_session:
+        with repo.transaction() as db:
+            accepted = repo.save_if_unchanged_in_session(db, unrelated, original)
+    else:
+        accepted = repo.save_if_unchanged(unrelated, original)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    assert accepted is False
+    assert reopened.get(original.run_id) == original
+    assert reopened.get(unrelated.run_id) is None
+    assert reopened.list_tasks(user_id="other-owner") == []
+
+
+@pytest.mark.parametrize("status", ["running", "waiting_user", "completed"])
+def test_sql_task_save_only_acknowledges_canonical_result(admission_sessions, status):
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    run = _scope_run("owner", "read-task", "mod")
+    run.status = status
+    original = repo.save(run)
+    if status == "completed":
+        repo.archive_task(
+            user_id="owner",
+            task_id="read-task",
+            tenant_id="tenant-1",
+            archived_at="2026-11-30T00:00:00+00:00",
+        )
+    candidate = repo.get_task(user_id="owner", task_id="read-task", tenant_id="tenant-1")
+    expected = candidate.to_dict()
+    candidate.status, candidate.attention_state = "completed", ""
+    candidate.title, candidate.root_run_id = "forged title", "another-root"
+    candidate.workspace_id, candidate.archived_at = "another-workspace", ""
+    candidate.metadata = {
+        "read_at": "2026-11-30T00:01:00+00:00",
+        "progress": {"percent": 100},
+        "reconciliation_required": False,
+        "task_request_fingerprint": "forged",
+    }
+    if status == "completed":
+        expected["attention_state"], expected["unread_count"] = "", 0
+        expected["metadata"] = {**expected["metadata"], "read_at": candidate.metadata["read_at"]}
+    saved = repo.save_task(candidate)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    assert saved.to_dict() == expected
+    assert (
+        reopened.get_task(user_id="owner", task_id="read-task", tenant_id="tenant-1").to_dict()
+        == expected
+    )
+    assert reopened.get(original.run_id) == original
+
+
+def test_sql_task_backfill_uses_original_run_and_rejects_unbound_identity(admission_sessions):
+    from app.application.agent_orchestrator.task_models import AgentTask, task_from_run
+    from app.db.models.agent import AgentTaskRecord
+
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    original = repo.save(_scope_run("owner", "original-task", "mod"))
+    with admission_sessions.begin() as db:
+        db.query(AgentTaskRecord).delete()
+    candidate = task_from_run(original)
+    candidate.status, candidate.title = "completed", "stale presentation"
+    candidate.metadata["progress"] = {"percent": 100}
+    saved = repo.save_task(candidate)
+    assert saved.to_dict() == task_from_run(original).to_dict()
+    for forged in (
+        AgentTask(task_id="unbound", user_id="owner", title="no run"),
+        AgentTask(
+            task_id="another-task",
+            user_id="owner",
+            title="wrong task",
+            tenant_id="tenant-1",
+            active_run_id=original.run_id,
+        ),
+        AgentTask(
+            task_id="original-task",
+            user_id="other-owner",
+            title="wrong owner",
+            tenant_id="tenant-1",
+            active_run_id=original.run_id,
+        ),
+    ):
+        with pytest.raises(ValueError, match="任务"):
+            repo.save_task(forged)
+    with admission_sessions() as db:
+        assert db.query(AgentTaskRecord).count() == 1
+
+
+def test_sql_historical_task_ack_preserves_stored_facts(admission_sessions):
+    from app.application.agent_orchestrator.task_models import AgentTask
+
+    repo = SQLAlchemyAgentRunRepository(session_factory=admission_sessions)
+    legacy = AgentTask(
+        task_id="historical",
+        user_id="owner",
+        tenant_id="tenant-1",
+        title="original title",
+        status="completed",
+        attention_state="result_unread",
+        metadata={"retained": "legacy"},
+    )
+    with repo.transaction() as db:
+        repo._save_task_record(db, legacy)
+    candidate = repo.get_task(user_id="owner", task_id="historical", tenant_id="tenant-1")
+    candidate.status, candidate.title, candidate.attention_state = "running", "changed", ""
+    candidate.metadata = {"read_at": "2026-11-30T00:01:00+00:00", "retained": "overwritten"}
+    saved = repo.save_task(candidate)
+    assert saved.status == "completed" and saved.title == legacy.title
+    assert saved.attention_state == ""
+    assert saved.metadata == {"retained": "legacy", "read_at": candidate.metadata["read_at"]}
+    assert repo.list_recent() == []
 
 
 @pytest.mark.parametrize("planning_clarification", [False, True])

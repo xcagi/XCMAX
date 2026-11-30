@@ -10,11 +10,7 @@ from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
 from app.application.agent_orchestrator.run_usage import RunUsageLedger
 from app.application.agent_orchestrator.runtime_dependencies import RuntimeDependencies
-from app.domain.task_lifecycle.results import (
-    execution_result_envelopes,
-    execution_result_requires_reconciliation,
-    execution_result_states,
-)
+from app.domain.task_lifecycle.failure_protocol import recovery_decision
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -166,13 +162,7 @@ class RunRepair:
         return bool(
             requires_retry_reconciliation(run)
             or output.get("retryable") is False
-            or output.get("error_code") == "tool_billing_blocked"
-            or execution_result_requires_reconciliation(output)
-            or any(
-                execution_result_states(item) & {"timeout", "timed_out"}
-                or "unknown" in str(item.get("error_code") or "").lower()
-                for item in execution_result_envelopes(output)
-            )
+            or recovery_decision(output)["recovery_action"] not in {"retry", "repair"}
         )
 
     @staticmethod

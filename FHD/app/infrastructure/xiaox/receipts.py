@@ -315,6 +315,7 @@ def read_call_receipt(
         + sum(int(record.cost_units or 0) for record in child.llm_calls),
     )
     from app.application.agent_orchestrator.result_verification import summarize_verification
+    from app.application.agent_orchestrator.trace_payloads import project_call_receipts
 
     verification = summarize_verification(child)
     execution = (
@@ -362,6 +363,7 @@ def read_call_receipt(
             "ai_cost_units_total": total_cost,
             "verification": _safe_output(verification),
             "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
+            "call_receipts": project_call_receipts(child),
         }
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
     if len(nodes) != 1 or len(child.steps) != 1:
@@ -438,7 +440,10 @@ def read_call_receipt(
     message = str(child.error or ("业务回执已核验" if verified else "业务任务尚未完成"))
     if execution is not None:
         message = _failed_step_detail(child) or message
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
     return {
+        "state_dimensions": run_state_dimensions(child),
         "success": verified,
         "verified": verified,
         "status": status,
@@ -456,6 +461,7 @@ def read_call_receipt(
         **({"execution": execution} if execution is not None else {}),
         "message": message,
         "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],
+        "call_receipts": project_call_receipts(child),
         "artifacts": [_safe_output(artifact.to_dict()) for artifact in child.artifacts],
     }
 

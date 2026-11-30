@@ -101,12 +101,12 @@ async def test_anonymous_employee_stream_never_starts_executor(monkeypatch):
 
 
 @pytest.fixture
-def super_stream(monkeypatch):
-    service = SimpleNamespace(invoke_stream=MagicMock())
+def super_stream(monkeypatch, trusted_actor):
+    actor = trusted_actor(user_id=71, role="admin")
+    with actor.factory.begin() as db:
+        db.get(HostSession, actor.session_row_id).account_kind = "admin"
+    service = SimpleNamespace(invoke_stream=MagicMock(), request=actor.request)
     monkeypatch.setattr(routes, "CodexSuperEmployeeService", lambda: service)
-    monkeypatch.setattr(routes, "_require_mobile_admin", lambda request, user: ({}, None))
-    monkeypatch.setattr(routes, "_mobile_request_user_id", lambda request, user: 71)
-    monkeypatch.setattr(routes, "_mobile_session_meta", lambda request: {})
     return service
 
 
@@ -126,7 +126,7 @@ async def test_super_employee_stream_closes_owned_iterator(super_stream, ending)
     source = events()
     super_stream.invoke_stream.return_value = source
     response = await routes._stream_super_employee_invoke(
-        _request(), "codex", {"message": "fake"}, Principal()
+        super_stream.request, "codex", {"message": "fake"}, Principal()
     )
     assert isinstance(response, StreamingResponse)
     outer = cast("AsyncGenerator[bytes, None]", response.body_iterator)
@@ -159,7 +159,7 @@ async def test_service_completion_and_failure_close_before_http_end(super_stream
 
     super_stream.invoke_stream.side_effect = lambda **kwargs: events()
     response = await routes._stream_super_employee_invoke(
-        _request(), "codex", {"message": "fake"}, Principal()
+        super_stream.request, "codex", {"message": "fake"}, Principal()
     )
     assert isinstance(response, StreamingResponse)
     text = b"".join([cast("bytes", chunk) async for chunk in response.body_iterator]).decode()
@@ -188,7 +188,7 @@ async def test_actual_streaming_response_disconnect_closes_service(super_stream)
 
     super_stream.invoke_stream.side_effect = lambda **kwargs: events()
     response = await routes._stream_super_employee_invoke(
-        _request(), "codex", {"message": "fake"}, Principal()
+        super_stream.request, "codex", {"message": "fake"}, Principal()
     )
     messages: list[dict[str, Any]] = []
 
@@ -230,7 +230,7 @@ async def test_stream_reads_on_demand_and_reaps_every_read_task(super_stream, en
 
     super_stream.invoke_stream.return_value = events()
     response = await routes._stream_super_employee_invoke(
-        _request(), "codex", {"message": "fake"}, Principal()
+        super_stream.request, "codex", {"message": "fake"}, Principal()
     )
     assert isinstance(response, StreamingResponse)
     outer = cast("AsyncGenerator[bytes, None]", response.body_iterator)
@@ -278,7 +278,7 @@ async def test_source_factory_reads_and_close_share_one_context(super_stream, en
 
     super_stream.invoke_stream.side_effect = source_factory
     response = await routes._stream_super_employee_invoke(
-        _request(), "codex", {"message": "fake"}, Principal()
+        super_stream.request, "codex", {"message": "fake"}, Principal()
     )
     assert isinstance(response, StreamingResponse)
     outer = cast("AsyncGenerator[bytes, None]", response.body_iterator)

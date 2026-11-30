@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -192,7 +193,30 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     state.original_parent = state.repository.get(state.parent_id)
     state.names = names
     state.original_rows = XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id)
-    assert names() == ([] if reply_only else [name])
+    assert names() == ([] if reply_only else [name]), json.dumps(
+        {
+            "run_status": state.original_parent.status,
+            "active_phase": state.original_parent.metadata.get("xiaox_runtime", {}).get(
+                "active_phase"
+            ),
+            **{
+                key: result[key]
+                for key in (
+                    "error_code",
+                    "exit_status",
+                    "execution_state",
+                    "ok",
+                    "business_completed",
+                    "error",
+                    "message",
+                    "failure_kind",
+                    "failure_stage",
+                )
+                if key in result
+            },
+        },
+        ensure_ascii=False,
+    )
     assert len(state.dispatches) == len(state.original_rows) == (0 if reply_only else 1)
     if not reply_only:
         assert state.original_rows[0]["receipt"]["verified"] is True, state.original_rows[0]
@@ -443,6 +467,106 @@ def _restore_last_pre_crash_commit(state):
 
 
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
+def test_claimed_review_requeue_rolls_back_both_edges_after_second_sql_write_failure(
+    pending_business_review, monkeypatch
+):
+    from app.infrastructure.xiaox.queued_runtime import (
+        _ClaimedRuntimeRepository,
+        recover_abandoned_goal_verification,
+    )
+
+    state = pending_business_review
+    _restore_last_pre_crash_commit(state)
+    _forbid_execution(monkeypatch)
+    owner = "verification-recovery-fault-worker"
+    execution = state.queue.claim(owner, lease_seconds=120)
+    assert execution is not None and execution.recovery_count == 1
+    claimed = _ClaimedRuntimeRepository(state.repository, execution, owner)
+    store = XiaoxBindingStore(claimed)
+    before = store.get(state.parent_id).run
+    save = SQLAlchemyAgentRunRepository.save_if_unchanged_in_session
+    transitions = []
+
+    def fail_second_write(repository, db, run, previous, **kwargs):
+        accepted = save(repository, db, run, previous, **kwargs)
+        if run.run_id == state.parent_id:
+            transitions.append((previous.status, run.status))
+            if previous.status == "blocked" and run.status == "queued":
+                assert accepted
+                raise RuntimeError("injected_failure_after_second_recovery_write")
+        return accepted
+
+    monkeypatch.setattr(
+        SQLAlchemyAgentRunRepository, "save_if_unchanged_in_session", fail_second_write
+    )
+    with pytest.raises(RuntimeError, match="injected_failure_after_second_recovery_write"):
+        recover_abandoned_goal_verification(store, state.parent_id, claimed=True)
+    after = store.get(state.parent_id).run
+    assert transitions[-2:] == [("running", "blocked"), ("blocked", "queued")]
+    assert after.status == before.status == "running"
+    assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
+    assert after.metadata["runtime_requests"] == before.metadata["runtime_requests"]
+    assert after.metadata["_xiaox_queued_request"] == before.metadata["_xiaox_queued_request"]
+    for key in (
+        "generation",
+        "coordinator_active",
+        "active_started_at",
+        "active_seconds",
+        "runtime_attempt",
+        "lifecycle",
+        "react_progress",
+        "calls",
+        "model_requests",
+    ):
+        assert after.metadata["xiaox_runtime"].get(key) == before.metadata["xiaox_runtime"].get(key)
+    assert state.queue.get(state.parent_id).lease_owner == owner
+    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert state.names() == ["verification-only-customer"]
+
+
+@pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
+def test_claimed_review_recovery_preserves_an_effect_opened_after_lease_claim(
+    pending_business_review, monkeypatch
+):
+    from app.domain.task_lifecycle.control import SessionBook
+    from app.infrastructure.xiaox.queued_runtime import (
+        _ClaimedRuntimeRepository,
+        recover_abandoned_goal_verification,
+    )
+
+    state = pending_business_review
+    _restore_last_pre_crash_commit(state)
+    _forbid_execution(monkeypatch)
+    owner = "verification-recovery-effect-worker"
+    execution = state.queue.claim(owner, lease_seconds=120)
+    assert execution is not None and execution.recovery_count == 1
+    assert state.queue.mark_open_effect(
+        state.parent_id,
+        "late-unsettled-effect",
+        owner_id=owner,
+        execution_count=execution.execution_count,
+    )
+    store = XiaoxBindingStore(_ClaimedRuntimeRepository(state.repository, execution, owner))
+    before = store.get(state.parent_id).run
+    with pytest.raises(XiaoxBindingError) as denied:
+        recover_abandoned_goal_verification(store, state.parent_id, claimed=True)
+    assert denied.value.code == "reconciliation_required"
+    after = store.get(state.parent_id).run
+    assert after.status == before.status == "running"
+    assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
+    assert after.metadata["runtime_requests"] == before.metadata["runtime_requests"]
+    assert after.metadata["_xiaox_queued_request"] == before.metadata["_xiaox_queued_request"]
+    with state.actor.factory() as db:
+        effects = SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)[
+            "effects"
+        ]
+    assert effects == ["late-unsettled-effect"]
+    assert store.receipt_snapshot(state.parent_id) == state.original_rows
+    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert state.names() == ["verification-only-customer"]
+
+
+@pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
 def test_startup_and_new_queue_lease_recover_a_process_loss_after_settled_review_response(
     pending_business_review, monkeypatch
 ):
@@ -489,6 +613,93 @@ def test_startup_and_new_queue_lease_recover_a_process_loss_after_settled_review
     )
 
 
+@pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
+@pytest.mark.parametrize("takeover", [False, True])
+def test_recovered_verification_request_cannot_publish_after_its_sql_lease_is_lost(
+    pending_business_review, monkeypatch, takeover
+):
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.infrastructure.xiaox import queued_runtime
+
+    state = pending_business_review
+    original = _restore_last_pre_crash_commit(state)
+    _forbid_execution(monkeypatch)
+    execution = state.queue.claim("restarted-verifier", lease_seconds=120, run_id=state.parent_id)
+    assert execution is not None
+    claimed = queued_runtime._ClaimedRuntimeRepository(
+        state.repository, execution, "restarted-verifier"
+    )
+    store = XiaoxBindingStore(claimed)
+    session_scope = claimed._session_scope
+    receipt_snapshot = store.receipt_snapshot
+    stage = queued_runtime.stage_queued_request
+    staged = []
+    lost = []
+
+    def observe_stage(run, key, payload):
+        result = stage(run, key, payload)
+        assert run.status == result["execution_state"] == "queued"
+        assert run.metadata["_xiaox_queued_request"]["state"] == "queued"
+        staged.append(key)
+        return result
+
+    @contextmanager
+    def lose_lease_before_write_lock(*, read_only=False):
+        if read_only:
+            with session_scope(read_only=True) as db:
+                yield db
+            return
+        # Both recovery edges now share the original queue/run SQL locks. Lose
+        # the real lease before that fence, rather than opening a second SQLite
+        # writer from inside the already locked stage callback.
+        assert not lost and not staged
+        with state.actor.factory.begin() as db:
+            db.get(AgentTaskExecutionRecord, state.parent_id).lease_expires_at = (
+                datetime.now(UTC) - timedelta(seconds=1)
+            ).isoformat()
+        if takeover:
+            replacement = state.queue.claim(
+                "newer-verifier", lease_seconds=120, run_id=state.parent_id
+            )
+            assert replacement is not None
+            assert replacement.execution_count == execution.execution_count + 1
+        lost.append(state.parent_id)
+        with session_scope(read_only=False) as db:
+            yield db
+
+    def refresh_then_install_fault(run_id):
+        rows = receipt_snapshot(run_id)
+        monkeypatch.setattr(claimed, "_session_scope", lose_lease_before_write_lock)
+        return rows
+
+    monkeypatch.setattr(store, "receipt_snapshot", refresh_then_install_fault)
+    monkeypatch.setattr(queued_runtime, "stage_queued_request", observe_stage)
+    with pytest.raises(WorkerLeaseLost):
+        queued_runtime.recover_abandoned_goal_verification(store, state.parent_id, claimed=True)
+    saved = state.repository.get(state.parent_id)
+    assert lost == [state.parent_id] and staged == []
+    for key in ("runtime_requests", "_xiaox_queued_request", "runtime_context", JOB_KEY):
+        assert saved.metadata[key] == original.metadata[key]
+    for key in ("generation", "active_seconds", "active_started_at", "deadline_at", "token_hashes"):
+        assert saved.metadata["xiaox_runtime"].get(key) == original.metadata["xiaox_runtime"].get(
+            key
+        )
+    assert saved.status == "running"
+    assert (
+        XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id) == state.original_rows
+    )
+    assert state.names() == ["verification-only-customer"]
+    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    current = state.queue.get(state.parent_id)
+    assert current.state == "running"
+    assert current.lease_owner == ("newer-verifier" if takeover else "restarted-verifier")
+    assert current.execution_count == execution.execution_count + int(takeover)
+
+
 @pytest.mark.parametrize("pending_business_review", ["direct_process_loss"], indirect=True)
 def test_startup_parks_expired_synchronous_review_then_original_scanner_recovers(
     pending_business_review, monkeypatch
@@ -511,8 +722,65 @@ def test_startup_parks_expired_synchronous_review_then_original_scanner_recovers
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
 
 
+@pytest.mark.parametrize(
+    "pending_business_review", ["direct_process_loss_after_verified"], indirect=True
+)
+def test_direct_committed_review_observes_cancel_before_final_sql_transaction(
+    pending_business_review, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from app.infrastructure.xiaox.queued_runtime import recover_abandoned_goal_verification
+
+    state = pending_business_review
+    before = _restore_last_pre_crash_commit(state)
+    _forbid_execution(monkeypatch)
+    store = XiaoxBindingStore(state.repository)
+    update = store.update
+    transaction = state.repository.transaction
+    armed, injected = False, False
+
+    def mark_recovery(run_id, mutation, **kwargs):
+        nonlocal armed
+        if mutation.__name__ == "recover":
+            armed = True
+        return update(run_id, mutation, **kwargs)
+
+    @contextmanager
+    def cancel_before_transaction(**kwargs):
+        nonlocal injected
+        if armed and not injected:
+            injected = True
+            state.repository.request_task_control(
+                state.parent_id, "cancel", requested_by=str(state.actor.user_id)
+            )
+        with transaction(**kwargs) as db:
+            yield db
+
+    monkeypatch.setattr(store, "update", mark_recovery)
+    monkeypatch.setattr(state.repository, "transaction", cancel_before_transaction)
+    try:
+        recover_abandoned_goal_verification(store, state.parent_id)
+    except XiaoxBindingError as denied:
+        assert denied.code == "cancelled"
+    assert injected
+    after = store.get(state.parent_id).run
+    assert after.metadata[JOB_KEY]["state"] == "verified"
+    assert (
+        after.metadata["runtime_goal_verification"] == before.metadata["runtime_goal_verification"]
+    )
+    assert store.receipt_snapshot(state.parent_id) == state.original_rows
+    assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
+    assert state.names() == ["verification-only-customer"]
+    assert after.status != "completed"
+    assert not after.final_output.get("xiaox_result", {}).get("ok")
+    assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
+
+
 @pytest.mark.parametrize("pending_business_review", ["queued_process_loss"], indirect=True)
-@pytest.mark.parametrize("fault", ["after_parked", "cancel", "replaced_lease"])
+@pytest.mark.parametrize(
+    "fault", ["after_parked", "after_write", "cancel", "pause", "replaced_lease"]
+)
 def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim(
     pending_business_review, monkeypatch, fault
 ):
@@ -533,17 +801,21 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
     execution = state.queue.claim("restarted-verifier", lease_seconds=120)
     assert execution is not None
     claimed = _ClaimedRuntimeRepository(state.repository, execution, "restarted-verifier")
-    transaction = claimed.transaction
+    transaction = claimed._session_scope
     before = {}
-    parked = []
+    written = []
 
     @contextmanager
     def compete_before_lock(*, read_only=False):
         # The original receipt refresh has completed. Inject a real competing
         # command/claim before the recovery transaction acquires either fence.
-        if fault == "cancel":
+        if read_only:
+            with transaction(read_only=True) as db:
+                yield db
+            return
+        if fault in {"cancel", "pause"}:
             state.repository.request_task_control(
-                state.parent_id, "cancel", requested_by=str(state.actor.user_id)
+                state.parent_id, fault, requested_by=str(state.actor.user_id)
             )
         elif fault == "replaced_lease":
             now = datetime.fromisoformat(execution.lease_expires_at) + timedelta(seconds=1)
@@ -564,38 +836,49 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
         with transaction(read_only=read_only) as db:
             yield db
 
-    if fault == "after_parked":
+    if fault in {"after_parked", "after_write"}:
         save = claimed.save_in_session
 
-        def fail_after_parked(db, run, **kwargs):
-            save(db, run, **kwargs)
+        def fail_after_write(db, run, **kwargs):
+            result = save(db, run, **kwargs)
             db.flush()
-            parked.append(db.get(AgentRunRecord, state.parent_id).status)
-            assert parked == ["blocked"]
-            raise OSError("injected failure after the blocked checkpoint was flushed")
+            written.append(db.get(AgentRunRecord, state.parent_id).status)
+            expected_writes = ["blocked"] if fault == "after_parked" else ["blocked", "queued"]
+            assert written == expected_writes[: len(written)]
+            if written == expected_writes:
+                raise OSError("injected failure after the recovery checkpoint was flushed")
+            return result
 
     store = XiaoxBindingStore(claimed)
     receipt_snapshot = store.receipt_snapshot
 
     def refresh_then_install_fault(run_id):
         rows = receipt_snapshot(run_id)
-        monkeypatch.setattr(claimed, "transaction", compete_before_lock)
-        if fault == "after_parked":
-            monkeypatch.setattr(claimed, "save_in_session", fail_after_parked)
+        monkeypatch.setattr(claimed, "_session_scope", compete_before_lock)
+        if fault in {"after_parked", "after_write"}:
+            monkeypatch.setattr(claimed, "save_in_session", fail_after_write)
         return rows
 
     monkeypatch.setattr(store, "receipt_snapshot", refresh_then_install_fault)
     expected = {
         "after_parked": OSError,
+        "after_write": OSError,
         "cancel": XiaoxBindingError,
+        "pause": XiaoxBindingError,
         "replaced_lease": WorkerLeaseLost,
     }[fault]
     with pytest.raises(expected) as rejected:
         recover_abandoned_goal_verification(store, state.parent_id, claimed=True)
-    if fault == "cancel":
-        assert rejected.value.code == "cancelled"
+    if fault in {"cancel", "pause"}:
+        assert rejected.value.code == ("cancelled" if fault == "cancel" else "paused")
         assert state.repository.latest_task_control(state.parent_id).status == "requested"
-    assert parked == (["blocked"] if fault == "after_parked" else [])
+    assert written == (
+        ["blocked"]
+        if fault == "after_parked"
+        else ["blocked", "queued"]
+        if fault == "after_write"
+        else []
+    )
     assert state.repository.get(state.parent_id).to_dict() == before["run"]
     assert state.queue.get(state.parent_id).to_dict() == before["queue"]
     with state.actor.factory() as db:
@@ -691,11 +974,20 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
             child.metadata["runtime_context"]["parent_run_id"] = "another-original-parent"
             state.repository.save(child)
     elif tamper == "intent":
+        import json
+
+        from app.db.models.agent import AgentRunRecord
+
         call["params"]["unit_name"] = "a-different-business-intent"
         call["fingerprint"] = canonical_digest(
             {key: call[key] for key in ("tool_id", "action", "params")}
         )
-        state.repository.save(parent)
+        # Ordinary stale saves now preserve the committed runtime evidence.
+        # Inject actual storage corruption to exercise the recovery reader.
+        with state.actor.factory.begin() as db:
+            db.get(AgentRunRecord, parent.run_id).payload_json = json.dumps(
+                parent.to_dict(), ensure_ascii=False
+            )
     else:
         with state.actor.factory.begin() as db:
             book = SessionBook(db)

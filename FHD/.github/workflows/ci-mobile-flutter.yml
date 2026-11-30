@@ -31,6 +31,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CI_TEST_SCOPE: ${{ github.event_name == 'pull_request' && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
+
 jobs:
   test-and-apk:
     runs-on: ubuntu-latest
@@ -39,6 +42,13 @@ jobs:
         working-directory: mobile-flutter-poc
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Bind the shared PR scope to the actual merge tree
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 ../scripts/ci/pr_test_scope.py create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -57,7 +67,14 @@ jobs:
       - name: Flutter analyze
         run: flutter analyze
       - name: Flutter test
-        run: env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost flutter test --no-pub
+        run: env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost python3 ../scripts/ci/pr_test_scope.py run-mobile --output "${RUNNER_TEMP}/mobile-scope"
+      - name: Preserve scoped test evidence
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-scope-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mobile-scope/
+          if-no-files-found: error
       - name: Flutter build apk (release)
         run: flutter build apk --release
       - name: Upload release APK
@@ -74,6 +91,13 @@ jobs:
         working-directory: mobile-flutter-poc
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Bind the shared PR scope to the actual merge tree
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 ../scripts/ci/pr_test_scope.py create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"
       - name: Verify Xcode SDK
         run: |
           xcodebuild -version
@@ -90,7 +114,14 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
       - name: Flutter test
-        run: env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost flutter test --no-pub
+        run: env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost python3 ../scripts/ci/pr_test_scope.py run-mobile --output "${RUNNER_TEMP}/mobile-scope"
+      - name: Preserve scoped test evidence
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-scope-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mobile-scope/
+          if-no-files-found: error
       - name: Flutter build ios (release, no codesign)
         run: flutter build ios --release --no-codesign
 

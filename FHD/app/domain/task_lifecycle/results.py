@@ -2,8 +2,27 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterator
 from typing import Any
+
+STATE_DIMENSION_PROTOCOL = "xcmax.task-state-dimensions.v1"
+STATE_DIMENSION_FIELDS = (
+    "execution_status",
+    "approval_status",
+    "verification_status",
+    "delivery_status",
+)
+
+
+def goal_receipt_evidence(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Copy business facts without binding the mutable phase display to their digest."""
+    operation = {key: copy.deepcopy(row.get(key)) for key in ("tool_id", "action", "params")}
+    raw = row.get("receipt")
+    receipt = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    receipt.pop("state_dimensions", None)
+    return operation, receipt, isinstance(raw, dict)
+
 
 _STATE_ALIASES = {
     "success": "completed",

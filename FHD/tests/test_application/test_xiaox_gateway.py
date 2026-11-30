@@ -747,13 +747,18 @@ def test_legacy_request_identity_blocks_replay_before_qualification(setup_gatewa
     options = {"start_paused": True, "completion_mode": "auto"}
     staged = asyncio.run(state.invoke(**options))
     assert staged["run_id"].startswith("run_codex_")
-    old = state.repository.get(staged["run_id"])
+    previous = state.repository.get(staged["run_id"])
+    old = copy.deepcopy(previous)
     old.intent = "codex.runtime"
     old.metadata["runtime_type"] = "codex"
     old.metadata["codex_runtime"] = old.metadata.pop("xiaox_runtime")
     old.final_output["codex_result"] = old.final_output.pop("xiaox_result")
-    state.repository.save(old)
+    assert state.repository.save_if_unchanged(old, previous)
     snapshot = state.repository.get(old.run_id).to_dict()
+    assert "xiaox_runtime" not in snapshot["metadata"]
+    assert "xiaox_result" not in snapshot["final_output"]
+    assert snapshot["metadata"]["codex_runtime"] == previous.metadata["xiaox_runtime"]
+    assert snapshot["final_output"]["codex_result"] == previous.final_output["xiaox_result"]
     unavailable = Mock(side_effect=AssertionError("legacy replay must not qualify"))
     monkeypatch.setattr(gateway, "runtime_settings", unavailable)
     monkeypatch.setattr(gateway, "get_account_runtime_settings", unavailable)

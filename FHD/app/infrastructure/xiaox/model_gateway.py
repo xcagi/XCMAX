@@ -235,6 +235,9 @@ def _validate_model_output(response: Any) -> None:
 def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
     from openai.types.responses.response_create_params import ResponseCreateParamsBase
 
+    from app.domain.neuro.cognition.token_estimator import estimate_tokens
+    from app.infrastructure.llm.model_context_windows import ModelLimits
+
     if not isinstance(body, dict) or body.get("model", route.model) != route.model:
         raise HTTPException(409, "The model route is pinned to this task")
     body = dict(body)
@@ -275,7 +278,7 @@ def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
     maximum = body.get("max_output_tokens", route.max_output_tokens)
     if type(maximum) is not int or not 0 < maximum <= route.max_output_tokens:
         raise HTTPException(400, "Requested output exceeds the qualified model capacity")
-    return {
+    prepared = {
         **body,
         "model": route.model,
         "max_output_tokens": maximum,
@@ -287,6 +290,42 @@ def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
             {"num_retries": 0, "disable_fallbacks": True} if route.gateway_kind == "litellm" else {}
         ),
     }
+
+    def text_input(value: Any) -> Any:
+        if isinstance(value, list):
+            return [text_input(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        kind = value.get("type")
+        opaque_fields = {
+            "input_image": "image_url",
+            "input_file": "file_data",
+            "reasoning": "encrypted_content",
+            "compaction": "encrypted_content",
+        }
+        opaque = opaque_fields.get(kind) if isinstance(kind, str) else None
+        return {key: text_input(item) for key, item in value.items() if key != opaque}
+
+    # Bound known text using the existing conservative estimate and route limits.
+    # Native opaque state/media are not text tokens; retain their original bytes
+    # for the SDK/provider rather than defeating compaction with ciphertext size.
+    text = json.dumps(
+        {
+            key: text_input(prepared[key]) if key in {"input", "prompt"} else prepared[key]
+            for key in ("input", "instructions", "tools", "text", "prompt")
+            if key in prepared
+        },
+        ensure_ascii=False,
+    )
+    estimated = max(estimate_tokens(text), (len(text.encode("utf-8")) + 3) // 4)
+    limits = ModelLimits(
+        model=route.model,
+        context_window=route.context_window,
+        max_output_tokens=route.max_output_tokens,
+    )
+    if estimated > limits.input_budget(output_tokens=maximum):
+        raise HTTPException(400, "Model request text exceeds the qualified context capacity")
+    return prepared
 
 
 def _portable_fallback_body(body: dict[str, Any]) -> bool:
@@ -382,8 +421,8 @@ def _claim(
     observation: dict[str, Any] | None = None,
     verification_job: str = "",
 ) -> tuple[Any, int]:
-    from app.application.agent_orchestrator.budget import budget_exceeded_payload
     from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.domain.task_lifecycle.budget import budget_exceeded_payload
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
     from app.infrastructure.llm.model_admission import admit_model_call
 
@@ -509,8 +548,8 @@ def _finish(
     observation: dict[str, Any] | None = None,
     verification_response: dict[str, Any] | None = None,
 ) -> None:
-    from app.application.agent_orchestrator.budget import refresh_ai_budget_metadata
     from app.application.agent_orchestrator.run_models import LLMCall
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.infrastructure.billing.model_reservation import settle_model_usage
 
     settled: dict[str, Any] | None
@@ -961,6 +1000,14 @@ async def forward_responses(request: Request):
                 )
             if isinstance(error, _ModelOutputItemError):
                 details["response_item"] = error.diagnostic
+
+            from app.domain.task_lifecycle.failure_protocol import recovery_decision
+
+            # The gateway may have settled a rejection or found storage uncertainty
+            # since the transport diagnostic. Decide from those final facts.
+            details["recovery_action"] = recovery_decision({"success": False, **details})[
+                "recovery_action"
+            ]
 
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)

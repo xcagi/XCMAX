@@ -230,16 +230,18 @@ def restore_worker_llm_client(config: dict[str, Any]) -> tuple[Any, str]:
     return client, str(config["model"])
 
 
-def _env_mode() -> Literal["online", "offline"] | None:
-    if "FHD_LLM_MODE" in os.environ:
-        raw = os.environ.get("FHD_LLM_MODE", "").strip().lower()
-    else:
-        raw = os.environ.get("LLM_MODE", "").strip().lower()
+def normalize_mode(mode: str | None) -> Literal["online", "offline"] | None:
+    """Use one set of legacy aliases at environment and request boundaries."""
+    raw = str(mode or "").strip().lower()
     if raw in ("offline", "local", "ollama"):
         return "offline"
     if raw in ("online", "cloud", "api"):
         return "online"
     return None
+
+
+def _env_mode() -> Literal["online", "offline"] | None:
+    return normalize_mode(os.environ.get("FHD_LLM_MODE", os.environ.get("LLM_MODE", "")))
 
 
 def _initial_mode() -> Literal["online", "offline"]:
@@ -276,6 +278,11 @@ def resolve_mode() -> Literal["online", "offline"]:
         return scoped
     with _mode_lock:
         return _mode
+
+
+def requested_mode() -> Literal["online", "offline"] | None:
+    """Read an explicit request override without replacing the saved default."""
+    return _request_mode.get()
 
 
 def set_mode(mode: str, model: str | None = None) -> None:
@@ -443,12 +450,7 @@ __all__ = [
 
 @contextmanager
 def request_llm_mode(mode: str | None) -> Iterator[None]:
-    requested = str(mode or "").strip().lower()
-    selected = cast(
-        'Literal["online", "offline"] | None',
-        requested if requested in {"online", "offline"} else None,
-    )
-    token = _request_mode.set(selected)
+    token = _request_mode.set(normalize_mode(mode))
     try:
         yield
     finally:

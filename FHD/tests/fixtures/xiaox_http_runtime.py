@@ -142,6 +142,285 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
     set_agent_task_dispatcher_for_tests(None)
 
 
+@pytest.fixture
+def receipt_task(runtime_entry, local_tools, monkeypatch, request):
+    from sqlalchemy import func, select
+
+    from app.application.agent_orchestrator.approval_consumption_repository import (
+        SQLAlchemyApprovalConsumptionRepository,
+    )
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.task_context import apply_task_context
+    from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
+    from app.db.models.purchase_unit import PurchaseUnit
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        GOAL_PROTOCOL,
+        build_goal_contract,
+        canonical_digest,
+        goal_answers,
+        goal_evidence_snapshot,
+        validate_goal_review,
+    )
+    from app.domain.task_lifecycle.agent_runtime_results import (
+        base_runtime_result,
+        classify_runtime_result,
+    )
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from app.infrastructure.xiaox.tools import XiaoxToolBridge
+
+    state = runtime_entry
+    scenario = getattr(request, "param", {})
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.approval_grant._consumption_repository",
+        lambda: SQLAlchemyApprovalConsumptionRepository(state.actor.factory),
+    )
+    with state.actor.factory() as db:
+        PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
+    monkeypatch.setattr(
+        "app.application.customer_app_service.get_customers_session", state.actor.factory
+    )
+    state.outcome = "completed"
+
+    from app.application.facades.tools_facade import execute_registered_workflow_tool
+
+    def dispatch(tool, action, params):
+        assert (tool, action) == ("customers", "create")
+        if state.outcome == "failed":
+            return {"success": False, "error": "fixture business rejection"}
+        result = execute_registered_workflow_tool(tool, action, params)
+        if state.outcome == "unknown":
+            return {
+                "success": False,
+                "outcome": "unknown",
+                "retryable": False,
+                "reconciliation_required": True,
+            }
+        if state.outcome == "pending":
+            return {**result, "success": state.acknowledged_success, "execution_state": "pending"}
+        return result
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    operation = {
+        "tool_id": "customers",
+        "action": "create",
+        "params": {"unit_name": "receipt-only"},
+    }
+    parent = AgentRun(
+        user_id=str(state.actor.user_id),
+        message=scenario.get("request", "创建客户"),
+        status="running",
+        intent="xiaox.runtime",
+    )
+    context = {**state.actor.context, "task_id": parent.run_id, "source": "xiaox_runtime"}
+    parent.metadata.update(
+        runtime_type="xiaox",
+        runtime_context=context,
+        runtime_route_identity=state.settings.route.identity,
+        runtime_instruction_digest=canonical_digest("original instructions"),
+        _xiaox_system_prompt="original instructions",
+        _xiaox_input_data=None,
+        _xiaox_history=None,
+        runtime_allowed_actions=None,
+        runtime_requests={},
+        runtime_completion_mode="business",
+    )
+    contract = build_goal_contract(parent)
+    parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    apply_task_context(parent, context)
+    state.repository.save(parent)
+    claim = None
+    if scenario.get("queued_parent", True):
+        state.queue.enqueue(parent)
+        claim = state.queue.claim("original-parent-worker", run_id=parent.run_id, lease_seconds=120)
+        assert claim is not None
+    store = XiaoxBindingStore(state.repository)
+    grant = store.create(
+        parent.run_id,
+        runtime_config={
+            **state.settings.route.runtime_identity(),
+            "gate_required": False,
+            "runtime": "xiaox",
+            "model": state.settings.route.model,
+            "runtime_version": "0.171.0",
+            "sdk_version": "0.171.0",
+            "completion_mode": "business",
+            "max_active_seconds": float(state.settings.turn_timeout_seconds),
+        },
+    )
+    store.record_thread(
+        parent.run_id, "original-thread", generation=grant.binding.metadata["generation"]
+    )
+    bridge = XiaoxToolBridge(store, AgentOrchestrator(repository=state.repository))
+    receipt = bridge.invoke(
+        grant.mcp_token,
+        "execute_action",
+        {
+            "call_id": "only-write",
+            **operation,
+            "schema_digest": bridge.invoke(
+                grant.mcp_token,
+                "capability_describe",
+                {key: operation[key] for key in ("tool_id", "action")},
+            )["capability"]["schema_digest"],
+        },
+    )
+    assert receipt["pending_approval"] is True
+    rows = store.receipt_snapshot(parent.run_id)
+    result = base_runtime_result(parent.run_id)
+    classify_runtime_result(result, rows, {"goal_contract": contract}, "business", "completed")
+
+    def wait(parent, metadata):
+        parent.status = "waiting_user"
+        parent.final_output["xiaox_result"] = result
+        metadata["runtime_status"] = "completed"
+
+    store.update(parent.run_id, wait)
+    store.close(parent.run_id, "completed")
+    if claim is not None:
+        state.queue.finish(
+            parent.run_id,
+            "original-parent-worker",
+            "waiting_approval",
+            execution_count=claim.execution_count,
+        )
+    state.parent_id, state.child_id, state.store = parent.run_id, receipt["run_id"], store
+
+    def complete_child():
+        approval = state.client.get(f"/api/agent/runs/{state.child_id}").json()["approval"]["grant"]
+        accepted = state.client.post(
+            f"/api/agent/runs/{state.child_id}/continue", json={"approval_grant": approval}
+        )
+        assert accepted.status_code == 202, accepted.text
+        state.drain(state.child_id)
+        # Simulate a reopened process before the first result read.
+        state.repository = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
+        set_agent_run_repository_for_tests(state.repository)
+        state.store = XiaoxBindingStore(state.repository)
+        monkeypatch.setattr(
+            "app.application.facades.tools_facade.execute_registered_workflow_tool",
+            lambda *a, **kw: pytest.fail("receipt read repeated effect"),
+        )
+
+    def effect_count():
+        with state.actor.factory() as db:
+            return db.scalar(
+                select(func.count())
+                .select_from(PurchaseUnit)
+                .execution_options(skip_tenant_filter=True)
+            )
+
+    state.resume_count = 0
+    state.native_turns = []
+    from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
+    from tests.fixtures.xiaox_runtime import completed
+
+    class Transport:
+        def __init__(self, config):
+            self.config = config
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+        async def start_thread(self, **_options):
+            pytest.fail("A completed child must resume the original thread")
+
+        async def resume_thread(self, thread_id, **_options):
+            assert thread_id == "original-thread"
+            state.resume_count += 1
+            return thread_id
+
+        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
+            if goal_feedback is None:
+                assert "创建客户" in text
+            else:
+                assert text is None and "原目标仍有一项条件待核对" in goal_feedback
+            turn_id = f"original-turn-{len(state.native_turns) + 1}"
+            state.native_turns.append(turn_id)
+            answers = getattr(state, "answers", ["原客户已创建并核验"])
+            answer = answers[min(len(state.native_turns) - 1, len(answers) - 1)]
+            for event in completed(answer):
+                event.update(thread_id="original-thread", turn_id=turn_id)
+                payload = event["payload"]
+                if "turn" in payload:
+                    payload["turn"]["id"] = turn_id
+                if "item" in payload:
+                    payload["item"]["id"] = f"{turn_id}-message"
+                yield event
+
+        async def interrupt(self):
+            return None
+
+    async def resumed_runtime(**kwargs):
+        return await run_xiaox_agent(**kwargs, transport_factory=Transport)
+
+    def review(
+        binding,
+        _config,
+        *,
+        rows,
+        output,
+        consume_format_retry,
+        on_progress=None,
+        replay_response=None,
+    ):
+        assert callable(consume_format_retry)
+        contract = binding.run.metadata["runtime_goal_contract"]
+        snapshot = goal_evidence_snapshot(contract, rows, output, goal_answers(binding.run))
+        raw = {
+            "goals": [
+                {
+                    "goal_id": "customer",
+                    "source_id": "request",
+                    "source": "创建客户",
+                    "kind": "write",
+                    "status": "satisfied",
+                    "evidence_ids": [state.child_id],
+                    "reason": "SQL business readback matches the original approved customer",
+                }
+            ],
+            "violations": [],
+            "uncovered_sources": [],
+            "feedback": "",
+        }
+        if scenario.get("reply_goal"):
+            raw["goals"].append(
+                {
+                    "goal_id": "verification_explanation",
+                    "source_id": "request",
+                    "source": scenario["reply_goal"],
+                    "kind": "reply",
+                    "status": "satisfied",
+                    "evidence_ids": ["response"],
+                    "reason": "The remaining explanation is bound to the original request",
+                }
+            )
+        reviewed, errors = validate_goal_review(raw, contract, snapshot, output)
+        assert not errors, errors
+        report = {
+            "protocol": GOAL_PROTOCOL,
+            "verifier_version": VERIFIER_VERSION,
+            "goal_digest": contract["digest"],
+            "evidence_digest": snapshot["digest"],
+            "response_digest": canonical_digest(output),
+            "review": reviewed,
+            "status": "verified",
+            "accepted": True,
+            "feedback": "",
+        }
+        return {**report, "report_digest": canonical_digest(report)}
+
+    monkeypatch.setattr(gateway, "run_xiaox_agent", resumed_runtime)
+    monkeypatch.setattr("app.application.agent_runtime.goal_verifier.verify_runtime_goal", review)
+    state.complete_child, state.effect_count = complete_child, effect_count
+    return state
+
+
 def fixture_goal_review(
     prompt, *, kind, source=None, evidence_ids=None, status="satisfied", feedback=""
 ):
@@ -319,6 +598,12 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             bridge = state.servers[-1].state.xiaox_tool_bridge
             binding = bridge.store.authenticate(self.config.mcp_token)
             state.bridge, state.token = bridge, self.config.mcp_token
+            # Native SDK identities are fresh for each attempt, including after
+            # a SQL-only restart. Deliberately keep business callbacks before
+            # turn/started to exercise the persisted dispatch-intent race.
+            turn_number = len((binding.metadata.get("lifecycle") or {}).get("turns", {})) + 1
+            turn_id = f"dynamic-fixture-turn-{turn_number}"
+            item_id = f"dynamic-fixture-message-{turn_number}"
 
             def execute(tool_id, action, params, call_id):
                 described = bridge.invoke(
@@ -360,15 +645,19 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                         break
                 reply = state.reply
             for method, payload in (
-                ("turn/started", {"turn": {"status": "inProgress"}}),
-                ("item/completed", {"item": {"type": "agentMessage", "text": reply}}),
-                ("turn/completed", {"turn": {"status": "completed"}}),
+                ("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}}),
+                (
+                    "item/completed",
+                    {"item": {"id": item_id, "type": "agentMessage", "text": reply}},
+                ),
+                ("turn/completed", {"turn": {"id": turn_id, "status": "completed"}}),
             ):
                 yield {
                     "method": method,
                     "payload": payload,
                     "thread_id": "dynamic-chat-fixture",
-                    "turn_id": "dynamic-fixture-turn",
+                    "turn_id": turn_id,
+                    "item_id": item_id if method.startswith("item/") else None,
                 }
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")

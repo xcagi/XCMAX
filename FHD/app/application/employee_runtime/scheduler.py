@@ -1,18 +1,12 @@
-"""Lightweight local scheduler for AI employee packs.
-
-This is intentionally process-local: it gives the desktop/admin runtime a real
-"daily" trigger without adding a new service dependency. Production multi-pod
-deployments can keep the same HTTP surface and replace this with external cron.
+"""Local daily triggers; canonical SQL tasks own admission, execution and recovery.
 
 支持两类 job 来源：
 1. 环境变量配置的 ``daily-orchestrator``（向后兼容，默认 8:15 Asia/Shanghai）
 2. ``_employees/<id>/manifest.json`` 中 ``employee_config_v2.metadata.schedule``
    声明的定时员工（未声明的员工不加入调度）
 
-失败处理：
-- 失败后按指数退避自动重试（``max_retries`` 控制，默认 0=不重试）
-- 重试耗尽后等下一个每日周期
-- 可通过 ``set_alert_hook`` 注入失败告警回调
+失败、审批、重试及租约由原 AgentRun 与共享执行队列处理。
+内存 job 只保存调度配置，不保存任何账号的权威执行状态。
 """
 
 from __future__ import annotations
@@ -247,20 +241,9 @@ def refresh_employee_scheduler_jobs() -> dict[str, Any]:
 
 
 def _inherit_job_state(job: EmployeeCronJob, previous: EmployeeCronJob) -> None:
-    """refresh 时保留运行统计与重试状态。"""
-    job.runs_total = previous.runs_total
-    job.success_count = previous.success_count
-    job.failure_count = previous.failure_count
-    job.last_run_at = previous.last_run_at
-    job.last_status = previous.last_status
-    job.last_error = previous.last_error
-    job.last_duration_ms = previous.last_duration_ms
-    job.running = previous.running
-    job.retry_count = previous.retry_count
-    job.next_retry_at = previous.next_retry_at
-    job.pending_execution = dict(previous.pending_execution)
-    if job.pending_execution:
-        job.next_run_at = None
+    """Keep the frozen due time for an unchanged schedule, never account state."""
+    if (job.hour, job.minute, job.timezone) == (previous.hour, previous.minute, previous.timezone):
+        job.next_run_at = previous.next_run_at or job.next_run_at
 
 
 def _ensure_jobs_locked() -> None:
@@ -272,10 +255,42 @@ def _ensure_jobs_locked() -> None:
                 _jobs[job_id] = job
 
 
-def get_employee_cron_jobs() -> list[dict[str, Any]]:
+def get_employee_cron_jobs(
+    *, runtime_context: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    import copy
+
     with _lock:
         _ensure_jobs_locked()
-        return [job.to_dict() for job in sorted(_jobs.values(), key=lambda item: item.job_id)]
+        jobs = [copy.deepcopy(job) for job in sorted(_jobs.values(), key=lambda item: item.job_id)]
+    if runtime_context is None:
+        return [job.to_dict() for job in jobs]
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.employee_runtime.scheduler_canonical import read_occurrence
+    from app.domain.task_lifecycle.results import execution_result_pending_state
+
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        raise ValueError("定时任务需要统一 SQL 事实源")
+    result = []
+    for job in jobs:
+        original = read_occurrence(job, runtime_context, repository)
+        if original is not None:
+            job.last_status = "success" if original["success"] else original["execution_state"]
+            pending = execution_result_pending_state(original)
+            job.pending_execution = (
+                {
+                    key: str(original[key])
+                    for key in ("execution_state", "run_id", "agent_run_id", "task_id")
+                }
+                if pending
+                else {}
+            )
+            if pending:
+                job.next_run_at = None
+        result.append({**job.to_dict(), **({"result": original} if original is not None else {})})
+    return result
 
 
 def get_employee_scheduler_status() -> dict[str, Any]:

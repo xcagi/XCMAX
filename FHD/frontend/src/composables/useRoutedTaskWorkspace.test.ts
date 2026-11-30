@@ -59,6 +59,7 @@ describe('useRoutedTaskWorkspace', () => {
         status: 'waiting_user',
         attention_state: 'approval_required',
         approval_required: true,
+        execution_status: 'not_started', approval_status: 'pending', verification_status: 'not_started', delivery_status: 'not_started',
         unread_count: 0,
         attempt: 2,
         run_count: 3,
@@ -106,6 +107,7 @@ describe('useRoutedTaskWorkspace', () => {
       stage: '等待审批',
       progress: 45,
       approvalRequired: true,
+      stateDimensions: { execution_status: 'not_started', approval_status: 'pending', verification_status: 'not_started', delivery_status: 'not_started' },
       attempt: 2,
       runCount: 3,
     })
@@ -182,10 +184,25 @@ describe('useRoutedTaskWorkspace', () => {
       progress: undefined,
       unreadCount: 0,
       approvalRequired: false,
+      stateDimensions: { execution_status: 'unknown', approval_status: 'unknown', verification_status: 'unknown', delivery_status: 'unknown' },
       attempt: 1,
       runCount: 1,
       capabilities: {},
     })
+    scope.stop()
+  })
+
+  it('passes the selected original run dimensions when no task summary is available', () => {
+    const phases = { execution_status: 'completed', approval_status: 'approved', verification_status: 'failed', delivery_status: 'withheld' }
+    const current = { ...firstTask, payload: { ...firstTask.payload, stateDimensions: phases } }
+    const scope = effectScope()
+    const workspace = scope.run(() => useRoutedTaskWorkspace({
+      props: { workspaceTaskId: 'task-approval' }, currentSessionId: ref('task-approval'),
+      taskList: ref([current, secondTask]), filteredTaskList: ref([current, secondTask]), activeTaskId: ref('local-1'),
+      taskSummaries: ref([]), loadSession: vi.fn(),
+    }))!
+    expect(workspace.workspaceHeader.value.stateDimensions).toEqual(phases)
+    expect(workspace.workspaceHeader.value.approvalRequired).toBe(false)
     scope.stop()
   })
 })

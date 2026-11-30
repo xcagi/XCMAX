@@ -25,7 +25,7 @@ from app.application.agent_orchestrator.runtime_context import (
     RuntimeContextOwnershipError,
 )
 from app.application.agent_orchestrator.task_background import task_execution_context
-from app.application.agent_orchestrator.task_execution_models import _task_id_of
+from app.application.agent_orchestrator.task_execution_models import AgentTaskExecution, _task_id_of
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
 from app.domain.task_lifecycle.results import (
@@ -239,6 +239,7 @@ def _save_observation(
     previous: AgentRun,
     proof: tuple[Any, Any] | None,
 ) -> bool:
+    """Advance the supplied queue proof only by our committed settlement."""
     if proof is None:
         return bool(repository.save_if_unchanged(run, previous))
     queue, execution = proof
@@ -277,7 +278,15 @@ def _save_observation(
                     raise VerificationRecoveryError("核验期间原执行队列已变化")
                 _settlement_body(body, run, execution.state, now)
                 book.put("agent", execution.tenant_id, execution.run_id, body)
-            return True
+        # The transaction has committed. Preserve every other original field;
+        # a fresh read here could accidentally adopt a competing worker's result.
+        if settle:
+            execution.state, execution.last_error_code, execution.updated_at = (
+                "blocked",
+                "result_verified",
+                now,
+            )
+        return True
     with queue._lock:
         latest = queue.get(previous.run_id)
         if latest is None or latest.to_dict() != execution.to_dict():
@@ -297,6 +306,11 @@ def _save_observation(
             queue._rows[latest.run_id] = copy.deepcopy(latest)
             _settlement_body(body, run, execution.state, now)
             queue._book.put("agent", execution.tenant_id, execution.run_id, body)
+            execution.state, execution.last_error_code, execution.updated_at = (
+                "blocked",
+                "result_verified",
+                now,
+            )
         return True
 
 
@@ -306,6 +320,7 @@ def reverify_run(
     *,
     runtime_context: dict[str, Any] | None = None,
     require_stopped_queue: bool = False,
+    expected_execution: AgentTaskExecution | None = None,
 ) -> AgentRun | None:
     """Persist only observations with the existing run CAS and original receipts.
 
@@ -379,6 +394,12 @@ def reverify_run(
         # Queue and run must be fenced together even when the writer returned
         # success. A later independent read may settle only those original effects.
         proof = _stopped_queue_proof(repository, previous, allow_parked=True, optional=True)
+    if expected_execution is not None:
+        if proof is None or proof[1].to_dict() != expected_execution.to_dict():
+            raise VerificationRecoveryError("核验前原执行队列已变化，不能接管新的执行结果")
+        # Carry the observer's original generation through the read and its CAS.
+        # Only _save_observation may advance it after committing our own writes.
+        proof = proof[0], expected_execution
     for call in calls:
         step = steps[call.step_id]
         verify_step_result(
@@ -603,7 +624,12 @@ def recover_stopped_verification(
         result = {"status": "pending", "reason_code": "verification_authorization_unavailable"}
         if validate_actor_context(run.metadata.get("runtime_context") or {}) is None:
             try:
-                run = reverify_run(repository, run_id, require_stopped_queue=True)
+                run = reverify_run(
+                    repository,
+                    run_id,
+                    require_stopped_queue=True,
+                    expected_execution=proof[1],
+                )
                 if run is None:
                     return None
                 report = verification_report(run)
@@ -674,8 +700,8 @@ def recover_stopped_verification(
                 else 0
             ),
         }
-        # The queue proof is the one acquired before the observation, not a new
-        # snapshot that could silently accept a different worker/control result.
+        # The original proof includes only this observation's committed changes,
+        # never a fresh snapshot accepting a different worker/control result.
         if not _save_observation(repository, current, previous, proof):
             return {"status": "pending", "reason_code": "verification_queue_changed"}
         return result

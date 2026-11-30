@@ -1,4 +1,8 @@
-"""Remote acknowledgement loss must never dispatch a second logical action."""
+"""The native tool outbox must preserve one remote action after an ACK is lost.
+
+These tests exercise the registered primitive's existing request/receipt store;
+public SQL admission and approval are covered by the canonical service tests.
+"""
 
 from __future__ import annotations
 
@@ -128,7 +132,7 @@ def test_lost_ack_is_durable_and_never_falls_through(tmp_path, monkeypatch, erro
 
     create, requests = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "original-request", "mode": "code"}
-    first = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert first["dispatch"]["status"] == "dispatch_unknown"
     assert first["dispatch"]["queued"] is False
     assert not first["dispatch"].get("task_id")
@@ -138,7 +142,7 @@ def test_lost_ack_is_durable_and_never_falls_through(tmp_path, monkeypatch, erro
     assert saved["dispatch_receipt"]["reconciliation_required"] is True
 
     second_service = create()
-    second = second_service.invoke(user_id=7, message="修复登录问题", context=context)
+    second = second_service._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert second["dispatch"]["request_id"] == "original-request"
     assert second["dispatch"]["status"] == "dispatch_unknown"
     assert "按原请求核对" in second["assistant_message"]["body"]
@@ -162,14 +166,14 @@ def test_remote_http_failure_after_send_keeps_original_plan_unknown(
 
     create, requests = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "http-response-loss", "mode": "code"}
-    first = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     receipt = first["dispatch"]
     assert receipt["status"] == "dispatch_unknown"
     assert receipt["accepted"] is receipt["queued"] is receipt["safe_to_fallback"] is False
     assert receipt["reason"] == "task outcome not confirmed"
     assert receipt["pending_request_id"] == effects[0]["client_request_id"]
     before = json.loads(Path(receipt["outbox_path"]).read_text())["dispatch_receipt"]
-    second = create().invoke(user_id=7, message="修复登录问题", context=context)
+    second = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert second["dispatch"]["status"] == "dispatch_unknown"
     after = json.loads(Path(receipt["outbox_path"]).read_text())["dispatch_receipt"]
     for key in (
@@ -185,7 +189,7 @@ def test_remote_http_failure_after_send_keeps_original_plan_unknown(
     assert not any(host == "hook.test" for _, host, _ in requests)
 
 
-@pytest.mark.parametrize("entry", ["invoke", "readback"])
+@pytest.mark.parametrize("entry", ["_invoke_native", "readback"])
 @pytest.mark.parametrize("error_type", [RuntimeError, TypeError, AttributeError, KeyError])
 def test_programming_failure_during_original_lookup_propagates_without_replay(
     tmp_path, monkeypatch, entry, error_type
@@ -205,7 +209,7 @@ def test_programming_failure_during_original_lookup_propagates_without_replay(
 
     create, requests = _service(tmp_path, monkeypatch, submit, receipt_handler=lookup)
     context = {"request_id": "lookup-defect", "mode": "code"}
-    first = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert first["dispatch"]["status"] == "dispatch_unknown"
     path = Path(first["dispatch"]["outbox_path"])
     original = path.read_bytes()
@@ -213,8 +217,8 @@ def test_programming_failure_during_original_lookup_propagates_without_replay(
     armed = True
     service = create()
     with pytest.raises(error_type) as caught:
-        if entry == "invoke":
-            service.invoke(user_id=7, message="修复登录问题", context=context)
+        if entry == "_invoke_native":
+            service._invoke_native(user_id=7, message="修复登录问题", context=context)
         else:
             service.read_dispatch_receipt(user_id=7, request_id=context["request_id"], task_id="")
     assert caught.value is error
@@ -263,8 +267,8 @@ def test_process_exit_after_send_recovers_the_pre_send_receipt(tmp_path, monkeyp
     create, _ = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "crash-request", "mode": "code"}
     with pytest.raises(SystemExit):
-        create().invoke(user_id=7, message="修复登录问题", context=context)
-    recovered = create().invoke(user_id=7, message="修复登录问题", context=context)
+        create()._invoke_native(user_id=7, message="修复登录问题", context=context)
+    recovered = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert recovered["dispatch"]["status"] == "dispatch_unknown"
     assert "按原请求核对" in recovered["assistant_message"]["body"]
     assert effects == ["created"]
@@ -284,7 +288,7 @@ def test_partial_fleet_dispatch_keeps_task_and_device_receipts(tmp_path, monkeyp
 
     create, requests = _service(tmp_path, monkeypatch, submit, devices=2)
     context = {"request_id": "fleet-request", "mode": "code", "para_tier": 2}
-    first = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     receipt = first["dispatch"]
     assert receipt["status"] == "dispatch_unknown"
     assert receipt["task_id"] == "task-original"
@@ -292,7 +296,7 @@ def test_partial_fleet_dispatch_keeps_task_and_device_receipts(tmp_path, monkeyp
     assert receipt["pending_device_id"] == "device-1"
     saved = json.loads(Path(receipt["outbox_path"]).read_text())
     assert saved["dispatch_receipt"]["task_id"] == "task-original"
-    resumed = create().invoke(user_id=7, message="修复登录问题", context=context)
+    resumed = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert resumed["dispatch"]["task_status"] == "running"
     assert resumed["dispatch"]["status"] == "dispatch_unknown"
     assert len(effects) == 2
@@ -310,7 +314,7 @@ def test_readback_keeps_partial_fleet_unknown_after_known_task_completes(tmp_pat
         raise httpx.ReadTimeout("second device acknowledgement lost", request=request)
 
     create, requests = _service(tmp_path, monkeypatch, submit, devices=2, task_status="completed")
-    first = create().invoke(
+    first = create()._invoke_native(
         user_id=7,
         message="修复登录问题",
         context={"request_id": "fleet-readback", "mode": "code", "para_tier": 2},
@@ -350,7 +354,7 @@ def test_readback_without_ack_queries_only_original_request_and_keeps_unknown(
             receipt_status, json={"error": "request_not_found"}
         ),
     )
-    first = create().invoke(
+    first = create()._invoke_native(
         user_id=7,
         message="修复登录问题",
         context={"request_id": "lost-readback", "mode": "code"},
@@ -373,7 +377,7 @@ def test_readback_after_endpoint_change_never_queries_new_target(tmp_path, monke
         return httpx.Response(200, json={"task": {"id": "task-original", "status": "running"}})
 
     create, requests = _service(tmp_path, monkeypatch, submit, task_status="completed")
-    create().invoke(
+    create()._invoke_native(
         user_id=7,
         message="修复登录问题",
         context={"request_id": "bound-readback", "mode": "code"},
@@ -427,10 +431,10 @@ def test_connect_failure_before_first_send_can_use_webhook(tmp_path, monkeypatch
     create, requests = _service(tmp_path, monkeypatch, submit)
     service = create()
     context = {"request_id": "connect-request", "mode": "code"}
-    result = service.invoke(user_id=7, message="修复登录问题", context=context)
+    result = service._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert result["dispatch"]["accepted"] is True
     assert result["dispatch"]["dispatcher"] == "webhook"
-    create().invoke(user_id=7, message="修复登录问题", context=context)
+    create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert sum(host == "hook.test" for _, host, _ in requests) == 1
 
 
@@ -440,13 +444,13 @@ def test_successful_remote_request_replays_without_creating_a_task(tmp_path, mon
 
     create, requests = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "accepted-request", "mode": "code"}
-    assert create().invoke(user_id=7, message="修复登录问题", context=context)["dispatch"][
+    assert create()._invoke_native(user_id=7, message="修复登录问题", context=context)["dispatch"][
         "accepted"
     ]
-    replay = create().invoke(user_id=7, message="修复登录问题", context=context)
+    replay = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert replay["dispatch"]["task_id"] == "task-original"
     with pytest.raises(ValueError, match="已绑定其他任务参数"):
-        create().invoke(user_id=7, message="部署另一个项目", context=context)
+        create()._invoke_native(user_id=7, message="部署另一个项目", context=context)
     assert requests.count(("POST", "para.test", "/api/tasks")) == 1
 
 
@@ -457,11 +461,11 @@ def test_corrupt_dispatch_receipt_cannot_replay_effect(tmp_path, monkeypatch, co
 
     create, requests = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "corrupt-request", "mode": "code"}
-    first = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     Path(first["dispatch"]["outbox_path"]).write_text(json.dumps(corrupted_receipt))
 
     with pytest.raises(ValueError, match="持久化执行回执必须是对象"):
-        create().invoke(user_id=7, message="修复登录问题", context=context)
+        create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert requests.count(("POST", "para.test", "/api/tasks")) == 1
 
 
@@ -476,10 +480,10 @@ def test_receipt_lookup_is_user_scoped(tmp_path, monkeypatch):
 
     create, requests = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "same-client-id", "mode": "code"}
-    create().invoke(user_id=7, message="修复用户七的问题", context=context)
-    create().invoke(user_id=8, message="修复用户八的问题", context=context)
-    create().invoke(user_id=7, message="修复用户七的问题", context=context)
-    create().invoke(user_id=8, message="修复用户八的问题", context=context)
+    create()._invoke_native(user_id=7, message="修复用户七的问题", context=context)
+    create()._invoke_native(user_id=8, message="修复用户八的问题", context=context)
+    create()._invoke_native(user_id=7, message="修复用户七的问题", context=context)
+    create()._invoke_native(user_id=8, message="修复用户八的问题", context=context)
     assert requests.count(("POST", "para.test", "/api/tasks")) == 2
 
 
@@ -492,8 +496,8 @@ def test_webhook_lost_ack_does_not_fall_through_to_cli(tmp_path, monkeypatch):
 
     create, requests = _service(tmp_path, monkeypatch, submit, webhook_handler=webhook)
     context = {"request_id": "webhook-request", "mode": "code"}
-    first = create().invoke(user_id=7, message="修复登录问题", context=context)
-    second = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
+    second = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert first["dispatch"]["status"] == second["dispatch"]["status"] == "dispatch_unknown"
     assert first["dispatch"]["dispatcher"] == "webhook"
     assert sum(host == "hook.test" for _, host, _ in requests) == 1
@@ -513,8 +517,8 @@ def test_safe_local_fallback_is_saved_before_replay(tmp_path, monkeypatch):
 
     monkeypatch.setattr(service, "_compose_direct_chat_reply", reply)
     context = {"request_id": "local-request", "mode": "code"}
-    first = service.invoke(user_id=7, message="修复登录问题", context=context)
-    second = create().invoke(user_id=7, message="修复登录问题", context=context)
+    first = service._invoke_native(user_id=7, message="修复登录问题", context=context)
+    second = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert first["dispatch"]["status"] == second["dispatch"]["status"] == "completed"
     assert first["dispatch"]["accepted"] is True
     assert first["dispatch"]["queued"] is False
@@ -536,11 +540,11 @@ def test_malformed_second_ack_retains_first_task_id(tmp_path, monkeypatch):
 
     create, requests = _service(tmp_path, monkeypatch, submit, devices=2)
     context = {"request_id": "malformed-request", "mode": "code", "para_tier": 2}
-    result = create().invoke(user_id=7, message="修复登录问题", context=context)
+    result = create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert result["dispatch"]["status"] == "dispatch_unknown"
     assert result["dispatch"]["task_id"] == "task-original"
     assert [device["subtask_id"] for device in result["dispatch"]["devices"]] == ["sub-1"]
-    create().invoke(user_id=7, message="修复登录问题", context=context)
+    create()._invoke_native(user_id=7, message="修复登录问题", context=context)
     assert len(effects) == 2
     assert not any(host == "hook.test" for _, host, _ in requests)
 
@@ -551,12 +555,12 @@ def test_streaming_resume_does_not_escape_unknown_remote_dispatch(tmp_path, monk
 
     create, requests = _service(tmp_path, monkeypatch, submit)
     context = {"request_id": "stream-request", "mode": "code"}
-    create().invoke(user_id=7, message="修复登录问题", context=context)
+    create()._invoke_native(user_id=7, message="修复登录问题", context=context)
 
     async def consume():
         return [
             event
-            async for event in create().invoke_stream(
+            async for event in create()._invoke_native_stream(
                 user_id=7, message="修复登录问题", context=context
             )
         ]
@@ -584,7 +588,7 @@ def _process_dispatch(storage, crash):
         service = create()
         # This text would be classified as chat if the explicit code mode or
         # remote receipt were discarded by historical message backfill.
-        result = service.invoke(
+        result = service._invoke_native(
             user_id=7,
             message="repair synthetic task",
             context={"request_id": "process-request", "mode": "code"},
@@ -652,7 +656,7 @@ def test_readback_without_ack_only_queries_the_original_request(tmp_path, monkey
         raise httpx.ReadTimeout("first acknowledgement lost", request=request)
 
     create, requests = _service(tmp_path, monkeypatch, submit)
-    create().invoke(
+    create()._invoke_native(
         user_id=7,
         message="修复登录问题",
         context={"request_id": "lost-readback", "mode": "code"},

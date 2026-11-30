@@ -69,6 +69,12 @@ def _registered_router_client_product_issue(action, params, runtime_context, pro
     return submit_client_product_issue(resolved or user_message, runtime_context)
 
 
+def _registered_router_super_employee(action, params, runtime_context, profile, user_message):
+    from app.application.super_employee.canonical import execute
+
+    return execute(action, params, runtime_context)
+
+
 def _registered_router_conversation_history(action, params, runtime_context, profile, user_message):
     if action == "read_attachment":
         from app.application.agent_orchestrator.attachment_inputs import read_bound_chat_attachment
@@ -296,6 +302,7 @@ _REGISTERED_WORKFLOW_ROUTERS: dict[str, Callable[..., dict]] = _WorkflowRouterMa
         "ocr": _registered_router_ocr,
         "excel_import": _registered_router_excel_import,
         "client_product_issue": _registered_router_client_product_issue,
+        "super_employee": _registered_router_super_employee,
         "unit_products_import": _registered_router_unit_products_import,
     }
 )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sqlite3
 import threading
@@ -184,7 +185,6 @@ def _approved_write(orchestrator, actor, operation, payload, *, task_id, idempot
 def test_business_write_readback_requires_original_receipt_and_current_scoped_row(
     business, local_tools, change
 ):
-    import copy
     from unittest.mock import MagicMock
 
     from app.application.agent_orchestrator.result_verification import (
@@ -551,6 +551,8 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
     assert decision.metadata["approval_decision"]["rejector"] == "auditor"
     assert decision.metadata["approval_decision"]["reason"] == "金额不符"
     assert decision.metadata["approval_decision"]["rejected_at"]
+    assert decision.to_dict()["execution_status"] == "not_started"
+    assert decision.to_dict()["approval_status"] == "rejected"
     assert len(_rows(factory, 421)) == 1
 
     cancelled = orchestrator.start_run_from_plan(
@@ -589,6 +591,8 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
     assert noted.status == "waiting_user"
     assert noted.metadata["approval_timeout"]["auto_approved"] is False
     assert noted.tool_calls == []
+    assert noted.to_dict()["execution_status"] == "not_started"
+    assert noted.to_dict()["approval_status"] == "expired"
 
 
 def test_idempotency_concurrency_restart_and_unknown_claim(business, local_tools):

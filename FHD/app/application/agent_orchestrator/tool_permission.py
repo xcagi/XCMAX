@@ -229,6 +229,12 @@ def actor_tool_denial(
 ) -> dict[str, Any] | None:
     """Deny when a sealed actor, tenant owner, or employee allowlist does not grant this tool."""
     ctx = dict(context or {})
+    if tool_id == "super_employee":
+        from app.application.super_employee.canonical import execution_denial
+
+        denied = execution_denial(ctx, params)
+        if denied is not None:
+            return denied
     if "_credential_authorization" in ctx:
         from app.application.aiopen.service import api_key_permits_execution
 

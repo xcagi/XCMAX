@@ -2,7 +2,7 @@
 
 > **本文件为 XCMAX「工作流程 + 交付流程」的唯一真相源（SSOT）**，供 AGI 编排（Agent Orchestrator / Workflow Engine / NeuroBus 事件驱动）消费。
 > 本文件约束跨组件职责与迁移验收；账号授权、事件、版本和发布仍分别服从已登记领域的规范。实现现状以指定提交的源码与实际回执为证，文档不能覆盖运行事实。
-> 最后更新：2026-11-23 · 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
+> 最后更新：2026-11-30（本轮 §2.1–2.2 执行入口、状态、回执与恢复收敛）· 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
 
 ---
 
@@ -30,9 +30,15 @@
 
 ### 2.1 智能对话与业务工作流的唯一执行链
 
-新聊天、语音/compat 聊天、agent 型员工和自然语言 `/api/agent/runs` 由固定本地 Codex `0.171.0` 执行。独立路由同时绑定已验收的请求别名、实际响应模型和网关协议；禁止故障转移与响应身份纳入资格，LiteLLM 路径逐次核对原始零重试/零换模计数，标准 Responses 不盲发非标准参数。新任务的配置或独立模型资格证缺失时明确阻断；已经持久化的旧计划、审批和澄清仍在原任务恢复。显式业务工具、人工操作和开发超级员工保留各自已授权的入口；本节不代表 §9 的全部消费者已完成统一。
+新聊天、语音/compat 聊天、员工对话与协作上下文、群聊模型回复、agent 型员工和自然语言 `/api/agent/runs` 共用 `agent_runtime.gateway` 与固定本地 Codex `0.171.0`。独立路由同时绑定已验收的请求别名、实际响应模型和网关协议；禁止故障转移与响应身份纳入资格，LiteLLM 路径逐次核对原始零重试/零换模计数，标准 Responses 不盲发非标准参数。新任务的配置或独立模型资格证缺失时明确阻断；已经持久化的计划、审批和澄清仍在原任务恢复。只读回复保留空工具范围；群聊子请求绑定已保存的原消息，不能以客户端字段扩权。
 
 宿主首次保存原请求、约束、授权附件及来源摘要，不先生成完整计划。Codex `0.171.0` 是唯一通用模型工具循环：发现能力、取得完整 ToolSpec 与 `schema_digest`、执行当前动作、观察原回执、继续或纠正。原 SQL 任务和 AgentOrchestrator 为动作登记子任务，审批绑定原参数与工具合同；正式业务图继续由 LangGraph 处理依赖、分支和检查点。通用 Planner、整图修复、执行前覆盖审核、员工/浏览器第二模型循环与 `execute_plan` 均已移除。
+
+A01 的外围入口只适配身份、输入和回执，不拥有独立重派循环。管理端员工只调用一次原适配器；开发 CLI 验收失败保留第一次输出与工作树，不自动再次执行。附件兼容入口只读取当前账号已授权工件的固定预览，文件语义与动作选择仍交同一 Runtime；新上传继续由原附件准入核对归属与内容摘要。
+
+Codex、Claude、Cursor、Trae 的外部执行原语通过同一 `super_employee.execute` 注册动作进入固定计划，保留有效管理员会话、原凭据与工具范围，并由原核心审批参数；工厂能力不能替代审批。桌面队列绑定原 run/step/call、账号、设备和载荷摘要，领取时重新核验，桌面只执行该次已批准调用。手机原加密载荷保持密文，审批等待与原中继查询沿同一请求恢复。受理回执只表示排队；后到结果由原核验与恢复机制回读，不能重派或仅凭 ACK 把任务完成。外部工具完成回执的核验不等于代码、部署或业务产物已通过验收。
+
+员工连续性的新任务将已注册动作映射为固定 `PlanGraph`，由 `AgentOrchestrator` 的原 SQL 记录、权限、审批与恢复处理；每次执行及恢复均重建员工原参数门。`.xcmax/employee_task_ledger.json` 仅保留历史读取和独立验真，不再保存新执行状态或运行 `tools/*.py`。旧 `split/handoff/chain/compress`、局部 `execute_limit` 和无法绑定原 SQL run 的恢复请求明确拒绝自动重放，不能把旧 JSON task_id 猜成新任务；原核心的员工协作 DAG 与注册交接仍使用原父子回执。历史协议退休的负控不计作其原业务能力继续运行的证据。
 
 每轮动作结束后，独立业务核验先回读 SQL、文件或同会话页面事实；无工具的目标审计再核对原始请求、全部持久补答和当前证据。报告与原目标及证据摘要绑定，缺口返回同一 thread 继续，执行—核验最多三轮。审计按规模分配输出预算，格式错误或截断只重试一次，并受原任务剩余时限/模型调用数/费用控制。等待输入、审批、活动调用、未知效果或用量不明优先暂停；动作成功、模型结束或最终回复丢失都不自动完成原目标。
 
@@ -48,12 +54,36 @@
 
 任务复用现有 `AgentTask → AgentRun → AgentStep`、LangGraph 检查点、SQLAlchemy 仓储、审批工作台和聊天轮次回执。`create_unified_task` 与注册能力共用 `publish_task_run`；旧 `start_run_from_plan` 也先原子登记原 run，再由唯一创建者执行。相同键和内容读取原回执，参数、动作或授权范围改变则拒绝复用。显式续接仍可生成下一 attempt，子任务不能抢占父任务的活动 run。具体开源版本、许可和参考协议见 [README](../../README.md#许可证与安全)。
 
+聊天兼容入口在现有 `planner_compat.runtime` 完成同一轮执行和跟踪；共享 SQL 快照归 `worker_repository`，审批到期事务归 SQL 队列仓储，内存与 SQL 共用队列模型投影，调用回执归 `trace_payloads`。归并后删除原五个模块，不保留同名兼容层；事务顺序、原调用身份与超时后已准入任务的读回语义保持。
+
 状态类型与迁移规则归 `domain/task_lifecycle/machine.py`，AgentRun 与执行队列的内存/SQL 仓储都在持久化前校验。兼容词 `planning/retrying` 映射为当前 running 阶段，`waiting_user/completed` 映射为 `waiting_approval/succeeded`；业务子步骤与核验状态保持各自含义。已规划但未执行的任务保持 queued，审批、澄清和暂停恢复以原快照 CAS 保存合法等待或 queued，再由原执行入口保存 running。`waiting_approval/waiting_input/waiting_auth/paused/blocked` 保留等待原因；`unknown` 无须附带额外 metadata 也禁止普通保存重开。`succeeded/completed/failed/timed_out/cancelled/rejected` 的迟到写入不能改写已确认状态；安全失败续跑、过期执行检查点恢复及独立业务回执结算分别使用原验证事务，不是普通保存的放行开关。
+
+任务详情和摘要以 `run_state_dimensions` 从同一 SQL 账本证据投影四类独立状态；生命周期 `status` 保留调度和控制语义。Run JSON 保存四维读模型，Task 的 `metadata.state_dimensions` 支持列表/SSE；反序列化始终按原证据重建，不接受外部自报状态。对话和工具结果信封将四维放入独立 `state_dimensions` 对象，避免混入原业务结果分类；子任务的此派生视图不参与原执行证据摘要。
+
+| 维度 | 权威事实与边界 |
+|---|---|
+| `execution_status` | 原工具回执、子任务事实及实际执行阶段；完成表示执行器已产出结果，不等于业务核验通过。未知效果继续保持 `unknown`，核验超时不抹去已完成执行。 |
+| `approval_status` | 原等待步骤、审批凭据、参数摘要与拒绝/过期记录；补充输入、授权等待或等待子任务不自动成为 `pending`。展示已批准不替代执行时重新校验权限与原审批。 |
+| `verification_status` | 已绑定原调用的独立核验报告和目标核验检查点；`failed`、`inconclusive`、`pending`、`blocked` 分开表示未通过、无有效结论、可恢复等待和门禁阻断。 |
+| `delivery_status` | `ready` 只表示可交付；原会话消息提交后，按 user/tenant/Mod/session/revision/turn/run 与冻结结果摘要保存 message IDs 才记 `delivered`。此状态不代表已读或客户签收。 |
+
+核验与交付更新复用现有 CAS，普通迟到保存不能删除已提交的其他阶段证据。消息已提交但交付账本 ACK 丢失时，只读核对原消息摘要并补回交付回执；失败重试不重跑模型或业务工具。验证入口为 `test_run_state_dimensions.py`、`test_state_dimension_consumers.py`、`test_xiaox_chat_delivery.py` 及任务展示回归；代码验证、正式 CI、主干合入与生产实证分别记录。
+
+异常分类与恢复动作由 `domain/task_lifecycle/failure_protocol.py` 在上述回执语义上统一判定：`failure_kind` 记录原因，`recovery_action` 记录下一步，`retryable/outcome/reconciliation_required` 保留兼容投影。工具异常、步骤边界、受控修复、补偿和模型诊断消费同一判定；程序错误不获得重试许可，已派发且效果未知时优先核对原回执。只读性来自宿主 ToolSpec 与本次调用范围，不能由模型或返回体自报；模型调用另须保留原计量回执与预算约束。
+
+补偿按受信工具注册表逆序处理，沿原权限、预算、步骤身份和独立核验执行。未开始、等待审批、已尝试但未核验及确认成功分别保留；只有核验通过才写入 `compensated_node_ids`。恢复读取原补偿步骤，未知效果不再派发，历史结果随原 run 持久化。补偿成功不改变原任务失败结论，已撤销的前置步骤不能沿旧计划恢复或重试，后续工作须基于当前业务状态新建任务；目标缺口修补继续使用原 Xiaox 核验反馈，不能把核验失败解释为撤销所有已确认业务效果。专项入口为 `test_failure_protocol.py`、`test_step_execution_errors.py`、`test_compensation.py`、`test_readonly_tool_retry.py` 与原模型网关回归；生产长时、真实模型及客户端验收分别取证。
 
 本次以代码和可重复回归核对以下缺口；这是入口与状态的审计范围，不是全仓业务域成熟度评分。
 
+下表 A03 行记录 SQL 持久化事实源的候选代码与本地 scoped SQLite 验证入口；PostgreSQL 与正式 CI 待核。沿用 `uv.lock` 锁定的 SQLAlchemy 2.0.51（MIT），没有新增依赖或第二套状态仓库。
+
 | 缺口 | 当前实现 | 验证入口 |
 |---|---|---|
+| 任意已实例化仓库可用同一 run_id 覆盖权威审批状态 | A03 候选代码：`locate_task_execution` 在 worker 内只查 dispatcher 实际绑定的 queue，其他场景查询 `get_task_execution_repository()` 的 canonical queue；测试显式绑定，不按存活仓库或 pytest 环境改变查询语义；缺行或 SQL 故障不回退其他数据库 | 本地 scoped SQLite：`test_task_execution_authority.py`，含重开数据库、真实 worker 作用域、同键异库与读错拒绝；PostgreSQL/正式 CI 待核 |
+| run/task 与 queue 分属不同数据库仍认领任务 | A03 候选代码：复用现有 HOST SQL 绑定，在 dispatcher 初始化与认领前核对运行、任务投影和队列同源；拒绝异库及 SQL/内存混接 | 本地 scoped SQLite：`test_worker_repository.py`；PostgreSQL/正式 CI 待核 |
+| 跨 run 的快照 CAS 或 task 保存另写执行事实 | A03 候选代码：CAS 的原、新 run_id 必须相同；task 执行字段从持久 run 派生，核对任务身份与版本，已读操作仅修改受控展示字段 | 本地 scoped SQLite：`test_agent_task_admission.py`；PostgreSQL/正式 CI 待核 |
+| 列表、详情与状态流拼接不同提交版本 | A03 候选代码：task/run/queue/控制命令使用同一独立只读 SQL 快照；SQLite 显式事务并启用 query_only，PostgreSQL 使用 REPEATABLE READ READ ONLY；既有回执补写先完成，读取失败或快照失效拒绝发布结果；SSE 缓存键与实际快照使用同一固定数据库绑定，切库不能污染另一数据库的缓存 | 本地 scoped SQLite：`test_agent_state_snapshot.py`、`test_agent_task_scope_queries.py`、任务路由回归；PostgreSQL/正式 CI 待核 |
+| 旧 run 快照覆盖已落库的模型调用回执与费用摘要 | A03 候选代码：在原 run 写锁及身份边界内合并同一调用的回执，拒绝冲突，重复观测不重复计量；调用量、已记账量与已有输出摘要从保存的回执派生，累计费用保留已计子任务成本 | 本地 scoped SQLite：`test_agent_model_receipt_persistence.py`，两个独立 engine 读写同一文件；模型与子任务预算回归；正式 CI 待核 |
 | 同一 task 的并发创建和旧 plan 先查后写导致重复执行 | 现有 SQL 事务原子登记 task/run；败选者只读；失败整体回滚 | `test_agent_task_admission.py`：独立 session、真实副作用计数、普通/续接/子任务 |
 | 迟到保存抢占 active_run 或复活终态 | task 投影检查 attempt/run/version；持久补答与原任务续接须通过原快照 CAS，普通迟到保存不能替换新代或终态 | 同上及 `test_codex_goal_lifecycle.py`，内存与独立 SQLite 仓储 |
 | 失效 worker 写入副作用账本、过期租约把未知写入重试 | 认领、状态及副作用登记使用同一 owner/版本条件；未知写结果保留 `unknown` | `test_task_execution_repository.py`、`test_native_task_recovery.py` |
@@ -75,8 +105,75 @@
 | 管理端员工独立 POST 缺少请求身份，重试建立新审计 run | 新请求键接入同一 `publish_task_run`；仅赢家调用原员工执行器，同键冲突拒绝，查询按原键只读回执；Web 保留原键恢复 | `test_admin_employee_admission.py`、管理端员工 Web 回归 |
 | 超级员工的已受理回执长期停在 queued，消息列表读取隐含补回复执行 | 精确读取原 turn，并按原 owner/request/task 读取原派工结果；普通消息查询也不再启动 CLI 补回复，只允许静态展示重建和原派工结果查询 | `test_mobile_super_employee_receipts.py`、超级员工组件回归 |
 
+#### 001 ReAct 轮次协议：56 项实现与验收索引
+
+此索引记录本集成候选的职责和可执行验证入口，**不将分支实现、既往 PR 报告或测试文件存在记为主线/生产验收 PASS**。运行证据须绑定最终源码提交、JUnit 和 CI；以下测试文件以 `FHD/tests/` 为根，缩写按文件名检索。原 SDK 负责动态执行循环，LangGraph 负责固定业务图与原生检查点，SQL 原账本负责授权、预算、业务及轮次事实。
+
+| 编号 | 契约与落点 | 验证入口 / 证据限制 |
+|---|---|---|
+| 001.01 | 原 run/thread/turn/item 与已批准 call 关联；不以反馈 attempt 代替 turn | `test_xiaox_lifecycle.py`：提前 MCP 回调、原调用指纹 |
+| 001.02 | 派发意图、原生开始/完成与宿主核验反馈分开 | 同上及 `test_xiaox_runtime_lifecycle.py` |
+| 001.03 | 任务沿 `task_lifecycle.machine`；SDK 保留原生状态，适配不改业务枚举 | `test_agent_run_state_machine.py` |
+| 001.04 | 原保存/CAS 校验任务转换；跨模块导入在原租约下先持久化 running 再写业务，原事件归约拒绝终态回拨 | `test_agent_state_transition_audit.py`、`test_cross_module_execution_contracts.py`、生命周期专项 |
+| 001.05 | 执行/审批/核验/交付从原证据分别投影 | `test_run_state_dimensions.py`、`test_state_dimension_consumers.py` |
+| 001.06 | 错误原因与恢复动作沿 `failure_protocol`，核验/预算失败不冒充执行失败 | `test_failure_protocol.py`、`test_xiaox_runtime_completion.py` |
+| 001.07 | 缺终态保留最后观察；未知业务/费用不重放 | `test_xiaox_runtime_completion.py`、原回执恢复专项 |
+| 001.08 | 退役聊天、Planner 和入口循环；兼容别名只在原适配器归一 | 架构守卫、`test_task_lifecycle_acceptance.py` |
+| 001.09 | 固定 SDK 创建/恢复原 thread，原范围文件与 SQL 绑定一致 | `test_xiaox_transport_contract.py`、`test_xiaox_binding.py` |
+| 001.10 | 原生 turn ID、授权 generation、宿主 attempt 各自保存 | `test_xiaox_lifecycle.py` |
+| 001.11 | Item 身份/类型固定，完整回执摘要冲突拒绝，迟到 started 不回拨 | 同上及 runtime 生命周期专项 |
+| 001.12 | 固定 SDK typed notifications，所有已声明身份均先验证 | `test_xiaox_transport_contract.py` |
+| 001.13 | MCP 完成只关联已存在且指纹相符的原 call；不授予权限 | `test_xiaox_lifecycle.py`、`test_xiaox_binding.py` |
+| 001.14 | 生命周期自然键去重，同一次 SQL CAS 写投影和事件 | 重开仓、并发 writer、重复事件专项 |
+| 001.15 | 可观察迟到开始保持终态；相同身份不同终态拒绝 | 任意网络乱序后的正文补齐尚不能由该测试证明；首个 turn/completed 结束流 |
+| 001.16 | 删除 final-answer JSON 的宿主执行分支，工具交给原 SDK/MCP | `test_xiaox_runtime_compensation.py`，不增加第二循环 |
+| 001.17 | 固定业务图复用原生 StateGraph | `test_workflow_state_schema.py` |
+| 001.18 | 节点只返回原冻结计划及结果契约 | `test_workflow_state_update.py`、跨模块合同 |
+| 001.19 | 条件分支复用 add_conditional_edges 和原计划校验 | 工作流状态/检查点专项 |
+| 001.20 | 审批等待保留原 SQL 状态与图检查点 | `test_workflow_checkpoint.py`；未冒称调用原生 interrupt() |
+| 001.21 | 恢复用原图 `stream(None)` 与原 run 回执 | `test_workflow_checkpoint_db.py`；未冒称调用 Command(resume) |
+| 001.22 | 使用现有 SQLite/PostgreSQL Saver | `test_checkpoint_bridge.py`；两数据库分别取证 |
+| 001.23 | 原生 pending nodes 恢复，成功节点由原回执保留 | 工作流检查点与核验恢复专项 |
+| 001.24 | 入口仅授权/参数/结果适配；图与 SDK 各自拥有执行职责 | A01 架构守卫、连续任务/超级员工专项 |
+| 001.25 | 生命周期留在原 run JSON，不新增状态表 | `test_xiaox_lifecycle.py`：重开仓读回 |
+| 001.26 | 原 run.events 保留版本、前后状态、原生回执摘要 | 同一事务状态/事件回滚专项 |
+| 001.27 | 复用完整快照 CAS、generation 和原队列租约 | `test_agent_task_admission.py`、生命周期竞争专项 |
+| 001.28 | 任务事务仍为权威；图/队列/交付接缝按原回执对账 | `test_cross_module_recovery_faults.py`，不承诺跨系统单事务 |
+| 001.29 | 原 checkpoint key 绑定租户、用户、run、冻结计划 | `test_checkpoint_bridge.py` |
+| 001.30 | 模型/工具回执共用 `xcagi.call-receipt.v1` 原记录投影 | 模型回执持久化及统一调用回执专项 |
+| 001.31 | 先登记派发身份，未知/审批等待及旧 generation 不派新调用 | `test_xiaox_lifecycle.py`、原调用/worker 专项 |
+| 001.32 | 原 SQL 为权威；历史 JSON 只读核对，不自动重放迁移 | `test_continuity_canonical.py`；客户旧数据迁移须实证 |
+| 001.33 | 模型中断只查询原 request 和结算，保留原预算 | 原模型网关/运行恢复专项；真实供应商待验 |
+| 001.34 | 工具中断读取原 child/call 回执，禁止盲目重试 | `test_native_task_recovery_receipts.py` |
+| 001.35 | 原队列租约、检查点与未决副作用恢复 | `test_agent_worker_fault_injection.py`；8h/72h/30d 单独验收 |
+| 001.36 | 审批过期、拒绝和迟到竞争沿原快照事务 | 审批/工作区恢复专项 |
+| 001.37 | 独立核验续跑保留原候选、已结算回执与业务产物；崩溃恢复的两条合法状态边同事务保存 | `test_goal_verification_recovery.py`：第二写后异常整笔回滚、claim 后未决副作用；不整体导入 #3737 的 Excel/UI 改动 |
+| 001.38 | 模型、工具、核验、活跃时长和修复消耗原持久预算；纯额度规则统一在领域 `task_lifecycle.budget` | `test_goal_verification_budget.py`、`test_task_cost_budget.py`、runtime 恢复/进展专项 |
+| 001.39 | 当前主体、原 generation、控制、会话及 API Key 在原锁下复核，核验已提交不授予继续发布权限 | `test_xiaox_verification_finalization_controls.py`、binding 并发/撤权专项；原已确认回执保留 |
+| 001.40 | 工具循环检测复用原观察；模型无进展比较原目标、事实和候选 | runtime 补偿/进展专项；无工具的正常文字答复不据此判失败 |
+| 001.41 | 智能对话沿唯一 gateway 和原 Run 四维投影 | 聊天、状态维度及轮次交付专项 |
+| 001.42 | 员工和新连续任务沿原 SQL 执行链 | `test_continuity_canonical.py`、员工执行专项 |
+| 001.43 | 超级员工与 relay 返回原 Run 四维事实，外部自报不能覆盖 | `test_super_employee_canonical.py`、relay 专项 |
+| 001.44 | 原 SQL Task 标识租户/主体/员工/job，UTC 计划时间冻结为 Run；审批队列同事务发布 | `test_employee_runtime_scheduler.py`、`test_employee_cron_trusted_context.py`：重开、并发、真实副作用；未登记新 slot 的离线补发仍沿既有策略 |
+| 001.45 | 父子各保留状态，委派父任务 running 与子任务 queued 不混淆 | `test_admin_employee_admission.py`、父子交接专项 |
+| 001.46 | SQL 生命周期先提交再发布 SSE；任务流使用同一只读快照 | `test_xiaox_runtime_lifecycle.py`、`test_agent_state_snapshot.py` |
+| 001.47 | 四端消费同一投影契约 | **BLOCKED：需同一已合入 SHA 的四端真机证据** |
+| 001.48 | 薄入口不再自行推断业务成功，旧状态定义由原 adapters 归一 | 架构守卫及五类消费者负控 |
+| 001.49 | 共享任务转换矩阵与原生生命周期矩阵分别验证 | `test_agent_state_fault_properties.py`、生命周期专项 |
+| 001.50 | 相同事件重放不写第二条历史、不重复 SSE/副作用 | 生命周期 SQL/runtime/transport 专项 |
+| 001.51 | 迟到 started、冲突身份/正文和终态组合均有负控 | 同上；不将有限矩阵扩大为任意乱序恢复保证 |
+| 001.52 | 实际进程中断沿原 worker/SDK 退出专项验证 | `test_agent_worker_fault_injection.py`、transport 子进程专项 |
+| 001.53 | SQL flush 后失败、CAS 败选均整体回滚状态与历史 | 生命周期 SQL 专项；PostgreSQL 未配置时保持 skipped/BLOCKED |
+| 001.54 | 本地网络/协议故障不重派原模型和工具 | transport/模型网关专项；真实供应商覆盖待验 |
+| 001.55 | 同一原请求并发、跨租户/主体/Mod 和旧授权均拒绝错误关联 | SQL 竞争、admin 原子任务与原作用域专项 |
+| 001.56 | 原 WG10 J10 使用真实模型与原业务回执 | **BLOCKED：缺当前候选的真实模型路由及同版验收回执** |
+
+
+定时入口在换轮前核对原 run、queue、task 与 SessionBook.effects。SQLite 使用 `BEGIN IMMEDIATE`，PostgreSQL 原行锁均使用 `NOWAIT`，争用时整笔回滚，不进入已有审批/worker 的阻塞锁序。队列身份不符、队列缺失、未停止租约、步骤 unknown 或未决副作用都保留原任务；纯读取不派发，合法原终态才允许后续已到期轮次。本次本地数据库证据为 SQLite，PostgreSQL 并发与未登记时刻的离线补发不可据此记作通过。
+
 剩余边界必须继续公开：
 
+- 本候选已接入 A01 的新员工/连续任务/超级员工入口及原 SQL 周期任务；客户历史 JSON 和缺少可信身份的旧定时配置只保留核对，不自动派发或虚构租户。实际客户数据的迁移验收仍须逐份取证。
 - 普通聊天、手机员工和新 LAN 超级员工请求可按原 turn 查询；新中继请求可按原 relay 与客户端请求键查询。旧客户端未携带稳定键、旧 outbox 未保存原身份、或历史回执已按旧策略删除时，不能凭空找回或自动重建任务；只能停止重发并保留待核对。
 - 管理端员工执行必须提供稳定请求键；缺键拒绝为未开始，不再直接调用员工运行器。注册能力及管理端同步路径的原子准入不冒充后台 SQL 队列租约；`_execute_with_durable_lease` 的 metadata 也不是分布式锁。
 - Web 管理端不再自动切换到缺少原键回读契约的 market 或旧 Mod HTTP 执行口；新本机入口不可用时明确阻断。已有员工执行器和 Mod 组件仍由新本机入口调用，部署须保持前后端同版。
@@ -304,3 +401,177 @@ HTTP 入口为 `POST /api/enterprise/cognition`，请求体为 `{"action": "…"
 | 核验、Trace 与记忆 | 公共分类与领域读回一致；ACK/文本不冒充成功；Trace 故障不重发；业务反馈引用原证据和时间，不覆盖事实 | [employee verifier](../../tests/application/test_employee_result_verifier.py)、§9.2 U09/U10 的消费者回归 |
 
 完成文档登记后还须在同一集成提交验证上述合同，并沿原 CI/评审流程合入；发布与真实业务验收另记精确身份。仅更新本文件不会自动删除旧实现、接通入口或取得生产验收。
+
+## 10. 四份旧对话测试的合同迁移审计（PR #3809）
+
+### 10.1 身份、范围与结论
+
+2026-11-30 独立读取 [main `6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc`](https://github.com/xcagi/XCMAX/tree/6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc) 的四份完整测试及生产消费者；补丁以 [PR #3809 原 HEAD `611953099402890817d6831f595841f9ba6da7de`](https://github.com/xcagi/XCMAX/pull/3809) 为父提交。开始与施工中复核远端 HEAD/main 均未前移，PR 仍 open、未合入。并行审计分别拥有 API、模式/缓存、并发/Kitten 文件；最终交叉审查后以同一组源码哈希联合验证。本节是技术审计与待评审补丁，不是退役、架构、受信目录、合入或发布批准。
+
+静态 inventory 共 **71 个旧测试函数、75 个参数展开节点**：API 34/37、helpers 2/2、intent 34/34、nonblocking 1/2。逐函数表与原 AST 节点集合完全相等；原 assert、mock assert_called/awaited、参数枚举另保存在可机读原始证据。旧套件未在原主干整体执行，75 不是本轮通过数。旧 API 的空 history fixture 和 prompt stub 没有真正断言历史文本到达 provider，不能据此声称历史已受保护。
+
+正式失败 [job 141563319277](https://github.com/xcagi/XCMAX/actions/runs/46331867550/job/141563319277) 的原日志已直接读取：first parent `6c3ab149…` 缺 `FHD/config/ci_test_scopes.json`，要求独立主干批准。此补丁不修改目录、选测程序、通配范围或其批准记录；四个原测试路径恢复为现役合同回归，也不等于首版目录已受信任。
+
+分类含义：`MIGRATED_CONTRACT/EQUIVALENT` 保留业务不变量并给出当前实现及回归；`NEEDS_TEST_ADDED` 补足入口保护；`DEFECT_FIXED/GAP_PATCHED` 先复现再修复；`RETIRE_IMPLEMENTATION/RETIRE_*` 仅建议退出旧内部算法、标签或无消费者分支，不自动删除仍有业务意义的保护；`MIXED/RETIREMENT_REVIEW_REQUIRED` 必须拆分裁决，不能统计成全等价。
+
+### 10.2 已复现缺口与最小生产修复
+
+| 缺口 | 复现证据 | 当前修复与边界 |
+|---|---|---|
+| 输入预算只校验输出和请求字节，未约束实际文本 | 原候选独立 worktree、最终依赖环境：8 个预算拒绝反例实际 HTTP 200，另 2 个允许样例通过 | `model_gateway._prepare_body` 复用既有估算器、`ModelLimits.input_budget` 与受信 route；计算最终 input/instructions/tools/text/prompt 可见文本，预留实际 output 及既有 256 token 余量。超限先于供应商、账本和扣费拒绝；不截断原输入、不加第二个压缩器。图片/文件/原生密文的具体 opaque 字段只从估算副本排除，原请求照传。启发估算不是精确 tokenizer/多模态容量保证。prompt.variables 是交叉复核发现的第一版补丁漏项，另留修复前后证据。 |
+| Settings 保存的 offline/local 未进入公共聊天 | 真实 SQL/可信 actor 的 6 个负例：五种保存值仍调用 runtime，basic 未绑定 offline；附件另 1 个负例仍调用模型证据入口 | 复用 `tenant_workspace_prefs` 与受信 `_bound_actor`，显式请求 → 已绑定 request mode → aiMode → aiModel → 当前配置；不按 body user_id 读他人偏好。JSON/stream 准备转 `to_thread`，返回 body 携带规范 mode；直接聊天/附件增强前阻断离线模型路径。读异常上传原边界，不静默联网。该缺口在指定 main 已存在，不能归因于本次删测试。 |
+| request mode 的 local 别名未与环境模式一致 | 修复前一项 local 被解析成 online；早期另七项导入错误不计业务缺陷 | 环境、请求 ContextVar、离线准入共用既有别名表；不改变 current mode 的请求隔离与异常恢复。 |
+
+生产改动限于五个现役文件：`app/infrastructure/xiaox/model_gateway.py`、`app/infrastructure/llm/client.py`、`app/application/planner_compat/offline.py`、`app/application/planner_compat_service.py`、`app/application/ai_chat_app_service.py`。不恢复 ApiMixin、IntentMixin、旧缓存、旧工具模板或第二套压缩循环；没有新增运行时模块、第三方依赖、数据库表或迁移。复用已锁 SDK/SQL/ContextVar/原预算与偏好组件，新增内容是这些已有组件间的合同校验与入口接线。
+
+### 10.3 API 的全部 34 个旧函数
+
+表中测试路径相对于 `FHD/tests/`；旧行号固定于上述 main。行内迁移含义必须结合最后一列，不将工具静态文案当实际执行、不将 trace 存储当公开字段兼容。
+
+| ID | 旧测试及行号 | 分类 | 业务保护与当前落点/测试 | 可退役部分或边界 |
+|---|---|---|---|---|
+| API-01 | `test_conversation_default_output_fits_route_and_explicit_overflow_still_fails` L56–84 | NEEDS_TEST_ADDED | 默认输出=min系统默认/受信输出上限；显式512保持；显式超限不能发模型请求。原压缩器output_tokens同值由现役统一input_budget替代，旧ChatCompletions error字典不是公开HTTP协议。 当前：`app/infrastructure/xiaox/model_gateway.py::_prepare_body`。测试：`test_services/test_conversation_api.py::test_conversation_output_budget_uses_qualified_route` / `test_services/test_conversation_api.py::test_same_input_uses_selected_capacity_and_actual_output_reserve` | 旧调用CWM/mock参数及error.reason字段可随ApiMixin退役，输出容量和拒绝前无I/O必须保留。 |
+| API-02 | `test_budget_uses_selected_provider_or_explicit_model` L89–118 | DEFECT_FIXED | 旧2个provider/model参数均断言超输入预算时不调用供应商；原候选gateway缺输入容量检查，8个HTTP负控实际200，补丁按受信route/实际输出余量拒绝。追加复核中间补丁漏prompt.variables，2个HTTP负控实际200；最终纳入同一投影，4个prompt明文/typed-media节点通过且原样透传。 当前：`app/application/agent_runtime/gateway.py::run_runtime_task_async` / `app/infrastructure/xiaox/model_gateway.py::_prepare_body`。测试：`test_services/test_conversation_api.py::test_oversized_context_is_rejected_before_provider_or_billing` / `test_services/test_conversation_api.py::test_same_input_uses_selected_capacity_and_actual_output_reserve` / `test_services/test_conversation_api.py::test_prompt_variables_respect_text_budget_and_preserve_original_payload` / `test_application/test_xiaox_model_gateway.py::test_route_and_tools_cannot_be_changed_by_model` | 任意call_llm_api(model=...)换路不可恢复；现役路由由认证账号和原run固定，不同model请求被409拒绝。 |
+| API-03 | `TestMakeAiResponseCacheKey::test_deterministic_key` L125–128 | RETIRE_IMPLEMENTATION | 同一message/context缓存键确定性。 当前：`app/application/ai_chat/dialogue_memory.py::prepare_chat_turn`。测试：`test_services/test_conversation_api_helpers.py::test_identical_owned_turn_replays_original_receipt` | 旧进程回复缓存不再生产调用；同一轮幂等/回读须转由原SQL身份测试，不宣称同一个hash算法仍存在。 |
+| API-04 | `TestMakeAiResponseCacheKey::test_different_messages_different_keys` L130–133 | MIGRATED_CONTRACT | 不同消息不能错误复用回复。 当前：`app/application/ai_chat/dialogue_memory.py::prepare_chat_turn`。测试：`test_services/test_conversation_api_helpers.py::test_case_or_whitespace_change_cannot_reuse_another_inputs_receipt` | 旧缓存key API退役；不同输入的同轮冲突由SQL防重保护。 |
+| API-05 | `TestMakeAiResponseCacheKey::test_different_contexts_different_keys` L135–138 | MIGRATED_CONTRACT | 不同上下文不能互串回复。 当前：`app/application/ai_chat/dialogue_memory.py::conversation_key`。测试：`test_services/test_conversation_api_helpers.py::test_other_context_cannot_replay_original_turn` | 旧ctx_hash拼接退役；用户/租户/Mod/会话身份隔离应以新测试为准。 |
+| API-06 | `TestMakeAiResponseCacheKey::test_case_insensitive` L140–143 | RETIRE_IMPLEMENTATION | Hello与hello曾被认定相同回复缓存key。 当前：`app/application/ai_chat/dialogue_memory.py`。测试：`test_services/test_conversation_api_helpers.py::test_case_or_whitespace_change_cannot_reuse_another_inputs_receipt` | 业务消息大小写可能有意义；仅为缓存命中而casefold不应恢复，不能把语义不同输入当原执行回执。 |
+| API-07 | `TestMakeAiResponseCacheKey::test_whitespace_stripped` L145–148 | RETIRE_IMPLEMENTATION | 首尾空白曾被归一到同一回复缓存key。 当前：`app/application/ai_chat/dialogue_memory.py`。测试：`test_services/test_conversation_api_helpers.py::test_case_or_whitespace_change_cannot_reuse_another_inputs_receipt` | 旧优化键可退役；是否规范化新输入由统一conversation fingerprint合同裁决。 |
+| API-08 | `TestCallAiOffline::test_with_known_intent` L156–163 | RETIRE_IMPLEMENTATION | final_intent=create_order时离线模板回显intent，action=offline_response。 当前：`app/domain/shared_services/conversation/manager.py::AIConversationService.chat` / `app/application/agent_runtime/chat.py::_run_runtime_chat`。测试：`test_services/test_conversation_intent.py` | 旧intent驱动离线模板不是业务执行；不应在runtime配置/资格不足时伪装业务继续。模式消费者是否全部迁移依intent矩阵审定。 |
+| API-09 | `TestCallAiOffline::test_with_unknown_intent` L166–173 | RETIRE_IMPLEMENTATION | unknown intent时离线模板包含离线模式。 当前：`app/application/agent_runtime/chat.py::_run_runtime_chat`。测试：`test_services/test_conversation_intent.py` | 旧模板文案和offline_response标签随旧路径退役；当前应有明确setup blocked回执。 |
+| API-10 | `TestCallAiOffline::test_with_primary_intent_fallback` L176–183 | RETIRE_IMPLEMENTATION | 缺final_intent时旧模板改用primary_intent。 当前：`app/domain/shared_services/conversation/manager.py::AIConversationService.chat`。测试：`test_services/test_conversation_intent.py` | primary_intent的旧内部回显优先级可退役，不构成执行或权限事实。 |
+| API-11 | `TestMaybeAttachKittenWeb::test_no_kitten_analyzer_returns_unchanged` L190–198 | NEEDS_TEST_ADDED | 未开启kitten时不添加web_search_results。 当前：`app/application/kitten_planner_context.py::kitten_reply_attachments` / `app/application/planner_compat/runtime.py::merge_kitten_attachments`。测试：`test_application/test_kitten_planner_context.py::test_kitten_single_entry_preserves_runtime_receipt[ordinary]` | Kitten仍在真实CompatChatApplication.single→fast_paths→ChatTurnExecutor→execute_mainline→merge链使用，本轮补组合入口断言；原runtime正文/状态/run_id保持。测试用stub隔离认证/搜索/内核，不冒充真实模型/HTTP认证通过。 |
+| API-12 | `TestMaybeAttachKittenWeb::test_attaches_web_search_results` L200–217 | NEEDS_TEST_ADDED | Kitten输出保留web_search_results与原meta字典。 当前：`app/application/kitten_planner_context.py::kitten_reply_attachments` / `app/application/planner_compat/runtime.py::merge_kitten_attachments`。测试：`test_application/test_kitten_planner_context.py::test_kitten_single_entry_preserves_runtime_receipt[results]` | Kitten仍在真实CompatChatApplication.single→fast_paths→ChatTurnExecutor→execute_mainline→merge链使用，本轮补组合入口断言；原runtime正文/状态/run_id保持。测试用stub隔离认证/搜索/内核，不冒充真实模型/HTTP认证通过。 |
+| API-13 | `TestMaybeAttachKittenWeb::test_attaches_web_search_error` L219–234 | NEEDS_TEST_ADDED | Kitten失败输出web_search_error=timeout。 当前：`app/application/kitten_planner_context.py::kitten_reply_attachments` / `app/application/planner_compat/runtime.py::merge_kitten_attachments`。测试：`test_application/test_kitten_planner_context.py::test_kitten_single_entry_preserves_runtime_receipt[error]` | Kitten仍在真实CompatChatApplication.single→fast_paths→ChatTurnExecutor→execute_mainline→merge链使用，本轮补组合入口断言；原runtime正文/状态/run_id保持。测试用stub隔离认证/搜索/内核，不冒充真实模型/HTTP认证通过。 |
+| API-14 | `TestMaybeAttachKittenWeb::test_creates_data_dict_if_missing` L236–251 | NEEDS_TEST_ADDED | 基础response没有data时也可建立Kitten数据容器。 当前：`app/application/kitten_planner_context.py::kitten_reply_attachments` / `app/application/planner_compat/runtime.py::merge_kitten_attachments`。测试：`test_application/test_kitten_planner_context.py::test_kitten_single_entry_preserves_runtime_receipt[missing-data]` | Kitten仍在真实CompatChatApplication.single→fast_paths→ChatTurnExecutor→execute_mainline→merge链使用，本轮补组合入口断言；原runtime正文/状态/run_id保持。测试用stub隔离认证/搜索/内核，不冒充真实模型/HTTP认证通过。 |
+| API-15 | `TestExecuteOrGenerateResponse::test_missing_slots_returns_slot_fill` L259–274 | MIGRATED_CONTRACT | 缺必要参数要暂停提问；旧action=slot_fill、data含missing_slots。 当前：`app/infrastructure/xiaox/tools.py::XiaoxToolBridge` / `app/application/agent_runtime/chat.py::runtime_chat_payload`。测试：`test_application/test_xiaox_tools.py::test_request_input_is_durable_and_blocks_additional_actions` / `test_application/test_xiaox_goal_lifecycle.py::test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent` / `test_services/test_conversation_api.py::test_compatibility_chat_keeps_canonical_response_fields` | 暂停/澄清是保留业务合同；slot_fill内部标签迁为needs_user_input/clarification，不能恢复旧rule对话循环。 |
+| API-16 | `TestExecuteOrGenerateResponse::test_tool_key_returns_tool_call` L277–294 | RETIRE_IMPLEMENTATION | 有tool_key时旧响应action=tool_call/data.tool_key=products。 当前：`app/infrastructure/xiaox/tools.py::XiaoxToolBridge` / `app/application/agent_runtime/chat.py::runtime_chat_payload`。测试：`test_application/test_xiaox_goal_lifecycle.py::test_dynamic_clarification_and_actions_keep_original_goal_and_sql_parent` / `test_application/test_xiaox_runtime.py::test_verified_child_receipts_are_projected_not_fabricated` | 旧tool_key→静态文案不证明工具执行，现役受控动作及原回执替代；字符串标签和旧映射可退役。 |
+| API-17 | `TestExecuteOrGenerateResponse::test_offline_mode_calls_offline` L297–313 | RETIRE_IMPLEMENTATION | ai_mode=offline从_execute_or_generate_response转_call_ai_offline。 当前：`app/domain/shared_services/conversation/manager.py::AIConversationService.chat`。测试：`test_services/test_conversation_intent.py` | 与旧API08-10相同：不恢复竞争分支；模式业务含义由intent专项审定。 |
+| API-18 | `TestExecuteOrGenerateResponse::test_online_mode_calls_ai` L316–350 | MIXED | 普通模型答复文本保持；原action=ai_response，data.provider/model/llm_trace三项也有实际断言。 当前：`app/application/agent_runtime/chat.py::runtime_chat_payload` / `app/infrastructure/xiaox/model_gateway.py::_finish`。测试：`test_services/test_conversation_api.py::test_compatibility_chat_keeps_canonical_response_fields` / `test_services/test_conversation_api.py::test_model_usage_is_queryable_after_sql_reopen` / `test_application/test_xiaox_model_observability.py::test_responses_emit_sdk_span_on_original_task_and_persist_final_observation` | 文本与实际模型事实保留；后端TraceRecorder仍实际读取旧llm_trace并入账，原生run_id回执绕过此包装；前端仅有新route_metadata读取/存储路径，尚未证明每轮原生输出均有等价字段。旧公开data schema仍待架构裁决，详见api-consumer-review.md。 |
+| API-19 | `TestExecuteOrGenerateResponse::test_online_mode_fallback_on_empty_response` L353–378 | MIXED | choices=[]时旧fallback不建议联系人工客服，并请求补业务对象/结果。 当前：`app/application/agent_runtime/xiaox_runtime.py` / `app/domain/task_lifecycle/agent_runtime_results.py`。测试：`test_application/test_xiaox_runtime.py::test_empty_model_turn_is_not_a_completed_reply` | 无输出不得成功已有blocked状态覆盖；旧fallback标签可建议退役。原“不引导联系人工客服”及“请补业务对象和期望结果”是用户回复合同，所引节点未验证公开回复，UNVERIFIED/待架构裁决，不能随泛化文案一并宣称等价。 |
+| API-20 | `TestBuildToolCallResponse::test_known_tool_key` L385–396 | RETIRE_IMPLEMENTATION | products静态工具模板action=tool_call且包含查询。 当前：`app/infrastructure/xiaox/tools.py` / `app/application/agent_runtime/chat.py::stream_runtime_event`。测试：`test_application/test_xiaox_runtime.py::test_verified_child_receipts_are_projected_not_fabricated` | 只证明模板文字，不证明产品查询执行；应由受控工具真实回执/进度合同替代。 |
+| API-21 | `TestBuildToolCallResponse::test_unknown_tool_key` L398–409 | RETIRE_IMPLEMENTATION | 未知custom_tool也返回tool_call并回显名字。 当前：`app/infrastructure/xiaox/tool_names.py` / `app/infrastructure/xiaox/model_gateway.py::_validate_output_item`。测试：`test_application/test_xiaox_model_gateway.py::test_route_and_tools_cannot_be_changed_by_model` / `test_application/test_xiaox_model_gateway.py::test_unadvertised_native_or_forged_tool_proposals_never_reach_runtime` | 未知名字不能扩大授权工具目录；无回执的工具调用文案不应恢复。 |
+| API-22 | `TestBuildToolCallResponse::test_habit_suggestion_appended` L411–421 | RETIREMENT_REVIEW_REQUIRED | 生成tool_call时自动追加旧habit建议文字。 当前：`app/domain/shared_services/conversation/manager.py::_check_habit_suggestion` / `app/application/agent_runtime/goal_admission.py::_context_evidence`。测试：`test_application/test_xiaox_goal_admission.py::test_live_memory_recall_uses_scoped_owner_and_ignores_caller_evidence` | 旧helper已无生产调用，但原尾缀由通用回复文本消费，缺调用不等于产品取消；MemoryV2/RAG和前端最近8条关键词建议均非个人习惯尾缀等价。保留待架构裁决，详见api-consumer-review.md。 |
+| API-23 | `TestCallLlmApi::test_returns_none_when_no_provider` L429–436 | MIGRATED_CONTRACT | 没有provider时返回None，不发模型请求。 当前：`app/application/agent_runtime/gateway.py::run_runtime_task_async` / `app/application/agent_runtime/chat.py::_run_runtime_chat`。测试：`test_application/test_xiaox_gateway.py::test_detailed_setup_failure_retains_original_chat_task` / `test_application/test_xiaox_gateway.py::test_missing_deployment_config_preserves_original_run_pointer_without_replanning` | 无路由不得执行保留；None的无类型失败可退役，现役setup blocked及原run必须保留。 |
+| API-24 | `TestCallLlmApi::test_returns_result_from_provider` L439–477 | MIXED | 原provider答复、model/provider_id、total_tokens、_last_llm_trace以及Neuro通知单次/准确用量。 当前：`app/infrastructure/xiaox/model_gateway.py::_finish` / `app/infrastructure/llm/genai_telemetry.py::ModelRequestObservation`。测试：`test_services/test_conversation_api.py::test_model_usage_is_queryable_after_sql_reopen` / `test_application/test_xiaox_model_observability.py::test_responses_emit_sdk_span_on_original_task_and_persist_final_observation` | 已结算原模型与用量有SQL/OTel覆盖；_last_llm_trace不应跨请求保存。ai.completed有真实订阅，会增requests/错误率分母及可选metric，市场适配器仍发布；原生路径没有等价桥接，Neuro观察合同待架构裁决，详见api-consumer-review.md。 |
+| API-25 | `TestCallLlmApi::test_handles_exception` L480–487 | MIGRATED_CONTRACT | provider选择ConnectionError曾吞为None。 当前：`app/application/agent_runtime/gateway.py` / `app/infrastructure/xiaox/model_gateway.py`。测试：`test_application/test_xiaox_gateway.py::test_startup_failure_has_durable_blocked_parent_and_no_replay` / `test_application/test_xiaox_model_gateway_settlement.py::test_connect_failure_retries_on_same_route_and_charges_each_attempt_once` / `test_application/test_xiaox_model_gateway_settlement.py::test_uncertain_provider_failure_never_replays_request` | 可恢复失败不误成功并保留原任务；无分类None返回及吞错做法退役。 |
+| API-26 | `TestContextWindowManagerIntegration::test_call_llm_api_invokes_context_window_manager` L497–544 | RETIRE_IMPLEMENTATION | call_llm_api必须调用ContextWindowManager.compress一次。 当前：`app/application/agent_runtime/gateway.py::run_runtime_task_async` / `app/infrastructure/xiaox/transport.py::XiaoxTransport`。测试：`test_application/test_xiaox_gateway.py::test_creates_independent_parent_with_private_resume_contract` / `test_infrastructure/test_xiaox_transport_contract.py::test_compaction_keeps_one_native_turn_and_requires_its_completed_item` | 压缩由SDK承担；不得为了mock调用次数恢复第二套CWM压缩循环。新输入保护补丁独立限制文本预算。 |
+| API-27 | `TestContextWindowManagerIntegration::test_call_llm_api_trace_contains_compression_fields` L547–586 | RETIRE_IMPLEMENTATION | 压缩trace必须含noop、pre/post条数、tokens_saved=0、version2.1.0、latency0.5。 当前：`app/infrastructure/xiaox/transport.py::compact_thread` / `app/infrastructure/xiaox/lifecycle.py`。测试：`test_infrastructure/test_xiaox_transport_contract.py::test_compaction_keeps_one_native_turn_and_requires_its_completed_item` | 旧CWM实现版本/估计指标不是SDK真实遥测；不能编造字段来等价。以原生compaction完成事实替代且独立评审认可观察字段迁移。 |
+| API-28 | `TestContextWindowManagerIntegration::test_call_llm_api_no_compression_when_under_budget` L589–625 | MIXED | 预算内不压缩、tokens_saved=0且仅主模型一次Neuro通知。 当前：`app/infrastructure/xiaox/model_gateway.py::_prepare_body` / `app/infrastructure/xiaox/model_gateway.py::_finish`。测试：`test_services/test_conversation_api.py::test_same_input_uses_selected_capacity_and_actual_output_reserve` / `test_application/test_xiaox_model_observability.py::test_responses_emit_sdk_span_on_original_task_and_persist_final_observation` | 预算内原文直传和单个HTTP模型请求由新测试覆盖；SDK是否压缩及Neuro单次通知未等价验证，ai.completed现役订阅统计仍待裁决，不虚报保留。 |
+| API-29 | `TestContextWindowManagerIntegration::test_call_llm_api_compression_saves_tokens_notifies_neuro` L628–670 | RETIREMENT_REVIEW_REQUIRED | 压缩节约500 tokens时Neuro第二次通知model=context-window-manager、token_count=500。 当前：`app/infrastructure/xiaox/transport.py::compact_thread` / `app/neuro_bus/application_neuro_bridge.py::neuro_notify_ai_model_roundtrip`。测试：`test_infrastructure/test_xiaox_transport_contract.py::test_compaction_keeps_one_native_turn_and_requires_its_completed_item` | 节约估计不是实际token消费；旧synthetic事件会额外增加真实ai.completed订阅的requests/错误率分母。订阅未读取token_count，但观察口径确实改变；建议取消误导性完成事件，仍须独立批准或另定compaction指标，详见api-consumer-review.md。 |
+| API-30 | `TestTokenUsagePersisted::test_call_llm_api_persists_token_usage` L680–711 | MIGRATED_CONTRACT | 实际prompt/completion/total、model、provider一次写账；source=conversation_service。 当前：`app/infrastructure/xiaox/model_gateway.py::_finish` / `app/infrastructure/billing/model_reservation.py::settle_model_usage`。测试：`test_services/test_conversation_api.py::test_model_usage_is_queryable_after_sql_reopen` / `test_application/test_xiaox_model_gateway.py::test_usage_event_replay_does_not_double_count` / `test_application/test_xiaox_model_gateway.py::test_wallet_reserved_before_io_and_actual_usage_settles_once` | 真实用量与单次结算保留；source归属改为xiaox.model_gateway，不能为了旧标签写第二笔账。 |
+| API-31 | `TestTokenUsagePersisted::test_call_llm_api_record_failure_does_not_break` L714–743 | RETIRE_IMPLEMENTATION | 账本OSError仍返回成功模型答复。 当前：`app/infrastructure/xiaox/model_gateway.py::_settlement_storage` / `app/infrastructure/xiaox/model_gateway.py::_finish`。测试：`test_application/test_xiaox_model_gateway.py::test_settlement_storage_failure_reports_native_status_without_redispatch` / `test_application/test_xiaox_model_gateway.py::test_missing_usage_is_unknown_and_blocks_next_call` | 旧best-effort成功语义建议退役。已启动SSE保持HTTP 200但流内报告model_settlement_storage_failed，原请求标unknown/reconcile；JSON缺失用量的502及后续409由missing_usage节点验证，不把HTTP 200当业务成功。 |
+| API-32 | `TestTokenUsagePersisted::test_end_to_end_token_usage_queryable` L746–786 | NEEDS_TEST_ADDED | call后公开query_local_token_usage可查询prompt/completion/total、单次数和按model分组。 当前：`app/infrastructure/xiaox/model_gateway.py::_finish` / `app/mod_sdk/employee_tools/usage.py::query_local_token_usage`。测试：`test_services/test_conversation_api.py::test_model_usage_is_queryable_after_sql_reopen` | 新增JSON/SSE HTTP→原SQLrun→新仓库读回→原TOOL_REGISTRY查询的完整合同；不以旧仅mock写账替代。 |
+| API-33 | `TestCallAi::test_returns_cached_response` L794–806 | RETIRE_IMPLEMENTATION | 旧回复缓存命中返回cached reply，data.cached=True且不打模型。 当前：`app/application/ai_chat/dialogue_memory.py::prepare_chat_turn`。测试：`test_services/test_conversation_api_helpers.py::test_identical_owned_turn_replays_original_receipt` | 进程语义缓存已退役；原SQL同轮回执重放及授权隔离另保留。不得恢复仅凭message/model复用跨轮答复。 |
+| API-34 | `TestCallAi::test_returns_fallback_on_no_choices` L809–824 | MIXED | 模型None/无choices时fallback且不导向人工客服。 当前：`app/application/agent_runtime/xiaox_runtime.py` / `app/application/agent_runtime/chat.py::runtime_chat_payload`。测试：`test_application/test_xiaox_runtime.py::test_empty_model_turn_is_not_a_completed_reply` / `test_application/test_xiaox_gateway.py::test_detailed_setup_failure_retains_original_chat_task` | 无输出不得成功已有blocked状态覆盖；旧fallback标签可建议退役。原“不引导联系人工客服”的用户回复保护未由所引状态节点验证，UNVERIFIED/待架构裁决；现役真实原因与原任务仍须保留。 |
+
+### 10.4 Helpers 与 intent 的全部 36 个旧函数
+
+下表 `PASS` 只指新替代节点在本地受控边界执行通过。模型识别质量、存量偏好自动搬迁和前端持久迁移不因此通过。相同 source 或旧 skip flag 的多个节点保留独立行，避免用“意图测试已退役”掩盖遗漏。
+
+证据分层：source/skip flag 节点属于 **ENTRY_GUARD**，真实应用/聊天链运行到 `run_runtime_task` spy，验证原目标、单次委派及失败状态，没有执行模型意图推理；JSON/stream 准备 heartbeat 与 batch 节点分别检查线程/模式/身份传播，下游以受控执行函数替代。保存偏好与缓存重放节点使用真实 SQL 和可信 actor/owner 边界，但同样不代表供应商或客户端端到端验收。
+
+| 旧节点 | 旧断言合同 | 当前处置 | 活跃位置与新增保护 | 本地结果 |
+|---|---|---|---|---|
+| `test_conversation_api_helpers.py::test_ai_response_cache_key_normalizes` | k1 == k2<br>len(k1) == 64 | RETIRE_INTERNAL_ALGORITHM_WITH_REPLACEMENT：旧message.strip().lower()与64位key为已无消费者回复缓存的算法，不应把大小写/空白不同输入当相同执行。现役保留输入原文，用同scope+turn+指纹回放原回执。 | `app/application/ai_chat/dialogue_memory.py:prepare_chat_turn/_input_fingerprint/_same_input`; `test_conversation_api_helpers.py::test_identical_owned_turn_replays_original_receipt`, `test_conversation_api_helpers.py::test_case_or_whitespace_change_cannot_reuse_another_inputs_receipt`, `test_conversation_api_helpers.py::test_same_text_in_a_new_turn_requires_new_execution` | PASS |
+| `test_conversation_api_helpers.py::test_ai_response_cache_key_diff_context` | k1 != k2 | EQUIVALENT_BUSINESS_WITH_STRONGER_REGRESSION：隔离合同仍保留并增强到真实SQL/持久回执：owner/tenant/Mod/conversation不同不能读回原答复；复用他人SQL session被拒绝。 | `app/application/ai_chat/dialogue_memory.py:conversation_key/prepare_chat_turn; app/domain/shared_services/conversation_service.py:lock_conversation_session`; `test_conversation_api_helpers.py::test_other_context_cannot_replay_original_turn` | PASS |
+| `test_conversation_intent.py::TestIsProSource::test_pro` | m._is_pro_source('pro') is True | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_pro_mode` | m._is_pro_source('pro_mode') is True | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_promode` | m._is_pro_source('promode') is True | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_pro_mode_hyphen` | m._is_pro_source('pro-mode') is True | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_pro_upper` | m._is_pro_source('PRO') is True | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_non_pro` | m._is_pro_source('web') is False | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_none` | m._is_pro_source(None) is False | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIsProSource::test_empty` | m._is_pro_source('') is False | RETIRE_INTERNAL_CLASSIFIER_KEEP_PUBLIC_ALIAS：旧pro布尔分支属于第二套意图选择器；所有旧source字符串在现役process_chat都保留原目标且只调用同一gateway，不能选择第二个执行器。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_offline` | IntentMixin._normalize_ai_mode('offline') == 'offline' | EQUIVALENT_WITH_NEW_ENTRY_REGRESSION：环境/请求/离线准入共用现役LLM mode别名规范化；local不再在online进程误走在线。 | `app/infrastructure/llm/client.py:normalize_mode/_env_mode/request_llm_mode; app/application/planner_compat/offline.py:resolve_chat_mode`; `test_conversation_intent.py::test_legacy_mode_aliases_match_environment_and_request_scope` | PASS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_local` | IntentMixin._normalize_ai_mode('local') == 'offline' | GAP_PATCHED：环境/请求/离线准入共用现役LLM mode别名规范化；local不再在online进程误走在线。 | `app/infrastructure/llm/client.py:normalize_mode/_env_mode/request_llm_mode; app/application/planner_compat/offline.py:resolve_chat_mode`; `test_conversation_intent.py::test_legacy_mode_aliases_match_environment_and_request_scope` | PASS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_online` | IntentMixin._normalize_ai_mode('online') == 'online' | EQUIVALENT_WITH_NEW_ENTRY_REGRESSION：环境/请求/离线准入共用现役LLM mode别名规范化；local不再在online进程误走在线。 | `app/infrastructure/llm/client.py:normalize_mode/_env_mode/request_llm_mode; app/application/planner_compat/offline.py:resolve_chat_mode`; `test_conversation_intent.py::test_legacy_mode_aliases_match_environment_and_request_scope` | PASS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_other` | IntentMixin._normalize_ai_mode('deepseek') == 'online' | RETIRE_INTERNAL_CONSTANT_DEFAULT：旧内部None/空/未知恒online不直接移植：未指定或非mode字符串沿原当前配置（包括offline），不强行改为online；basic/pro不是模型模式。 | `app/application/planner_compat/offline.py:resolve_chat_mode; app/infrastructure/llm/client.py:request_llm_mode`; `test_conversation_intent.py::test_unselected_or_unknown_mode_preserves_current_configuration` | PASS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_none` | IntentMixin._normalize_ai_mode(None) == 'online' | RETIRE_INTERNAL_CONSTANT_DEFAULT：旧内部None/空/未知恒online不直接移植：未指定或非mode字符串沿原当前配置（包括offline），不强行改为online；basic/pro不是模型模式。 | `app/application/planner_compat/offline.py:resolve_chat_mode; app/infrastructure/llm/client.py:request_llm_mode`; `test_conversation_intent.py::test_unselected_or_unknown_mode_preserves_current_configuration` | PASS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_empty` | IntentMixin._normalize_ai_mode('') == 'online' | RETIRE_INTERNAL_CONSTANT_DEFAULT：旧内部None/空/未知恒online不直接移植：未指定或非mode字符串沿原当前配置（包括offline），不强行改为online；basic/pro不是模型模式。 | `app/application/planner_compat/offline.py:resolve_chat_mode; app/infrastructure/llm/client.py:request_llm_mode`; `test_conversation_intent.py::test_unselected_or_unknown_mode_preserves_current_configuration` | PASS |
+| `test_conversation_intent.py::TestNormalizeAiMode::test_upper` | IntentMixin._normalize_ai_mode('OFFLINE') == 'offline' | EQUIVALENT_WITH_NEW_ENTRY_REGRESSION：环境/请求/离线准入共用现役LLM mode别名规范化；local不再在online进程误走在线。 | `app/infrastructure/llm/client.py:normalize_mode/_env_mode/request_llm_mode; app/application/planner_compat/offline.py:resolve_chat_mode`; `test_conversation_intent.py::test_legacy_mode_aliases_match_environment_and_request_scope` | PASS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_default_false` | IntentMixin._env_skip_intent_llm() is False | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_1` | IntentMixin._env_skip_intent_llm() is True | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_true` | IntentMixin._env_skip_intent_llm() is True | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_yes` | IntentMixin._env_skip_intent_llm() is True | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_on` | IntentMixin._env_skip_intent_llm() is True | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_false_value` | IntentMixin._env_skip_intent_llm() is False | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestEnvSkipIntentLlm::test_empty` | IntentMixin._env_skip_intent_llm() is False | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestShouldUseRuleOnlyIntent::test_env_skip` | m._should_use_rule_only_intent(None) is True | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestShouldUseRuleOnlyIntent::test_context_skip` | m._should_use_rule_only_intent({'skip_intent_llm': True}) is True | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestShouldUseRuleOnlyIntent::test_context_no_skip` | m._should_use_rule_only_intent({'skip_intent_llm': False}) is False | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestShouldUseRuleOnlyIntent::test_none_context` | m._should_use_rule_only_intent(None) is False | RETIRE_SECONDARY_INTENT_SWITCH：XCAGI_SKIP_INTENT_LLM/context.skip_intent_llm仅控制已无消费者的二次意图识别；不能成为跳过唯一runtime或虚报成功的权限。每个旧开关取值均补现役入口行为回归。app/config.py仍有旧开关注释，退役说明需架构评审同步。 | `app/application/ai_chat_app_service.py:process_chat/_process_chat_impl → agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS |
+| `test_conversation_intent.py::TestIntentRuleOnlyFast::test_basic` | result['primary_intent'] == 'shipment_generate'<br>result['final_intent'] == 'shipment_generate'<br>result['tool_key'] == 'shipment_generate'<br>result['intent_source'] == 'rule_only_fast'<br>result['slots'] == {} | RETIRE_SECONDARY_INTENT_SCHEMA：primary/final/tool_key/intent_source/is_negated/is_greeting/slots的此旧转换schema无生产调用方。原始业务目标完整进入runtime，工具与审批由现役ToolSpec/真实回执控制；不宣称新模型语义准确率等价。 | `app/application/ai_chat_app_service.py:_process_chat_impl; app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime`, `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS; MODEL_INTENT_ACCURACY_UNVERIFIED |
+| `test_conversation_intent.py::TestIntentRuleOnlyFast::test_none_result` | result['primary_intent'] is None<br>result['intent_source'] == 'rule_only_fast' | RETIRE_SECONDARY_INTENT_SCHEMA：primary/final/tool_key/intent_source/is_negated/is_greeting/slots的此旧转换schema无生产调用方。原始业务目标完整进入runtime，工具与审批由现役ToolSpec/真实回执控制；不宣称新模型语义准确率等价。 | `app/application/ai_chat_app_service.py:_process_chat_impl; app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime`, `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS; MODEL_INTENT_ACCURACY_UNVERIFIED |
+| `test_conversation_intent.py::TestIntentRuleOnlyFast::test_empty_dict` | result['primary_intent'] is None<br>result['is_negated'] is False<br>result['is_greeting'] is False | RETIRE_SECONDARY_INTENT_SCHEMA：primary/final/tool_key/intent_source/is_negated/is_greeting/slots的此旧转换schema无生产调用方。原始业务目标完整进入runtime，工具与审批由现役ToolSpec/真实回执控制；不宣称新模型语义准确率等价。 | `app/application/ai_chat_app_service.py:_process_chat_impl; app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime`, `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS; MODEL_INTENT_ACCURACY_UNVERIFIED |
+| `test_conversation_intent.py::TestConvertRecognizerResult::test_basic` | result['primary_intent'] == 'products'<br>result['tool_key'] == 'products'<br>result['intent_source'] == 'unified_recognizer'<br>result['slots'] == {'key': 'val'} | RETIRE_SECONDARY_INTENT_SCHEMA：primary/final/tool_key/intent_source/is_negated/is_greeting/slots的此旧转换schema无生产调用方。原始业务目标完整进入runtime，工具与审批由现役ToolSpec/真实回执控制；不宣称新模型语义准确率等价。 | `app/application/ai_chat_app_service.py:_process_chat_impl; app/application/agent_runtime/chat.py:_run_runtime_chat`; `test_conversation_intent.py::test_all_legacy_source_aliases_use_the_same_runtime`, `test_conversation_intent.py::test_retired_intent_flags_do_not_bypass_runtime_or_fabricate_success` | PASS_FOR_ENTRY_GUARDS; MODEL_INTENT_ACCURACY_UNVERIFIED |
+| `test_conversation_intent.py::TestResolveAiMode::test_preference_offline` | result == 'offline' | GAP_PATCHED：真实Settings仍存aiMode，前端发mode:basic；原候选没有消费偏好。现在仅从受信actor归属的同一tenant/session user_pref: SSOT读，离线禁止增强、模型调用及旧执行器。此缺口base已存在。 | `tenant_workspace_prefs.py:get_owner_preferences/workspace_owner_id_from_user → planner_compat/offline.py:resolve_chat_mode → planner_compat_service.py:_prepare_compat_chat_body → request_llm_mode`; `test_conversation_intent.py::test_saved_offline_preference_blocks_direct_chat_before_enrichment`, `test_conversation_intent.py::test_compat_basic_request_resolves_authenticated_saved_mode`, `test_conversation_intent.py::test_batch_children_resolve_saved_offline_mode_at_the_same_entry` | PASS |
+| `test_conversation_intent.py::TestResolveAiMode::test_preference_online` | result == 'online' | GAP_PATCHED：在线偏好与aiMode优先级接入现役入口；显式合法请求mode优先且不重复读取偏好。 | `app/application/planner_compat/offline.py:resolve_chat_mode`; `test_conversation_intent.py::test_current_preference_wins_and_legacy_is_read_without_rewriting`, `test_conversation_intent.py::test_explicit_request_mode_precedes_saved_preference` | PASS |
+| `test_conversation_intent.py::TestResolveAiMode::test_legacy_model_migration` | result == 'offline'<br>m.user_preference_service.set_preference.assert_called_once() | LEGACY_READ_PATCHED_CHAT_WRITE_RETIRABLE：当前同归属user_pref:aiModel local/offline已只读兼容。旧测试仅断言set_preference调用一次，未证明落库；热聊天不重写偏好，避免覆盖并行设置。持久迁移仍由现有Settings loadPreferences负责，前端迁移测试本子任务未执行。旧未加user_pref前缀/旧user1命名记录的身份映射未知，不能自动跨归属搬迁。 | `app/application/planner_compat/offline.py:resolve_chat_mode; frontend/src/composables/settings/useSettingsBasics.ts:loadPreferences`; `test_conversation_intent.py::test_saved_offline_preference_blocks_direct_chat_before_enrichment[aiModel-local]`, `test_conversation_intent.py::test_current_preference_wins_and_legacy_is_read_without_rewriting`, `frontend/src/composables/settings/useSettingsBasics.test.ts` | PASS_FOR_CURRENT_SCOPED_READ; FRONTEND_MIGRATION_AND_UNPREFIXED_HISTORICAL_DATA_UNVERIFIED |
+| `test_conversation_intent.py::TestResolveAiMode::test_fallback_online` | result == 'online' | RETIRE_UNSAFE_ONLINE_FALLBACK：读取离线偏好失败不能默默外发；此旧fallback_online行为明确改为异常上传原边界，模型和增强0调用，request scope恢复。此为待架构评审的显式安全语义变化。 | `app/application/planner_compat/offline.py:resolve_chat_mode; app/application/ai_chat_app_service.py:process_chat`; `test_conversation_intent.py::test_preference_read_failure_cannot_fall_back_to_online` | PASS |
+
+### 10.5 Nonblocking 的原函数与四项合同
+
+原节点：`FHD/tests/test_services/test_conversation_intent_nonblocking.py::test_concurrent_intent_calls_keep_loop_responsive_and_contexts_isolated`，`neuro_enabled=False/True` 两个实例。新的同一现役服务并发回归覆盖 `reply/error × False/True` 四个实例。
+
+| 合同 | 旧断言与实例 | 候选实现及已有覆盖 | 审计处置 |
+|---|---|---|---|
+| NB01 同一个服务对象中，两个并发请求的工作线程读取各自 ContextVar | `observed` 必须为 `(first, first)` 与 `(second, second)`；两种 Neuro flag | `conversation/manager.py:294-314` 把每次请求复制后用 `asyncio.to_thread` 交给现役 `AIChatApplicationService.process_chat`；已有 `test_conversation_scope_routing.py::test_nested_non_agent_calls_keep_each_threads_model_without_environment_key` 仅测试分别在线程内绑定模型，不覆盖这个异步入口传递 | 需要补测，已恢复原测试文件路径，测试真实现役薄链，不恢复旧 IntentMixin |
+| NB02 await 返回后，两个请求的调用方 ContextVar 保持原值 | `first == ('first', 'first')`，`second == ('second', 'second')`；两种 Neuro flag | `process_chat` 使用 tenant/channel/model rate scope；这些 scopes 的退出逻辑分散存在，没有本入口调用前后联合隔离断言 | 需要补测；新测试还让 gateway 探针修改 worker-local ContextVar，再核对调用方仍为原值，并核对外层 scope 在所有任务后未被污染 |
+| NB03 同步识别工作执行期间，事件循环持续可调度 | 两个 blocking recognize 各 `sleep(0.2)`，各自 `loop_ticks_delta > 10`；两种 Neuro flag | 候选 `manager.chat` 中保留 to_thread，但旧测试已删除；没有检索到同入口同强度 heartbeat 回归。`test_json_chat_routes_bind_request_credentials_lazily` 只证明单个 to_thread 能读 client | 需要补测；新测试两条同步 gateway 调用均进入且尚未结束时，独立 heartbeat 必须完成 12 次调度，才释放两个工作线程。使用 Events，取消固定 0.2 秒耗时阈值 |
+| NB04 原 Neuro/普通 recognizer 两个分支均满足上述合同 | 参数 `neuro_enabled=False/True`，假结果分别直接取值 / 取 recognizer_result | 原 `intent.py` 被删除，调用链统一到 Xiaox；`test_chat_runtime_retirement.py::test_production_cannot_import_retired_conversation_engines` 只保护退役模块边界 | 两套 recognizer 及它们的结果解包是退役实现，不能据此退役 NB01–NB03。新测试保留两个旧 flag 值，证实它们都走同一现役链并满足同样合同；这不是对删除 CI 范围的批准 |
+
+### 10.6 等价、补测与待裁决边界
+
+- **保持并补测：**输出/可见文本预算与受信 route、模型失败和等待态、实际单次计量与公开用量读回、按 owner/tenant/Mod/conversation/turn 的持久回执隔离、模式别名与已保存偏好、请求上下文隔离和事件循环响应性。回执重放使用原 SQL 身份，不能用消息大小写归一缓存跨轮冒充原执行。
+- **Kitten 必须保留：**实际 `CompatChatApplication.single → fast_paths → ChatTurnExecutor → execute_mainline → merge_kitten_attachments` 仍在运行。新 6 实例核对普通/关闭/结果/错误/异常/缺 data，完整保留原正文、状态和回执。旧文件已有一项 `test_kitten_analyzer_with_business_db_success` 无断言，明确不算合同证据；真实检索与 stream 附件组合尚未执行。
+- **可退出的旧内部约束：**SHA-256 长度与 strip/lower 算法、pro 布尔分类器、二次意图识别开关及结果解包、静态 tool_call/offline 文案标签、CWM 2.1.0 版本/调用次数/估计 trace、跨请求 `_last_llm_trace` 容器。业务目标、授权、缺参数等待、无输出不成功、原回执隔离继续由表中现役合同保护。旧计量落库失败仍报成功、偏好读取失败强制在线均与现役保护冲突，补丁明确保留失败/待核对；该语义变化须独立架构评审。
+- **不能宣称等价，保留裁决：**API-18 旧公开 `data.provider/model/llm_trace` 响应形状；API-22 habit 学习建议尾缀；API-24 Neuro 模型 roundtrip 通知；API-29 把压缩节约量作为第二次完成通知；API-19/34 空答复时不引导人工客服、请求补充业务对象和期望结果的用户回复保护。当前 SQL/OTel/MemoryV2 或 blocked 状态不自动证明这些字段、UI 行为、订阅事件或回复引导等价。不得为旧计数伪造模型消费或双记账。
+- **历史偏好迁移仍未知：**现役同归属 `user_pref:aiModel` 可只读兼容；旧无前缀/raw user1 记录如何映射到可信 tenant/session 未获证，不自动跨归属搬迁。本轮真实保存偏好的正向用例使用 tenant:7/tenant:8；无租户的 session-user owner 分支仅静态追踪，未执行该正向场景。Settings 原有持久迁移与真实客户端未执行，`UNVERIFIED`。
+
+### 10.7 验证证据与未执行项
+
+本地原始日志、JUnit、完整命令、依赖版本、旧测试 AST inventory、源码 SHA-256 和负控探针作为本次独立证据附件保留。最终联合验证结果及源码身份由本节后续记录和 PR 审计说明共同定位；不引用旧 c826 提交的全量统计。
+
+最终联合范围 **19 个模块，539 passed / 0 failed / 0 errors / 0 skipped，87.77 秒**；`integrated-final.xml` 与 `integrated-final.log` 相符，`integrated-final-manifest.json` 证明被测生产/测试文件前后 SHA-256 完全相同。四个恢复路径分别 API 34、helpers 9、intent 53、nonblocking 4，共 100 项；Kitten 文件 21 项，其中新增 6 项。已有 Kitten 无断言节点虽被 pytest 计入通过数，仍不计业务合同覆盖。初版联合的 535 项只作中间证据，不替代追加 prompt 修复后的 539 项。
+
+| 反例或检查 | 实际结果与身份 |
+|---|---|
+| 原 `6119530` 生产源码上的预算回归 | 8 failed / 2 passed / 18 deselected；原 worktree 和负例 AST 身份另存 manifest |
+| 初版预算补丁漏计 prompt.variables | 2 failed / 2 passed / 30 deselected；明确是修复中间源码，不冒充原 HEAD |
+| 保存偏好未消费 / offline 附件仍增强 | 6 failed / 1 failed；日志分别记录修复前实际 gateway / collect_evidence 调用 |
+| 移除 manager 的线程切换 | 4 failed，事件循环阻塞；只注入独立测试进程，生产文件未变 |
+| 不传播 ContextVar 到 worker | 4 failed，worker 读到 unset；只注入独立测试进程 |
+| 移除 Kitten 最终附件合并 | 5 failed / 1 passed / 15 deselected；普通非 Kitten 请求通过，五个附件分支失败 |
+| 最终 11 个改动 Python 文件 | Ruff check、Ruff format --check、git diff --check 均执行通过 |
+
+最终 pytest 命令（cwd=`FHD`；完整解释器、命令数组、依赖与时间戳见原始 manifest）：
+
+```bash
+python -m pytest \
+  tests/test_services/test_conversation_api.py \
+  tests/test_services/test_conversation_api_helpers.py \
+  tests/test_services/test_conversation_intent.py \
+  tests/test_services/test_conversation_intent_nonblocking.py \
+  tests/test_services/test_conversation_scope_routing.py \
+  tests/test_application/test_kitten_planner_context.py \
+  tests/test_application/test_planner_compat_offline_boundary.py \
+  tests/test_infrastructure/test_llm_client.py \
+  tests/test_application/test_chat_runtime_retirement.py \
+  tests/test_application/test_chat_single_flight.py \
+  tests/test_application/test_xiaox_model_gateway.py \
+  tests/test_application/test_xiaox_model_gateway_settlement.py \
+  tests/test_application/test_xiaox_model_observability.py \
+  tests/test_application/test_xiaox_gateway.py \
+  tests/test_application/test_xiaox_runtime.py \
+  tests/test_application/test_xiaox_tools.py \
+  tests/test_application/test_xiaox_goal_lifecycle.py \
+  tests/test_application/test_xiaox_goal_admission.py \
+  tests/test_infrastructure/test_xiaox_transport_contract.py \
+  --no-cov -q -o 'addopts=--tb=short -p no:xdist --import-mode=importlib' \
+  --junitxml=integrated-final.xml
+```
+
+解释器 Python 3.12.14，关键依赖 pytest 9.1.1 / pytest-asyncio 1.4.0 / anyio 4.14.2 / openai 2.45.0 / SQLAlchemy 2.0.51；沿现有隔离 venv 的 system-site-packages 使用其余已安装库（如 numpy 2.3.5），**未执行完整 uv sync**，208 个实际 distribution 版本另存 `environment-versions.json`。早期 pytest 插件版本冲突、缺 openai/bm25s 的导入失败完整保留，不当业务缺陷或通过数。未加 xfail/skip、未降仓库 warnings-as-error、未改测试或 CI 阈值；本次 `--no-cov` 不提供覆盖率证明。
+
+真实供应商/原生 CLI 资格、精确 tokenizer 与媒体 token、模型业务意图准确率、PostgreSQL、四端真机、全仓测试/覆盖率、部署与同 SHA 业务验收均为 **UNVERIFIED**。本地 HTTP transport/模型/搜索边界使用受控替代；SQL、范围与现役调用链的测试只证明各自注明的边界。任何未执行现役节点只作静态映射，不计通过。

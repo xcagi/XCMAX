@@ -1,8 +1,8 @@
-"""Isolation regressions for cached follow-ups and nested model calls."""
+"""Isolation regressions for conversation scope and nested model calls."""
 
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -10,9 +10,6 @@ from app.application.agent_task_context import (
     scoped_conversation_user_id,
     scoped_personal_memory_id,
 )
-from app.domain.shared_services.conversation.api import ApiMixin
-from app.domain.shared_services.conversation.context import ConversationContext
-from app.domain.shared_services.conversation.prompts import PromptsMixin
 
 
 @pytest.mark.parametrize("action", ["新增", "修改", "更新", "删除"])
@@ -89,40 +86,6 @@ def test_nested_non_agent_calls_keep_each_threads_model_without_environment_key(
 
 
 @pytest.mark.asyncio
-async def test_follow_up_cache_separates_owners_history_and_models(monkeypatch):
-    from app.domain.shared_services.conversation import api
-    from app.infrastructure.llm.client import llm_client_scope
-
-    cache = {}
-    monkeypatch.setattr(
-        api, "_ai_response_cache", SimpleNamespace(get=cache.get, set=cache.__setitem__)
-    )
-
-    class Conversation(ApiMixin, PromptsMixin):
-        model = "test"
-        modstore_adapter = llm_adapter = persona_service = None
-        add_to_history = MagicMock()
-        _build_context_prompt = MagicMock(return_value="")
-
-    service = Conversation()
-    service.call_llm_api = AsyncMock(
-        side_effect=[
-            {"choices": [{"message": {"content": answer}}]}
-            for answer in ["a", "b", "updated", "new-model"]
-        ]
-    )
-    first = ConversationContext(user_id="a")
-    second = ConversationContext(user_id="b")
-    assert (await service._call_ai("刚才的客户呢", first, {}))["text"] == "a"
-    assert (await service._call_ai("刚才的客户呢", second, {}))["text"] == "b"
-    first.conversation_history.append({"role": "user", "content": "修改客户"})
-    assert (await service._call_ai("刚才的客户呢", first, {}))["text"] == "updated"
-    with llm_client_scope(object(), "different-model"):
-        assert (await service._call_ai("刚才的客户呢", first, {}))["text"] == "new-model"
-    assert service.call_llm_api.await_count == 4
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", ["", "_batch"])
 async def test_json_chat_routes_bind_request_credentials_lazily(monkeypatch, suffix):
     import asyncio
@@ -130,7 +93,7 @@ async def test_json_chat_routes_bind_request_credentials_lazily(monkeypatch, suf
     from starlette.requests import Request
 
     from app.application import planner_compat_service as service
-    from app.infrastructure.llm.client import get_llm_client
+    from app.infrastructure.llm.client import get_llm_client, resolve_mode
 
     request, client = Request({"type": "http", "headers": []}), object()
     turn_id = "request-credentials-turn"
@@ -141,10 +104,13 @@ async def test_json_chat_routes_bind_request_credentials_lazily(monkeypatch, suf
     )
     factory = MagicMock(return_value=client)
     monkeypatch.setattr(service, "create_modstore_openai_client_from_request", factory)
+    expected_body = body.model_dump(exclude={"context"})
+    if not suffix:
+        expected_body["mode"] = resolve_mode()
 
     async def execute(actual_request, actual_body):
         assert actual_request is request
-        assert actual_body.model_dump(exclude={"context"}) == body.model_dump(exclude={"context"})
+        assert actual_body.model_dump(exclude={"context"}) == expected_body
         assert actual_body.context["turn_id"] == turn_id
         factory.assert_not_called()
         assert await asyncio.to_thread(get_llm_client) is client

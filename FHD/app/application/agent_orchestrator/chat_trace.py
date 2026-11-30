@@ -6,9 +6,9 @@ import copy
 import logging
 from typing import Any
 
+from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-from .budget import refresh_ai_budget_metadata
 from .run_models import AgentArtifact, AgentRun, LLMCall
 from .run_repository import AgentRunRepository, get_agent_run_repository
 from .task_context import ensure_run_trace

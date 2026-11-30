@@ -96,8 +96,17 @@ def project_receipt_state(
         return None  # Later receipts cannot silently clear an earlier unknown outcome.
     metadata = run.metadata["xiaox_runtime"]
     XiaoxBindingStore._validate_goal(run, metadata)
-    result = base_runtime_result(run.run_id)
     previous = run.final_output.get("xiaox_result") or {}
+    if (
+        run.status == "blocked"
+        and previous.get("execution_state") == "blocked"
+        and previous.get("retryable") is False
+        and previous.get("business_receipts") == rows
+    ):
+        # Reading unchanged receipts cannot replace a finalized budget/progress
+        # stop with the SDK's coarser status or discard its terminal diagnostics.
+        return None
+    result = base_runtime_result(run.run_id)
     for key in (
         "thread_id",
         "turn_id",

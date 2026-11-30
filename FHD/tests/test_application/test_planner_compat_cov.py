@@ -44,7 +44,6 @@ def _execution_context():
         patch.object(_pcs, "resolve_ai_tier", return_value="standard"),
         patch.object(_pcs, "runtime_context_with_tier", side_effect=lambda ctx, _t: ctx or {}),
         patch.object(_pcs, "create_modstore_openai_client_from_request", return_value=MagicMock()),
-        patch.object(_pcs, "set_llm_mode"),
         patch.object(_pcs, "_merge_runtime_context_with_message_paths", return_value=({}, [])),
     ):
         yield
@@ -213,13 +212,16 @@ def test_derive_industry_user_has_industry():
     user_mod = MagicMock()
     user_mod.User = MagicMock()
 
-    with _patch_modules(
-        {
-            "app.fastapi_routes.domains.misc.helpers": helpers_mod,
-            "app.application.session_account_meta": meta_mod,
-            "app.db.session": db_mod,
-            "app.db.models.user": user_mod,
-        },
+    with (
+        _patch_modules(
+            {
+                "app.fastapi_routes.domains.misc.helpers": helpers_mod,
+                "app.application.session_account_meta": meta_mod,
+                "app.db.session": db_mod,
+                "app.db.models.user": user_mod,
+            },
+        ),
+        patch.object(_pcs, "_workspace_prefs", return_value={}),
     ):
         result = _derive_industry_from_session(_req())
 
@@ -247,13 +249,16 @@ def test_derive_industry_user_no_row():
     user_mod = MagicMock()
     user_mod.User = MagicMock()
 
-    with _patch_modules(
-        {
-            "app.fastapi_routes.domains.misc.helpers": helpers_mod,
-            "app.application.session_account_meta": meta_mod,
-            "app.db.session": db_mod,
-            "app.db.models.user": user_mod,
-        },
+    with (
+        _patch_modules(
+            {
+                "app.fastapi_routes.domains.misc.helpers": helpers_mod,
+                "app.application.session_account_meta": meta_mod,
+                "app.db.session": db_mod,
+                "app.db.models.user": user_mod,
+            },
+        ),
+        patch.object(_pcs, "_workspace_prefs", return_value={}),
     ):
         result = _derive_industry_from_session(_req())
 

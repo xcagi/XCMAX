@@ -6,7 +6,7 @@ import logging
 import os
 from dataclasses import dataclass
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.application.mobile_extensions.protocols import (
@@ -19,6 +19,7 @@ from app.application.mobile_extensions.protocols import (
     UserDependency,
 )
 from app.application.mobile_relay_ports import RelayTaskConflict
+from app.application.super_employee.relay import EXTERNAL_KINDS, CanonicalRelayRequired
 from app.fastapi_routes.mobile_extensions.models import (
     RelayDesktopCompleteBody,
     RelayDesktopPollBody,
@@ -196,7 +197,9 @@ class RelayRoutes:
 
         @router.post("/relay/tasks", response_model=None)
         async def mobile_relay_create_task(
-            body: RelayTaskCreateBody, user: MobilePrincipal | None = Depends(get_user)
+            body: RelayTaskCreateBody,
+            request: Request,
+            user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if uid <= 0:
@@ -206,14 +209,31 @@ class RelayRoutes:
                 )
             try:
                 payload = dict(body.payload or {})
-                payload["user_id"] = uid
-                task = ports.mobile_relay_service().create_task(
-                    user_id=uid,
-                    relay_id=body.relay_id,
-                    kind=body.kind,
-                    payload=payload,
-                    client_request_id=getattr(body, "client_request_id", None),
-                )
+                kind = str(body.kind or "").strip() or "codex.invoke"
+                if kind in EXTERNAL_KINDS:
+                    from app.application.super_employee.relay_submission import submit
+                    from app.fastapi_routes.domains.agent.route_support import (
+                        request_runtime_context,
+                    )
+
+                    task = submit(
+                        user_id=uid,
+                        relay_id=body.relay_id,
+                        kind=kind,
+                        payload=payload,
+                        client_request_id=body.client_request_id,
+                        context=request_runtime_context(request),
+                        relay_service=ports.mobile_relay_service(),
+                    )
+                else:
+                    payload["user_id"] = uid
+                    task = ports.mobile_relay_service().create_task(
+                        user_id=uid,
+                        relay_id=body.relay_id,
+                        kind=kind,
+                        payload=payload,
+                        client_request_id=getattr(body, "client_request_id", None),
+                    )
                 if not task:
                     return JSONResponse(
                         format_mobile_response(
@@ -222,6 +242,16 @@ class RelayRoutes:
                         status_code=404,
                     )
                 return format_mobile_response(data={"task": task})
+            except (CanonicalRelayRequired, HTTPException):
+                return JSONResponse(
+                    format_mobile_response(
+                        {"error_code": "canonical_runtime_required"},
+                        "外部工具须使用当前管理端登录授权并完成原任务审批",
+                        success=False,
+                        code=403,
+                    ),
+                    status_code=403,
+                )
             except RelayTaskConflict:
                 return JSONResponse(
                     format_mobile_response(
@@ -247,6 +277,7 @@ class RelayRoutes:
 
         @router.get("/relay/tasks", response_model=None)
         async def mobile_relay_task_by_request(
+            request: Request,
             relay_id: str = Query(..., min_length=8, max_length=80),
             client_request_id: str = Query(..., min_length=1, max_length=160),
             user: MobilePrincipal | None = Depends(get_user),
@@ -261,6 +292,22 @@ class RelayRoutes:
                 task = ports.mobile_relay_service().get_task_by_request(
                     user_id=uid, relay_id=relay_id, client_request_id=client_request_id
                 )
+                if not task:
+                    from app.application.super_employee.relay_submission import lookup
+                    from app.fastapi_routes.domains.agent.route_support import (
+                        request_runtime_context,
+                    )
+
+                    try:
+                        task = lookup(
+                            user_id=uid,
+                            relay_id=relay_id,
+                            client_request_id=client_request_id,
+                            context=request_runtime_context(request),
+                            relay_service=ports.mobile_relay_service(),
+                        )
+                    except (CanonicalRelayRequired, HTTPException):
+                        task = None
             except ValueError:
                 return JSONResponse(
                     format_mobile_response(None, "任务请求标识无效", success=False, code=400),
@@ -271,13 +318,15 @@ class RelayRoutes:
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            return format_mobile_response(data={"task": task})
+            from app.application.super_employee.relay_submission import project_existing
+
+            return format_mobile_response(data={"task": project_existing(task)})
 
         self.mobile_relay_task_by_request = mobile_relay_task_by_request
 
         @router.get("/relay/tasks/{task_id}", response_model=None)
         async def mobile_relay_task_status(
-            task_id: str, user: MobilePrincipal | None = Depends(get_user)
+            task_id: str, request: Request, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if uid <= 0:
@@ -286,18 +335,33 @@ class RelayRoutes:
                     status_code=401,
                 )
             task = ports.mobile_relay_service().get_task(user_id=uid, task_id=task_id)
+            if not task and task_id.startswith("run_"):
+                from app.application.super_employee.relay_submission import lookup
+                from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+                try:
+                    task = lookup(
+                        user_id=uid,
+                        run_id=task_id,
+                        context=request_runtime_context(request),
+                        relay_service=ports.mobile_relay_service(),
+                    )
+                except (CanonicalRelayRequired, HTTPException):
+                    task = None
             if not task:
                 return JSONResponse(
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            return format_mobile_response(data={"task": task})
+            from app.application.super_employee.relay_submission import project_existing
+
+            return format_mobile_response(data={"task": project_existing(task)})
 
         self.mobile_relay_task_status = mobile_relay_task_status
 
         @router.post("/relay/tasks/{task_id}/cancel", response_model=None)
         async def mobile_relay_task_cancel(
-            task_id: str, user: MobilePrincipal | None = Depends(get_user)
+            task_id: str, request: Request, user: MobilePrincipal | None = Depends(get_user)
         ) -> object:
             uid, _ = ports.mobile_user_identity(user)
             if uid <= 0:
@@ -305,7 +369,29 @@ class RelayRoutes:
                     format_mobile_response(None, "未授权", success=False, code=401),
                     status_code=401,
                 )
-            task = ports.mobile_relay_service().cancel_task(user_id=uid, task_id=task_id)
+            from app.application.super_employee.relay_submission import cancel, project_existing
+
+            service = ports.mobile_relay_service()
+            original = project_existing(service.get_task(user_id=uid, task_id=task_id))
+            if task_id.startswith("run_") or (original or {}).get("canonical") is True:
+                from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+
+                try:
+                    task = cancel(
+                        user_id=uid,
+                        task_id=task_id,
+                        context=request_runtime_context(request),
+                        relay_service=service,
+                    )
+                except (CanonicalRelayRequired, HTTPException):
+                    return JSONResponse(
+                        format_mobile_response(
+                            None, "取消原任务需要当前可信登录会话", success=False, code=403
+                        ),
+                        status_code=403,
+                    )
+            else:
+                task = service.cancel_task(user_id=uid, task_id=task_id)
             if not task:
                 return JSONResponse(
                     format_mobile_response(None, "任务不存在", success=False, code=404),

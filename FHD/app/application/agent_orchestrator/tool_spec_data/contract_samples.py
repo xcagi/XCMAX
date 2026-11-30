@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from copy import deepcopy
 from typing import Any
 
 
 def _sample_value_for_property(key: str, prop: dict[str, Any]) -> Any:
+    if "const" in prop:
+        return deepcopy(prop["const"])
     if "default" in prop:
         return deepcopy(prop["default"])
     choices = prop.get("anyOf")
@@ -21,7 +25,7 @@ def _sample_value_for_property(key: str, prop: dict[str, Any]) -> Any:
         return True
     if key in {"ids", "records", "artifacts", "data"} and expected_type == "array":
         return [{"sample": True}]
-    if key == "payload":
+    if key == "payload" and not prop.get("properties"):
         return {"sample": True}
     if key in {"created_customers", "created_products", "imported_count"}:
         return 1
@@ -49,7 +53,13 @@ def _sample_value_for_property(key: str, prop: dict[str, Any]) -> Any:
         return 1.0
     if expected_type == "boolean":
         return True
-    return f"sample_{key}"
+    sample = f"sample_{key}"
+    pattern = prop.get("pattern")
+    if isinstance(pattern, str) and not re.search(pattern, sample):
+        digest = hashlib.sha256(sample.encode()).hexdigest()
+        if re.search(pattern, digest):
+            return digest
+    return sample
 
 
 def _sample_payload_from_schema(schema: dict[str, Any]) -> dict[str, Any]:

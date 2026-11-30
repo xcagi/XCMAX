@@ -63,9 +63,16 @@ class AIChatApplicationService:
             if validate_actor_context(context) is not None:
                 raise RuntimeContextOwnershipError("聊天请求的原登录身份已失效")
             tenant_id = context.get("tenant_id")
+        from app.application.planner_compat.offline import resolve_chat_mode
+        from app.infrastructure.llm.client import request_llm_mode
         from app.infrastructure.llm.model_admission import model_rate_limit_scope
 
-        with tenant_scope(tenant_id), ai_feature_channel(channel), model_rate_limit_scope(context):
+        with (
+            tenant_scope(tenant_id),
+            ai_feature_channel(channel),
+            request_llm_mode(resolve_chat_mode(None, context)),
+            model_rate_limit_scope(context),
+        ):
             from app.application.chat_turn_guard import admit_chat_turn
 
             guard_reply = admit_chat_turn(message, context)
@@ -207,6 +214,10 @@ class AIChatApplicationService:
             return resp
 
         from app.application.agent_runtime.chat import run_runtime_chat
+        from app.application.planner_compat.offline import is_offline, offline_unavailable_payload
+
+        if is_offline(None):
+            return _finalize(offline_unavailable_payload())
 
         ctx = self._inject_excel_vector_context(message=message, context=ctx)
         ctx = self._inject_wechat_contact_context(message=message, context=ctx)

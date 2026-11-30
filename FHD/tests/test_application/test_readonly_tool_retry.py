@@ -142,6 +142,74 @@ def test_employee_listing_reads_directory_without_executing_employees(trusted_ac
     assert len(called) == 2
 
 
+@pytest.mark.parametrize(
+    "error_type",
+    [RuntimeError, TypeError, KeyError, ValueError, FileNotFoundError, PermissionError],
+)
+def test_read_failure_releases_false_unknown_claim_without_replaying_programming_faults(
+    error_type, trusted_actor, monkeypatch, isolated_receipts
+):
+    spec = get_tool_action_spec("reports", "sales_summary")
+    actor = trusted_actor(user_id=779, role="failure-reader", permissions=[spec.permission])
+    calls = []
+
+    def fail(*args):
+        calls.append(True)
+        raise error_type("private failure detail")
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", fail
+    )
+    run = AgentOrchestrator(
+        repository=InMemoryAgentRunRepository(), tool_executor=_InProcessExecutor()
+    ).start_run_from_plan(
+        user_id=str(actor.user_id),
+        message="读取业务数据",
+        plan=PlanGraph(
+            plan_id="known-read-failure",
+            intent="query",
+            nodes=[
+                WorkflowNode(node_id="read", tool_id="reports", action="sales_summary", params={})
+            ],
+            metadata={"repair_overrides": {"read": {"retry": True, "max_attempts": 4}}},
+        ),
+        runtime_context=actor.context,
+    )
+    assert calls == [True] and run.steps[0].attempt_count == 1
+    output = run.steps[0].output
+    assert output["outcome"] == "failed" and output["retryable"] is False
+    assert not output["reconciliation_required"]
+    with sqlite3.connect(isolated_receipts) as db:
+        records = db.execute("select inflight, output_json from tool_idempotency").fetchall()
+    # The existing claim owner releases confirmed failures, retaining the
+    # original failed call in the run ledger rather than a false unknown effect.
+    assert records == []
+    receipt = run.tool_calls[0].output
+    for key in (
+        "failure_kind",
+        "recovery_action",
+        "outcome",
+        "retryable",
+        "reconciliation_required",
+    ):
+        assert receipt[key] == output[key]
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_http_status_cannot_erase_original_no_retry(trusted_actor, monkeypatch, status):
+    spec = get_tool_action_spec("reports", "sales_summary")
+    actor = trusted_actor(user_id=780, role="http-reader", permissions=[spec.permission])
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool",
+        lambda *_: {"success": False, "status_code": status, "retryable": False},
+    )
+    output = AgentToolExecutor().execute(
+        AgentStep(node_id="read", tool_id="reports", action="sales_summary"),
+        runtime_context=actor.context,
+    )
+    assert output["retryable"] is False and output["recovery_action"] == "stop"
+
+
 @pytest.mark.parametrize("uncertain_read", [False, True])
 def test_read_metadata_never_overrides_a_write_or_trusted_uncertainty(
     uncertain_read, trusted_actor, monkeypatch, tmp_path

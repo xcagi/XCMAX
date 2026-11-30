@@ -258,6 +258,7 @@ def test_http_resume_renews_session_without_bypassing_approval(waiting_task, mon
     runs.save(run)
     monkeypatch.setattr(routes, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(route_support, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(route_support, "get_task_execution_repository", lambda: queue)
     monkeypatch.setattr(
         routes,
@@ -468,6 +469,7 @@ def _real_session_client(task, monkeypatch, *, durable=True):
     runs.save(task.run)
     monkeypatch.setattr(routes, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(routes, "get_task_execution_repository", lambda: queue)
+    monkeypatch.setattr(route_support, "get_agent_run_repository", lambda: runs)
     monkeypatch.setattr(route_support, "get_task_execution_repository", lambda: queue)
     monkeypatch.setattr(routes, "AgentOrchestrator", lambda: AgentOrchestrator(repository=runs))
     monkeypatch.setattr(routes, "notify_agent_task_dispatcher", lambda: None)

@@ -362,6 +362,46 @@ def _client(
     return TestClient(app, raise_server_exceptions=False)
 
 
+def test_original_call_receipts_share_authorized_run_readback():
+    from app.application.agent_orchestrator.run_models import LLMCall
+
+    repository = get_agent_run_repository()
+    run = AgentRun(
+        user_id="u1",
+        message="read original pending calls",
+        metadata={
+            "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+            "xiaox_runtime": {
+                "model_requests": {
+                    "original-model-request": {"state": "unknown", "model": "m", "attempt": 1}
+                }
+            },
+        },
+    )
+    run.llm_calls = [LLMCall(call_id="original-model-request", model="m", status="unknown")]
+    run.tool_calls = [
+        ToolCall("step", "node", "test", "write", output={"success": False, "outcome": "unknown"})
+    ]
+    repository.save(run)
+    original = repository.get(run.run_id).to_dict()
+    owner = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = owner.get(f"/api/agent/runs/{run.run_id}")
+    assert response.status_code == 200
+    receipts = response.json()["data"]["call_receipts"]
+    assert {row["kind"] for row in receipts} == {"model", "tool"}
+    assert all(row["execution"]["status"] == "unknown" for row in receipts)
+    assert len([row for row in receipts if row["request_id"] == "original-model-request"]) == 1
+    for client in (
+        _client(user_id="other", tenant_id="7", mod_authorization={"mod_id": "mod-a"}),
+        _client(tenant_id="8", mod_authorization={"mod_id": "mod-a"}),
+        _client(tenant_id="7", mod_authorization={"mod_id": "mod-b"}),
+    ):
+        denied = client.get(f"/api/agent/runs/{run.run_id}")
+        assert denied.status_code == 403
+        assert "original-model-request" not in denied.text
+    assert repository.get(run.run_id).to_dict() == original
+
+
 def test_retry_rejects_recovery_state_without_legacy_non_retryable_flag():
     repository = get_agent_run_repository()
     run = AgentRun(
@@ -574,9 +614,15 @@ def test_record_observed_tool_rejects_write_or_unknown_tools() -> None:
 )
 def test_observed_receipt_classification_survives_sql_storage_and_bounded_view(trusted_actor, case):
     from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
 
     actor = trusted_actor(role="admin")
     set_agent_run_repository_for_tests(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    set_task_execution_repository_for_tests(
+        SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    )
     output = {"success": True}
     if case == "deep_unknown":
         child = {"outcome_unknown": True}
@@ -1587,6 +1633,179 @@ def test_task_center_stream_emits_tenant_scoped_snapshot() -> None:
         "completed_count": 0,
         "overall_percent": 0,
     }
+
+
+@pytest.mark.parametrize(
+    "case,approval,attention",
+    [
+        ("pending", "pending", "approval_required"),
+        ("partial_dimensions", "pending", "approval_required"),
+        ("current_dimensions", "pending", "approval_required"),
+        ("clarification", "not_required", "input_required"),
+        ("generic_wait", "not_required", ""),
+        ("read", "not_required", ""),
+        ("cancelled", "not_required", ""),
+        ("missing", "unknown", ""),
+        ("foreign_tenant", "unknown", ""),
+        ("foreign_user", "unknown", ""),
+        ("foreign_task", "unknown", ""),
+        ("foreign_mod", "unknown", ""),
+        ("old_attempt", "unknown", ""),
+    ],
+    ids=lambda value: value if value not in {"pending", "unknown", "not_required", ""} else None,
+)
+def test_legacy_sql_task_read_projection(tmp_path, case, approval, attention):
+    from dataclasses import asdict
+
+    from sqlalchemy import create_engine, event, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.task_models import AgentTask
+    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+    from app.domain.task_lifecycle.results import STATE_DIMENSION_FIELDS
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy-task.db'}")
+    factory = sessionmaker(bind=engine)
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    set_agent_run_repository_for_tests(runs)
+    set_task_execution_repository_for_tests(queue)
+    runs.list_tasks(user_id="u1")
+    queue.list_for_run_ids(["legacy-run"])
+    status = {"read": "completed", "cancelled": "cancelled"}.get(case, "waiting_user")
+    run = AgentRun(user_id="u1", message="原审批步骤", status=status)
+    run.metadata = {
+        "task_context": {"task_id": "legacy-task", "attempt": 1},
+        "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+    }
+    step = AgentStep(node_id="original", tool_id="customers", action="create", risk="high")
+    step.status = {"read": "completed", "cancelled": "skipped"}.get(case, "waiting_user")
+    if case == "clarification":
+        step.tool_id, step.action = "clarify", "ask"
+    elif case == "generic_wait":
+        step.risk = "low"
+    run.steps = [step]
+    task = AgentTask(
+        task_id="legacy-task",
+        user_id="u1",
+        tenant_id="7",
+        title="升级前已有任务",
+        status=status,
+        attention_state="" if case in {"read", "cancelled"} else "approval_required",
+        active_run_id=run.run_id,
+        root_run_id=run.run_id,
+        conversation_id="original-conversation",
+        metadata={"read_at": "2026-01-01T01:02:03Z"} if case == "read" else {},
+    )
+    if case == "partial_dimensions":
+        task.metadata["state_dimensions"] = {"execution_status": "waiting"}
+    elif case == "current_dimensions":
+        task.metadata["state_dimensions"] = run_state_dimensions(run)
+    elif case == "missing":
+        task.active_run_id = "missing-current-run"
+    elif case == "foreign_tenant":
+        run.metadata["runtime_context"]["tenant_id"] = "other-tenant"
+    elif case == "foreign_user":
+        run.user_id = "other-user"
+    elif case in {"foreign_task", "foreign_mod"}:
+        run.metadata["task_context"]["task_id"] = "other-task"
+        if case == "foreign_mod":
+            run.metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "other-mod"
+    elif case == "old_attempt":
+        task.attempt = 2
+    payload = run.to_dict()
+    for key in (*STATE_DIMENSION_FIELDS, "state_protocol"):
+        payload.pop(key, None)
+    with factory.begin() as db:
+        db.add(
+            AgentRunRecord(
+                run_id=run.run_id,
+                user_id=run.user_id,
+                status=run.status,
+                message=run.message,
+                payload_json=json.dumps(payload),
+                created_at=run.created_at,
+                updated_at=run.updated_at,
+            )
+        )
+        # Seed the pre-upgrade SQL row directly; save(run)/task_from_run would
+        # already persist the new dimensions and hide this compatibility seam.
+        records = [task]
+        if case in {"foreign_task", "foreign_mod"}:
+            records.append(
+                AgentTask(task_id="other-task", user_id="u1", tenant_id="7", title="other")
+            )
+        for record in records:
+            values = asdict(record)
+            values["metadata_json"] = json.dumps(values.pop("metadata"))
+            db.add(AgentTaskRecord(**values))
+
+    def stored_rows():
+        with engine.connect() as connection:
+            return tuple(
+                connection.execute(select(model.__table__)).all()
+                for model in (AgentRunRecord, AgentTaskRecord)
+            )
+
+    before = stored_rows()
+    writes = []
+    event.listen(
+        engine,
+        "before_cursor_execute",
+        lambda conn, cursor, statement, *args: (
+            writes.append(statement)
+            if statement.lstrip().split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}
+            else None
+        ),
+    )
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    with patch.object(AgentOrchestrator, "execute_dispatched_run") as execute:
+        detail = client.get("/api/agent/tasks/legacy-task")
+        listing = client.get("/api/agent/tasks")
+        if case == "current_dimensions":
+            with patch.object(
+                SQLAlchemyAgentRunRepository,
+                "get",
+                side_effect=AssertionError("modern SSE must not refetch runs"),
+            ):
+                streamed = client.get("/api/agent/tasks/events/stream?once=true")
+        else:
+            streamed = client.get("/api/agent/tasks/events/stream?once=true")
+        execute.assert_not_called()
+    assert detail.status_code == listing.status_code == streamed.status_code == 200
+    snapshot = json.loads(
+        next(line[6:] for line in streamed.text.splitlines() if line.startswith("data: ["))
+    )
+    views = [
+        detail.json()["data"],
+        *(
+            next(item for item in rows if item["task_id"] == task.task_id)
+            for rows in (listing.json()["data"], snapshot)
+        ),
+    ]
+    for view in views:
+        assert view["approval_status"] == approval
+        assert view["approval_required"] is (approval == "pending")
+        assert view["attention_state"] == attention
+        assert view["status"] == task.status
+        assert view["active_run_id"] == task.active_run_id
+        assert view["attempt"] == task.attempt
+        assert view["unread_count"] == 0
+        assert view["metadata"].get("read_at") == task.metadata.get("read_at")
+    if approval == "unknown":
+        for view in views[:2]:
+            assert view["active_run"] is None
+            assert view["capabilities"] == {}
+    else:
+        assert views[0]["capabilities"]["approve"] is (approval == "pending")
+    assert stored_rows() == before
+    assert writes == []
+    engine.dispose()
 
 
 @pytest.mark.parametrize(

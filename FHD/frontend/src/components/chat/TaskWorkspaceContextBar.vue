@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { taskStatusLabel } from '@/utils/taskWorkspacePresentation'
+import type { AgentStateDimensions } from '@/api/agentRuns'
+import { taskStateLabels, taskStatusLabel } from '@/utils/taskWorkspacePresentation'
 
 const props = withDefaults(
   defineProps<{
@@ -13,6 +14,7 @@ const props = withDefaults(
     attempt?: number
     runCount?: number
     capabilities?: Record<string, boolean>
+    stateDimensions?: AgentStateDimensions
     actionPending?: string
   }>(),
   {
@@ -24,6 +26,7 @@ const props = withDefaults(
     attempt: 1,
     runCount: 1,
     capabilities: () => ({}),
+    stateDimensions: () => ({}),
     actionPending: '',
   },
 )
@@ -34,10 +37,10 @@ const emit = defineEmits<{
 
 function can(action: 'approve' | 'pause' | 'cancel' | 'resume' | 'retry'): boolean {
   if (action in props.capabilities) return Boolean(props.capabilities[action])
-  if (action === 'approve') return props.status === 'waiting_user'
-  if (action === 'pause') return ['queued', 'planning', 'running', 'retrying', 'waiting_user'].includes(props.status)
+  if (action === 'approve') return props.approvalRequired || props.status === 'waiting_approval'
+  if (action === 'pause') return ['queued', 'planning', 'running', 'retrying', 'waiting_user', 'waiting_input', 'waiting_approval'].includes(props.status)
   if (action === 'resume') return props.status === 'paused'
-  if (action === 'cancel') return ['queued', 'planning', 'running', 'retrying', 'waiting_user', 'paused', 'blocked'].includes(props.status)
+  if (action === 'cancel') return ['queued', 'planning', 'running', 'retrying', 'waiting_user', 'waiting_input', 'waiting_approval', 'paused', 'blocked'].includes(props.status)
   return ['failed', 'cancelled', 'blocked'].includes(props.status)
 }
 </script>
@@ -52,6 +55,11 @@ function can(action: 'approve' | 'pause' | 'cancel' | 'resume' | 'retry'): boole
         <em v-if="approvalRequired" class="is-approval">待审批</em>
         <em v-if="unreadCount" class="is-unread">{{ unreadCount }} 未读</em>
         <small>第 {{ attempt }} 次尝试 · {{ runCount }} 次运行</small>
+      </div>
+      <div class="chat-workspace-context__signals" aria-label="任务各环节状态">
+        <em v-for="phase in taskStateLabels(stateDimensions)" :key="phase.key" :data-dimension="phase.key">
+          {{ phase.title }}：{{ phase.value }}
+        </em>
       </div>
     </div>
     <div class="chat-workspace-context__state">

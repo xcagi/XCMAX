@@ -27,7 +27,7 @@ def ready_fixtures():
             "number": 41,
             "merged": True,
             "head": {"sha": REVIEWED},
-            "base": {"ref": "main", "repo": {"full_name": release.REPOSITORY}},
+            "base": {"ref": "main", "repo": {"full_name": "xcagi/XCMAX"}},
             "merge_commit_sha": MERGE,
             "merged_at": "2026-11-20T18:15:00Z",
             "created_at": "2026-11-19T17:00:00Z",
@@ -47,6 +47,16 @@ def test_queue_id_comes_from_approved_window_receipts():
     assert first["source"] == SOURCE
     assert first["branch"].startswith("automation/para-release-2026-11-21-")
     assert repeated["branch"] == first["branch"]
+
+
+@pytest.mark.parametrize("repository", ["42433422/XCMAX", "foreign/XCMAX"])
+def test_other_repositories_do_not_contribute_a_merge_receipt(repository):
+    data = ready_fixtures()
+    data["pulls/41"]["base"]["repo"]["full_name"] = repository
+    assert release.completed_batch({41: REVIEWED}, CHECK_TIME, data.__getitem__) == {
+        "reason": "missing_exact_merge_receipt",
+        "pr": 41,
+    }
 
 
 @pytest.mark.parametrize(
@@ -73,6 +83,9 @@ def test_github_clock_and_read_only_diagnostic():
         Loader=yaml.BaseLoader,
     )
     assert workflow["on"]["schedule"] == [{"cron": "0 22 * * *"}]
+    assert workflow["jobs"]["verify-integration"]["if"] == (
+        "github.ref == 'refs/heads/main' && github.repository == 'xcagi/XCMAX'"
+    )
     assert "github.event_name == 'schedule'" in workflow["jobs"]["prepare-version"]["if"]
     proposal = workflow["jobs"]["prepare-version"]["steps"][-1]["run"]
     assert proposal.index("git commit") < proposal.index("push_preflight.py --fix")

@@ -141,6 +141,7 @@ def test_approval_ack_loss_reopens_one_consumption_and_one_queue_claim(
 def test_verification_queue_fault_recovers_original_business_without_reexecution(
     pending_business_review, monkeypatch, phase
 ):
+    from app.application.agent_runtime import xiaox_runtime
     from app.infrastructure.xiaox import queued_runtime
 
     state = pending_business_review
@@ -197,8 +198,26 @@ def test_verification_queue_fault_recovers_original_business_without_reexecution
         )
         == 1
     )
+    assert queued.status == "queued"
+    begin = checkpoint.begin_verification
+    starts = []
+
+    def observe_begin(store, run_id, **kwargs):
+        job = begin(store, run_id, **kwargs)
+        current = store.get(run_id)
+        assert run_id == state.parent_id and current.run.status == "running"
+        assert current.metadata["active_phase"] == "verification"
+        starts.append(job["job_id"])
+        return job
+
+    monkeypatch.setattr(xiaox_runtime, "begin_verification", observe_begin)
     saved = state.drain(state.parent_id)
-    assert saved.final_output["xiaox_result"]["business_completed"] is True
+    result = saved.final_output["xiaox_result"]
+    assert result["business_completed"] is True, {
+        key: result.get(key)
+        for key in ("error_code", "message", "execution_state", "exit_status", "exit_reason")
+    }
+    assert starts == [queued.metadata[checkpoint.JOB_KEY]["job_id"]]
     assert state.queue.get(state.parent_id).state == "succeeded"
     assert XiaoxBindingStore(restored).receipt_snapshot(state.parent_id) == state.original_rows
     assert state.names() == ["verification-only-customer"]

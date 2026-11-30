@@ -67,7 +67,20 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     released_runtime_artifacts,
     withhold_runtime_output,
 )
-from app.domain.task_lifecycle.execution_mode import METADATA_KEY as _EXECUTION_MODE
+from app.domain.task_lifecycle.agent_runtime_results import (
+    runtime_failure_diagnostics as _failure_diagnostics,
+)
+from app.domain.task_lifecycle.react_progress import (
+    CONTROL_KEY,
+    STRATEGIES,
+    admit_turn,
+    bind_repair,
+    ensure_control,
+    note_no_progress,
+    output_channel,
+    requires_actions,
+    review_signature,
+)
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
@@ -266,6 +279,25 @@ def _compensation_feedback(binding: Any, rows: list[dict[str, Any]]) -> str | No
     report = binding.run.metadata["runtime_goal_verification"]
     assessed = report.get("review") or {}
     goals = assessed.get("goals") or []
+    if any(row.get("read_only") is False and _receipt_verified(row) for row in rows):
+        completed_sources = {
+            (goal["source_id"], goal["source"])
+            for goal in goals
+            if goal.get("kind") == "write" and goal.get("status") == "satisfied"
+        }
+        if (
+            assessed.get("violations")
+            or assessed.get("uncovered_sources")
+            or any(
+                goal.get("kind") == "write"
+                and goal.get("status") == "unmet"
+                and (goal["source_id"], goal["source"]) in completed_sources
+                for goal in goals
+            )
+        ):
+            raise XiaoxBindingError(
+                "goal_verification_invalid_gap", "已完成写入与待补缺口尚未形成可分离的原目标"
+            )
     return json.dumps(
         {
             "feedback": report.get("feedback") or "请仅补齐原目标的未完成事项。",
@@ -282,242 +314,6 @@ def _compensation_feedback(binding: Any, rows: list[dict[str, Any]]) -> str | No
         },
         ensure_ascii=False,
     )
-
-
-def _allows_verified_write_compensation(binding: Any, rows: list[dict[str, Any]]) -> bool:
-    """A completed original write is progress when a separate unmet goal is explicit."""
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
-
-    if _model_unsettled(binding.metadata) or _has_blocking_receipt(
-        rows, allow_verified_writes=True
-    ):
-        return False
-    try:
-        if _compensation_feedback(binding, rows) is None:
-            return False
-    except XiaoxBindingError:
-        # A new tool receipt invalidates the old proposal opportunity. Review
-        # the new evidence before proposing any further effect.
-        return False
-    review = (binding.run.metadata.get("runtime_goal_verification") or {}).get("review") or {}
-    if review.get("violations") or review.get("uncovered_sources"):
-        return False
-    contract = binding.run.metadata["runtime_goal_contract"]
-    sources = {"request": contract["request"]["text"]}
-    sources.update({row["source_id"]: row["answer"] for row in goal_answers(binding.run)})
-    objective = (contract["scope"].get("constraints") or {}).get("objective")
-    if isinstance(objective, str):
-        sources["objective"] = objective
-    goals = review.get("goals") or []
-    missing = [
-        goal for goal in goals if goal.get("kind") == "write" and goal.get("status") == "unmet"
-    ]
-    writes = [goal for goal in goals if goal.get("kind") == "write"]
-    if not missing or any(
-        not goal.get("source") or goal["source"] not in sources.get(goal.get("source_id"), "")
-        for goal in writes
-    ):
-        return False
-    completed_sources = {
-        (goal["source_id"], goal["source"]) for goal in writes if goal.get("status") == "satisfied"
-    }
-    if any((goal["source_id"], goal["source"]) in completed_sources for goal in missing):
-        return False
-    covered = {
-        identity
-        for goal in goals
-        if goal.get("kind") == "write" and goal.get("status") == "satisfied"
-        for identity in goal.get("evidence_ids") or []
-    }
-    return all(
-        row.get("read_only") is True
-        or _receipt_settled_failure(row)
-        or row.get("child_run_id") in covered
-        for row in rows
-    )
-
-
-def _failed_business_details(rows: list[dict[str, Any]]) -> list[str]:
-    details: list[str] = []
-    for row in rows:
-        receipt = row.get("receipt") or {}
-        message = str(receipt.get("message") or "").strip()
-        if receipt.get("verified") is True or not message:
-            continue
-        if receipt.get("retryable") is True or str(receipt.get("status") or "") in {
-            "failed",
-            "blocked",
-        }:
-            details.append(f"- {row.get('tool_id')}.{row.get('action')}: {message}")
-    return details[:3]
-
-
-def _dispatch_action_proposal(
-    bridge: Any,
-    token: str,
-    run_id: str,
-    output: str,
-    options: dict[str, tuple[str, str]],
-) -> dict[str, Any]:
-    """Resolve the advertised pair, then run ordinary MCP authority and schema checks."""
-    try:
-        payload = json.loads(output)
-    except (TypeError, ValueError):
-        return {}
-    if not isinstance(payload, dict) or not isinstance(payload.get("capability"), str):
-        return {}
-    pair = options.get(payload["capability"])
-    if pair is None:
-        return {
-            "dispatched": False,
-            "status": "not_started",
-            "error_code": "proposal_capability_unavailable",
-        }
-    tool_id, action = pair
-    selected = {"tool_id": tool_id, "action": action}
-    params = payload.get("params")
-    if payload.keys() != {"capability", "params"} or not isinstance(params, dict):
-        return {
-            "dispatched": False,
-            **selected,
-            "status": "not_started",
-            "error_code": "proposal_shape_invalid",
-        }
-    try:
-        described = bridge.invoke(token, "capability_describe", selected)
-        digest = str((described.get("capability") or {}).get("schema_digest") or "")
-        if not digest:
-            return {}
-        call_id = (
-            "host-"
-            + hashlib.sha256(
-                json.dumps(
-                    [run_id, tool_id, action, params],
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    default=str,
-                ).encode()
-            ).hexdigest()[:32]
-        )
-        receipt = bridge.invoke(
-            token,
-            "execute_action",
-            {
-                **selected,
-                "params": params,
-                "schema_digest": digest,
-                "call_id": call_id,
-            },
-        )
-    except RECOVERABLE_ERRORS as exc:
-        return {
-            "dispatched": False,
-            **selected,
-            "error_code": getattr(exc, "code", "action_dispatch_failed"),
-        }
-    return {
-        "dispatched": receipt.get("status") != "not_started",
-        **selected,
-        "call_id": call_id,
-        "status": receipt.get("status"),
-        "error_code": receipt.get("error_code"),
-        **(
-            {"schema_violation": receipt["schema_violation"]}
-            if receipt.get("schema_violation")
-            else {}
-        ),
-        "success": receipt.get("success") is True,
-        "verified": receipt.get("verified") is True,
-    }
-
-
-def _write_proposal_options(bridge: Any, token: str) -> dict[str, tuple[str, str]]:
-    options: dict[str, tuple[str, str]] = {}
-    offset = 0
-    for _ in range(9):
-        try:
-            found = bridge.invoke(
-                token, "capability_search", {"query": "", "limit": 30, "offset": offset}
-            )
-        except RECOVERABLE_ERRORS:
-            break
-        for row in found.get("capabilities") or []:
-            if row["read_only"] is False:
-                tool_id, action = row["tool_id"], row["action"]
-                options[f"{tool_id}.{action}"] = (tool_id, action)
-        next_offset = found.get("next_offset")
-        if type(next_offset) is not int or next_offset <= offset:
-            break
-        offset = next_offset
-    return options
-
-
-def _proposal_contract(
-    bridge: Any,
-    token: str,
-    options: dict[str, tuple[str, str]],
-    denial: dict[str, Any],
-) -> dict[str, Any] | None:
-    if not options:
-        return None
-    schema: dict[str, Any] = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["capability", "params"],
-        "properties": {"capability": {"enum": list(options)}, "params": {"type": "object"}},
-    }
-    selected = f"{denial.get('tool_id')}.{denial.get('action')}"
-    if selected in options and (
-        denial.get("schema_violation") or denial.get("error_code") == "proposal_shape_invalid"
-    ):
-        tool_id, action = options[selected]
-        try:
-            response = bridge.invoke(
-                token, "capability_describe", {"tool_id": tool_id, "action": action}
-            )
-        except RECOVERABLE_ERRORS:
-            return schema
-        params = (response.get("capability") or {}).get("input_schema")
-        if (
-            isinstance(params, dict)
-            and len(json.dumps(params, ensure_ascii=False).encode()) <= 16384
-        ):
-            schema["if"] = {"properties": {"capability": {"const": selected}}}
-            schema["then"] = {"properties": {"params": params}}
-    return schema
-
-
-def _failure_diagnostics(run: AgentRun, result: dict[str, Any]) -> dict[str, str]:
-    """Describe the current failure; recovered attempts remain in their own ledger."""
-    stage = kind = reason = ""
-    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
-        report = run.metadata.get("runtime_goal_verification") or {}
-        stage = "goal_verification"
-        kind = str(
-            result["exit_status"]
-            if result["exit_status"] == "goal_verification_invalid_gap"
-            else report.get("error_code") or "goal_verification_required"
-        )
-        reason = str(report.get("feedback") or result.get("error") or "")
-    elif result.get("execution_state") == "unknown":
-        model_unknown = _model_unsettled(run.metadata.get("xiaox_runtime") or {})
-        stage = "model" if model_unknown else "business"
-        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
-        reason = str(result.get("error") or "")
-    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
-        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
-        kind = str(
-            run.metadata.get("runtime_failure_kind")
-            or result.get("error_code")
-            or result.get("exit_status")
-            or "runtime_failed"
-        )
-        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
-        if kind == "model_call_budget_exhausted":
-            stage = "model"
-        elif kind in {"tool_call_budget_exhausted", "tool_loop_detected"}:
-            stage = "planning"
-    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
 async def run_xiaox_agent(
@@ -566,12 +362,18 @@ async def run_xiaox_agent(
     fatal_error: Exception | None = None
     verification_only = False
 
-    def mutate(fn: Callable[[AgentRun, dict[str, Any]], None]) -> Any:
+    def mutate(
+        fn: Callable[[AgentRun, dict[str, Any]], None],
+        *,
+        guard: Callable[[Any, AgentRun, dict[str, Any], bool], None] | None = None,
+    ) -> Any:
         def guarded(run: AgentRun, metadata: dict[str, Any]) -> None:
             if metadata.get("generation") != generation:
                 raise XiaoxBindingError("token_invalid", "原运行授权已被更新")
             fn(run, metadata)
 
+        if guard is not None:
+            return store.update(run_id, guarded, guard=guard)
         return store.update(run_id, guarded)
 
     def consume_format_retry() -> bool:
@@ -671,7 +473,80 @@ async def run_xiaox_agent(
             generation=generation,
             review=review,
         )
+
+        def checkpoint_review(run: AgentRun, metadata: dict[str, Any]) -> None:
+            state = metadata[CONTROL_KEY]
+            if review.get("status") == "needs_work":
+                bind_repair(run, metadata, rows)
+            state["last_review_signature"] = review_signature(run, rows, reviewed_output)
+
+        mutate(checkpoint_review)
         return review
+
+    async def recover_without_review(output, rows, channel):
+        decision = ""
+
+        def stalled(run: AgentRun, metadata: dict[str, Any]) -> None:
+            nonlocal decision
+            from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+            decision = note_no_progress(run, metadata, rows, channel)
+            if channel != "reply":
+                # Keep evidence of the rejected envelope without exposing it as
+                # a user reply or accepting it as a second business tool channel.
+                outputs = metadata[CONTROL_KEY].setdefault("quarantined_outputs", [])
+                outputs.append(
+                    {
+                        "channel": channel,
+                        "output_digest": canonical_digest(output),
+                        "trusted": False,
+                    }
+                )
+                del outputs[:-4]
+                run.add_event(
+                    "runtime.output.quarantined",
+                    "内部协议输出已隔离，未计为业务进展",
+                    {"channel": channel},
+                )
+
+        mutate(stalled)
+        if decision == "blocked":
+            raise XiaoxBindingError(
+                "react_no_progress_exhausted", "原任务没有新的已核验进展，已停止重复恢复"
+            )
+        if decision == "context_repair" and (compact := getattr(active, "compact_thread", None)):
+            # Reuse the SDK operation on this original thread, under the same
+            # model gateway and task deadline. A failed/unknown operation is not retried.
+            await compact()
+        current = store.get(run_id)
+        # New receipts invalidate the old gap's exact evidence snapshot. Ask for
+        # a candidate reply to review those receipts before reusing missing-goal
+        # instructions; do not repeat a write that may now be satisfied.
+        new_facts = decision == "progress"
+        feedback = None if new_facts else _compensation_feedback(current, rows)
+        payload = json.loads(feedback) if feedback else {}
+        state = current.metadata[CONTROL_KEY]
+        return json.dumps(
+            {
+                **payload,
+                "repair_task": (None if new_facts else state.get("repair"))
+                or {
+                    "protocol": "xcagi.react-repair.v1",
+                    "goal_digest": current.run.metadata["runtime_goal_digest"],
+                    "original_request": current.run.metadata["runtime_goal_contract"]["request"][
+                        "text"
+                    ],
+                },
+                "strategy": STRATEGIES[state["strategy"]],
+                "required_channel": "host_tools"
+                if requires_actions(state) and not new_facts
+                else "reply",
+                "new_receipts_require_review": new_facts,
+                "rejected_output_channel": channel,
+                "preserve_original_authority": True,
+            },
+            ensure_ascii=False,
+        )
 
     def revoke(reason: str, *, release_coordinator: bool = False) -> None:
         if grant is None:
@@ -730,6 +605,21 @@ async def run_xiaox_agent(
                 completion_mode,
                 "completed" if verification_interrupted else runtime_status,
             )
+            if result.get("error_code") == "runtime_event_reconciliation_required":
+                # A settled model HTTP request cannot prove that the original
+                # native turn terminated. Its dispatch intent and all receipts
+                # survive, while this precise resend fence remains unknown.
+                status = "blocked"
+                result.update(
+                    ok=False,
+                    business_completed=False,
+                    reply_completed=False,
+                    runtime_completed=False,
+                    execution_state="unknown",
+                    exit_status="unknown",
+                    reconciliation_required=True,
+                    retryable=False,
+                )
             if (
                 verification_interrupted
                 and result.get("exit_status") == "goal_verification_required"
@@ -776,6 +666,23 @@ async def run_xiaox_agent(
                     execution_state=status,
                     runtime_completed=False,
                 )
+            elif (
+                str(result.get("error_code") or "").startswith("react_")
+                and not result.get("reconciliation_required")
+                and status not in {"running", "waiting_user"}
+            ):
+                status = "blocked"
+                message = str(result.get("error") or "原任务恢复未完成，执行回执已保留")
+                result.update(
+                    ok=False,
+                    business_completed=False,
+                    reply_completed=False,
+                    runtime_completed=False,
+                    exit_status=result["error_code"],
+                    execution_state="blocked",
+                    output=message,
+                    retryable=False,
+                )
             elif result.get("error_code") == "goal_verification_invalid_gap":
                 status = "blocked"
                 result.update(
@@ -806,6 +713,9 @@ async def run_xiaox_agent(
                 if verification.get("state") == "needs_work" and result.get("error_code") in {
                     "goal_verification_budget_exhausted",
                     "goal_verification_invalid_gap",
+                    "react_no_progress_exhausted",
+                    "react_repair_budget_exhausted",
+                    "react_execution_budget_exhausted",
                 }:
                     verification.update(state="blocked", terminal_code=result["error_code"])
                 if verification.get("state") in {"running", "pending", "needs_work"} and float(
@@ -830,6 +740,15 @@ async def run_xiaox_agent(
                     run.metadata.pop("runtime_failure_kind", None)
                     run.metadata.pop("runtime_failure_stage", None)
                     run.metadata.pop("runtime_failure_reason", None)
+                if (
+                    str(result.get("error_code") or "").startswith("react_")
+                    and result.get("execution_state") == "blocked"
+                ):
+                    run.metadata.update(
+                        runtime_failure_stage="recovery",
+                        runtime_failure_kind=result["error_code"],
+                        runtime_failure_reason=result["error"],
+                    )
                 result.update(_failure_diagnostics(run, result))
                 # Attempts remain in their original events/model ledger. A recovered
                 # transient failure must not label the final successful run as failed.
@@ -846,8 +765,11 @@ async def run_xiaox_agent(
                 if (
                     run.status not in _TERMINAL
                     and run.status != "paused"
-                    # The legacy input projection must not erase an explicit approval gate.
-                    and (run.status, status) != ("waiting_approval", "waiting_user")
+                    # Answer cleanup cannot consume an independent approval/auth gate.
+                    and not (
+                        run.status in {"waiting_approval", "waiting_auth"}
+                        and (answer_to_waiting_input or status == "waiting_user")
+                    )
                 ):
                     run.status = status
                 elif run.status != "completed" and result["ok"]:
@@ -879,6 +801,12 @@ async def run_xiaox_agent(
                     result["file_sources"] = sources
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 metadata["runtime_status"] = runtime_status
+                from app.application.agent_orchestrator.run_state_dimensions import (
+                    run_state_dimensions,
+                )
+
+                result["state_dimensions"] = run_state_dimensions(run)
+                run.final_output["xiaox_result"] = copy.deepcopy(result)
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True
                     run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
@@ -892,7 +820,41 @@ async def run_xiaox_agent(
                     },
                 )
 
-            saved = mutate(finish)
+            def publication_guard(
+                db: Any, run: AgentRun, metadata: dict[str, Any], credential_current: bool
+            ) -> None:
+                nonlocal status
+                if not result.get("ok"):
+                    return
+                denied = store.publication_error_in_session(
+                    db,
+                    run,
+                    metadata,
+                    generation=generation,
+                    credential_current=credential_current,
+                )
+                if denied is None:
+                    return
+                status = (
+                    "cancelled"
+                    if denied.code == "cancelled"
+                    else "paused"
+                    if denied.code == "paused"
+                    else "blocked"
+                )
+                # Keep the accepted review/native/tool evidence intact. Current
+                # control and authority decide whether its output may be released.
+                withhold_runtime_output(result, status=status, error=str(denied))
+                result.update(error_code=denied.code, retryable=False)
+                run.metadata.update(
+                    runtime_failure_stage="control"
+                    if denied.code in {"cancelled", "paused"}
+                    else "authorization",
+                    runtime_failure_kind=denied.code,
+                    runtime_failure_reason=str(denied),
+                )
+
+            saved = mutate(finish, guard=publication_guard)
             from app.application.agent_orchestrator.execution_lease import (
                 DurableExecutionLeaseMixin,
             )
@@ -910,6 +872,9 @@ async def run_xiaox_agent(
             # Repository-level Business Harness may further reject a purported success.
             if result["ok"] and saved.run.status != "completed":
                 withhold_runtime_output(result, status=saved.run.status, error="业务结果未通过核验")
+            from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+            result["state_dimensions"] = run_state_dimensions(saved.run)
         except asyncio.CancelledError as exc:
             # A disconnect can arrive during browser disposal after the business
             # receipt is already durable. Preserve it across a failed lease write.
@@ -1019,6 +984,21 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            # A control command can arrive after the answer was committed but
+            # before this continuation is admitted. Recheck the original grant.
+            store._validate_current(_run, metadata, generation)
+            if answer_to_waiting_input and _run.status in {"waiting_approval", "waiting_auth"}:
+                raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+            if _run.status in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}:
+                # The original receipts and explicit answer were checked above.
+                # Synchronous continuations use the same durable queued edge as
+                # the worker path before a new execution attempt can start.
+                _run.status = "queued"
+                _run.add_event(
+                    "runtime.continuation.queued",
+                    "原任务续跑已就绪",
+                    {"generation": generation},
+                )
             now = time.time()
             reserve = initialize_verification_budget(
                 _run,
@@ -1027,6 +1007,7 @@ async def run_xiaox_agent(
                 max_model_calls=int(pinned.get("max_model_calls", 24)),
                 total_seconds=limit,
             )
+            ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
             metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)
             metadata["execution_deadline_at"] = now + max(0, timeout - reserve["seconds"])
             metadata["active_phase"] = "execution"
@@ -1101,6 +1082,21 @@ async def run_xiaox_agent(
             # The same SQL worker lease/grant owns the review. No SDK thread,
             # MCP action or business step is resumed by this branch.
             job = binding.run.metadata[JOB_KEY]
+
+            def resume_review(run: AgentRun, metadata: dict[str, Any]) -> None:
+                store._validate_current(run, metadata, generation)
+                # Claim the queued review through the original lifecycle edge.
+                # Skipping this state leaves a valid verdict unable to commit
+                # its final queued -> completed transition in the SQL CAS.
+                if run.status == "queued":
+                    run.status = "running"
+                run.add_event(
+                    "runtime.goal.verification.resumed",
+                    "已接管原核验检查点，保留原生执行与业务回执",
+                    {"job_id": job["job_id"], "generation": generation},
+                )
+
+            mutate(resume_review)
             output = job["raw_output"]
             plan_delivery = None
             if (
@@ -1199,10 +1195,26 @@ async def run_xiaox_agent(
                         )
 
                         action_schema = await asyncio.to_thread(plan_delivery_schema, binding)
-                    proposal_options: dict[str, tuple[str, str]] = {}
-                    proposal_submitted = False
-                    denied_proposal: dict[str, Any] = {}
-                    for attempt in range(3):
+                    control = binding.metadata[CONTROL_KEY]
+                    max_turns = control["limits"]["execution"] + control["limits"]["repair"]
+                    for attempt in range(max_turns):
+
+                        def admit(run: AgentRun, metadata: dict[str, Any]) -> None:
+                            try:
+                                admit_turn(metadata)
+                            except ValueError as exc:
+                                raise XiaoxBindingError(
+                                    str(exc), "原任务反馈轮次预算已耗尽"
+                                ) from exc
+
+                        # Admission persists before transport I/O; restart never
+                        # replenishes these counters or the original physical model budget.
+                        store.begin_runtime_attempt(
+                            run_id,
+                            generation=generation,
+                            host_attempt=attempt + 1,
+                            admit=admit,
+                        )
                         texts.clear()
                         result.pop("goal_response", None)
                         runtime_status = "running"
@@ -1244,6 +1256,50 @@ async def run_xiaox_agent(
                                 turn_id = turn_id or event_turn
                                 method, payload = event.get("method"), event.get("payload") or {}
                                 item = payload.get("item") or {}
+                                if method in {
+                                    "turn/started",
+                                    "turn/completed",
+                                    "item/started",
+                                    "item/completed",
+                                }:
+                                    # Commit native identity and monotonic lifecycle facts
+                                    # before projecting text or progress to any consumer.
+                                    # Host feedback attempts are not SDK turn identities.
+                                    if not store.record_runtime_event(
+                                        run_id,
+                                        event,
+                                        generation=generation,
+                                        host_attempt=attempt + 1,
+                                    ):
+                                        pending = asyncio.ensure_future(anext(iterator))
+                                        continue
+                                    data = {
+                                        "thread_id": thread_id,
+                                        "turn_id": turn_id,
+                                        "item_id": event.get("item_id") or item.get("id"),
+                                        "item_type": item.get("type"),
+                                        "status": (payload.get("turn") or {}).get("status")
+                                        or item.get("status")
+                                        or (
+                                            "completed"
+                                            if method.endswith("/completed")
+                                            else "inProgress"
+                                        ),
+                                    }
+                                    if item.get("type") == "mcpToolCall":
+                                        # Names are safe progress metadata; arguments and draft
+                                        # output stay private until a verified receipt exists.
+                                        data["tool_id"] = str(item.get("server") or "")[:128]
+                                        data["action"] = str(item.get("tool") or "")[:128]
+
+                                    result["trajectory"].append(
+                                        {
+                                            "round": attempt + 1,
+                                            "host_attempt": attempt + 1,
+                                            "event": method,
+                                            **data,
+                                        }
+                                    )
                                 if method == "turn/started":
                                     result.update(turn_id=turn_id, rounds=attempt + 1)
                                 if method == "item/agentMessage/delta":
@@ -1262,37 +1318,6 @@ async def run_xiaox_agent(
                                         texts.pop(key, None)
                                     else:
                                         texts[key] = str(item.get("text") or "")
-                                if method in {
-                                    "turn/started",
-                                    "turn/completed",
-                                    "item/started",
-                                    "item/completed",
-                                }:
-                                    data = {
-                                        "thread_id": thread_id,
-                                        "turn_id": turn_id,
-                                        "item_id": event.get("item_id") or item.get("id"),
-                                        "item_type": item.get("type"),
-                                        "status": (payload.get("turn") or {}).get("status")
-                                        or item.get("status"),
-                                    }
-                                    if item.get("type") == "mcpToolCall":
-                                        # Names are safe progress metadata; arguments and draft
-                                        # output stay private until a verified receipt exists.
-                                        data["tool_id"] = str(item.get("server") or "")[:128]
-                                        data["action"] = str(item.get("tool") or "")[:128]
-
-                                    def record(run: AgentRun, metadata: dict[str, Any]) -> None:
-                                        metadata["turn_id"] = turn_id
-                                        run.add_event(
-                                            "runtime.xiaox." + str(method).replace("/", "."),
-                                            data=data,
-                                        )
-
-                                    mutate(record)
-                                    result["trajectory"].append(
-                                        {"round": attempt + 1, "event": method, **data}
-                                    )
                                 if on_event is not None and method in {
                                     "turn/started",
                                     "turn/completed",
@@ -1311,7 +1336,7 @@ async def run_xiaox_agent(
                                                         "type": item.get("type"),
                                                         "id": event.get("item_id")
                                                         or item.get("id"),
-                                                        "status": item.get("status"),
+                                                        "status": data["status"],
                                                         **(
                                                             {
                                                                 "server": data["tool_id"],
@@ -1345,42 +1370,6 @@ async def run_xiaox_agent(
                             break
                         output = "\n\n".join(value for value in texts.values() if value.strip())
                         rows = store.receipt_snapshot(run_id)
-                        if proposal_options and not _has_blocking_receipt(
-                            rows,
-                            allow_verified_writes=_allows_verified_write_compensation(
-                                store.get(run_id),
-                                rows,
-                            ),
-                        ):
-                            proposed = await asyncio.to_thread(
-                                _dispatch_action_proposal,
-                                tool_bridge,
-                                grant.mcp_token,
-                                run_id,
-                                output,
-                                proposal_options,
-                            )
-                            if proposed:
-                                denied_proposal = {}
-                                if proposed.get("dispatched") is True:
-                                    proposal_submitted = True
-                                else:
-                                    # 拒绝也是可修正的反馈：下一轮带上具体错误与真实能力目录。
-                                    denied_proposal = proposed
-
-                                def record_proposal(
-                                    run: AgentRun,
-                                    metadata: dict[str, Any],
-                                    payload: dict[str, Any] = proposed,
-                                ) -> None:
-                                    run.add_event(
-                                        "runtime.action.proposed",
-                                        "宿主按实时 schema 核对结构化动作提案",
-                                        payload,
-                                    )
-
-                                mutate(record_proposal)
-                                rows = store.receipt_snapshot(run_id)
                         binding = store.get(run_id)
                         if (
                             _model_unsettled(binding.metadata)
@@ -1402,63 +1391,48 @@ async def run_xiaox_agent(
                                 texts["validated_plan"] = plan_delivery.output
                             if plan_delivery.unavailable:
                                 result["plan_unavailable"] = plan_delivery.output
+                        control = binding.metadata[CONTROL_KEY]
+                        channel = (
+                            output_channel(output)
+                            if not structured_plan
+                            and (completion_mode == "business" or requires_actions(control))
+                            else "reply"
+                        )
+                        signature = review_signature(
+                            binding.run,
+                            rows,
+                            plan_delivery.output if plan_delivery is not None else output,
+                        )
+                        unchanged = control.get("last_review_signature") == signature
+                        if channel != "reply" or unchanged:
+                            # Reply goals include the candidate text in their revision;
+                            # new prose may be valid progress without invoking any tool.
+                            texts.clear()
+                            goal_feedback = await recover_without_review(output, rows, channel)
+                            continue
                         review = await review_candidate(output, rows, plan_delivery=plan_delivery)
                         binding = store.get(run_id)
                         if (
                             review.get("status") != "needs_work"
-                            or attempt == 2
                             or binding.run.metadata[JOB_KEY].get("state") != "needs_work"
                         ):
                             break
                         goal_feedback = _compensation_feedback(binding, rows)
                         if goal_feedback is None:
                             break
+                        goal_feedback = json.dumps(
+                            {
+                                **json.loads(goal_feedback),
+                                "repair_task": binding.metadata[CONTROL_KEY]["repair"],
+                            },
+                            ensure_ascii=False,
+                        )
                         if not structured_plan:
                             action_schema = None
-                        proposal_options = {}
-                        if _write_goal_unmet(review):
-                            failures = _failed_business_details(rows)
-                            if failures:
-                                goal_feedback += (
-                                    "\n\n上次业务动作明确失败，可按错误修正后重试：\n"
-                                    + "\n".join(failures)
-                                )
-                            if (
-                                tool_bridge is not None
-                                and binding.run.metadata.get(_EXECUTION_MODE) != "plan"
-                                and not proposal_submitted
-                                and not _has_blocking_receipt(
-                                    rows,
-                                    allow_verified_writes=_allows_verified_write_compensation(
-                                        binding, rows
-                                    ),
-                                )
-                            ):
-                                proposal_options = await asyncio.to_thread(
-                                    _write_proposal_options,
-                                    tool_bridge,
-                                    grant.mcp_token,
-                                )
-                                action_schema = await asyncio.to_thread(
-                                    _proposal_contract,
-                                    tool_bridge,
-                                    grant.mcp_token,
-                                    proposal_options,
-                                    denied_proposal,
-                                )
-                                if denied_proposal:
-                                    proposal_error = {
-                                        key: denied_proposal[key]
-                                        for key in ("status", "error_code", "schema_violation")
-                                        if denied_proposal.get(key) is not None
-                                    }
-                                    goal_feedback = json.dumps(
-                                        {
-                                            "feedback": goal_feedback,
-                                            "proposal_error": proposal_error,
-                                        },
-                                        ensure_ascii=False,
-                                    )
+                    else:
+                        raise XiaoxBindingError(
+                            "react_repair_budget_exhausted", "原任务修复轮次预算已耗尽，未确认完成"
+                        )
                     if runtime_status != "completed":
                         await stop(runtime_status)
 
@@ -1492,7 +1466,9 @@ async def run_xiaox_agent(
                 "code",
                 "xiaox_timeout" if isinstance(exc, TimeoutError) else "xiaox_runtime_failed",
             ),
-            error="Xiaox 运行未完成，原任务和执行回执已保留",
+            error=str(exc)
+            if isinstance(exc, XiaoxBindingError) and exc.code.startswith("react_")
+            else "Xiaox 运行未完成，原任务和执行回执已保留",
         )
         if isinstance(exc, ImportError):
             logger.error("Xiaox component import failed: %s", exc.name or type(exc).__name__)

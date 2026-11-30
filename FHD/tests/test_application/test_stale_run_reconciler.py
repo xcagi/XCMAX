@@ -24,11 +24,11 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.db.db_base import Base
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
-from tests.test_routes.test_xiaox_receipt_projection import receipt_task as receipt_task
 
 reconciler = importlib.import_module("app.application.agent_orchestrator.stale_run_reconciler")
 task_dispatcher = importlib.import_module("app.application.agent_orchestrator.task_dispatcher")

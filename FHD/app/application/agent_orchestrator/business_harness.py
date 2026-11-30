@@ -436,7 +436,12 @@ def _verified_task_admissions(run: Any) -> list[dict[str, Any]]:
         for check in report.get("checks", []):
             evidence = check.get("evidence") or {}
             if (
-                check.get("source") == source[0]
+                check.get("source")
+                in (
+                    {"employee_task_ledger", "canonical_employee_run"}
+                    if source[0] == "employee_task_ledger"
+                    else {source[0]}
+                )
                 and check.get("status") == "passed"
                 and evidence.get("admission_verified") is True
                 and evidence.get(source[1]) is False
@@ -446,7 +451,7 @@ def _verified_task_admissions(run: Any) -> list[dict[str, Any]]:
             ):
                 admissions.append(
                     {
-                        "source": source[0],
+                        "source": check["source"],
                         "scope": "task_admission",
                         "task_id": evidence.get("task_id"),
                         "current_child_status": evidence.get("current_child_status"),
@@ -503,6 +508,13 @@ def ensure_terminal_business_result(run: Any) -> dict[str, Any]:
     ]
     if not pending and approval_ids:
         pending = {"approval_request_ids": approval_ids}
+    if not pending and any(
+        item.get("current_child_status") == "waiting_approval" for item in admissions
+    ):
+        pending = {
+            "message": "任务已接收，子任务仍待独立审批；业务尚未执行。",
+            "approval_request_ids": [],
+        }
     # 审批门后的业务动作**未执行**：此处报 success=true 正是界面谎称
     # 「智能任务执行完成」的来源。终态以审批事实为准，而非外层对话是否正常结束。
     unexecuted = (

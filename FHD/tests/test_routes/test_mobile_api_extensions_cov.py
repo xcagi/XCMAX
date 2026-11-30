@@ -13,6 +13,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import Request
+
+from app.db.models.user import Session as HostSession
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 @_shared_scope_contextmanager
@@ -61,6 +65,14 @@ def _fake_circle_report_transport(monkeypatch):
     monkeypatch.setattr(
         "app.domain.app_pure.employee_circle_sync.sync_modstore_reports", AsyncMock(return_value={})
     )
+
+
+@pytest.fixture
+def mobile_admin(trusted_actor):
+    actor = trusted_actor(user_id=5, role="admin")
+    with actor.factory.begin() as db:
+        db.get(HostSession, actor.session_row_id).account_kind = "admin"
+    return actor
 
 
 @pytest.fixture
@@ -754,19 +766,22 @@ class TestMobileRelayCreateTask:
         """branch [1021,1022]: uid <= 0 → 401."""
         body = SimpleNamespace(relay_id="r1", kind="test", payload={})
         with patch.object(m, "_mobile_user_identity", return_value=(0, "")):
-            result = await m.mobile_relay_create_task(body=body, user=_user(uid=0))
+            result = await m.mobile_relay_create_task(
+                body=body, request=Request({"type": "http", "headers": []}), user=_user(uid=0)
+            )
         assert result.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_task_not_found(self, m):
+    async def test_task_not_found(self, m, mobile_admin):
         """branch [1035,1036]: task is None → 404."""
         body = SimpleNamespace(relay_id="r1", kind="test", payload={"a": 1})
         with (
-            patch.object(m, "_mobile_user_identity", return_value=(5, "u")),
             patch("app.fastapi_routes.mobile_api_extensions.MobileRelayService") as svc_cls,
         ):
             svc_cls.return_value.create_task.return_value = None
-            result = await m.mobile_relay_create_task(body=body, user=_user(uid=5))
+            result = await m.mobile_relay_create_task(
+                body=body, request=mobile_admin.request, user=_user(uid=5)
+            )
         assert result.status_code == 404
 
 
@@ -780,18 +795,21 @@ class TestMobileRelayTaskStatus:
     async def test_uid_zero(self, m):
         """branch [1052,1053]: uid <= 0 → 401."""
         with patch.object(m, "_mobile_user_identity", return_value=(0, "")):
-            result = await m.mobile_relay_task_status(task_id="t1", user=_user(uid=0))
+            result = await m.mobile_relay_task_status(
+                task_id="t1", request=Request({"type": "http", "headers": []}), user=_user(uid=0)
+            )
         assert result.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_task_not_found(self, m):
+    async def test_task_not_found(self, m, mobile_admin):
         """branch [1058,1059]: task not found → 404."""
         with (
-            patch.object(m, "_mobile_user_identity", return_value=(5, "u")),
             patch("app.fastapi_routes.mobile_api_extensions.MobileRelayService") as svc_cls,
         ):
             svc_cls.return_value.get_task.return_value = None
-            result = await m.mobile_relay_task_status(task_id="t1", user=_user(uid=5))
+            result = await m.mobile_relay_task_status(
+                task_id="t1", request=mobile_admin.request, user=_user(uid=5)
+            )
         assert result.status_code == 404
 
 
@@ -980,31 +998,27 @@ class TestMobileAdminCodexSuperEmployeeInvoke:
         assert result.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_value_error(self, m):
+    async def test_value_error(self, m, mobile_admin):
         """branch [1219,1220]: ValueError from invoke → 400."""
-        with _shared_scope_case_1(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.CodexSuperEmployeeService",
-        ) as svc_cls:
+        with patch.object(m, "CodexSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.side_effect = ValueError("bad input")
             result = await m.mobile_admin_codex_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_recoverable_error(self, m):
+    async def test_recoverable_error(self, m, mobile_admin):
         """branch [1224,1225]: RECOVERABLE_ERRORS → 500."""
         err_class = list(m.RECOVERABLE_ERRORS)[0] if m.RECOVERABLE_ERRORS else Exception
-        with _shared_scope_case_1(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.CodexSuperEmployeeService",
-        ) as svc_cls:
+        with patch.object(m, "CodexSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.side_effect = err_class("fail")
             result = await m.mobile_admin_codex_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result.status_code == 500
 
@@ -1097,31 +1111,27 @@ class TestMobileAdminClaudeSuperEmployeeInvoke:
         assert result.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_value_error(self, m):
+    async def test_value_error(self, m, mobile_admin):
         """branch [1287,1288]: ValueError → 400."""
-        with _shared_scope_case_1(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.ClaudeSuperEmployeeService",
-        ) as svc_cls:
+        with patch.object(m, "ClaudeSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.side_effect = ValueError("bad")
             result = await m.mobile_admin_claude_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result.status_code == 400
 
     @pytest.mark.asyncio
-    async def test_recoverable_error(self, m):
+    async def test_recoverable_error(self, m, mobile_admin):
         """branch [1292,1293]: RECOVERABLE_ERRORS → 500."""
         err_class = list(m.RECOVERABLE_ERRORS)[0] if m.RECOVERABLE_ERRORS else Exception
-        with _shared_scope_case_1(
-            case_value_1="app.fastapi_routes.mobile_api_extensions._require_mobile_admin",
-            case_value_2="app.fastapi_routes.mobile_api_extensions._mobile_request_user_id",
-            case_value_3="app.fastapi_routes.mobile_api_extensions.ClaudeSuperEmployeeService",
-        ) as svc_cls:
+        with patch.object(m, "ClaudeSuperEmployeeService") as svc_cls:
             svc_cls.return_value.invoke.side_effect = err_class("fail")
             result = await m.mobile_admin_claude_super_employee_invoke(
-                request=MagicMock(), body=self._body(), user=_user()
+                request=mobile_admin.request,
+                body=self._body(),
+                user=_user(uid=mobile_admin.user_id),
             )
         assert result.status_code == 500
 

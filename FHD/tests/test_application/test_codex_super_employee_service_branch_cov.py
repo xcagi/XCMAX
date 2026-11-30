@@ -2493,41 +2493,41 @@ class TestInvokeBoundary:
     def test_empty_message_raises(self, tmp_path):
         svc = _make_svc(tmp_path)
         with pytest.raises(ValueError, match="message"):
-            svc.invoke(user_id=1, message="")
+            svc._invoke_native(user_id=1, message="")
 
     def test_whitespace_message_raises(self, tmp_path):
         svc = _make_svc(tmp_path)
         with pytest.raises(ValueError, match="message"):
-            svc.invoke(user_id=1, message="   ")
+            svc._invoke_native(user_id=1, message="   ")
 
     def test_none_message_raises(self, tmp_path):
         svc = _make_svc(tmp_path)
         with pytest.raises(ValueError, match="message"):
-            svc.invoke(user_id=1, message=None)
+            svc._invoke_native(user_id=1, message=None)
 
     def test_chat_mode_cli_reply(self, tmp_path):
         svc = _make_svc(tmp_path, cli_runner=_stdout_runner("cli answer"))
         with patch.object(svc, "_cli_path", return_value=str(tmp_path / "codex")):
-            result = svc.invoke(user_id=1, message="你好", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="你好", context={"mode": "chat"})
         assert result["dispatch"]["status"] == "completed"
 
     def test_chat_mode_no_cli_direct_reply(self, tmp_path):
         svc = _make_svc(tmp_path)
         with patch.object(svc, "_cli_path", return_value=""):
-            result = svc.invoke(user_id=1, message="你是谁", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="你是谁", context={"mode": "chat"})
         assert "Codex" in result["assistant_message"]["body"]
 
     def test_chat_mode_no_cli_fallback(self, tmp_path):
         svc = _make_svc(tmp_path, cli_runner=_null_runner)
         with patch.object(svc, "_cli_path", return_value=str(tmp_path / "notexist")):
-            result = svc.invoke(user_id=1, message="今天天气", context={"mode": "chat"})
+            result = svc._invoke_native(user_id=1, message="今天天气", context={"mode": "chat"})
         assert "CLI" in result["assistant_message"]["body"]
 
     def test_code_mode_dispatch(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
         monkeypatch.setattr(svc, "_cli_path", lambda: "")
-        result = svc.invoke(user_id=1, message="修复 bug", context={"mode": "code"})
+        result = svc._invoke_native(user_id=1, message="修复 bug", context={"mode": "code"})
         assert result["dispatch"]["queued"] is True
 
 
@@ -2544,8 +2544,8 @@ class TestListMessagesBoundary:
     def test_user_scoped(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        svc.invoke(user_id=1, message="任务 A")
-        svc.invoke(user_id=2, message="任务 B")
+        svc._invoke_native(user_id=1, message="任务 A")
+        svc._invoke_native(user_id=2, message="任务 B")
         msgs = svc.list_messages(user_id=1)
         assert all(m.get("role") or True for m in msgs)
 
@@ -2553,14 +2553,14 @@ class TestListMessagesBoundary:
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
         for i in range(10):
-            svc.invoke(user_id=1, message=f"任务{i}")
+            svc._invoke_native(user_id=1, message=f"任务{i}")
         msgs = svc.list_messages(user_id=1, limit=3)
         assert len(msgs) <= 3
 
     def test_limit_negative(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_DISPATCH_MODE", "outbox")
         svc = _make_svc(tmp_path)
-        svc.invoke(user_id=1, message="任务 X")
+        svc._invoke_native(user_id=1, message="任务 X")
         msgs = svc.list_messages(user_id=1, limit=-5)
         assert isinstance(msgs, list)
 

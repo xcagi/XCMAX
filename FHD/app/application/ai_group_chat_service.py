@@ -158,9 +158,11 @@ class AiGroupChatService:
         runtime_context: dict[str, Any] | None = None,
     ) -> None:
         self._mode = mode if mode in {"admin", "enterprise"} else "admin"
-        self._completion_fn = completion_fn or _default_completion
         from functools import partial
 
+        self._completion_fn = completion_fn or partial(
+            _default_completion, runtime_context=runtime_context
+        )
         self._employee_executor_fn = employee_executor_fn or partial(
             _default_employee_executor, runtime_context=runtime_context
         )
@@ -228,7 +230,9 @@ class AiGroupChatService:
         )
         self._targeting = DispatchTargeting(self._mode)
         self._employee_transport = EmployeeTransport(
-            providers, lambda **kw: self._create_super_employee_relay_task(**kw)
+            providers,
+            lambda **kw: self._create_super_employee_relay_task(**kw),
+            runtime_context=runtime_context,
         )
         self._employee_execution = EmployeeExecution(
             execute=lambda employee_id, task, data, uid: self._employee_executor_fn(
@@ -240,6 +244,7 @@ class AiGroupChatService:
         self._replies = ChatReplies(
             complete=lambda messages: self._completion_fn(messages),
             providers=providers,
+            runtime_context=runtime_context,
             super_reply=lambda group, member, history, **kw: self._super_employee_reply(
                 group, member, history, **kw
             ),

@@ -49,8 +49,6 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
     This is explicitly a local fixture, not a real-model qualification or score.
     Shared synthetic evidence does not substitute business verification results.
     """
-    import weakref
-
     import httpx
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -75,9 +73,6 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
     from tests.fixtures.xiaox_qualification import synthetic_qualification
 
     repository = SQLAlchemyAgentRunRepository(session_factory=host_db.HostSessionLocal)
-    stack.enter_context(
-        patch.object(task_execution_repository, "_OPEN_REPOSITORIES", weakref.WeakSet())
-    )
     queue = SQLAlchemyTaskExecutionRepository(session_factory=host_db.HostSessionLocal)
     state = SimpleNamespace(
         repository=repository, queue=queue, inputs=[], reviews=[], receipts=[], servers=[]
@@ -182,6 +177,7 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
 
         async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
             state.inputs.append(text)
+            turn_id = f"offline-eval-turn-{len(state.inputs)}"
             bridge = state.servers[-1].state.xiaox_tool_bridge
             for action in task.get("runtime_actions", []):
                 described = bridge.invoke(
@@ -204,23 +200,24 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
                 }:
                     break
             for method, payload in (
-                ("turn/started", {"turn": {"status": "inProgress"}}),
+                ("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}}),
                 (
                     "item/completed",
                     {
                         "item": {
+                            "id": f"{turn_id}-message",
                             "type": "agentMessage",
                             "text": task.get("runtime_reply", "本轮模型已结束。"),
                         }
                     },
                 ),
-                ("turn/completed", {"turn": {"status": "completed"}}),
+                ("turn/completed", {"turn": {"id": turn_id, "status": "completed"}}),
             ):
                 yield {
                     "method": method,
                     "payload": payload,
                     "thread_id": "offline-eval-thread",
-                    "turn_id": "offline-eval-turn",
+                    "turn_id": turn_id,
                 }
 
     stack.enter_context(patch.object(gateway, "LocalRuntimeServer", Server))

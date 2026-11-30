@@ -111,6 +111,9 @@ def _authorized_registry(registry: dict[str, Any], context: dict[str, Any]) -> d
                 action: spec
                 for action, spec in visible[tool_id]["actions"].items()
                 if (tool_id, action) not in approvals
+                # Platform external tools retain their live admin gate and core
+                # approval without inventing a business tenant for the operator.
+                or (tool_id, action) == ("super_employee", "execute")
             }
             if not visible[tool_id]["actions"]:
                 del visible[tool_id]

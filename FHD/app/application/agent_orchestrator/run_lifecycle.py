@@ -7,10 +7,34 @@ from app.application.agent_orchestrator.execution_lease import DurableExecutionL
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus, utc_now_iso
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, legacy_transition_allowed
+from app.domain.task_lifecycle.failure_protocol import recovery_decision
 from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_requires_reconciliation,
 )
+
+
+def _compensation_blocks_continuation(run: AgentRun) -> bool:
+    """Current access or a missing receipt cannot undo a past compensation fact."""
+    history = run.metadata.get("compensation_results") or []
+    failure = run.metadata.get("compensation_failure") or {}
+    if not isinstance(history, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("node_id"), str) for row in history
+    ):
+        return True
+    if any(row.get("success") is True for row in history):
+        return True
+    if failure and (
+        not isinstance(failure, dict)
+        or recovery_decision(failure)["recovery_action"] in {"reconcile", "resume"}
+    ):
+        return True
+    latest = {row["node_id"]: row for row in history}
+    return any(
+        not row.get("outcome")
+        or recovery_decision(row)["recovery_action"] in {"reconcile", "resume"}
+        for row in latest.values()
+    )
 
 
 def requires_retry_reconciliation(run: AgentRun) -> bool:
@@ -19,6 +43,8 @@ def requires_retry_reconciliation(run: AgentRun) -> bool:
     recovery = run.metadata.get("recovery")
     return (
         verification_blocked(run)
+        or bool(run.metadata.get("compensated_node_ids"))
+        or _compensation_blocks_continuation(run)
         or bool(run.metadata.get("non_retryable"))
         or (
             isinstance(recovery, dict) and recovery.get("state") == "manual_reconciliation_required"
@@ -117,6 +143,8 @@ def safe_continuation_error(
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
 
+    if run.metadata.get("compensated_node_ids"):
+        return "原任务已有核验通过的补偿，不能复用已撤销的步骤；请按当前业务状态新建任务"
     if requires_retry_reconciliation(run):
         return "任务执行结果尚需人工核对，不能恢复执行"
     if str(run.metadata.get("trace_mode") or "").startswith("legacy_planner_run"):

@@ -25,12 +25,19 @@ from app.application.agent_orchestrator.task_execution_repository import (
     TaskExecutionRepository,
     get_task_execution_repository,
 )
+from app.application.agent_orchestrator.worker_repository import assert_shared_task_storage
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
-_open_effect: contextvars.ContextVar[tuple[object, str, str, int] | None] = contextvars.ContextVar(
-    "task_open_effect", default=None
+_open_effect: contextvars.ContextVar[tuple[TaskExecutionRepository, str, str, int] | None] = (
+    contextvars.ContextVar("task_open_effect", default=None)
 )
+
+
+def current_worker_execution_repository() -> TaskExecutionRepository | None:
+    """Read the queue captured by the dispatcher, never caller-supplied runtime fields."""
+    claim = _open_effect.get()
+    return claim[0] if claim is not None else None
 
 
 def note_open_effect(run_id: str, effect_id: str) -> None:
@@ -97,6 +104,7 @@ class AgentTaskDispatcher:
     ) -> None:
         self._execution_repo = execution_repository or get_task_execution_repository()
         self._run_repo = run_repository or get_agent_run_repository()
+        assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._max_workers = max(1, int(max_workers or _configured_worker_count()))
         self._poll_seconds = max(0.02, float(poll_seconds))
         self._lease_seconds = max(3.0, float(lease_seconds))
@@ -192,10 +200,12 @@ class AgentTaskDispatcher:
             self._wake.clear()
 
     def _dispatch_available(self) -> None:
+        assert_shared_task_storage(self._run_repo, self._execution_repo)
         self._prune_and_heartbeat()
         self._recover_outcomes()
         self._diagnose_runs()
         while not self._stop.is_set() and self._active_count() < self._max_workers:
+            assert_shared_task_storage(self._run_repo, self._execution_repo)
             owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"
             execution = self._execution_repo.claim(
                 owner_id,

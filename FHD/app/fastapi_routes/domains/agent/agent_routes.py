@@ -31,6 +31,7 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
+from app.application.agent_orchestrator.worker_repository import task_state_snapshot
 from app.domain.shared_services.conversation_service import ConversationRevisionError
 from app.fastapi_routes.domains.agent.artifact_routes import (
     download_agent_artifact as download_agent_artifact,
@@ -301,24 +302,27 @@ def list_agent_runs(
     try:
         # Public callers can only enumerate their own runs. Cross-user admin search should
         # use a separately permissioned admin route, not a caller-controlled query string.
-        repository = get_agent_run_repository()
-        runs = repository.list_recent(
-            user_id=principal.user_id,
-            tenant_id=principal.tenant_id,
-            limit=limit,
-            mod_id=str((principal.mod_authorization or {}).get("mod_id") or ""),
-        )
-        executions = get_task_execution_repository().list_for_run_ids([run.run_id for run in runs])
-        return _success(
-            [
-                _public_run_dict(
-                    project_execution_failure(run, executions.get(run.run_id)),
-                    read_run=repository.get,
-                )
-                for run in runs
-            ],
-            count=len(runs),
-        )
+        with task_state_snapshot(get_agent_run_repository(), get_task_execution_repository()) as (
+            repository,
+            queue,
+        ):
+            runs = repository.list_recent(
+                user_id=principal.user_id,
+                tenant_id=principal.tenant_id,
+                limit=limit,
+                mod_id=str((principal.mod_authorization or {}).get("mod_id") or ""),
+            )
+            executions = queue.list_for_run_ids([run.run_id for run in runs])
+            return _success(
+                [
+                    _public_run_dict(
+                        project_execution_failure(run, executions.get(run.run_id)),
+                        read_run=repository.get,
+                    )
+                    for run in runs
+                ],
+                count=len(runs),
+            )
     except RECOVERABLE_ERRORS:
         return _internal_error_response("list agent runs")
 
@@ -387,11 +391,7 @@ def get_agent_run(
         run, error = _owned_run(orchestrator, run_id, principal)
         if error is not None:
             return error
-        response = _run_response(run, principal=principal, read_run=orchestrator.get_run)
-        command = orchestrator.latest_task_control(run_id)
-        if command is not None:
-            response["control_command"] = command.to_dict()
-        return response
+        return _run_response(run, principal=principal, read_run=orchestrator.get_run)
     except RECOVERABLE_ERRORS:
         return _internal_error_response("get agent run")
 
@@ -701,9 +701,6 @@ def _control_agent_run(
         else:
             _sync_execution_terminal_state(run)
         response = _run_response(run, principal=principal)
-        command = orchestrator.latest_task_control(run_id)
-        if command is not None:
-            response["control_command"] = command.to_dict()
         return JSONResponse(response, status_code=202 if run.status == "queued" else 200)
 
     # Pause/cancel must be able to persist their command while another worker is

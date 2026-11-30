@@ -2,8 +2,6 @@
 [domain->infrastructure] app/domain/shared_services/ai_product_parser.py:296
 [domain->infrastructure] app/domain/shared_services/ai_product_parser.py:377
 [domain->infrastructure] app/domain/shared_services/contract_lifecycle.py:98
-[domain->infrastructure] app/domain/shared_services/conversation/api.py:44
-[domain->infrastructure] app/domain/shared_services/conversation/api.py:6
 [domain->infrastructure] app/domain/shared_services/conversation/context.py:159
 [domain->infrastructure] app/domain/shared_services/conversation/context.py:6
 [domain->infrastructure] app/domain/shared_services/conversation/manager.py:133

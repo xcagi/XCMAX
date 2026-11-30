@@ -1,11 +1,10 @@
-"""Persist tool sessions and resume conversation turns through explicit CLI and git ports."""
+"""Persist tool sessions and resume turns in the authorized CLI workspace."""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
-import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -55,40 +54,6 @@ class ConversationSessions:
         """会话键：手机端是单一 pinned 会话，按工具名即可隔离 claude/codex 各自一条续接会话。"""
         conv = str((context or {}).get("conversation_id") or "").strip()
         return f"{self._p.tool_name}:{conv}" if conv else self._p.tool_name
-
-    def ensure_session_workspace(self, key: str) -> tuple[str | None, str | None]:
-        """持久隔离工作区：同一会话复用一个 git worktree（不碰 live checkout、不破坏运行中的 FHD）。"""
-        rec = self._ports.get_session(key)
-        wt = str(rec.get("workspace") or "")
-        branch = str(rec.get("branch") or "")
-        if wt and Path(wt).exists():
-            return (wt, branch)
-        base = self._ports.workspace({})
-        if not self._ports.is_git_repo(base):
-            return (None, None)
-        slug = re.sub("[^a-z0-9]+", "-", key.lower()).strip("-") or "session"
-        if not branch:
-            branch = f"super-employee/{self._p.tool_name}/{slug}"
-        wt = str(self._ports.data_dir() / self._p.storage_subdir / f"ws-{slug}")
-        try:
-            self._ports.git(base, "worktree", "remove", "--force", wt, timeout=30)
-        except RECOVERABLE_ERRORS:
-            pass
-        has_branch = (
-            self._ports.git(base, "rev-parse", "--verify", "--quiet", branch, timeout=15).returncode
-            == 0
-        )
-        if has_branch:
-            r = self._ports.git(base, "worktree", "add", "--force", wt, branch, timeout=180)
-        else:
-            r = self._ports.git(base, "worktree", "add", "-b", branch, wt, "HEAD", timeout=180)
-        if r.returncode != 0:
-            logger.warning("会话工作区创建失败: %s", (r.stderr or r.stdout)[:200])
-            return (None, None)
-        rec["workspace"] = wt
-        rec["branch"] = branch
-        self._ports.set_session(key, rec)
-        return (wt, branch)
 
     def conversation_prompt(self, text: str, cwd: str, resuming: bool) -> str:
         if resuming:

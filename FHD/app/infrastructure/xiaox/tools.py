@@ -662,7 +662,7 @@ class XiaoxToolBridge:
 
     @staticmethod
     def _child_context(binding: XiaoxBinding, call: dict[str, Any]) -> dict[str, Any]:
-        from app.application.agent_orchestrator.budget import AI_COST_BUDGET_KEYS
+        from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS
 
         context = binding.context
         context.pop("desktop_navigation", None)

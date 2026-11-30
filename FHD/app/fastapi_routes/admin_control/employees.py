@@ -26,11 +26,22 @@ class LocalEmployees:
     async def local_employee_cron_jobs(self, request: Request):
         """本机员工定时任务列表（管理端点火状态）。"""
         from app.application.employee_runtime.scheduler import get_employee_cron_jobs
-        from app.fastapi_routes.domains.misc.helpers import _session_id_from_request
 
-        if not _session_id_from_request(request):
-            return JSONResponse({"success": False, "message": "请先登录"}, status_code=401)
-        return {"success": True, "source": "local", "jobs": get_employee_cron_jobs()}
+        from .employee_backend import employee_identity, trusted_tenant
+        from .employee_execution import _trusted_context
+
+        principal = employee_identity(request)
+        if isinstance(principal, JSONResponse):
+            return principal
+        tenant_id = trusted_tenant(principal.metadata)
+        if tenant_id is None:
+            return JSONResponse({"success": False, "message": "缺少可信租户"}, status_code=403)
+        context = _trusted_context(request, int(principal.user.id), tenant_id)
+        return {
+            "success": True,
+            "source": "local",
+            "jobs": get_employee_cron_jobs(runtime_context=context),
+        }
 
     async def local_employee_cron_job_run(
         self,
@@ -45,6 +56,7 @@ class LocalEmployees:
         from app.infrastructure.workspace import workspace_root
 
         from .employee_backend import employee_identity, trusted_tenant
+        from .employee_execution import _trusted_context
 
         principal = employee_identity(request)
         if isinstance(principal, JSONResponse):
@@ -101,6 +113,7 @@ class LocalEmployees:
                 workspace_root=server_workspace,
                 session_id=sid,
                 source="manual",
+                runtime_context=_trusted_context(request, user_id, tenant_id),
             )
         if not result.get("success") and "unknown employee cron job" in str(
             result.get("error") or ""
