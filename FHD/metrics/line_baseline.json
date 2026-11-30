@@ -1,5 +1,5 @@
 {
-  "lines": 2862445,
+  "lines": 2862447,
   "updated": "2026-11-30",
-  "note": "按用户本轮工程治理V2.0施工授权，修复迁仓后Node合并工作器跳过统一main排队：原实现净增1行，既有回归净增6行，共7行；保留全部原断言，未调整可信CI、覆盖率或安全门禁；此登记不替代独立评审和主线验收。已合并最新 main（含 #3861）后按实测重算。"
+  "note": "Independent trusted B08 verification source mapping and future-main selector proof"
 }
