@@ -213,6 +213,8 @@
         "FHD/scripts/ci/backend_shard*.py",
         "FHD/scripts/ci/frontend_shard*.mjs",
         "FHD/scripts/ci/pr_test_scope.py",
+        "FHD/scripts/ci/trusted_backend_controls.py",
+        "FHD/scripts/dev/check_business_contract_evidence.py",
         "FHD/scripts/ci/para_pr_integration.py",
         "FHD/config/ci_test_scopes.json",
         "scripts/dev/change_classifier.py",
@@ -234,6 +236,7 @@
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
         "FHD/tests/test_ci/test_pr_test_scope.py",
+        "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_ci/test_para_pr_integration.py",
         "FHD/tests/release_gate/test_para_nightly_release.py",
         "FHD/tests/test_ci/test_business_contract_evidence.py",
