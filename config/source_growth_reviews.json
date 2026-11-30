@@ -184,9 +184,9 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "615f93a0e48978cee99cef35a3006f8aff3eaf04",
-      "head_blob": "365c1ae86c764aa39796df5813ecabd1a134159f",
+      "head_blob": "c6b7021cc2924916c064e9adcea9fdd8313b6e8b",
       "before_lines": 1524,
-      "after_lines": 1529,
+      "after_lines": 1527,
       "reason": "真实Xiaox补答原先waiting_user直达running，被共享FSM拒绝；在消费原输入时先以同快照CAS保存queued，再由原started保存running。独立审批或鉴权先拒绝，失败收尾保留显式审批标签。人工架构评审待完成。",
       "boundary": "只修改原run_xiaox_agent补答与收尾边界，复用原generation、控制命令、目标和权限验证；不改变共享迁移图、不新增执行器、不让补答解除其他门禁。",
       "validation": "gateway、真实固定CLI集成、动态目标和reference_chat四文件59 passed/无skip；实际CLI与SDK均0.171.0。包括waiting→queued→running事件链及5个独立门禁负控（含grant后新审批竞态）。最终冻结提交与CI证据另按本PR核对。",
@@ -652,9 +652,9 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "048500ef0d2e82322ba1daa4679e8794adb11343",
-      "head_blob": "0f54eb822e4cee1b5d0af207166bbe34abae7890",
+      "head_blob": "12ae6fd186920ff1c31cd0d2606e57c9d18bfe81",
       "before_lines": 828,
-      "after_lines": 870,
+      "after_lines": 838,
       "reason": "在原绑定边界补齐共享终态/unknown工具门禁与精确resume候选构造。SQL失败重试证据验证已按原职责整体归位receipt_projection，使binding保持40000字节以下；不提高结构预算。人工架构评审待完成。",
       "boundary": "binding继续持有原身份、goal、grant与control定义；receipt_projection单向复用它们，在原SQL事务内核对父子回执、租约与效果，未复制实现、增加引擎或重放业务。",
       "validation": "原失败重试核验函数AST在迁移前后完全一致，binding与projection既有函数/类AST不变，仓储仅改惰性导入位置。原控制43项及真实桥接负控仍保留；最终受影响专项与PostgreSQL CI以当前PR为准。",
