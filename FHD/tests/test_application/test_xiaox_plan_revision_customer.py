@@ -5,12 +5,16 @@ from __future__ import annotations
 import copy
 from types import SimpleNamespace
 
+import pytest
+
 from app.application.agent_orchestrator import set_agent_run_repository_for_tests
 from app.application.agent_orchestrator.approval_grant import issue_approval_grant
 from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+from app.application.agent_orchestrator.redecomposition import recovery_learning_candidate
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.application.agent_orchestrator.strategy_assessment import candidate_quality
 from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
@@ -28,8 +32,11 @@ from tests.test_application.test_tool_execution_deadline import (
 from tests.test_application.test_xiaox_tools import _bind_goal, _invoke
 
 
+@pytest.mark.parametrize(
+    "use_strategy", [False, True], ids=["native_revision", "strategy_selected"]
+)
 def test_customer_replacement_keeps_one_business_write_and_requires_new_approval(
-    trusted_actor, monkeypatch, tmp_path
+    trusted_actor, monkeypatch, tmp_path, use_strategy
 ):
     from app.application.agent_orchestrator import tool_executor
     from app.db.models import PurchaseUnit
@@ -164,6 +171,35 @@ def test_customer_replacement_keeps_one_business_write_and_requires_new_approval
             "app.application.agent_orchestrator.task_dispatcher.get_agent_task_dispatcher",
             lambda: SimpleNamespace(notify=lambda: None),
         )
+        if use_strategy:
+            context = bridge.invoke(
+                grant.mcp_token, "task_recovery_context", {"call_id": "original-create"}
+            )
+            proposed = bridge.invoke(
+                grant.mcp_token,
+                "propose_task_strategies",
+                {
+                    "call_id": "original-create",
+                    "batch": {
+                        "batch_id": "customer-recovery",
+                        "context_digest": context["strategies"]["context_digest"],
+                        "candidates": [
+                            {
+                                "candidate_id": "inspect-then-create",
+                                "approach": "Inspect current tenant data before one approved customer creation",
+                                "revision": copy.deepcopy(arguments["revision"]),
+                                "schema_digests": copy.deepcopy(arguments["schema_digests"]),
+                            }
+                        ],
+                    },
+                },
+            )
+            assert proposed["candidates"][0]["status"] == "viable", proposed
+            assert repository.get(failed.run_id).tool_calls[0].to_dict() == original_call
+            arguments.update(
+                strategy_candidate_id="inspect-then-create",
+                selection_reason="The candidate preserves the original creation goal and checks current tenant data before approval.",
+            )
         revised = bridge.invoke(grant.mcp_token, "revise_task_plan", arguments)
         assert revised["revision_committed"] is True
         waiting = execute_claim()
@@ -198,5 +234,29 @@ def test_customer_replacement_keeps_one_business_write_and_requires_new_approval
         assert bridge.invoke(grant.mcp_token, "revise_task_plan", arguments)["replayed"] is True
         assert repository.get(parent.run_id).status == "running"
         assert len(repository.get(failed.run_id).tool_calls) == 3
+        if use_strategy:
+            reopened = SQLAlchemyAgentRunRepository(
+                session_factory=actor.factory, auto_create=False
+            )
+            persisted = reopened.get(failed.run_id)
+            quality = candidate_quality(persisted)
+            assert quality["counts"]["committed"] == 1
+            assert quality["observed_outcome"] == "verified_local_effect"
+            assert quality["verified_replacement_call_ids"]
+            learning = recovery_learning_candidate(persisted)
+            assert learning["source"]["run_id"] == failed.run_id
+            assert learning["source"]["owner_id"] == str(actor.user_id)
+            assert learning["source"]["tenant_id"] == str(actor.tenant_id)
+            assert learning["source"]["strategy_quality"] == quality
+            assert (
+                learning["source"]["verified_replacement_call_ids"]
+                == quality["verified_replacement_call_ids"]
+            )
+            assert learning["stage"] == "proposed"
+            assert learning["acceptance"] == "BLOCKED"
+            assert (
+                learning["blocked_reason"] == "independent_holdout_and_release_authority_required"
+            )
+            assert learning["automatically_applied"] is False
     finally:
         set_agent_run_repository_for_tests(None)

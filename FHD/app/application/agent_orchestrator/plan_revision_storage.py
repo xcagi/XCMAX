@@ -119,6 +119,7 @@ def prepare_plan_revision(previous: AgentRun, revision: PlanRevision) -> AgentRu
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.plan_revision import (
+        PlanRevisionError,
         plan_fingerprint,
         validate_and_apply_revision,
     )
@@ -129,7 +130,9 @@ def prepare_plan_revision(previous: AgentRun, revision: PlanRevision) -> AgentRu
     from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
 
     if previous.status not in {"failed", "timed_out", "blocked"}:
-        raise ValueError("plan revision requires a stopped failed original run")
+        raise PlanRevisionError(
+            "revision_run_inactive", "plan revision requires a stopped failed original run"
+        )
     if (
         (previous.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
         or previous.metadata.get("stream_interruption")
@@ -140,7 +143,10 @@ def prepare_plan_revision(previous: AgentRun, revision: PlanRevision) -> AgentRu
         or any(step.status in {"running", "retrying"} for step in previous.steps)
         or any(call.status == "running" for call in previous.tool_calls)
     ):
-        raise ValueError("in-flight or unknown original effects require reconciliation")
+        raise PlanRevisionError(
+            "reconciliation_required",
+            "in-flight or unknown original effects require reconciliation",
+        )
     snapshot = previous.metadata.get("plan")
     if not isinstance(snapshot, dict):
         raise ValueError("original durable plan is missing")
@@ -212,6 +218,13 @@ def prepare_plan_revision(previous: AgentRun, revision: PlanRevision) -> AgentRu
         superseded_step_ids=sorted(superseded),
         business_operation_step_ids=operations,
     )
+    from app.application.agent_orchestrator.strategy_candidates import (
+        strategy_selection_for_revision,
+    )
+
+    selected = strategy_selection_for_revision(previous, revision)
+    if selected:
+        history[-1]["selected_strategy"] = copy.deepcopy(selected)
     run.metadata["plan_revision"] = state
     run.metadata["plan"] = UnifiedTaskPlanMixin._plan_snapshot(graph)
     run.metadata["plan_sha256"] = canonical_hash(run.metadata["plan"])
@@ -332,6 +345,9 @@ def preserve_revision_evidence(
     allow_cas: bool,
 ) -> None:
     """Reject uncommitted graph changes and retain late evidence behind the fence."""
+    from app.application.agent_orchestrator.strategy_candidates import protect_candidate_evidence
+
+    protect_candidate_evidence(run, previous, allow_cas=allow_cas)
     old_state = previous.metadata.get("plan_revision") or {}
     state = run.metadata.get("plan_revision") or {}
     old_version, version = revision_version(previous), revision_version(run)

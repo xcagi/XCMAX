@@ -303,10 +303,11 @@ def build_redecomposition_context(run: AgentRun) -> dict[str, Any]:
 def recovery_learning_metadata(run: AgentRun) -> dict[str, Any]:
     """Project verified lineage to the existing memory path, never publish a policy."""
     state, attempts, _limits = _state(run)
-    if not attempts and not state.get("history"):
+    has_candidates = bool(run.metadata.get("strategy_candidates"))
+    if not attempts and not state.get("history") and not has_candidates:
         return {}
     history = state.get("history") or []
-    return {
+    metadata = {
         "recovery_attempt_count": len(attempts),
         "recovery_plan_version": state.get("version", 0),
         "recovery_lineage_sha256": _digest(state),
@@ -314,7 +315,13 @@ def recovery_learning_metadata(run: AgentRun) -> dict[str, Any]:
             [
                 {
                     key: row.get(key, (row.get("proposal") or {}).get(key))
-                    for key in ("version", "reason", "replacements", "fingerprint")
+                    for key in (
+                        "version",
+                        "reason",
+                        "replacements",
+                        "fingerprint",
+                        "selected_strategy",
+                    )
                     if key in row or key in (row.get("proposal") or {})
                 }
                 for row in history
@@ -325,6 +332,13 @@ def recovery_learning_metadata(run: AgentRun) -> dict[str, Any]:
         ),
         "recovery_policy_promotion": "independent_evaluation_required",
     }
+    if has_candidates:
+        from app.application.agent_orchestrator.strategy_assessment import candidate_quality
+
+        metadata["recovery_strategy_quality"] = json.dumps(
+            candidate_quality(run), ensure_ascii=False, sort_keys=True
+        )
+    return metadata
 
 
 def recovery_learning_candidate(run: AgentRun) -> dict[str, Any]:
@@ -396,6 +410,10 @@ def recovery_learning_candidate(run: AgentRun) -> dict[str, Any]:
         "observed_outcome": "verified_local_effect" if run.status == "completed" else "failed",
         "fingerprints": [row.get("fingerprint") for row in history],
     }
+    if run.metadata.get("strategy_candidates"):
+        from app.application.agent_orchestrator.strategy_assessment import candidate_quality
+
+        source["strategy_quality"] = candidate_quality(run)
     return {
         "candidate_id": _digest(source),
         "kind": "local_recovery_strategy",

@@ -181,12 +181,24 @@ def mcp_tool_definitions(
             ["call_id"],
         ),
         (
+            "propose_task_strategies",
+            "在原任务登记并预审多个替代策略，不执行业务。先读取 task_recovery_context 的"
+            "strategies.batch_schema 和 context_digest；保留失败候选与证据后由原线程比较。",
+            {
+                "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "batch": {"type": "object"},
+            },
+            ["call_id", "batch"],
+        ),
+        (
             "revise_task_plan",
             "在原任务上提交局部替代子图。必须先读取 task_recovery_context 和当前能力契约；"
             "未知副作用须先对账，权限、审批、预算和目标保持原约束。提交成功不代表业务完成。",
             {
                 "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
                 "attempt_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "strategy_candidate_id": {"type": "string", "minLength": 1, "maxLength": 80},
+                "selection_reason": {"type": "string", "minLength": 1, "maxLength": 4000},
                 "revision": {"type": "object"},
                 "schema_digests": {
                     "type": "object",

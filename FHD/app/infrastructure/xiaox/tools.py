@@ -373,6 +373,10 @@ class XiaoxToolBridge:
             from app.infrastructure.xiaox.plan_revisions import submit_revision
 
             return submit_revision(self, binding, arguments)
+        if name == "propose_task_strategies":
+            from app.infrastructure.xiaox.strategy_proposals import propose_strategies
+
+            return propose_strategies(self, binding, arguments)
         if name == "execute_action":
             from app.application.tool_execution_deadline import invocation_deadline
 
