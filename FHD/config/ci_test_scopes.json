@@ -267,6 +267,7 @@
         "FHD/scripts/ci/para_pr_state.py",
         "FHD/scripts/ci/pr_hygiene.py",
         "FHD/scripts/ci/ai_self_heal_sla.py",
+        "FHD/scripts/dev/push_preflight.py",
         "FHD/.github/workflows/ai-self-heal-auto-merge.yml",
         ".github/workflows/fhd-ai-self-heal-auto-merge.yml",
         "FHD/.github/workflows/pr-hygiene.yml",
@@ -295,6 +296,7 @@
         "FHD/tests/test_ci/test_para_pr_integration.py",
         "FHD/tests/test_ci/test_ai_self_heal_sla.py",
         "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
+        "FHD/tests/test_dev/test_push_preflight.py",
         "FHD/tests/test_ci/test_para_pr_coordination.py",
         "FHD/tests/test_ci/test_para_pr_state.py",
         "FHD/tests/test_ci/test_para_pr_lifecycle.py",
@@ -1055,6 +1057,57 @@
         "FHD/tests/test_application/test_xiaox_runtime.py",
         "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
       ]
+    },
+    {
+      "name": "pr-retirement-safety",
+      "reason": "Retain original branch retirement and workflow publication consumers while requiring live PR protection and commit-bound deletion evidence.",
+      "paths": [
+        "FHD/.github/workflows/pr-hygiene.yml",
+        ".github/workflows/fhd-pr-hygiene.yml",
+        "FHD/scripts/dev/prune_stale_branches.py"
+      ],
+      "backend": [
+        "FHD/tests/test_dev/test_prune_stale_branches.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
+    },
+    {
+      "name": "intent-benchmark-publication",
+      "reason": "Intent benchmark publication retains the original rule and model measurement contract plus source-to-root workflow publication consumers.",
+      "paths": [
+        "FHD/.github/workflows/intent-benchmark.yml",
+        ".github/workflows/fhd-intent-benchmark.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_scripts/test_intent_benchmark_contract.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
+    },
+    {
+      "name": "legacy-usage-publication",
+      "reason": "Legacy usage publication retains the original unknown-window and observation evidence contract plus source-to-root workflow publication consumers.",
+      "paths": [
+        "FHD/.github/workflows/legacy-usage-weekly.yml",
+        ".github/workflows/fhd-legacy-usage-weekly.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_legacy_usage_report.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
+    },
+    {
+      "name": "slo-metrics-publication",
+      "reason": "SLO metrics publication retains the original Git publication guard, production evidence, SSH receipts and source-to-root workflow publication consumers.",
+      "paths": [
+        "FHD/.github/workflows/slo-metrics-collect.yml",
+        ".github/workflows/fhd-slo-metrics-collect.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py",
+        "FHD/tests/test_utils/test_production_slo_evidence.py",
+        "FHD/tests/test_ci/test_ops_workflow_receipts.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
     }
   ],
   "mandatory_controls": {
@@ -1071,7 +1124,11 @@
       "FHD/tests/test_routes/test_mobile_employee_authority.py",
       "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
       "FHD/tests/test_routes/test_trial_session_authorization.py",
-      "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py"
+      "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py",
+      "FHD/tests/test_ci/test_para_pr_integration.py",
+      "FHD/tests/test_ci/test_ai_self_heal_sla.py",
+      "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
+      "FHD/tests/test_dev/test_push_preflight.py"
     ],
     "postgresql": [
       "FHD/tests/test_application/test_approval_persistence.py"
