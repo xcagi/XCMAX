@@ -241,6 +241,8 @@ class XiaoxToolBridge:
         with self._scope(token) as binding:
             if name not in XIAOX_TOOL_NAMES:
                 raise XiaoxBindingError("unknown_tool", "工具不属于当前运行接口")
+            if name == "execute_action" and isinstance(arguments.get("params"), dict):
+                self.action_parameters(arguments)
             binding = self.store.admit_tool_invocation(
                 binding.run_id, name, arguments, generation=binding.metadata["generation"]
             )
