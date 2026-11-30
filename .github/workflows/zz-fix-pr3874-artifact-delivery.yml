@@ -1,0 +1,158 @@
+name: Repair PR 3874 artifact delivery
+
+on:
+  push:
+    branches:
+      - codex/fix-pr3874-artifact-delivery-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fix-pr3874-artifact-delivery-20261201
+  cancel-in-progress: false
+
+jobs:
+  repair-verify-publish:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      BASE_SHA: 293d093cc494664fe1be51eaa4732ec11848d4b3
+      TARGET_BRANCH: codex/fix-pr3874-artifact-delivery-20261201
+      WORKFLOW_PATH: .github/workflows/zz-fix-pr3874-artifact-delivery.yml
+      REPAIR_SCRIPT_PATH: .github/scripts/zz-fix-pr3874-artifact-delivery.py
+      PYTHON_VERSION: "3.11"
+      NODE_VERSION: "22.22.2"
+    steps:
+      - name: Checkout exact trigger
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify bootstrap identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git merge-base "$BASE_SHA" HEAD)" = "$BASE_SHA"
+          mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD | LC_ALL=C sort)
+          test "${#changed[@]}" -eq 2
+          test "${changed[0]}" = "$REPAIR_SCRIPT_PATH"
+          test "${changed[1]}" = "$WORKFLOW_PATH"
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up governed uv installer
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            FHD/requirements-server-api.txt
+            FHD/ops/deploy/requirements-dev.txt
+            FHD/uv.lock
+            FHD/pyproject.toml
+            FHD/packages/**/pyproject.toml
+
+      - name: Install governed backend test dependencies
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest_pin="$(python "$GITHUB_WORKSPACE/FHD/scripts/dev/check_requirements_lock.py" --pytest-pin)"
+          [[ "$pytest_pin" =~ ^pytest==[0-9]+(\.[0-9]+){2}$ ]]
+          uv pip install --system --python "$(command -v python)" -r requirements-server-api.txt -r ops/deploy/requirements-dev.txt "$pytest_pin"
+          uv pip check --system --python "$(command -v python)"
+
+      - name: Set up pinned Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: FHD/frontend/package-lock.json
+
+      - name: Install locked frontend dependencies
+        working-directory: FHD/frontend
+        shell: bash
+        run: npm ci --ignore-scripts
+
+      - name: Apply bounded repair and remove bootstrap files
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python "$REPAIR_SCRIPT_PATH"
+          rm "$REPAIR_SCRIPT_PATH" "$WORKFLOW_PATH"
+          git add -A
+          git diff --cached --check
+          git commit -m 'fix(agent): preserve parent-child artifacts and safe downloads'
+
+      - name: Run affected backend tests and format gates
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest tests/test_routes/test_agent_task_scope_queries.py -q
+          python -m ruff check app/fastapi_routes/domains/agent/task_routes.py tests/test_routes/test_agent_task_scope_queries.py
+          python -m black --check app/fastapi_routes/domains/agent/task_routes.py tests/test_routes/test_agent_task_scope_queries.py
+
+      - name: Run affected frontend tests and type contract
+        working-directory: FHD/frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test -- src/components/chat/AgentArtifactDownloadList.test.ts
+          npx eslint src/api/agentRuns.ts src/components/chat/AgentArtifactDownloadList.vue src/components/chat/AgentArtifactDownloadList.test.ts
+          npm run type-check:build
+
+      - name: Refresh maintenance baseline and run original preflight
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/dev/check_net_deletion.py --update --force --reason '修复任务面板父子产物合并、运行身份去重、外域下载鉴权边界及真实下载文案'
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+
+      - name: Commit generated records and verify final tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -A
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m 'chore(agent): record artifact delivery maintenance growth'
+          fi
+          mapfile -d '' -t changed < <(git diff --name-only -z "$BASE_SHA"...HEAD | LC_ALL=C sort -z)
+          test "${#changed[@]}" -ge 6
+          for path in "${changed[@]}"; do
+            case "$path" in
+              FHD/app/fastapi_routes/domains/agent/task_routes.py|FHD/tests/test_routes/test_agent_task_scope_queries.py|FHD/frontend/src/api/agentRuns.ts|FHD/frontend/src/components/chat/AgentArtifactDownloadList.vue|FHD/frontend/src/components/chat/AgentArtifactDownloadList.test.ts|FHD/CHANGELOG.md|FHD/metrics/line_baseline.json|FHD/capabilities/*|成都修茈科技有限公司/capabilities/*)
+                ;;
+              *)
+                echo "::error::Unexpected final path: $path"
+                exit 1
+                ;;
+            esac
+          done
+          test ! -e "$WORKFLOW_PATH"
+          test ! -e "$REPAIR_SCRIPT_PATH"
+          cd FHD
+          python -m pytest tests/test_routes/test_agent_task_scope_queries.py -q
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          cd frontend
+          npm test -- src/components/chat/AgentArtifactDownloadList.test.ts
+          npm run type-check:build
+          cd ../..
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Publish verified source under exact remote-head lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git push origin "HEAD:$TARGET_BRANCH"
