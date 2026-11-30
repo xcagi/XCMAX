@@ -186,6 +186,10 @@ PR 范围执行沿用原 `pr_test_scope.py` 和分片收集器：读取实际合
 
 分支 push 复用同一范围执行器，读取 GitHub 原始事件 `before/after/ref/repository`，核对 `after`、checkout 与 `GITHUB_SHA`，并确认原 `before` 是当前提交祖先；缺失、零值、新建或强制更新分支、未知路径均阻断，不改用全量。可信目录只从 `before` 读取，多提交 push 以完整 `before→after` 差异选测；报告记为 `push-scope`，不伪造 PR 合并身份。PR 与 push 均保留 base/source 原业务地板及其必需场景列出的完整测试集合。schedule、workflow_dispatch 和 tag 继续原有显式全量语义，不属于分支 push 的范围选测。
 
+后端原始控制另由可信 base 目录的 `mandatory_controls` 明确指定（PR 为合并第一父，push 为已核对事件的原 before），候选修改此字段不能缩小当前轮。保护范围始终包含可信 base 业务地板及合同目录必需节点的所属模块，再与当前已选范围相交纳入 13 个授权、租户、工具和模型回执安全模块。原测试、conftest、测试辅助文件及数据逐一绑定可信 base blob；只执行这些控制模块，产品源码与依赖元数据保留候选版本，原 pytest 配置从独立路径读取。执行后通过 `finally` 恢复候选测试树。只有整个测试支持树及配置与可信 base 完全相同时，才复用实际候选报告。
+
+候选执行与原始控制各自保留完整收集、运行、JUnit、覆盖数据摘要及同一 base/source/run/attempt 身份；必需 `backend-test` 聚合同时核验两份证据，原始成功不能覆盖候选失败，受保护模块的收集跳过、参数跳过、缺失或失败均阻断。原控制分片数按实际模块缩减，多余候选分片只记录明确未分配的回执，不能伪造执行成功。审批持久化原模块具有 SQLite/PostgreSQL 参数，归 `mandatory_controls.postgresql`，在现有真实 PostgreSQL 专项内分别执行候选和原文，并即时核验两份完整证据；该专项仍是后端必需聚合的前置条件，不将 SQLite 作业缺少数据库的跳过算作通过。当前原文冻结仅覆盖这些显式后端控制；前端与移动端仍运行各自候选合同，未声明其测试内容已受同等保护。
+
 保留现有 11 个 required checks、测试全集及覆盖率基线，调整工作流依赖与报告成本。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
 
 | 环节 | 执行与验证口径 |

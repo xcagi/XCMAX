@@ -86,6 +86,54 @@ def test_transaction_suite_paths_exist_in_the_tested_tree(path):
 
 
 @pytest.mark.parametrize(
+    "path", ["FHD/.github/workflows/ci-cd.yml", ".github/workflows/fhd-ci-cd.yml"]
+)
+def test_original_controls_are_blocking_and_share_the_candidate_identity(path):
+    jobs = yaml.safe_load((ROOT / path).read_text())["jobs"]
+    shard = jobs["backend-test-shard"]
+    execution = next(
+        step for step in shard["steps"] if "trusted_backend_controls.py run" in step.get("run", "")
+    )
+    command = execution["run"]
+    assert command.index("trusted_backend_controls.py run") < command.index(
+        "backend_shards.py seal"
+    )
+    assert not execution.get("continue-on-error", False)
+    assert "trusted_backend_controls.py run shard-evidence\n" in command
+    aggregate = "\n".join(step.get("run", "") for step in jobs["backend-test"]["steps"])
+    assert "backend_shards.py verify shards" in aggregate
+    postgres = jobs["agent-postgres-transactions"]
+    assert postgres["needs"] == ["guard-temp-scripts"]
+    assert not postgres.get("continue-on-error", False)
+    assert postgres["env"]["XCAGI_TEST_AGENT_POSTGRES_URL"].startswith("postgresql+")
+    checkout = next(
+        step for step in postgres["steps"] if step.get("uses", "").startswith("actions/checkout@")
+    )
+    assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+    scope = next(
+        step
+        for step in postgres["steps"]
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert scope["if"] == "env.CI_TEST_SCOPE != ''"
+    assert scope["with"] == {"name": "ci-classification-${{ github.run_attempt }}", "path": "FHD"}
+    control = next(
+        step
+        for step in postgres["steps"]
+        if "trusted_backend_controls.py postgresql" in step.get("run", "")
+    )
+    assert control["if"] == "env.CI_TEST_SCOPE != ''"
+    assert (
+        control["env"]["BACKEND_SOURCE_SHA"] == "${{ needs.guard-temp-scripts.outputs.source_sha }}"
+    )
+    assert control["working-directory"] == "FHD"
+    assert not control.get("continue-on-error", False)
+    assert control["run"].endswith(
+        "trusted_backend_controls.py postgresql postgres-control-evidence\n"
+    )
+
+
+@pytest.mark.parametrize(
     "changes",
     [
         {"VALID": ""},

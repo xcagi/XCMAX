@@ -9,8 +9,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Sequence
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 CATALOG = "FHD/config/ci_test_scopes.json"
 FLOOR = "FHD/config/business_contract_floor.json"
@@ -19,6 +23,7 @@ EVIDENCE_SOURCE = [
     "scripts/dev/change_classifier.py",
     "FHD/scripts/ci/pr_test_scope.py",
     "FHD/scripts/ci/backend_shard*.py",
+    "FHD/scripts/ci/trusted_backend_controls.py",
     "FHD/scripts/ci/frontend_shard*.mjs",
     "FHD/scripts/dev/check_business_contract_evidence.py",
     "FHD/.github/workflows/ci-cd.yml",
@@ -155,25 +160,23 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
                         raise ValueError("missing trusted base tests: " + ", ".join(missing))
                     tests[lane].update(required)
                     tests[lane].update(path for path in tracked if matches(path, patterns))
-    required_backend_nodes = set()
+    required_backend_nodes, base_required_nodes = set(), set()
     if tests["backend"]:
+        from scripts.dev.check_business_contract_evidence import required_node_ids
+
         # Neither a PR nor a push can narrow an original required business scenario.
         for revision in (base, source):
             floor = json.loads(git(root, "show", f"{revision}:{FLOOR}"))
             contracts = json.loads(git(root, "show", f"{revision}:{CONTRACTS}"))
-            nodes = set(floor["required_tests"].values())
-            nodes.update(
-                node
-                for item in contracts["contracts"]
-                if item["scenario_id"] in floor["required_tests"]
-                for node in item["tests"]
-            )
-            for node in nodes:
-                required_backend_nodes.add(node)
-                filename = "FHD/" + node.split("::", 1)[0]
-                if filename not in tracked:
-                    raise ValueError("missing required business contract: " + filename)
-                tests["backend"].add(filename)
+            for nodes in required_node_ids(contracts, floor=floor).values():
+                for node in nodes:
+                    required_backend_nodes.add(node)
+                    if revision == base:
+                        base_required_nodes.add(node)
+                    filename = "FHD/" + node.split("::", 1)[0]
+                    if filename not in tracked:
+                        raise ValueError("missing required business contract: " + filename)
+                    tests["backend"].add(filename)
     lanes = {}
     prefixes = {"backend": "FHD/", "frontend": "FHD/frontend/", "mobile": "FHD/mobile-flutter-poc/"}
     for lane, prefix in prefixes.items():
@@ -233,6 +236,8 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
         name: hashlib.sha256(git(root, "show", f"{source}:{name}")).hexdigest()
         for name in sorted(files)
     }
+    from scripts.ci.trusted_backend_controls import control_plan
+
     return {
         "schema": 1,
         "measurement": "push-scope" if push else "pr-scope",
@@ -247,6 +252,12 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
         "lanes": lanes,
         "source_files": source_files,
         "required_backend_nodes": sorted(required_backend_nodes),
+        "trusted_backend_controls": control_plan(
+            root, base, source, tests["backend"], base_required_nodes, catalog
+        ),
+        "trusted_postgres_controls": control_plan(
+            root, base, source, tests["backend"], set(), catalog, "postgresql"
+        ),
     }
 
 
@@ -268,9 +279,18 @@ def read_scope(root: Path) -> dict | None:
     if data != expected:
         raise ValueError("test scope differs from the actual source/base mapping")
     for name, expected_hash in data["source_files"].items():
+        if os.environ.get("CI_TRUSTED_BACKEND_CONTROLS") in {"1", "postgresql"}:
+            from scripts.ci.trusted_backend_controls import is_control_support
+
+            if is_control_support(name):
+                continue
         source = root / name
         if source.is_symlink() or hashlib.sha256(source.read_bytes()).hexdigest() != expected_hash:
             raise ValueError("scope source file changed: " + name)
+    if os.environ.get("CI_TRUSTED_BACKEND_CONTROLS") in {"1", "postgresql"}:
+        from scripts.ci.trusted_backend_controls import active_controls, validate_control_sources
+
+        validate_control_sources(root, active_controls(data))
     return data
 
 

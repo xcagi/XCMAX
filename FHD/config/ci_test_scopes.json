@@ -57,7 +57,8 @@
         "FHD/app/fastapi_routes/platform_shell_routes.py",
         "FHD/app/fastapi_routes/workspace_prefs_routes.py",
         "FHD/app/fastapi_routes/xcmax_admin.py",
-        "FHD/app/infrastructure/auth/dependencies.py"
+        "FHD/app/infrastructure/auth/dependencies.py",
+        "FHD/app/security/secrets_redactor.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -118,7 +119,10 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
-        "FHD/tests/test_application/test_redecomposition_decisions.py"
+        "FHD/tests/test_application/test_redecomposition_decisions.py",
+        "FHD/tests/domain/test_hierarchical_plan.py",
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_neuro_bus/test_cognitive_full_stack.py"
       ]
     },
     {
@@ -127,7 +131,9 @@
       "paths": [
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
         "FHD/app/infrastructure/workflow/langgraph_execution.py",
-        "FHD/app/application/workflow/planning_graph_policy.py"
+        "FHD/app/application/workflow/planning_graph_policy.py",
+        "FHD/app/application/workflow/checkpointer.py",
+        "FHD/app/application/workflow/workflow_types.py"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
@@ -203,7 +209,8 @@
         "FHD/tests/test_ci/test_performance_evidence.py",
         "FHD/tests/test_scripts/test_agent_fault_regression.py",
         "FHD/tests/test_ci/test_workflow_gate_contracts.py",
-        "FHD/tests/test_ci/test_shard_order_contracts.py"
+        "FHD/tests/test_ci/test_shard_order_contracts.py",
+        "FHD/tests/test_ci/test_trusted_backend_controls.py"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRuns.test.ts",
@@ -437,7 +444,11 @@
         "FHD/app/neuro_bus/*",
         "FHD/config/neuro_bus_events.yaml",
         "FHD/.github/workflows/capability-trainer.yml",
-        ".github/workflows/fhd-capability-trainer.yml"
+        ".github/workflows/fhd-capability-trainer.yml",
+        "FHD/scripts/dev/xiaoc_independent_eval.py",
+        "FHD/scripts/train_routing_policy.py",
+        "FHD/scripts/dev/train_routing_policy.py",
+        "FHD/scripts/dev/neuro_bus_events_ssot.py"
       ],
       "backend": [
         "FHD/tests/neuro/test_*.py",
@@ -451,7 +462,8 @@
         "FHD/tests/langgraph_absorption/test_neuro_bus_bridge.py",
         "FHD/tests/test_neuro/test_end_to_end_orchestration.py",
         "FHD/tests/test_services/test_neuro_event_publisher_mixin.py",
-        "FHD/tests/test_ci/test_workflow_gate_contracts.py"
+        "FHD/tests/test_ci/test_workflow_gate_contracts.py",
+        "FHD/tests/test_scripts/test_xiaoc_independent_eval.py"
       ]
     },
     {
@@ -512,7 +524,8 @@
         "FHD/scripts/dev/autonomy_stability_evidence.py",
         "FHD/scripts/observability/verify_production_slo_window.py",
         "FHD/.github/workflows/closure-evidence-report.yml",
-        ".github/workflows/fhd-closure-evidence-report.yml"
+        ".github/workflows/fhd-closure-evidence-report.yml",
+        "FHD/scripts/dev/autonomy_operating_gate.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_run_trace*.py",
@@ -528,7 +541,8 @@
         "FHD/tests/test_application/test_loop_observation.py",
         "FHD/tests/test_application/test_agent_diagnostic_evidence.py",
         "FHD/tests/test_application/test_agent_run_diagnostics.py",
-        "FHD/tests/test_production_prometheus_config.py"
+        "FHD/tests/test_production_prometheus_config.py",
+        "FHD/tests/test_scripts/test_autonomy_operating_gate.py"
       ]
     },
     {
@@ -629,6 +643,46 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
       ]
+    },
+    {
+      "name": "business-readback-and-receipt-fixtures",
+      "reason": "Independent business database readback and shared receipt fixtures affect their direct workflow, verification, task-state, goal-review and result-aggregation consumers; retain the original assertions and scope them from the trusted mainline catalog.",
+      "paths": [
+        "FHD/app/application/business_db_write_verification.py",
+        "FHD/tests/fixtures/result_verification.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_business_readback_quality.py",
+        "FHD/tests/test_application/test_chat_employee_db_workflow_tools.py",
+        "FHD/tests/test_application/test_result_aggregation.py",
+        "FHD/tests/test_application/test_result_verification_engine.py",
+        "FHD/tests/test_application/test_run_state_dimensions.py",
+        "FHD/tests/test_application/test_tools_workflow_registered_branch_cov2.py",
+        "FHD/tests/test_application/test_verification_readback.py",
+        "FHD/tests/test_application/test_workflow_business_db.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
+        "FHD/tests/test_services/test_tools_workflow_registered_branch_cov2.py"
+      ]
     }
-  ]
+  ],
+  "mandatory_controls": {
+    "backend": [
+      "FHD/tests/test_application/test_agent_user_decision_pause.py",
+      "FHD/tests/test_application/test_approval_scope_binding.py",
+      "FHD/tests/test_application/test_readonly_tool_retry.py",
+      "FHD/tests/test_application/test_xiaox_binding.py",
+      "FHD/tests/test_application/test_xiaox_model_gateway.py",
+      "FHD/tests/test_application/test_xiaox_model_gateway_settlement.py",
+      "FHD/tests/test_application/test_xiaox_tool_stability.py",
+      "FHD/tests/test_routes/test_auth_component_boundaries.py",
+      "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
+      "FHD/tests/test_routes/test_mobile_employee_authority.py",
+      "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
+      "FHD/tests/test_routes/test_trial_session_authorization.py",
+      "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py"
+    ],
+    "postgresql": [
+      "FHD/tests/test_application/test_approval_persistence.py"
+    ]
+  }
 }
