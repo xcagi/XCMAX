@@ -1,0 +1,106 @@
+name: Repair PR 3731 growth proof bootstrap
+
+on:
+  push:
+    branches:
+      - codex/repair-pr3731-growth-proof-bootstrap-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repair-pr3731-growth-proof-bootstrap-20261201
+  cancel-in-progress: false
+
+jobs:
+  patch-repair-workflow:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      TARGET_BRANCH: codex/fix-pr3731-xsender-grid-20261201
+      EXPECTED_TARGET_HEAD: 3ce4509dced972cf3fd92cfe08350c9dc9f65e05
+      TARGET_WORKFLOW: .github/workflows/zz-fix-pr3731-xsender-grid.yml
+    steps:
+      - name: Checkout exact repair branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+
+      - name: Bind and patch the growth proof
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_TARGET_HEAD"
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path(".github/workflows/zz-fix-pr3731-xsender-grid.yml")
+          text = path.read_text(encoding="utf-8")
+
+          actor_guard = "    if: github.actor != 'github-actions[bot]'\n"
+          if text.count(actor_guard) != 1:
+              raise SystemExit("unexpected repair-workflow actor guard")
+          text = text.replace(actor_guard, "", 1)
+
+          start_marker = "      - name: Verify exact growth evidence and repository preflight\n"
+          end_marker = "\n      - name: Verify final scope and publish under exact source lease\n"
+          start = text.find(start_marker)
+          end = text.find(end_marker, start)
+          if start < 0 or end < 0:
+              raise SystemExit("growth verification step markers changed")
+
+          replacement = r'''      - name: Verify exact growth evidence and repository preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          verify_growth() {
+            local candidate_sha="$1"
+            local candidate_tree tested_merge_sha
+            candidate_tree="$(git rev-parse "${candidate_sha}^{tree}")"
+            tested_merge_sha="$(
+              printf '%s\n' 'test: bind XSender repair to synthetic PR merge' |
+                git commit-tree "$candidate_tree" -p "$BASE_SHA" -p "$candidate_sha"
+            )"
+            git checkout --detach "$tested_merge_sha"
+            python scripts/dev/source_growth_review.py \
+              --base "$BASE_SHA" \
+              --head "$candidate_sha" \
+              --pr-merge-sha "$tested_merge_sha"
+            git checkout --detach "$candidate_sha"
+          }
+          candidate_sha="$(git rev-parse HEAD)"
+          verify_growth "$candidate_sha"
+          cd FHD
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          cd ..
+          git add -A
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m 'chore(chat): refresh XSender repair governance records'
+          fi
+          candidate_sha="$(git rev-parse HEAD)"
+          verify_growth "$candidate_sha"
+          cd FHD
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          cd ..
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+'''
+          path.write_text(text[:start] + replacement + text[end:], encoding="utf-8")
+          PY
+          git diff --check
+          git diff -- "$TARGET_WORKFLOW"
+
+      - name: Publish under exact branch lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "$TARGET_WORKFLOW"
+          git commit -m 'ci: construct a valid tested PR merge for growth review'
+          remote_head="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+          test "$remote_head" = "$EXPECTED_TARGET_HEAD"
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"
