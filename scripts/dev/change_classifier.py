@@ -36,6 +36,8 @@ exclude 只影响 ``run_if_any_relevant`` 的相关性判定，不改变 fail-op
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -43,6 +45,148 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Only a separate, product-unchanged PR can seed the first mainline catalog.
+# Catalog contents, workflow inputs and environment variables cannot extend this list.
+SCOPE_CATALOG = "FHD/config/ci_test_scopes.json"
+CATALOG_BOOTSTRAP_PATHS = frozenset(
+    {
+        SCOPE_CATALOG,
+        "scripts/dev/change_classifier.py",
+        "scripts/dev/test_change_classifier.py",
+        "FHD/.github/workflows/ci-cd.yml",
+        ".github/workflows/fhd-ci-cd.yml",
+        "docs/CI_SSOT.md",
+        "FHD/CHANGELOG.md",
+        "FHD/metrics/line_baseline.json",
+    }
+)
+CATALOG_PRODUCT_CATEGORIES = frozenset(
+    {
+        "backend",
+        "frontend",
+        "release",
+        "macos",
+        "windows",
+        "mobile",
+        "runtime_contract",
+    }
+)
+
+
+def catalog_bootstrap(changed: list[str], head: str) -> dict | None:
+    """Validate a first, isolated catalog addition without activating its mappings.
+
+    Required guard tests validate this configuration-only change. Product suites
+    are inapplicable only when the actual merge has no product/test/dependency
+    changes; the next PR still reads its catalog exclusively from its first parent.
+    """
+    if SCOPE_CATALOG not in changed:
+        return None
+
+    def git(*arguments: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), *arguments], text=True, stderr=subprocess.PIPE
+        ).strip()
+
+    parents = [
+        line.removeprefix("parent ")
+        for line in git("cat-file", "commit", "HEAD").split("\n\n", 1)[0].splitlines()
+        if line.startswith("parent ")
+    ]
+    if len(parents) != 2 or parents[1] != head:
+        raise ValueError("catalog bootstrap requires the actual two-parent PR merge")
+    base = parents[0]
+    base_files = set(git("ls-tree", "-rz", "--name-only", base).split("\0")) - {""}
+    if SCOPE_CATALOG in base_files:
+        return None  # This one-time route cannot authorize catalog updates.
+    actual = set(
+        git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
+    ) - {""}
+    if SCOPE_CATALOG not in actual or not actual <= CATALOG_BOOTSTRAP_PATHS:
+        raise ValueError(
+            "catalog bootstrap must be isolated from product and dependency changes"
+        )
+    entries = {}
+    for line in git("ls-tree", "-r", "HEAD").splitlines():
+        mode, _, blob, path = line.split(maxsplit=3)
+        entries[path] = (mode, blob)
+    if any(path not in entries or entries[path][0] != "100644" for path in actual):
+        raise ValueError(
+            "catalog bootstrap cannot delete, redirect or make executable its inputs"
+        )
+    raw = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "show", f"HEAD:{SCOPE_CATALOG}"]
+    )
+    catalog = json.loads(raw)
+    groups = catalog.get("groups")
+    if (
+        set(catalog) != {"schema", "groups"}
+        or type(catalog.get("schema")) is not int
+        or catalog["schema"] != 1
+        or not isinstance(groups, list)
+        or not groups
+    ):
+        raise ValueError("invalid bootstrap catalog schema")
+    names, mapped = set(), set()
+    lane_roots = {
+        "backend": "FHD/tests/",
+        "frontend": "FHD/frontend/",
+        "mobile": "FHD/mobile-flutter-poc/test/",
+        "modstore": "成都修茈科技有限公司/MODstore_deploy/tests/",
+    }
+    for group in groups:
+        if (
+            not isinstance(group, dict)
+            or set(group) - {"name", "reason", "paths", *lane_roots}
+            or not isinstance(group.get("name"), str)
+            or not group["name"].strip()
+            or group["name"] in names
+            or not isinstance(group.get("reason"), str)
+            or not group["reason"].strip()
+        ):
+            raise ValueError("invalid or duplicate bootstrap catalog group")
+        names.add(group["name"])
+        for key in ("paths", *lane_roots):
+            patterns = group.get(key, [])
+            if not isinstance(patterns, list) or (key == "paths" and not patterns):
+                raise ValueError("invalid bootstrap catalog patterns")
+            for pattern in patterns:
+                if (
+                    not isinstance(pattern, str)
+                    or not pattern
+                    or pattern.startswith("/")
+                    or ".." in pattern.split("/")
+                    or "\\" in pattern
+                    or (key in lane_roots and not pattern.startswith(lane_roots[key]))
+                ):
+                    raise ValueError("unsafe bootstrap catalog pattern")
+            if key in lane_roots:
+                mapped.update(
+                    path
+                    for path in base_files
+                    if any(fnmatch.fnmatchcase(path, p) for p in patterns)
+                )
+    floor = json.loads(git("show", f"{base}:FHD/config/business_contract_floor.json"))
+    required = {
+        "FHD/" + node.split("::", 1)[0] for node in floor["required_tests"].values()
+    }
+    if not required <= base_files or not required <= entries.keys():
+        raise ValueError("missing original required business contract")
+    if not mapped:
+        raise ValueError("bootstrap catalog selects no existing contract tests")
+    # This receipt describes configuration validation, never a business-suite PASS.
+    return {
+        "measurement": "catalog-bootstrap",
+        "base_sha": base,
+        "head_sha": head,
+        "catalog_sha256": hashlib.sha256(raw).hexdigest(),
+        "mapped_base_test_files": len(mapped),
+        "business_floor_files": len(required),
+        "product_changes": False,
+        "catalog_active": False,
+    }
+
 
 # —— SSOT：目录前缀 / 文件名后缀 规则。改这里即改全局，workflow 无需改动 ——
 IRRELEVANT = {
@@ -309,7 +453,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--category", choices=sorted(CATEGORY_MODE))
-    scope.add_argument("--all", action="store_true", help="一次读取 diff 并输出全部分类")
+    scope.add_argument(
+        "--all", action="store_true", help="一次读取 diff 并输出全部分类"
+    )
     parser.add_argument("--base", default="", help="base SHA/ref（PR 用 base.sha）")
     parser.add_argument("--head", default="", help="head SHA/ref（PR 用 head.sha）")
     parser.add_argument("--json", action="store_true", help="打印机器可读结果")
@@ -323,6 +469,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--scope-report requires --all")
 
     changed = _changed_files(args.base, args.head) if args.base and args.head else []
+    bootstrap = (
+        catalog_bootstrap(changed, args.head)
+        if args.base
+        and args.head
+        and (args.all or args.category in CATALOG_PRODUCT_CATEGORIES)
+        else None
+    )
     if args.all:
         source = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
@@ -346,6 +499,10 @@ def main(argv: list[str] | None = None) -> int:
         if scope is not None:
             for lane in ("backend", "frontend"):
                 decisions[lane] = bool(scope["lanes"][lane]["tests"])
+        elif bootstrap:
+            decisions.update(
+                {category: False for category in CATALOG_PRODUCT_CATEGORIES}
+            )
         report = {
             "schema": 1,
             "source_sha": source,
@@ -355,8 +512,15 @@ def main(argv: list[str] | None = None) -> int:
             "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
             "changed_count": len(changed),
             "decisions": decisions,
-            "reason": ("changed_paths" if changed else "empty_or_unavailable_diff_run_all"),
+            "reason": (
+                "changed_paths" if changed else "empty_or_unavailable_diff_run_all"
+            ),
         }
+        if bootstrap:
+            report.update(
+                reason="catalog_bootstrap_no_product_change",
+                catalog_bootstrap=bootstrap,
+            )
         outputs = {"valid": "true", "source_sha": source}
         if scope is not None:
             report["pr_scope_sha256"] = fingerprint(scope)
@@ -364,7 +528,11 @@ def main(argv: list[str] | None = None) -> int:
             outputs[category] = str(run).lower()
             outputs[f"{category}_skip"] = str(not run).lower()
     else:
-        run = decide(args.category, changed)
+        run = (
+            False
+            if bootstrap and args.category in CATALOG_PRODUCT_CATEGORIES
+            else decide(args.category, changed)
+        )
         report = {"category": args.category, "run": run, "changed_count": len(changed)}
         outputs = {"run": str(run).lower(), "skip": str(not run).lower()}
 

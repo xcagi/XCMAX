@@ -297,6 +297,132 @@ def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
                 run.final_output[key] = run.metadata[key]
 
 
+def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, cas: bool) -> None:
+    """A hierarchy is an original-run plan, not a replaceable display projection."""
+    key, event_type = "runtime_hierarchy", "runtime.hierarchy.revised"
+    prior = previous.metadata.get(key) if previous else None
+    current = run.metadata.get(key)
+    old_events = {
+        event.event_id: event
+        for event in (previous.events if previous else [])
+        if event.event_type == event_type
+    }
+    incoming = [event for event in run.events if event.event_type == event_type]
+    owner_key, owner_event = "runtime_hierarchy_owner_run_id", "runtime.hierarchy.owner"
+    old_owner = previous.metadata.get(owner_key) if previous else None
+    owner_events = {
+        event.event_id: event
+        for event in (previous.events if previous else [])
+        if event.event_type == owner_event
+    }
+    if not cas:
+        if old_owner is None:
+            run.metadata.pop(owner_key, None)
+        else:
+            run.metadata[owner_key] = old_owner
+        if prior is None:
+            run.metadata.pop(key, None)
+        else:
+            run.metadata[key] = copy.deepcopy(prior)
+        if prior is not None or old_owner is not None:
+            # All hierarchy actions publish through the binding CAS; ordinary
+            # stale saves cannot erase their calls or free their reservations.
+            previous_runtime = previous.metadata.get("xiaox_runtime") or {}
+            runtime = run.metadata.setdefault("xiaox_runtime", {})
+            runtime["calls"] = copy.deepcopy(previous_runtime.get("calls") or {})
+            run.metadata["reserved_cost_units"] = previous.metadata.get("reserved_cost_units", 0)
+        run.events = [
+            event
+            for event in run.events
+            if (event.event_type != event_type or event.event_id in old_events)
+            and (event.event_type != owner_event or event.event_id in owner_events)
+        ]
+        return
+    new_owner = run.metadata.get(owner_key)
+    new_owner_events = [
+        event
+        for event in run.events
+        if event.event_type == owner_event and event.event_id not in owner_events
+    ]
+    for event in run.events:
+        if (
+            event.event_id in owner_events
+            and event.to_dict() != owner_events[event.event_id].to_dict()
+        ):
+            raise ValueError("persisted hierarchy owner event cannot change")
+    if old_owner is not None and new_owner != old_owner:
+        raise ValueError("original hierarchy owner cannot change")
+    if new_owner != old_owner:
+        if len(new_owner_events) != 1 or any(
+            new_owner_events[0].data.get(field) != expected
+            for field, expected in (("root_run_id", run.run_id), ("owner_run_id", new_owner))
+        ):
+            raise ValueError("hierarchy owner requires original root SQL event")
+    elif new_owner_events:
+        raise ValueError("duplicate hierarchy owner event")
+    for event in incoming:
+        if event.event_id in old_events and event.to_dict() != old_events[event.event_id].to_dict():
+            raise ValueError("persisted hierarchy revision cannot change")
+    new_events = [event for event in incoming if event.event_id not in old_events]
+    if previous and prior:
+        calls = (run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+        for call_id, original in (
+            (previous.metadata.get("xiaox_runtime") or {}).get("calls", {}).items()
+        ):
+            if original.get("goal_node_id") and any(
+                calls.get(call_id, {}).get(field) != original.get(field)
+                for field in (
+                    "goal_node_id",
+                    "hierarchy_plan_version",
+                    "hierarchy_parent_node_id",
+                    "narrowed_allowed_actions",
+                    "context_keys",
+                    "fingerprint",
+                    "child_task_id",
+                )
+            ):
+                raise ValueError("issued hierarchy action identity cannot change")
+    if current == prior:
+        if new_events:
+            raise ValueError("hierarchy revision event requires a committed plan change")
+        return
+    if previous is None or current is None or len(new_events) != 1:
+        raise ValueError("hierarchy revision requires the original snapshot CAS and event")
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        canonical_digest,
+        validate_runtime_goal,
+    )
+    from app.domain.task_lifecycle.hierarchy import revise_hierarchy
+
+    validate_runtime_goal(previous)
+    event = new_events[0]
+    contract = previous.metadata["runtime_goal_contract"]
+    runtime = previous.metadata.get("xiaox_runtime") or {}
+    expected = revise_hierarchy(
+        prior,
+        event.data.get("proposal"),
+        original_goal=contract["request"]["text"],
+        calls=runtime.get("calls") or {},
+        allowed_actions=runtime.get("allowed_actions"),
+        budget_units=previous.metadata.get("ai_cost_budget_units"),
+    )
+    expected.update(
+        owner_run_id=previous.run_id,
+        root_run_id=(previous.metadata.get("task_context") or {}).get("root_run_id")
+        or (previous.metadata.get("runtime_context") or {}).get("root_run_id")
+        or previous.run_id,
+        goal_contract_digest=contract["digest"],
+    )
+    if (
+        expected != current
+        or event.run_id != run.run_id
+        or event.data.get("version") != expected["version"]
+        or event.data.get("previous_digest") != canonical_digest(prior)
+        or event.data.get("plan_digest") != canonical_digest(expected)
+    ):
+        raise ValueError("hierarchy plan must derive from its original revision and goal")
+
+
 def preserve_run_evidence(
     run: AgentRun,
     previous: AgentRun | None,
@@ -308,6 +434,7 @@ def preserve_run_evidence(
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     _validate_run_status(run.status)
+    _preserve_hierarchy_evidence(run, previous, cas=allow_planning_replacement)
     if previous is None:
         if allow_verified_xiaox_recovery or allow_checkpoint_recovery:
             raise ValueError("恢复投影必须绑定已存在的原任务")

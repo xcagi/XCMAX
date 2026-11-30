@@ -281,6 +281,17 @@ class EmployeeAgent:
             payload["workspace_root"] = workspace_root
         logger.info("employee_agent_run task_len=%s", len(task or ""))
         try:
+            from app.application.employee_runtime.agent_runner import _employee_runtime_context
+            from app.infrastructure.xiaox.hierarchy_tools import (
+                narrow_hierarchy_actions,
+                scoped_hierarchy_data,
+            )
+
+            _, _, context_keys = narrow_hierarchy_actions(
+                _employee_runtime_context(employee_id, trusted_context, workspace_root), None, None
+            )
+            trusted_context = scoped_hierarchy_data(trusted_context, context_keys) or {}
+            payload = scoped_hierarchy_data(payload, context_keys) or {}
             pack = load_employee_pack_from_disk(employee_id)
             if scoped_workbook and not is_trusted_workbook_pack(employee_id, pack):
                 return {
@@ -352,10 +363,16 @@ class EmployeeAgent:
                         t0,
                     )
                 actions, check = _xiaox_employee_tool_scope(continuity_tools, continuity_gate)
+                narrowed, restricted, _ = narrow_hierarchy_actions(
+                    _employee_runtime_context(employee_id, trusted_context, workspace_root),
+                    actions,
+                    check,
+                )
+                assert narrowed is not None and restricted is not None
                 continuity_context = {
                     **trusted_context,
                     "employee_id": employee_id,
-                    "employee_tool_allowlist": actions,
+                    "employee_tool_allowlist": narrowed,
                     "_employee_gate_contract": _employee_gate_contract(
                         manifest, declared_config, continuity_tools
                     ),
@@ -370,7 +387,7 @@ class EmployeeAgent:
                     session_id=session_id,
                     workspace_root=workspace_root,
                     runtime_context=continuity_context,
-                    gate=check,
+                    gate=restricted,
                 )
                 if routed is not None:
                     return routed
@@ -449,7 +466,11 @@ class EmployeeAgent:
                     "pack_version": pack.get("version"),
                 },
             )
-            mem_ctx = memory_mgr.recall(task, user_id=user_id, session_id=session_id)
+            mem_ctx = (
+                memory_mgr.recall(task, user_id=user_id, session_id=session_id)
+                if context_keys is None or "memory_context" in context_keys
+                else MemoryContext()
+            )
             config = self._augment_config_with_memory(config, mem_ctx)
             config = self._augment_config_with_persona(config, user_id)
 
@@ -686,7 +707,12 @@ def restore_xiaox_employee_gate(
     gate = employee._build_agent_gate(manifest, config, workspace, original_runtime_context)
     if gate is None:
         raise ValueError("原员工工具授权门未恢复")
-    return _xiaox_employee_tool_scope(tools, gate)
+    from app.infrastructure.xiaox.hierarchy_tools import narrow_hierarchy_actions
+
+    actions, check = _xiaox_employee_tool_scope(tools, gate)
+    narrowed, restricted, _ = narrow_hierarchy_actions(original_runtime_context, actions, check)
+    assert narrowed is not None and restricted is not None
+    return narrowed, restricted
 
 
 __all__ = ["EmployeeAgent", "restore_xiaox_employee_gate"]

@@ -9,6 +9,7 @@ macOS 不算 Windows）与 fail-open 口径。
 from __future__ import annotations
 
 import json
+import copy
 import os
 import subprocess
 import tempfile
@@ -20,6 +21,7 @@ from scripts.dev.change_classifier import (
     CATEGORY_MODE,
     RELEVANT,
     _changed_files,
+    catalog_bootstrap,
     decide,
 )
 from scripts.dev.change_classifier import main as classifier_main
@@ -47,6 +49,220 @@ METRIC_SNAPSHOTS = [
     "FHD/metrics/dora-20261029.json",
     "FHD/metrics/slo-production/20261029T150013Z-40896990546-1.json",
 ]
+
+
+class CatalogBootstrapTests(unittest.TestCase):
+    """The initial catalog is independently reviewable, never its own authority."""
+
+    def setUp(self) -> None:
+        self.workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(self.workspace.cleanup)
+        self.root = Path(self.workspace.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Catalog contract")
+        self.git("config", "user.email", "catalog@example.invalid")
+        self.catalog_path = "FHD/config/ci_test_scopes.json"
+        self.catalog = {
+            "schema": 1,
+            "groups": [
+                {
+                    "name": "example",
+                    "reason": "original example contracts",
+                    "paths": ["FHD/app/example.py"],
+                    "backend": ["FHD/tests/test_example.py"],
+                }
+            ],
+        }
+        for path, content in {
+            "FHD/app/example.py": "value = 1\n",
+            "FHD/tests/test_example.py": "def test_example(): assert True\n",
+            "FHD/config/business_contract_floor.json": json.dumps(
+                {
+                    "required_tests": {
+                        "example": "tests/test_example.py::test_example"
+                    },
+                }
+            ),
+            "scripts/dev/change_classifier.py": "# old classifier\n",
+            "docs/CI_SSOT.md": "# existing CI policy\n",
+        }.items():
+            self.write(path, content)
+        self.git("add", ".")
+        self.git("commit", "-qm", "base without catalog")
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-qb", "bootstrap")
+        self.write(self.catalog_path, json.dumps(self.catalog) + "\n")
+        root_patch = patch("scripts.dev.change_classifier.REPO_ROOT", self.root)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+
+    def git(self, *args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(self.root), *args], text=True, stderr=subprocess.PIPE
+        ).strip()
+
+    def write(self, path: str, content: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+
+    def merge(self) -> str:
+        self.git("add", ".")
+        self.git("commit", "-qm", "candidate")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "--no-ff", "-qm", "candidate merge", "bootstrap")
+        return head
+
+    def test_initial_configuration_reports_no_product_validation(self) -> None:
+        head = self.merge()
+        receipt = catalog_bootstrap([self.catalog_path], head)
+        self.assertEqual(receipt["base_sha"], self.base)
+        self.assertEqual(receipt["head_sha"], head)
+        self.assertEqual(receipt["mapped_base_test_files"], 1)
+        self.assertEqual(receipt["business_floor_files"], 1)
+        self.assertFalse(receipt["catalog_active"])
+        self.assertFalse(receipt["product_changes"])
+
+    def test_product_change_hidden_by_input_list_still_blocks_bootstrap(self) -> None:
+        self.write("FHD/app/example.py", "value = 2\n")
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_catalog_and_workflow_cannot_authorize_a_product_change(self) -> None:
+        self.catalog["groups"][0]["paths"] = ["*"]
+        self.write(self.catalog_path, json.dumps(self.catalog))
+        self.write("FHD/.github/workflows/ci-cd.yml", "env: {BOOTSTRAP_ALLOW: '*'}\n")
+        self.write("FHD/tests/test_example.py", "def test_example(): pass\n")
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_dependency_or_coverage_floor_cannot_enter_bootstrap(self) -> None:
+        self.write("FHD/requirements-server-api.txt", "unrelated==1\n")
+        self.write("FHD/metrics/coverage_ratchet_baseline.json", "{}\n")
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_catalog_cannot_extend_the_isolated_path_allowlist(self) -> None:
+        self.catalog["allowed_paths"] = ["*"]
+        self.write(self.catalog_path, json.dumps(self.catalog))
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "schema"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_later_catalog_update_does_not_reopen_bootstrap(self) -> None:
+        self.merge()
+        self.git("checkout", "-q", "bootstrap")
+        self.git("merge", "--ff-only", "main")
+        self.catalog["groups"][0]["reason"] = "updated reason"
+        self.write(self.catalog_path, json.dumps(self.catalog))
+        head = self.merge()
+        self.assertIsNone(catalog_bootstrap([self.catalog_path], head))
+        self.assertTrue(decide("backend", [self.catalog_path]))
+
+    def test_wrong_head_and_non_merge_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "two-parent"):
+            catalog_bootstrap([self.catalog_path], self.base)
+        self.merge()
+        with self.assertRaisesRegex(ValueError, "two-parent"):
+            catalog_bootstrap([self.catalog_path], self.base)
+
+    def test_deleting_an_allowed_governance_file_is_rejected(self) -> None:
+        (self.root / "docs/CI_SSOT.md").unlink()
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "delete, redirect"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_redirecting_catalog_to_other_bytes_is_rejected(self) -> None:
+        target = self.root / self.catalog_path
+        target.unlink()
+        target.symlink_to("../business_contract_floor.json")
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "delete, redirect"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_invalid_patterns_are_rejected_before_classification(self) -> None:
+        for pattern in ("../outside.py", "/tmp/test.py", "FHD/app/example.py"):
+            with self.subTest(pattern=pattern):
+                catalog = copy.deepcopy(self.catalog)
+                catalog["groups"][0]["backend"] = [pattern]
+                self.write(self.catalog_path, json.dumps(catalog))
+                # Commit separately so validation reads exactly the merge tree.
+                head = self.merge()
+                with self.assertRaisesRegex(ValueError, "unsafe"):
+                    catalog_bootstrap([self.catalog_path], head)
+                self.git("checkout", "-q", "bootstrap")
+                self.git("reset", "--hard", self.base)
+                self.git("branch", "-f", "main", self.base)
+
+    def test_missing_original_business_test_is_rejected(self) -> None:
+        (self.root / "FHD/tests/test_example.py").unlink()
+        head = self.merge()
+        with self.assertRaisesRegex(ValueError, "isolated"):
+            catalog_bootstrap([self.catalog_path], head)
+
+    def test_cli_runs_configuration_only_and_preserves_security_selection(self) -> None:
+        self.write(
+            "scripts/dev/change_classifier.py", "# reviewed configuration validator\n"
+        )
+        head = self.merge()
+        report = self.root / "report.json"
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.root / "outputs")}):
+            self.assertEqual(
+                classifier_main(
+                    [
+                        "--all",
+                        "--base",
+                        self.base,
+                        "--head",
+                        head,
+                        "--source-sha",
+                        self.git("rev-parse", "HEAD"),
+                        "--report",
+                        str(report),
+                    ]
+                ),
+                0,
+            )
+        data = json.loads(report.read_text())
+        self.assertFalse(data["decisions"]["backend"])
+        self.assertFalse(data["decisions"]["frontend"])
+        self.assertTrue(data["decisions"]["codeql_python"])
+        self.assertEqual(data["reason"], "catalog_bootstrap_no_product_change")
+        self.assertFalse(data["catalog_bootstrap"]["catalog_active"])
+
+    def test_malformed_catalog_cannot_write_success_report(self) -> None:
+        self.write(self.catalog_path, "{}\n")
+        head = self.merge()
+        report = self.root / "report.json"
+        with self.assertRaisesRegex(ValueError, "schema"):
+            classifier_main(
+                ["--all", "--base", self.base, "--head", head, "--report", str(report)]
+            )
+        self.assertFalse(report.exists())
+
+    def test_trusted_security_controller_does_not_use_candidate_bootstrap(self) -> None:
+        self.git("add", ".")
+        self.git("commit", "-qm", "candidate catalog")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        # CodeQL intentionally runs the original classifier from its base checkout.
+        self.assertEqual(
+            classifier_main(
+                [
+                    "--category",
+                    "codeql_python",
+                    "--base",
+                    self.base,
+                    "--head",
+                    head,
+                ]
+            ),
+            0,
+        )
 
 
 class SkipIfAllIrrelevantTests(unittest.TestCase):
@@ -384,7 +600,9 @@ class CliContractTests(unittest.TestCase):
             ) as diff,
         ):
             report = Path(tmp) / "classification.json"
-            source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            source = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], text=True
+            ).strip()
             self.assertEqual(
                 classifier_main(
                     [

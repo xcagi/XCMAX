@@ -83,7 +83,9 @@ def attach_context_evidence(run: Any, contract: dict[str, Any]) -> None:
             )
 
 
-def _context_evidence(run: Any, context: dict[str, Any]) -> list[dict[str, Any]]:
+def _context_evidence(
+    run: Any, context: dict[str, Any], context_keys: list[str] | None = None
+) -> list[dict[str, Any]]:
     """Recall from the current actor's authority, never from caller memory fields."""
     from app.application.agent_task_context import scoped_conversation_user_id
     from app.application.ai_chat.conversation_history import authorized_memory_context
@@ -95,8 +97,10 @@ def _context_evidence(run: Any, context: dict[str, Any]) -> list[dict[str, Any]]
     if validate_actor_context(context) is not None:
         return []
     context = {**context, "conversation_id": context.get("conversation_id") or run.run_id}
-    authorized = authorized_memory_context(
-        scoped_conversation_user_id(run.user_id, context), context
+    authorized = (
+        authorized_memory_context(scoped_conversation_user_id(run.user_id, context), context)
+        if context_keys is None or "memory_context" in context_keys
+        else None
     )
     evidence: list[dict[str, Any]] = []
     if authorized is not None:
@@ -145,7 +149,7 @@ def _context_evidence(run: Any, context: dict[str, Any]) -> list[dict[str, Any]]
                 {"source": "user_memory_rag", "owner_id": owner, "status": "unavailable"}
             )
     dataset_id = str(context.get("knowledge_dataset_id") or context.get("dataset_id") or "").strip()
-    if dataset_id:
+    if dataset_id and (context_keys is None or "knowledge_context" in context_keys):
         try:
             from app.application.dataset_rag_app_service import get_dataset_rag_app_service
 
@@ -190,7 +194,7 @@ def _context_evidence(run: Any, context: dict[str, Any]) -> list[dict[str, Any]]
 
 
 def prepare_runtime_goal(
-    binding: Any, *, history: list[dict[str, Any]] | None = None
+    binding: Any, *, history: list[dict[str, Any]] | None = None, repository: Any = None
 ) -> RuntimeGoal:
     """Resolve owned attachments, never infer a plan or grant business authority."""
     from app.application.agent_orchestrator.attachment_inputs import (
@@ -204,6 +208,15 @@ def prepare_runtime_goal(
         validate_runtime_goal(run)
         return RuntimeGoal(contract=copy.deepcopy(existing))
     context = binding.context
+    from app.infrastructure.xiaox.hierarchy_tools import (
+        narrow_hierarchy_actions,
+        scoped_hierarchy_data,
+    )
+
+    _, _, context_keys = narrow_hierarchy_actions(context, None, None, repository=repository)
+    context = scoped_hierarchy_data(context, context_keys) or {}
+    if context_keys is not None and "history" not in context_keys:
+        history = []
     answered = [event for event in run.events if event.event_type == "runtime.input_answered"]
     # Only upload references cross this boundary. Paths/analysis supplied by a
     # caller remain quoted user data and cannot become verified file evidence.
@@ -211,14 +224,20 @@ def prepare_runtime_goal(
         run.metadata.get("_xiaox_input_data"),
         *(e.data.get("input_data") for e in answered),
     ]:
-        if isinstance(attached, dict) and "attachment_upload_ids" in attached:
+        if (
+            isinstance(attached, dict)
+            and "attachment_upload_ids" in attached
+            and (context_keys is None or "attachment_upload_ids" in context_keys)
+        ):
             context["attachment_upload_ids"] = copy.deepcopy(attached["attachment_upload_ids"])
     try:
         _context, artifacts = resolve_attachment_context(context)
     except AttachmentInputError as exc:
         return RuntimeGoal(contract=build_goal_contract(run, history=history), question=str(exc))
-    evidence = _context_evidence(run, context)
-    if not artifacts:
+    evidence = _context_evidence(run, context, context_keys)
+    if not artifacts and (
+        context_keys is None or {"attachments", "attachment_upload_ids"} & set(context_keys)
+    ):
         from app.application.agent_runtime.conversation_attachments import (
             EVIDENCE_SOURCE,
             conversation_upload_context,
