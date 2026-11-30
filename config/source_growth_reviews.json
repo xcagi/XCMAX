@@ -784,9 +784,9 @@
     "FHD/frontend/src/views/ChatView.vue": {
       "base_file": "FHD/frontend/src/views/ChatView.vue",
       "base_blob": "e680f0387fd7412d351074d38c86206da020b8f7",
-      "head_blob": "2051504a6c56fc922b890051334e6ffd449b6fee",
+      "head_blob": "3d2f9f84be21b54f1cf31430fa97da40b77062b7",
       "before_lines": 1206,
-      "after_lines": 1277,
+      "after_lines": 1299,
       "reason": "按用户全部修复PR阻塞并合入main的授权，在原ChatView适配锁定的官方XSender，保留原会话与账号边界；增加纯文本同步、输入法与Tab导航、真实编辑焦点和原布局样式。此项仅请求本次精确增长评审，不代表架构批准。",
       "boundary": "只保留宿主草稿、权限、语音与附件入口及薄组件适配；真实编辑与生命周期由原Vue包装器和锁定原生x-sender承担。没有第二编辑器、运行时、执行循环或交付入口；原必需检查、焦点断言与视觉阈值不变。",
       "validation": "最终交互实现的原11个定向Vitest模块218项通过，保留并复现修复快捷填入的真实焦点断言；仅补HTMLElement返回类型后vue-tsc构建检查通过。两个依赖归档以官方npm SHA-512校验后按原脚本重建，字节完全一致。真实浏览器焦点与截图验收仍待最终HEAD正式CI，未以jsdom替代。 最新作者868的原视觉采集布局已保留，候选与主干基线覆盖各6个原视觉节点均可收集；此结果不是实际浏览器执行。",

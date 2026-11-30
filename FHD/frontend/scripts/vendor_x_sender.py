@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Rebuild the MIT x-sender 1.4.6 lifecycle patch from its exact npm tarball.
 
-Only scheduler disposal, post-await liveness and the capture-phase blur cleanup
-change. Exceptions from a live callback still reject its original promise.
+Scheduler disposal, post-await liveness, malformed browser input normalization and
+the capture-phase blur cleanup change. Live callback exceptions still reject.
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ PATCHES = [
     {
         "label": "Retain the input continuation boundary outside the return expression",
         "pattern": "const e=this.chat.getSelection(),i=e.focusNode,s=this.findNode(i);return s&&",
-        "next": "if(xcagiDisposedSenders.has(this.chat))return false;const e=this.chat.getSelection(),i=e.focusNode,s=this.findNode(i);s&&"
+        "next": "if(xcagiDisposedSenders.has(this.chat))return false;const e=this.chat.getSelection(),i=e.focusNode;let s=this.findNode(i);if(s&&\"Grid\"===s.type&&0===s.$el.children.length){const xcagiText=s.$el.textContent||\"\";s.renderChildren([{type:\"Write\",text:xcagiText}],false);s=s.children[0];s.focus(xcagiText.length)}s&&"
     },
     {
         "label": "Do not publish input changes after disposal",
@@ -145,7 +145,7 @@ def build(source: Path, output: Path) -> str:
         name = f"package/lib/XSender.{suffix}"
         files[name] = patch_source(files[name].decode(), module).encode()
     package = json.loads(files["package/package.json"])
-    package["version"] = "1.4.6-xcagi.1"
+    package["version"] = "1.4.6-xcagi.2"
     files["package/package.json"] = (json.dumps(package, ensure_ascii=False, indent=2) + "\n").encode()
     return write_archive(files, output)
 
@@ -206,5 +206,5 @@ if __name__ == "__main__":
     parser.add_argument("--vue-package", action="store_true", help="Bind Vue 2.0.3 to its declared locked x-sender dependency")
     args = parser.parse_args()
     builder = build_vue if args.vue_package else build
-    version = "2.0.3+xcagi.1" if args.vue_package else "1.4.6-xcagi.1"
+    version = "2.0.3+xcagi.1" if args.vue_package else "1.4.6-xcagi.2"
     print(json.dumps({"version": version, "integrity": builder(args.source, args.output)}))

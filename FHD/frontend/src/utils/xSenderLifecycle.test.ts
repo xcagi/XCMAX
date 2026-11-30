@@ -6,7 +6,10 @@ import { XSender as VueXSender } from 'vue-element-plus-x'
 describe('native XSender lifecycle', () => {
   const cleanup: Array<() => void> = []
   afterEach(() => {
-    cleanup.splice(0).reverse().forEach(dispose => dispose())
+    cleanup
+      .splice(0)
+      .reverse()
+      .forEach((dispose) => dispose())
     vi.restoreAllMocks()
   })
 
@@ -15,7 +18,10 @@ describe('native XSender lifecycle', () => {
     document.body.appendChild(container)
     const sender = new XSender(container, { tipConfig: false, autoFocus: false })
     const destroy = sender.destroy.bind(sender)
-    cleanup.push(() => { destroy(); container.remove() })
+    cleanup.push(() => {
+      destroy()
+      container.remove()
+    })
     return { sender, container, destroy }
   }
 
@@ -24,7 +30,10 @@ describe('native XSender lifecycle', () => {
     document.body.appendChild(container)
     const changed = vi.fn()
     const wrapper = mount(VueXSender, { attachTo: container, props: { tipConfig: false, onChange: changed } })
-    cleanup.push(() => { wrapper.unmount(); container.remove() })
+    cleanup.push(() => {
+      wrapper.unmount()
+      container.remove()
+    })
     expect(wrapper.vm.getPlugin()).toBe(XSender)
     const sender = wrapper.vm.getSender()!
     const pending = sender.reset({ chatNode: [[{ type: 'Write', text: '原 Vue 草稿' }]], clearHistory: true })
@@ -95,7 +104,7 @@ describe('native XSender lifecycle', () => {
     await sender.reset({ chatNode: [[{ type: 'Write', text: '已选草稿' }]], clearHistory: true })
     sender.getSelection().selectAllChildren(sender.chatElement.richText)
     const event = new Event('paste', { bubbles: true, cancelable: true })
-    Object.defineProperty(event, 'clipboardData', { value: { getData: (kind: string) => kind === 'text/plain' ? '新草稿' : '' } })
+    Object.defineProperty(event, 'clipboardData', { value: { getData: (kind: string) => (kind === 'text/plain' ? '新草稿' : '') } })
     sender.chatElement.richText.dispatchEvent(event)
     const pending = sender.nextTick()
     destroy()
@@ -120,7 +129,33 @@ describe('native XSender lifecycle', () => {
     }
   })
 
-  it.each(['throw', 'reject'] as const)('propagates a live callback %s instead of swallowing it', async mode => {
+  it('normalizes a browser-replaced grid before publishing native input', async () => {
+    const { sender } = create()
+    await sender.reset({ chatNode: [[{ type: 'Write', text: '旧草稿' }]], clearHistory: true })
+    const editor = sender.chatElement.richText
+    const grid = editor.firstElementChild as HTMLElement
+    grid.textContent = 'warm startup'
+    const selection = sender.getSelection()
+    const range = document.createRange()
+    range.selectNodeContents(grid)
+    range.collapse(false)
+    selection.removeAllRanges()
+    selection.addRange(range)
+    const unhandled = vi.fn()
+    window.addEventListener('unhandledrejection', unhandled)
+    try {
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: 'warm startup' }))
+      await sender.nextTick()
+      await flushPromises()
+      expect(sender.getText()).toBe('warm startup')
+      expect(grid.querySelector('[data-set-richtype="richWrite"]')).not.toBeNull()
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('unhandledrejection', unhandled)
+    }
+  })
+
+  it.each(['throw', 'reject'] as const)('propagates a live callback %s instead of swallowing it', async (mode) => {
     const { sender } = create()
     const failure = new Error('original callback failure')
     const pending = sender.nextTick(() => {

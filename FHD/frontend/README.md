@@ -18,7 +18,7 @@ npm run test:e2e
 
 聊天输入复用 [Element Plus X](https://github.com/element-plus-x/Element-Plus-X/tree/v2.0.3) 的 `vue-element-plus-x@2.0.3` `XSender`（MIT），底层为 [x-sender](https://github.com/WengJianFei/x-sender) `1.4.6`（MIT）。宿主仅负责原会话草稿、纯文本同步、输入法与 Tab 焦点导航保护、无障碍属性和原输入区尺寸、字体及焦点环；依赖精确版本与完整性由锁文件记录。
 
-`compat-x-sender.tgz` 是同一上游 `x-sender@1.4.6` 的 `1.4.6-xcagi.1` 生命周期补丁，原 LICENSE、类型和 CSS 保持原件。它在销毁前取消待执行帧，并在重置、输入和选区替换的异步恢复点停止已销毁实例；正常回调异常仍沿原 Promise 拒绝。`scripts/vendor_x_sender.py` 列出 ESM/UMD 的精确替换，校验原 npm SHA-512 并可确定性重建：
+`compat-x-sender.tgz` 是同一上游 `x-sender@1.4.6` 的 `1.4.6-xcagi.2` 生命周期补丁，原 LICENSE、类型和 CSS 保持原件。它在销毁前取消待执行帧，在重置、输入和选区替换的异步恢复点停止已销毁实例，并在浏览器或自动化把受管理 Grid 直接替换为纯文本时先恢复 Write 节点结构；正常回调异常仍沿原 Promise 拒绝。`scripts/vendor_x_sender.py` 列出 ESM/UMD 的精确替换，校验原 npm SHA-512 并可确定性重建：
 
 ```bash
 npm pack x-sender@1.4.6 --ignore-scripts
