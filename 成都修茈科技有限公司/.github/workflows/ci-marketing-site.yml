@@ -107,6 +107,21 @@ jobs:
         run: python3 scripts/evidence_assets.py materialize
       - name: Capability acceptance completeness and page integrity gate
         run: python3 scripts/build_capability_center.py --check
+      - name: Regenerate drifted capability pages for repair artifact
+        if: failure()
+        run: |
+          python3 scripts/build_capability_center.py
+          mkdir -p "$RUNNER_TEMP/regenerated-capability-pages"
+          cp capabilities/feature/base-web-admin.html "$RUNNER_TEMP/regenerated-capability-pages/"
+          cp capabilities/feature/base-install-guide.html "$RUNNER_TEMP/regenerated-capability-pages/"
+          cp capabilities/feature/base-settings.html "$RUNNER_TEMP/regenerated-capability-pages/"
+      - name: Upload regenerated capability pages
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regenerated-capability-pages-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/regenerated-capability-pages
+          if-no-files-found: error
       - name: Decode every capability evidence video
         run: |
           sudo apt-get update -qq && sudo apt-get install -y ffmpeg
