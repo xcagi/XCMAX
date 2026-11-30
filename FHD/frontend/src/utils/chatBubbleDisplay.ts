@@ -1,19 +1,11 @@
 /** Cursor 式聊天气泡展示：剥离泄漏的工具参数 JSON，转为可读 chip。 */
 
 import { chatMarkdownFromContent } from '@/utils/sanitizeHtml'
+import { actionDisplayName, toolDisplayName } from '@/utils/toolLabels'
 
 export type ToolInvocationChip = {
   label: string
   detail?: string
-}
-
-const ACTION_LABELS: Record<string, string> = {
-  read: '读取',
-  convert: '转换',
-  write: '写入',
-  import: '导入',
-  analyze: '分析',
-  upload: '上传',
 }
 
 export function plainTextFromMessageContent(raw: string | undefined | null): string {
@@ -49,13 +41,13 @@ export function formatToolInvocationChip(obj: Record<string, unknown>): ToolInvo
     .toLowerCase()
   const fp = String(obj.file_path || obj.path || obj.excel_path || '').trim()
   const fileName = fp.split('/').pop() || fp
-  const actionLabel = ACTION_LABELS[action] || action
+  const actionLabel = action ? actionDisplayName(action) : ''
 
   if (fileName && actionLabel) return { label: actionLabel, detail: fileName }
   if (fileName) return { label: '文件', detail: fileName }
   const tool = String(obj.tool_id || obj.tool || obj.tool_name || '').trim()
-  if (tool && actionLabel) return { label: tool, detail: actionLabel }
-  if (tool) return { label: tool }
+  if (tool && actionLabel) return { label: toolDisplayName(tool), detail: actionLabel }
+  if (tool) return { label: toolDisplayName(tool) }
   return { label: '工具调用' }
 }
 

@@ -20,6 +20,7 @@
 
 import type { AgentRunEvent, ExecutionObservation } from '@/api/agentRuns'
 import { normalizeTaskDisplayText } from '@/utils/chatTaskLabels'
+import { actionDisplayName, toolDisplayName } from '@/utils/toolLabels'
 import { asString, asNonNegativeNumber, asRecord } from '@/utils/typeGuards'
 
 export type TracePhaseKind = 'planner' | 'tool' | 'run'
@@ -430,8 +431,8 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
         node_id: nodeId,
         tool_id: toolId,
         action,
-        title: toolId ? `工具调用 · ${toolId}` : '工具调用',
-        subtitle: action || undefined,
+        title: toolId ? `工具调用 · ${toolDisplayName(toolId)}` : '工具调用',
+        subtitle: action ? actionDisplayName(action) : undefined,
         params_json: safeParamsJson(data),
         observations: [],
         waiting_approval: false,
@@ -456,6 +457,8 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
         }
       } else {
         // 没找到对应 started，补一条紧凑 tool phase
+        const fallbackToolId = pickString(data, 'tool_id', 'tool')
+        const fallbackAction = pickString(data, 'action', 'name')
         phases.push({
           ...observation,
           kind: 'tool',
@@ -464,9 +467,10 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
           started_at: asString(ev.created_at),
           duration_ms: pickNumber(data, 'duration_ms'),
           node_id: nodeId,
-          tool_id: pickString(data, 'tool_id', 'tool'),
-          action: pickString(data, 'action', 'name'),
-          title: pickString(data, 'tool_id', 'tool') || '工具调用',
+          tool_id: fallbackToolId,
+          action: fallbackAction,
+          title: fallbackToolId ? toolDisplayName(fallbackToolId) : '工具调用',
+          subtitle: fallbackAction ? actionDisplayName(fallbackAction) : undefined,
           params_json: safeParamsJson(data),
           output_preview: failed ? undefined : safeOutputPreview(data),
           error: failed ? toolFailureReason(data, ev.message) : undefined,
