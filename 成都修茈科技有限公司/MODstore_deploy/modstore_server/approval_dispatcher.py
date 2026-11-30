@@ -161,7 +161,12 @@ def deploy_staged_change(
     except RECOVERABLE_ERRORS:
         logger.exception("public action board after deploy failed staged_id=%s", staged_id)
 
-    # 自动 merge PR（若启用）
+    # 部署结果与主线集成分别记录；本入口不再自行安排合并。
+    pr_integration: Dict[str, Any] = {
+        "status": "NOT_REQUESTED",
+        "reason": "auto_pr_disabled",
+        "branch": branch,
+    }
     auto_pr = os.environ.get("MODSTORE_AUTO_PR_ENABLED", "1").strip().lower() in (
         "1",
         "true",
@@ -170,15 +175,22 @@ def deploy_staged_change(
     )
     if auto_pr:
         try:
-            _maybe_merge_pr(branch, human_approved_by=human_approved_by)
-        except RECOVERABLE_ERRORS as _merr:
-            logger.warning("auto PR merge failed for branch %s: %s", branch, _merr)
+            pr_integration = _maybe_merge_pr(branch, human_approved_by=human_approved_by)
+        except RECOVERABLE_ERRORS as exc:
+            logger.warning("PR integration status unavailable for branch %s: %s", branch, exc)
+            pr_integration = {
+                "ok": False,
+                "status": "BLOCKED",
+                "error": "integration_status_unavailable",
+                "branch": branch,
+            }
 
     return {
         "ok": True,
         "audit_ids": audit_ids,
         "probe_audit_id": probe_id,
         "post_deploy_smoke": smoke,
+        "pr_integration": pr_integration,
     }
 
 
@@ -325,11 +337,8 @@ def _finalize_token_audit(token_id: int, audit_ids: List[int]) -> None:
 
 
 def _maybe_merge_pr(branch: str, *, human_approved_by: str = "") -> Dict[str, Any]:
-    """尝试 merge 对应分支的 PR（CI 通过后）。"""
-    import subprocess
-
+    """兼容原调用并保留风险审计；主线合入只由既有集成队列执行。"""
     from modstore_server.autonomy_guard_delegate import evaluate_risk
-    from modstore_server.integrations.ops_action_handlers import repo_root
 
     decision = evaluate_risk(
         "self_heal_pr_merge",
@@ -341,25 +350,20 @@ def _maybe_merge_pr(branch: str, *, human_approved_by: str = "") -> Dict[str, An
         action_id=f"staged-pr-merge:{branch}",
         source="approval_dispatcher.auto_merge",
     )
+    result = {
+        "ok": False,
+        "status": "BLOCKED",
+        "branch": branch,
+        "risk_decision": decision.to_dict(),
+    }
     if not decision.allowed:
         logger.info("autonomy_guard blocked PR merge for branch %s: %s", branch, decision.reason)
-        return {"ok": False, "risk_decision": decision.to_dict()}
-    root = repo_root()
-    proc = subprocess.run(
-        ["gh", "pr", "merge", "--merge", "--auto", branch],
-        cwd=str(root),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        logger.info("auto merge PR for branch %s: %s", branch, proc.stderr[:200])
-        return {
-            "ok": False,
-            "error": proc.stderr[:200],
-            "risk_decision": decision.to_dict(),
-        }
-    return {"ok": True, "risk_decision": decision.to_dict()}
+        return result
+    return {
+        **result,
+        "error": "integration_queue_required",
+        "queue": "XCMAX_MAIN_MERGE_QUEUE",
+    }
 
 
 def handle_incoming_approval_email(*, from_addr: str, body: str, message_id: str) -> Dict[str, Any]:
