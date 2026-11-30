@@ -87,7 +87,9 @@ def _shape(value: Any, identities: dict[str, str], key: str = "") -> Any:
     return {"type": type(value).__name__}
 
 
-def _method(proposal: dict[str, Any]) -> dict[str, Any] | None:
+def _method(
+    proposal: dict[str, Any], original_nodes: list[dict[str, Any]]
+) -> dict[str, Any] | None:
     """Keep capability selectors and graph semantics, omit concrete business data."""
     nodes = proposal.get("nodes")
     if not isinstance(nodes, list) or not nodes or any(not isinstance(n, dict) for n in nodes):
@@ -95,6 +97,7 @@ def _method(proposal: dict[str, Any]) -> dict[str, Any] | None:
     pending = {str(node.get("node_id") or ""): node for node in nodes}
     if "" in pending or len(pending) != len(nodes):
         return None
+    positions = {str(node["node_id"]): index for index, node in enumerate(nodes)}
     signatures: dict[str, str] = {}
     descriptions: dict[str, dict[str, Any]] = {}
     while pending:
@@ -108,6 +111,9 @@ def _method(proposal: dict[str, Any]) -> dict[str, Any] | None:
         staged = []
         for identity, node in ready:
             description = {
+                # Distinct equal-shaped nodes still have separate output roles.
+                # Frozen recipe order survives arbitrary node-id renaming.
+                "node_position": positions[identity],
                 "tool_id": node.get("tool_id"),
                 "action": node.get("action"),
                 "params": _shape(node.get("params") or {}, signatures),
@@ -146,12 +152,43 @@ def _method(proposal: dict[str, Any]) -> dict[str, Any] | None:
             for branch in node.get("branches") or []
         ]
     outputs = proposal.get("output_sources") or {}
+    replacements = proposal.get("replacements") or {}
+    original_slots = [
+        str(node.get("node_id") or "")
+        for node in original_nodes
+        if node.get("node_id") in replacements
+    ]
+    if set(original_slots) != set(replacements) or len(original_slots) != len(replacements):
+        return None
+    if set(outputs) != set(replacements):
+        return None
+    # Output slots are roles in the frozen original graph, not a bag of
+    # replacement outputs. Preserve each role's mapping without retaining random
+    # node ids or concrete customer/file values across otherwise identical tasks.
+    slots = {identity: index for index, identity in enumerate(original_slots)}
     return {
         "nodes": sorted(descriptions.values(), key=canonical_hash),
-        "output_sources": sorted(
-            signatures.get(str(value), "external") for value in outputs.values()
-        ),
+        "replacements": [
+            {
+                "slot": slots[identity],
+                "nodes": sorted(
+                    signatures.get(str(value), "external") for value in replacements[identity]
+                ),
+                "output_source": signatures.get(str(outputs[identity]), "external"),
+            }
+            for identity in original_slots
+        ],
     }
+
+
+def _method_at(run: AgentRun, history: dict[str, Any]) -> dict[str, Any] | None:
+    proposal = history.get("proposal") or {}
+    original = (history.get("plan") or {}).get("nodes")
+    if not isinstance(original, list):
+        identities = set(proposal.get("replacements") or {})
+        original = [step.to_dict() for step in run.steps if step.node_id in identities]
+    return _method(proposal, original)
+
 
 def _baseline(run: AgentRun) -> dict[str, Any] | None:
     from app.application.agent_orchestrator.plan_revision import (
@@ -213,7 +250,7 @@ def _sample(run: AgentRun) -> dict[str, Any] | None:
     baseline = _baseline(run)
     if not history or baseline is None:
         return None
-    method = _method(history[-1].get("proposal") or {})
+    method = _method_at(run, history[-1])
     if method is None:
         return None
     replacements = {
@@ -400,10 +437,13 @@ def _adverse(
                 None,
             )
             if history is None:
-                continue
-            actual = _method(history.get("proposal") or {})
+                return run.run_id
+            actual = _method_at(run, history)
             if actual is None or canonical_hash(actual) != sample["strategy_digest"]:
-                continue
+                # This original adoption was already matched to the policy.
+                # Missing or changed subsequent evidence is uncertainty, never
+                # permission to pretend the adopted execution did not happen.
+                return run.run_id
             observed = samples.get(run.run_id)
             if _uncertain(run) or _adopted_outcome_unverified(run, history) or (
                 run.status in {"completed", "failed", "timed_out", "blocked", "unknown", "cancelled", "rejected"}
@@ -633,7 +673,7 @@ def bind_recovery_strategy(
     if not advice or not history:
         return
     latest = history[-1]
-    actual = _method(latest.get("proposal") or {})
+    actual = _method_at(candidate, latest)
     if actual is None or canonical_hash(actual) != advice["strategy_digest"]:
         return
     data = {
