@@ -23,6 +23,7 @@ from app.application.agent_runtime.goal_verification_task import (
 )
 from app.application.agent_runtime.goal_verification_task import (
     restore_review_repair,
+    review_input_identity,
     review_repair_checkpoint,
 )
 from app.application.agent_runtime.instructions import GOAL_REVIEW_RULES as _RULES
@@ -42,7 +43,11 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_goal_review,
     validate_runtime_goal,
 )
-from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_state
+from app.domain.task_lifecycle.agent_runtime_results import (
+    hierarchy_review_state,
+    model_unsettled,
+    receipt_state,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
@@ -344,6 +349,7 @@ def verify_runtime_goal(
     if contract["scope"].get("plan_delivery_version") == 1:
         output = plan_delivery.output if plan_delivery else ""
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
+    hierarchy = hierarchy_review_state(binding.run.metadata, rows)
     report: dict[str, Any] = {
         "protocol": GOAL_PROTOCOL,
         "verifier_version": VERIFIER_VERSION,
@@ -358,9 +364,9 @@ def verify_runtime_goal(
         "error_code": "goal_verification_unavailable",
         "attempts": [],
     }
-    input_identity = {
-        key: report[key] for key in ("goal_digest", "evidence_digest", "response_digest")
-    }
+    if hierarchy is not None:
+        report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
+    input_identity = review_input_identity(report)
     if replay_response is not None and (
         replay_response.get("state") != "response_received"
         or replay_response.get("verifier_version") != VERIFIER_VERSION
@@ -412,6 +418,17 @@ def verify_runtime_goal(
             error_code="goal_evidence_conflict", feedback="原任务的执行回执身份冲突，不能核验完成。"
         )
         return _finish_report(report)
+    if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
+        report.update(
+            error_code=hierarchy.get("error_code") or "hierarchy_incomplete",
+            feedback="层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
+            pending_goal_node_ids=[
+                key
+                for key, node in hierarchy.get("nodes", {}).items()
+                if not node.get("child_node_ids") and node.get("state") != "verified"
+            ],
+        )
+        return _finish_report(report)
     if repair_context and replay_response is None:
         return _finish_report(report)
     if contract["scope"].get("plan_delivery_version") == 1:
@@ -448,6 +465,7 @@ def verify_runtime_goal(
         isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
         and previous.get("status") in {"verified", "needs_work"}
+        and previous.get("hierarchy_digest") == report.get("hierarchy_digest")
     ):
         coverage = goal_report_coverage(contract, rows, output, answers, previous)
         # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
@@ -579,6 +597,27 @@ def verify_runtime_goal(
         "response": output,
         "output_schema": schema,
     }
+    if hierarchy is not None:
+        payload["task_hierarchy"] = {
+            **{
+                key: hierarchy[key]
+                for key in ("version", "hierarchy_digest", "root_node_id", "all_business_verified")
+            },
+            "dependency_digest": canonical_digest(hierarchy["execution_dependencies"]),
+            "nodes": {
+                key: {
+                    **{field: node[field] for field in ("parent_node_id", "kind", "state")},
+                    "evidence_ids": sorted(
+                        {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
+                    ),
+                }
+                for key, node in hierarchy["nodes"].items()
+            },
+        }
+        payload["rules"].append(
+            "任务树是执行者提交的目标组织方式，不定义验收范围。逐层对照独立业务回执核验，"
+            "再独立检查全部原始请求与约束；已核验子节点不能替代原始目标完整性判断。"
+        )
     if repair_context:
         payload["review_repair"] = repair_context["wire"]
     if file_evidence is not None:
@@ -626,7 +665,14 @@ def verify_runtime_goal(
                 break
             if attempt and (consume_format_retry is None or not consume_format_retry()):
                 break
-            if attempt and not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if attempt and not _current_review_inputs(
+                binding,
+                contract,
+                snapshot,
+                rows,
+                output,
+                hierarchy_digest=report.get("hierarchy_digest"),
+            ):
                 report.update(
                     error_code="goal_verification_evidence_changed",
                     feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
@@ -715,7 +761,14 @@ def verify_runtime_goal(
                     }
                 )
             diagnostic.update(response_id=raw.get("id"), response_status=raw.get("status"))
-            if not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if not _current_review_inputs(
+                binding,
+                contract,
+                snapshot,
+                rows,
+                output,
+                hierarchy_digest=report.get("hierarchy_digest"),
+            ):
                 diagnostic["state"] = "evidence_changed"
                 report.update(
                     error_code="goal_verification_evidence_changed",

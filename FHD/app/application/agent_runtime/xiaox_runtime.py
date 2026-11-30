@@ -28,6 +28,7 @@ from app.application.agent_runtime.goal_verification_task import (
     finish_verification,
     interrupted_verification,
     resumable_verification,
+    review_input_identity,
     save_verification_progress,
     verify_artifact_bytes,
 )
@@ -49,6 +50,12 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result as _base_result,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
+    classification_metadata,
+    hierarchy_review_state,
+    released_runtime_artifacts,
+    withhold_runtime_output,
+)
+from app.domain.task_lifecycle.agent_runtime_results import (
     classify_runtime_result as _classify,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
@@ -62,10 +69,6 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_verified as _receipt_verified,
-)
-from app.domain.task_lifecycle.agent_runtime_results import (
-    released_runtime_artifacts,
-    withhold_runtime_output,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
     runtime_failure_diagnostics as _failure_diagnostics,
@@ -222,13 +225,45 @@ def _budget_stop_reason(binding: Any) -> str:
 
 
 def _classification_metadata(binding: Any) -> dict[str, Any]:
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
+    return classification_metadata(binding.run)
 
+
+def _hierarchy_feedback(binding: Any, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return host tree facts, not a synthesized independent review judgment."""
+    hierarchy = hierarchy_review_state(binding.run.metadata, rows)
+    if hierarchy is None or hierarchy.get("all_business_verified") is True:
+        return None
+    if hierarchy.get("error_code"):
+        raise XiaoxBindingError("hierarchy_invalid", "原任务层级证据无法核对")
+    from app.domain.task_lifecycle.hierarchy import hierarchy_view
+
+    page = hierarchy_view(hierarchy, limit=8)
+    pending = [
+        key
+        for key, node in hierarchy["nodes"].items()
+        if not node["child_node_ids"] and node["state"] != "verified"
+    ]
     return {
-        **binding.metadata,
-        "goal_contract": binding.run.metadata.get("runtime_goal_contract"),
-        "goal_verification": binding.run.metadata.get("runtime_goal_verification"),
-        "goal_answers": goal_answers(binding.run),
+        "feedback": "原任务层级尚未完成。调用 task_plan_read 和 task_plan_revise 按需细化或修订未执行目标，"
+        "用 pending_goal_node_ids 按节点读取完整目标，按 next_offset 翻页；"
+        "通过原工具入口执行就绪原子目标，仅在全部回执核验后提交完整结果。",
+        "hierarchy_digest": hierarchy["hierarchy_digest"],
+        "hierarchy_version": hierarchy["version"],
+        "pending_goal_node_ids": pending,
+        "pending_goal_count": len(pending),
+        "hierarchy_page": {
+            **{key: page[key] for key in ("total_nodes", "offset", "next_offset", "truncated")},
+            "nodes": {
+                key: {field: node[field] for field in ("parent_node_id", "kind", "state")}
+                for key, node in page["nodes"].items()
+            },
+        },
+        "completed_goal_node_ids": [
+            key for key, node in hierarchy["nodes"].items() if node["state"] == "verified"
+        ],
+        "constraints": "保留已执行任务及原回执；不重做已完成或未知写入。"
+        "原始目标、权限、审批、全局预算及递归限制继续生效，达到限制保持未完成。",
+        "required_channel": "host_tools",
     }
 
 
@@ -426,14 +461,7 @@ async def run_xiaox_agent(
                         "verifier_version": VERIFIER_VERSION,
                         "response_digest": canonical_digest(raw),
                         "attempt": 1,
-                        "input": {
-                            key: job[key]
-                            for key in (
-                                "goal_digest",
-                                "evidence_digest",
-                                "response_digest",
-                            )
-                        },
+                        "input": review_input_identity(job),
                     }
                     break
 
@@ -483,15 +511,30 @@ async def run_xiaox_agent(
         mutate(checkpoint_review)
         return review
 
-    async def recover_without_review(output, rows, channel):
+    async def recover_without_review(output, rows, channel, *, hierarchy=None):
         decision = ""
 
         def stalled(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal decision
             from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
-            decision = note_no_progress(run, metadata, rows, channel)
-            if channel != "reply":
+            state = metadata[CONTROL_KEY]
+            if hierarchy and state.get("last_hierarchy_feedback") != hierarchy["hierarchy_digest"]:
+                # A committed refinement permits another original execution turn.
+                # It is never a business fact and replenishes none of the budgets.
+                state["last_hierarchy_feedback"] = hierarchy["hierarchy_digest"]
+                decision = "hierarchy_progress"
+                run.add_event(
+                    "runtime.hierarchy.pending",
+                    "原任务继续细化或执行未核验目标",
+                    {
+                        "version": hierarchy["hierarchy_version"],
+                        "pending_node_ids": hierarchy["pending_goal_node_ids"],
+                    },
+                )
+            else:
+                decision = note_no_progress(run, metadata, rows, channel)
+            if channel not in {"reply", "hierarchy_incomplete"}:
                 # Keep evidence of the rejected envelope without exposing it as
                 # a user reply or accepting it as a second business tool channel.
                 outputs = metadata[CONTROL_KEY].setdefault("quarantined_outputs", [])
@@ -523,8 +566,8 @@ async def run_xiaox_agent(
         # a candidate reply to review those receipts before reusing missing-goal
         # instructions; do not repeat a write that may now be satisfied.
         new_facts = decision == "progress"
-        feedback = None if new_facts else _compensation_feedback(current, rows)
-        payload = json.loads(feedback) if feedback else {}
+        feedback = None if new_facts or hierarchy else _compensation_feedback(current, rows)
+        payload = hierarchy or (json.loads(feedback) if feedback else {})
         state = current.metadata[CONTROL_KEY]
         return json.dumps(
             {
@@ -539,7 +582,7 @@ async def run_xiaox_agent(
                 },
                 "strategy": STRATEGIES[state["strategy"]],
                 "required_channel": "host_tools"
-                if requires_actions(state) and not new_facts
+                if hierarchy or (requires_actions(state) and not new_facts)
                 else "reply",
                 "new_receipts_require_review": new_facts,
                 "rejected_output_channel": channel,
@@ -1028,7 +1071,12 @@ async def run_xiaox_agent(
         binding = store.get(run_id)
         if not binding.run.metadata.get("runtime_goal_contract"):
             async with asyncio.timeout(timeout):
-                goal = await asyncio.to_thread(prepare_runtime_goal, binding, history=history)
+                goal = await asyncio.to_thread(
+                    prepare_runtime_goal,
+                    binding,
+                    history=history,
+                    repository=getattr(store, "repository", None),
+                )
 
             def bind_goal(run: AgentRun, metadata: dict[str, Any]) -> None:
                 store._validate_current(run, metadata, generation)
@@ -1118,7 +1166,12 @@ async def run_xiaox_agent(
         elif store.get(run_id).metadata.get("waiting_input"):
             runtime_status = "completed"
         else:
-            goal_feedback = _compensation_feedback(binding, rows)
+            hierarchy_feedback = _hierarchy_feedback(binding, rows)
+            goal_feedback = (
+                json.dumps(hierarchy_feedback, ensure_ascii=False)
+                if hierarchy_feedback
+                else _compensation_feedback(binding, rows)
+            )
             remaining = float(binding.metadata["deadline_at"]) - time.time()
             if remaining <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
@@ -1381,6 +1434,15 @@ async def run_xiaox_agent(
                             )
                         ):
                             break
+                        if hierarchy_feedback := _hierarchy_feedback(binding, rows):
+                            texts.clear()
+                            goal_feedback = await recover_without_review(
+                                output,
+                                rows,
+                                "hierarchy_incomplete",
+                                hierarchy=hierarchy_feedback,
+                            )
+                            continue
                         plan_delivery = None
                         if structured_plan:
                             plan_delivery = await asyncio.to_thread(

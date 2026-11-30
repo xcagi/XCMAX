@@ -575,3 +575,120 @@ python -m pytest \
 解释器 Python 3.12.14，关键依赖 pytest 9.1.1 / pytest-asyncio 1.4.0 / anyio 4.14.2 / openai 2.45.0 / SQLAlchemy 2.0.51；沿现有隔离 venv 的 system-site-packages 使用其余已安装库（如 numpy 2.3.5），**未执行完整 uv sync**，208 个实际 distribution 版本另存 `environment-versions.json`。早期 pytest 插件版本冲突、缺 openai/bm25s 的导入失败完整保留，不当业务缺陷或通过数。未加 xfail/skip、未降仓库 warnings-as-error、未改测试或 CI 阈值；本次 `--no-cov` 不提供覆盖率证明。
 
 真实供应商/原生 CLI 资格、精确 tokenizer 与媒体 token、模型业务意图准确率、PostgreSQL、四端真机、全仓测试/覆盖率、部署与同 SHA 业务验收均为 **UNVERIFIED**。本地 HTTP transport/模型/搜索边界使用受控替代；SQL、范围与现役调用链的测试只证明各自注明的边界。任何未执行现役节点只作静态映射，不计通过。
+
+## 11. 002 层级任务自主分解与统一内核衔接
+
+### 11.1 范围、身份与唯一执行链
+
+本节对应 002.01–002.48。审计基线是 main `6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc`；实施从 #3809 `654e06268910c11e99ea452c68bc1a5a942418be` 开始，沿用其已收敛的 canonical 入口。#3802、#3805、#3820 的架构方向用于约束接缝，不能将这些来源或其他候选的测试回执计作本次验收。合并主干更新、最终提交及测试身份以本 PR 的冻结验证记录为准。
+
+Codex 通过原工具目录自动发现 `task_plan_read` 与 `task_plan_revise`。简单目标可以沿原 `execute_action` 直接执行，不强制先建树，不继承旧 `_split` 的三个子任务下限。复杂目标由同一 SDK 决定策略、节点数量、细化顺序和停止条件；宿主只校验边界，不生成替代计划、不执行规划循环。一次提交可以只有一个子目标，可以先建立复合目标再逐层细化。
+
+目标树保存在原 AgentRun 的 `metadata.runtime_hierarchy`；根运行只保存唯一的 `runtime_hierarchy_owner_run_id`，防止后代和兄弟各建一套可绕开全局限制的计划。`parent_node_id` 表示目标归属，`execution_dependencies` 表示展开后的叶节点执行依赖，两者分开。逻辑复合节点不是另一个执行器：原子节点绑定现有 call、task 和单动作 run，仍经原统一派工、LangGraph、AgentToolExecutor、审批及业务读回。没有新增 SQL 表、JSON 任务账本、并发队列或独立 HTN 调度器。
+
+原目标和需求引文在首版冻结。每次局部修改在原 SQL 事务内检查 `expected_version`、当前授权代次、实际调用回执和实时能力目录，追加完整修订依据后 CAS 提交；旧快照不能覆盖已落库计划、调用或根归属。已提交叶及其祖先不能删除、改写或改动已消费的展开依赖，回执与版本保留。未执行的直接子目标可以局部替换；模型先读当前版本再提交，不能用冲突覆盖其他修改。
+
+`task_plan_read` 对目标树分页，保留完整摘要和整体完成状态；SDK 反馈仅包含缺口节点 ID 与小页视图。目标核验只增加结构和回执映射，不复制整树目标正文到每次请求。权限和执行身份始终来自可信宿主及原 SQL 祖先调用；可选上下文的选择不能删除审批、租户或安全约束。
+
+### 11.2 48 项实施与证据边界
+
+下表“工程接通”表示实现和对应本地合同可检查，**不表示真实模型能力、生产环境或建议指标已验收**。“模型待验”表示选择或语义判断由实际 Codex 负责，需要冻结真实样本验证。“局部实现”明确保留当前能力边界。真实任务失败、阻塞和跳过均不得计为成功。
+
+| 编号 | 已接通机制 | 当前验收边界 |
+|---|---|---|
+| 002.01 | 原直接执行入口与按需建树并存；SDK 按复杂度选择 | 工程接通；简单任务不必要拆分率待真实样本测量 |
+| 002.02 | 严格协议允许单个子任务，不含至少三个限制 | 工程接通；一子任务和原子终止有合同回归 |
+| 002.03 | 原子节点须声明实时工具、动作和 schema 摘要，或明确待满足条件 | 工程接通；实际可调用性由原目录校验，语义识别模型待验 |
+| 002.04 | 复合节点可保留未展开状态，不能直接当业务成功 | 工程接通；复合识别质量模型待验 |
+| 002.05 | direct、serial、parallel、rolling、defer 策略及理由进入修订记录 | 工程接通；模型自主选择质量待验，parallel 不新增并发执行器 |
+| 002.06 | 保存直接执行与拆分成本估计及收益理由，提示优先避免无收益拆分 | 局部实现；估计明确标记 model_estimates_not_measured，收益预测未标定 |
+| 002.07 | 原始目标摘要冻结，原 task/run 与整树唯一归属绑定 | 工程接通；改写原目标被拒绝 |
+| 002.08 | 每个节点保存直接父 ID，经同一原计划追溯根；执行叶绑定原 task/run | 工程接通；拒绝移动已存在分支身份及伪造调用关联 |
+| 002.09 | 原子、复合节点和多层嵌套使用同一严格协议 | 工程接通；三级以上 SQL 集成链路有明确夹具边界 |
+| 002.10 | 目标归属树与叶依赖 DAG 分离，共用 graphlib 和原 PlanGraph 校验 | 工程接通；自引用、祖先依赖、跨分支环和非法引用被拒绝 |
+| 002.11 | 所有当前计划、调用映射和修订保存在原 SQL AgentRun 账本 | 工程接通；不设第二事实源，SQLite 恢复已覆盖，生产 PostgreSQL 另验 |
+| 002.12 | 保存完整提案、前版本摘要、树摘要、原因和策略 | 工程接通；版本 CAS、同提案重放及陈旧快照保护有回归 |
+| 002.13 | 同一 SDK 可对任意未完成复合节点提交下一层局部细化 | 工程接通；自主递归决策模型待验 |
+| 002.14 | 模型按剩余资源决定深度，宿主限制深度 8、非根节点 128、单次子节点 32、修订 64 | 工程接通；数值为安全上限，不强制模型拆到上限 |
+| 002.15 | 有实际能力的原子节点停止递归，复合未展开仍为缺口 | 工程接通；停止粒度的业务适当性模型待验 |
+| 002.16 | 规范化重复目标、身份/依赖循环、无结构变化修订及原无进展调用门禁 | 工程接通；语义改写重复仍需模型识别和根核验 |
+| 002.17 | 根范围唯一计划所有者及全树节点上限；嵌套运行不能另建树绕过 | 工程接通；原物理父子任务限制继续生效 |
+| 002.18 | 达边界拒绝提交，反馈要求在权限内执行、缩减未执行计划或明确阻塞 | 工程接通；不能删必要需求或把边界阻塞改成完成 |
+| 002.19 | 需求范围、可用动作、上下文选择、预算与独占资源沿父子关系收敛 | 工程接通；安全身份不可由提案重写 |
+| 002.20 | 冻结原文引文需求，每层声明覆盖完整；最终独立评审再次检查原始全文 | 局部实现；声明覆盖为 100% 不等于语义必要需求覆盖实测 100% |
+| 002.21 | 确定性拦截规范化重复目标，提示模型检查语义重叠 | 局部实现；未声称任意近义重复的确定性识别率 |
+| 002.22 | 拦截非法依赖、声明的独占资源无序冲突、预算与权限冲突 | 局部实现；未声明的业务语义冲突由模型及原业务校验处理 |
+| 002.23 | 提交时核对实时动作目录、schema、原 PlanGraph；执行时仍经原工具门禁 | 工程接通；无法调用的节点须显式阻塞，不能凭计划成功 |
+| 002.24 | 最多四个候选保存成本、风险、预期成功率、收益与选择理由 | 工程接通；候选为模型估计，必要性与择优效果待真实任务验收 |
+| 002.25 | 先建主要复合目标，再按近期待执行范围细化；只读分页 | 工程接通；没有一次性生成完整树的要求 |
+| 002.26 | 新观察可触发原 SDK 下一轮局部修订，历史效果与剩余缺口保留 | 工程接通；未知效果不重发，不自动替换已提交失败操作 |
+| 002.27 | 未执行直接子节点可替换，移除旧子树时完整重验依赖和覆盖 | 工程接通；不受旧 split_request_sha256 整份冻结清单限制 |
+| 002.28 | 已提交叶及祖先、已消费依赖、原调用身份和原回执不可重解释 | 工程接通；读操作也复用原叶调用，换 call_id 不触发重复业务 |
+| 002.29 | 原 SQL guarded transaction 内局部版本 CAS，根归属与计划提交原子一致 | 工程接通；回滚和重开仓储后恢复有 SQLite 回归，生产并发另验 |
+| 002.30 | 修订重验全树覆盖、依赖、当前能力、权限、资源与预算 | 工程接通；旧核验报告不能证明新版本完成 |
+| 002.31 | 复用原根预算、已用量、预留与独立核验额度；后代不新增预算池 | 工程接通；层级额度仅进一步收窄 |
+| 002.32 | 模型可按节点分配预算，子额度总和及单额度不得超过父范围 | 工程接通；跨子树消费按原 SQL 调用去重计算，不以模型成本估计扣账 |
+| 002.33 | 所有层级继续受原根预算和单活跃业务子调用准入控制 | 工程接通；当前 max_active_children=1，未实现额外并行派工 |
+| 002.34 | 声明动作逐层交集；Employee 委派、显式连续执行及恢复重建原 SQL 权限边界 | 工程接通；不信任模型传来的 parent、goal_node 或 approval 字段 |
+| 002.35 | 可选业务上下文按 context_keys 收窄，原身份、授权、审批仍完整保留 | 工程接通；树分页及核验结构摘要限制重复上下文 |
+| 002.36 | 沿原 call 结算/取消释放已确认未消耗预留，未执行计划额度不另占资金 | 复用现有治理；未知效果和未结清费用仍保留原预留，不能为续跑擅自释放 |
+| 002.37 | 每个原子动作从原 canonical bridge 进入单动作 run 和 AgentToolExecutor | 工程接通；复合节点不生成竞争 Runtime |
+| 002.38 | 模型通过已有工具调用绑定 goal_node_id，由现有任务入口自动派工 | 工程接通；不要求人工复制子任务或指定执行者 |
+| 002.39 | 原 SQL 计划、版本、根归属、调用与核验检查点一起恢复 | 工程接通；本地重建仓储及重放原身份已覆盖，真实进程/生产库另验 |
+| 002.40 | 原子独立业务回执逐层汇总，任意允许深度的父节点投影一致 | 工程接通；未展开、失败、未知和取消向上传播，不吞掉缺口 |
+| 002.41 | 每层完成仅来自下级原 SQL 业务证明，Agent 自报和规划工具 success 不计完成 | 工程接通；不是每个复合节点新开一套评审或执行循环 |
+| 002.42 | 所有必要叶有证据后，原 goal_verifier 独立检查完整 original_request | 工程接通；核验、恢复、SQL 收尾、UI 和企业认知同查当前 hierarchy_digest |
+| 002.43 | 原 run metadata/events 保存决策、版本、完整提案、节点与资源变化 | 工程接通；沿原观测和分页工具读取，不建立新遥测事实源 |
+| 002.44 | 返回声明覆盖、精确重复率、声明可执行率、节点/深度、估计与实际账本费用 | 局部实现；没有将声明指标包装为语义评分或企业实测成功率 |
+| 002.45 | 同账号、租户、Mod 的最近 SQL 历史提供策略/质量/费用；只有精确目标核验通过才标记 verified | 局部实现；是可追溯经验复用，没有证明策略效果持续提升或进行模型训练 |
+| 002.46 | 三级以上任务树可实际执行隔离 SQL 业务并恢复原回执 | BLOCKED_REAL；SDK 决策和独立模型响应使用测试夹具，未运行真实模型样本 |
+| 002.47 | 版本冲突、限额、部分失败、未完成树、陈旧回执、恢复核验和业务防重有本地故障回归 | 局部验收；真实进程退出、模型超时、生产 PostgreSQL 与远端故障仍需同版本环境 |
+| 002.48 | 原目标、计划修订、调用、业务读回、层级摘要与独立报告已形成可核查链路 | BLOCKED_REAL；缺真实企业任务集、业务系统与原始签收证据，不能宣布企业完整验收通过 |
+
+### 11.3 验收口径与保留边界
+
+最终范围测试使用本任务独立环境和仓库内 vendored LangGraph 来源校验。新增覆盖位于 `tests/domain/test_hierarchical_plan.py`、`tests/test_application/test_xiaox_hierarchy_binding.py`、`test_xiaox_hierarchy_tools.py`、`test_xiaox_hierarchy_authority.py` 与 `tests/test_agent_runtime_hierarchy_integration.py`，并联测受改动影响的现役桥接、预算、SQL 保存、SDK 补偿、核验、恢复和状态消费者。层级 SQL 合同复用原 `admission_sessions` 在 SQLite/PostgreSQL 两种后端参数化，并加入原 `Agent PostgreSQL transactions` CI 作业；原身份、角色及会话证据在账本同一数据库内重验，不 mock 发布授权。最终精确数量、源码摘要与命令在本 PR 冻结验证记录登记；不把重叠子套件通过数相加，也不以旧 #3809 的 PostgreSQL 绿灯替代新增代码的验收。
+
+2026-11-30 本地联合结果：**771 passed、81 skipped、0 failed，333.19 秒**，27 个去重模块；81 个跳过实例全部为缺少 CI PostgreSQL 服务，其中新层级 SQL 合同 21 个、原生命周期合同 60 个。测试启动提交为 `9f5e77689b01f7a1d87bac4d3709439cfb1d7fe1`，同时合并主干 `6c0e5720fe44bf3094290227d4d2e54ccc67cb6f` 的治理更新；46 个受测生产/测试文件执行前后 SHA-256 一致，合并只调整 CI 目录、分类器及文档，最终提交须再核对这份文件身份。解释器 Python 3.12.14；实际依赖 pytest 9.2.0、SQLAlchemy 2.0.52、Pydantic 2.13.5、vendored LangGraph 1.2.10 / checkpoint 4.3.0。未执行完整锁文件同步或全仓覆盖率测试，生产锁版本及正式 CI 独立核对。
+
+范围命令（cwd=`FHD`）：
+
+```bash
+python -m pytest \
+  tests/domain/test_hierarchical_plan.py \
+  tests/test_agent_runtime_hierarchy_integration.py \
+  tests/test_application/test_xiaox_hierarchy_binding.py \
+  tests/test_application/test_xiaox_hierarchy_tools.py \
+  tests/test_application/test_xiaox_hierarchy_authority.py \
+  tests/test_application/test_xiaox_binding.py \
+  tests/test_application/test_agent_run_repository.py \
+  tests/test_application/test_xiaox_lifecycle.py \
+  tests/test_application/test_xiaox_tool_stability.py \
+  tests/test_application/test_xiaox_tools.py \
+  tests/test_application/test_xiaox_mcp_tools.py \
+  tests/test_application/test_xiaox_goal_verifier.py \
+  tests/test_application/test_goal_verification_task.py \
+  tests/test_application/test_xiaox_runtime_compensation.py \
+  tests/test_application/test_run_state_dimensions.py \
+  tests/test_application/test_enterprise_outcomes.py \
+  tests/test_application/test_goal_verification_recovery.py \
+  tests/test_application/test_xiaox_queued_runtime.py \
+  tests/test_application/test_xiaox_gateway.py \
+  tests/test_application/test_xiaox_employee_entry.py \
+  tests/test_application/test_xiaox_goal_admission.py \
+  tests/test_application/test_xiaox_runtime.py \
+  tests/test_application/test_conversation_attachment_groups.py \
+  tests/test_application/test_owned_planner_docx_attachments.py \
+  tests/application/test_employee_runtime_tool_scope.py \
+  tests/application/test_employee_runtime_write_approval.py \
+  tests/application/test_employee_memory_isolation.py \
+  --no-cov -q --junitxml=002-final-scope.xml
+```
+
+主干冲突解决后的独立治理验证：`python -m unittest scripts.dev.test_change_classifier` 55 项通过，`tests/test_ci/test_pr_test_scope.py` 55 项通过；前者的预期参数拒绝信息不是测试失败。此两组不计入上述 771。静态检查、源码增长请求与提交前自检继续按仓库门禁执行；填写增长理由不构成人工架构批准。
+
+三级集成用例沿真实隔离 SQL 客户表、可信 actor/审批、LangGraph 和 AgentToolExecutor 创建两个客户，重新构造 repository、binding store 和 bridge 后复用原调用，检查没有第二次业务写入，然后才执行独立原目标评审。模型传输是显式夹具；这证明接缝与本地业务证据链，不证明模型自主能力或企业结果。环境未配置可用的实际模型路由、运行资格回执及真实企业样本，002.46/002.48 保持 BLOCKED_REAL。未安装 PostgreSQL、未配置测试连接的条件用例记录为 skipped，不计成功。
+
+当前已提交叶均保留原语义。明确未产生效果的失败可沿原精确重试规则处理，但“不改动失败历史而以另一业务操作替代该叶”尚无层级替代协议；这类情况安全阻塞。未知效果不得重新派发。复合目标的语义充分性仍由原目标评审判定，字符串去重、原文引文和声明覆盖不能证明所有自然语言条件已经识别。经验读取仅在相同授权范围内提供去除业务正文的策略摘要，失败、阻塞和无完整独立报告的历史不会标记为 verified。
+
+建议验收指标保持原定义：不必要拆分率 ≤5%，必要子目标覆盖 100%，循环/非法依赖/越权拦截 100%，全局预算突破、重启后已提交任务丢失、已完成业务重复执行及父任务虚假成功均为 0，多层递归真实验收成功率 ≥95%。这些数字不是当前实测值。真实评估须预先冻结样本及成功标准，分母包含失败、阻塞和跳过；样本身份、代码提交、模型/路由、原任务与业务回执必须能逐一对应。缺样本或环境时保留未验，不以本地断言推导生产百分比。

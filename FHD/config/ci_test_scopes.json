@@ -116,7 +116,9 @@
         "FHD/tests/test_routes/test_auth_component_boundaries.py",
         "FHD/tests/test_application/test_loop_observation.py",
         "FHD/tests/test_application/test_observation_*.py",
-        "FHD/tests/test_application/test_native_task_recovery*.py"
+        "FHD/tests/test_application/test_native_task_recovery*.py",
+        "FHD/tests/domain/test_hierarchical_plan.py",
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py"
       ]
     },
     {

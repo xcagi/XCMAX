@@ -231,7 +231,40 @@ def classification_metadata(run: Any) -> dict[str, Any]:
         "goal_contract": run.metadata.get("runtime_goal_contract"),
         "goal_verification": run.metadata.get("runtime_goal_verification"),
         "goal_answers": goal_answers(run),
+        **(
+            {"runtime_hierarchy": copy.deepcopy(run.metadata["runtime_hierarchy"])}
+            if "runtime_hierarchy" in run.metadata
+            else {}
+        ),
     }
+
+
+def hierarchy_review_state(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> dict | None:
+    """Derive optional tree proof from the same original call receipts, never model status."""
+    if "runtime_hierarchy" not in metadata:
+        return None
+    from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot
+
+    try:
+        return hierarchy_snapshot(
+            metadata["runtime_hierarchy"], {str(row.get("call_id") or ""): row for row in rows}
+        )
+    except (KeyError, TypeError, ValueError):
+        return {
+            "hierarchy_digest": canonical_digest(metadata["runtime_hierarchy"]),
+            "all_business_verified": False,
+            "error_code": "hierarchy_invalid",
+        }
+
+
+def hierarchy_report_verified(
+    metadata: dict[str, Any], rows: list[dict[str, Any]], report: dict[str, Any] | None
+) -> bool:
+    hierarchy = hierarchy_review_state(metadata, rows)
+    return hierarchy is None or (
+        hierarchy.get("all_business_verified") is True
+        and (report or {}).get("hierarchy_digest") == hierarchy.get("hierarchy_digest")
+    )
 
 
 def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
@@ -369,6 +402,8 @@ def classify_runtime_result(
         metadata.get("goal_answers"),
         report,
     )
+    if not hierarchy_report_verified(metadata, rows, report):
+        coverage = {**coverage, "completed": False}
     result["goal_coverage"] = coverage
     unavailable_plan = result.pop("plan_unavailable", "")
     # Historic failures only cease to block when their *own* receipt proves

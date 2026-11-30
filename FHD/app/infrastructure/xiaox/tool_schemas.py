@@ -155,6 +155,7 @@ def mcp_tool_definitions(
             {
                 **fields,
                 "call_id": {"type": "string"},
+                "goal_node_id": {"type": "string", "minLength": 1, "maxLength": 80},
                 "schema_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                 "params": {"type": "object"},
             },
@@ -190,10 +191,43 @@ def mcp_tool_definitions(
             },
         )
         for name in XIAOX_TOOL_NAMES
-        if name not in {"execute_employee", *DIRECT_ACTION_TOOLS}
+        if name
+        not in {"execute_employee", "task_plan_read", "task_plan_revise", *DIRECT_ACTION_TOOLS}
         if visible != [] or name not in {"capability_describe", "execute_action"}
         for description, props, required in [definitions_by_name[name]]
     ]
+    from app.domain.task_lifecycle.hierarchy import HierarchyRevision
+
+    tools.extend(
+        [
+            Tool(
+                name="task_plan_read",
+                description=(
+                    "读取原 SQL 任务的层级目标、计划版本、可执行叶节点、剩余资源和原回执。"
+                    "简单任务无需建树；规划成功不等于业务完成。"
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "node_id": {"type": "string", "minLength": 1, "maxLength": 80},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            Tool(
+                name="task_plan_revise",
+                description=(
+                    "提交模型自主选择的局部层级分解；expected_version 来自 task_plan_read。"
+                    "替换指定父目标的直接子节点，保留其他分支及已执行节点；"
+                    "需求 source 必须引用原始目标原文。按需递归，无最少三个任务限制。"
+                    "只提交计划，实际动作仍使用 execute_action/execute_employee 和 goal_node_id。"
+                ),
+                input_schema=HierarchyRevision.model_json_schema(),
+            ),
+        ]
+    )
     if visible is None or ("employee", "execute") in visible:
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
@@ -216,6 +250,7 @@ def mcp_tool_definitions(
             direct_schema["properties"].update(
                 {
                     "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "goal_node_id": {"type": "string", "minLength": 1, "maxLength": 80},
                     "schema_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                 }
             )
@@ -256,6 +291,7 @@ def mcp_tool_definitions(
         direct_schema["properties"].update(
             {
                 "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "goal_node_id": {"type": "string", "minLength": 1, "maxLength": 80},
                 "schema_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
             }
         )

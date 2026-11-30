@@ -568,10 +568,10 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             **kwargs, http_client=httpx.Client(transport=httpx.MockTransport(loopback))
         )
 
-    def prepare_goal(binding, *, history=None):
+    def prepare_goal(binding, *, history=None, repository=None):
         if not binding.run.metadata.get("runtime_goal_contract"):
             state.admissions.append(copy.deepcopy(binding.run))
-        return actual_prepare(binding, history=history)
+        return actual_prepare(binding, history=history, repository=repository)
 
     class Transport:
         def __init__(self, config):

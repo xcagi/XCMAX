@@ -166,6 +166,7 @@ def recover_abandoned_goal_verification(
         _identity,
         compensable_verification,
         interrupted_verification,
+        review_input_identity,
         verify_artifact_bytes,
     )
     from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
@@ -173,6 +174,7 @@ def recover_abandoned_goal_verification(
     from app.domain.task_lifecycle.agent_runtime_results import (
         classification_metadata,
         classify_runtime_result,
+        hierarchy_report_verified,
         released_runtime_artifacts,
     )
     from app.infrastructure.xiaox.receipts import project_child_calls, resume_error
@@ -271,23 +273,19 @@ def recover_abandoned_goal_verification(
                 != canonical_digest(
                     {key: value for key, value in report.items() if key != "report_digest"}
                 )
-                or any(
-                    report.get(key) != checkpoint.get(key)
-                    for key in (
-                        "goal_digest",
-                        "evidence_digest",
-                        "response_digest",
-                    )
-                )
+                or review_input_identity(report) != review_input_identity(checkpoint)
                 or (
                     checkpoint["state"] == "verified"
-                    and not goal_report_coverage(
-                        run.metadata["runtime_goal_contract"],
-                        current_rows,
-                        checkpoint["output"],
-                        goal_answers(run),
-                        report,
-                    )["completed"]
+                    and (
+                        not goal_report_coverage(
+                            run.metadata["runtime_goal_contract"],
+                            current_rows,
+                            checkpoint["output"],
+                            goal_answers(run),
+                            report,
+                        )["completed"]
+                        or not hierarchy_report_verified(run.metadata, current_rows, report)
+                    )
                 )
             ):
                 raise XiaoxBindingError("goal_verification_changed", "原核验结论或证据已变化")

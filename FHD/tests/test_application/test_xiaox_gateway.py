@@ -82,7 +82,9 @@ def setup_gateway(trusted_actor, tmp_path, monkeypatch):
         from app.application.agent_runtime.goal_admission import prepare_runtime_goal
 
         if not grant.binding.run.metadata.get("runtime_goal_contract"):
-            goal = prepare_runtime_goal(grant.binding, history=kwargs.get("history"))
+            goal = prepare_runtime_goal(
+                grant.binding, history=kwargs.get("history"), repository=store.repository
+            )
             assert not goal.question
 
             def bind_goal(parent, metadata):

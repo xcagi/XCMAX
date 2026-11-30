@@ -255,10 +255,11 @@ class XiaoxToolBridge:
                     "action": action,
                     "call_id": arguments.get("call_id"),
                     "schema_digest": arguments.get("schema_digest"),
+                    "goal_node_id": arguments.get("goal_node_id", ""),
                     "params": {
                         key: value
                         for key, value in arguments.items()
-                        if key not in {"call_id", "schema_digest"}
+                        if key not in {"call_id", "schema_digest", "goal_node_id"}
                     },
                 }
                 name = "execute_action"
@@ -365,6 +366,10 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
+        if name in {"task_plan_read", "task_plan_revise"}:
+            from app.infrastructure.xiaox.hierarchy_tools import invoke_plan_tool
+
+            return invoke_plan_tool(self, binding, name, arguments)
         if name == "execute_action":
             from app.application.tool_execution_deadline import invocation_deadline
 
@@ -574,6 +579,8 @@ class XiaoxToolBridge:
             generation=binding.metadata["generation"],
             cost_units=spec.cost_units,
             isolated_artifact=isolated_artifact,
+            goal_node_id=args.get("goal_node_id", ""),
+            schema_digest=args.get("schema_digest"),
         )
         if not created:
             return self._evidence(self.store.get(binding.run_id), call_id)
@@ -666,6 +673,12 @@ class XiaoxToolBridge:
 
         context = binding.context
         context.pop("desktop_navigation", None)
+        from app.infrastructure.xiaox.hierarchy_tools import CHILD_DATA_FIELDS
+
+        selected = call.get("context_keys")
+        if selected is not None:
+            for key in CHILD_DATA_FIELDS - set(selected):
+                context.pop(key, None)
         for key in (
             *AI_COST_BUDGET_KEYS,
             "run_id",
@@ -689,7 +702,7 @@ class XiaoxToolBridge:
             for artifact in goal.get("request", {}).get("attachments", [])
             if artifact.get("source") == "owned_elt_upload"
         ]
-        if upload_ids:
+        if upload_ids and (selected is None or "attachment_upload_ids" in selected):
             context["attachment_upload_ids"] = upload_ids
         if call.get("budget_units") is not None:
             context["ai_cost_budget_units"] = call["budget_units"]
@@ -702,4 +715,10 @@ class XiaoxToolBridge:
             root_run_id=str(context.get("root_run_id") or binding.run_id),
             source="xiaox_runtime",
         )
+        if call.get("goal_node_id"):
+            context.update(
+                goal_node_id=call["goal_node_id"],
+                hierarchy_parent_node_id=call["hierarchy_parent_node_id"],
+                hierarchy_plan_version=call["hierarchy_plan_version"],
+            )
         return context
