@@ -22,7 +22,7 @@
       "reason": "在原blocked与独立QC拒绝的持久化返回接缝调用已有RunKnowledge，确保未知副作用立即触发已采用恢复建议撤回。",
       "boundary": "仅补原编排器的结果观察，不改变状态、执行、审批、预算或SQL权威；严格绑定的result_pending继续等待。",
       "validation": "原G06静态25实例包含三种真实客户故障入口；AST与Ruff已通过，完整SQL及native正式CI尚待运行。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
@@ -34,7 +34,7 @@
       "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
       "boundary": "复用原SQLAlchemy事务和queue到child到parent锁顺序；原budget仅投影同一任务账本，不新增计时服务、Runtime、任务表或第二事实源。",
       "validation": "skip_unchanged默认关闭，原父完整快照、条件UPDATE及原时间读集均先验证；新增真实SQL父子交错回归保留重读和5秒落账断言。静态独立审查通过，新head SQLite/PostgreSQL运行待正式CI。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
@@ -46,7 +46,7 @@
       "reason": "原队列按独立业务回执结算确切完成marker，并在原租约接管及胜者状态切换时保存最后已观测活动时间，避免重启释放未知尾段预算。",
       "boundary": "原队列状态迁移和SessionBook仍拥有业务事实；只在原CAS胜者事务保存同租约观察，按queue到child到parent锁序，不新增调度或副作用账本。",
       "validation": "原固定队列范围阶段结果96 passed/5 PostgreSQL skip保留为历史；新增活动租约与原生SQL交错回归随当前源码重新进入正式CI，当前仅生产AST/Ruff通过。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
@@ -58,7 +58,7 @@
       "reason": "在原工具入口接开发审批/证据预检，并将库存只读查询绑定真实签名身份和当前主机/Mod及租户作用域。",
       "boundary": "只补原AgentToolExecutor能力边界；审批和业务调用仍用原执行路径，不泛化其他只读动作，不新增工具执行器。",
       "validation": "AST/Ruff及结构门禁通过；原工具合同、受审查询Host/Mod边界和ERP/开发消费者纳入范围，当前完整运行结果待正式CI。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
@@ -190,7 +190,7 @@
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
       "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留，当前精确组合源码待正式范围CI与Smoke。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_tool_lifecycle.py": {
@@ -646,7 +646,7 @@
       "reason": "原可信创建冻结总预算；时间观察先校验原控制身份、再结算并完整检查预算，避免inactive查询写回以及未知占额阻止合法原事实结算。无变化查询仍经原CAS和完整读集。",
       "boundary": "沿原XiaoxBindingStore、原SQL仓储与现有generation/goal/control门禁；不引入新身份源或token范围，不提高40KB结构阈值。",
       "validation": "原inactive完整快照断言保留，新增no-op及真实父/child进展SQL回归；原legacy前态从首次冻结构造，不删除新账。AST/Ruff和精确blob独立审查通过，旧829失败已定位，新head正式验收待执行。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/model_gateway.py": {
@@ -1222,7 +1222,7 @@
       "reason": "按用户要求在原SQL运行元数据补齐独立父任务训练与留出、方法身份、采用绑定、效果核验和失效撤回。",
       "boundary": "本模块只投影原账本证据并维护原恢复方法建议，复用OnlineLearner纯评估及RunKnowledge入口；不调度、不执行、不授予权限。",
       "validation": "829正式25实例有16通过，9失败分别定位父预算快照漂移与原StepExecution pending占位。当前仅严格承认原六键占位并继续原契约绑定，失败/未知/终态/错绑定仍撤回；保留25实例全部业务与sticky断言，新head正式CI待复验。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/verification_development.py": {
@@ -1234,7 +1234,7 @@
       "reason": "为原开发员工绑定SQL调用与审批、实际Git和文件版本、原生pytest配置和JUnit，并在原父目标核验时重新读回当前交付。",
       "boundary": "仅承担原开发能力的证据冻结和独立读回；文件写入、测试进程、审批、派工、父任务状态仍由原组件拥有，无新运行时或核验引擎。",
       "validation": "真实Git、文件字节、原审批和pytest/JUnit合同保留；829开发18实例12通过，6项在原替代图检查前失败，当前修正夹具终点及类型收窄，原18实例全部保留。AST/Ruff通过，原生开发资格待新head正式CI。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
@@ -1247,7 +1247,7 @@
       "reason": "原独立目标核验崩溃恢复通过同一活动区间折叠保存真实已运行时间，并在原队列恢复事务前验证计时读集。",
       "boundary": "只接原recover_abandoned_goal_verification事务，复用原队列租约、检查点和goal_verifier；无新恢复引擎或核验循环。",
       "validation": "生产AST/Ruff通过；原核验恢复、原始活动时间和等待时长回归保留，当前精确源码的正式范围CI仍待执行。",
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。"
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。"
     },
     "FHD/app/application/agent_orchestrator/budget.py": {
       "base_file": "FHD/app/application/agent_orchestrator/budget.py",
@@ -1255,7 +1255,7 @@
       "head_blob": "e6bde0d9aba49beb80887afc541447e42a636b7a",
       "before_lines": 99,
       "after_lines": 807,
-      "follow_up": "以main@9c71675983cd2d93082ef4d9e24dc2a6ccf5ed19及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422",
       "reason": "G02必须在既有预算模块继承原父总额，统一父子活动并集、原租约未知尾段与旧账保守占额，防重拆、重启和普通保存重置原预算；修复无变化观察导致的真实计划CAS冲突。",
       "boundary": "仅复用原SQL账本的预算元数据、原队列租约与完整读集fence；时间观察继续经原store.update，不建立新时钟线程、服务、调度器、恢复引擎或事实源。权限、旧worker和原父修订CAS不放宽。",
