@@ -1,5 +1,5 @@
 {
-  "lines": 2869934,
-  "updated": "2026-12-01",
-  "note": "完成用户要求的局部失败与动态重拆闭环。本轮原CI的真实Codex CLI场景暴露SQLite检查点首次建表期间SQLITE_BUSY立即失败：仅在既有checkpoint_bridge复用resilience，对原SqliteSaver.setup按原连接等待上限和原任务剩余期限执行有界重试，保留非BUSY异常与只验证模式；新增6项实际双连接锁竞争、期限与拒绝写入控制，原检查点模块26项及原Codex CLI直接/排队2项通过。另按原Ruff0.15.21修复并行LIMIT 2断言格式，AST不变。完整维护路径13052，缺失0，冲突0，总行2869934，相对main@dd83f485e74fd809fdf31ff0407486bd70839285的2862445为必要净增7489行；继续沿原10项精确blob增长请求等待独立审核及最终同源码CI，不将机器校验视为架构批准。"
+  "lines": 2869938,
+  "updated": "2026-11-30",
+  "note": "PR #3872 browser worker cleanup proof window and exact regression formatting"
 }
