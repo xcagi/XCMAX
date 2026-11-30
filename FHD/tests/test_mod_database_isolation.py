@@ -6,6 +6,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
+from tests.fixtures.backend_ci_isolation import isolated_login_host_db as isolated_login_host_db
+
 
 def test_postgres_active_mod_database_url_suffix(monkeypatch):
     from app import db
@@ -154,6 +156,7 @@ def test_mod_context_middleware_routes_ready_mod(monkeypatch, path, headers, act
 
 def test_mod_context_middleware_survives_stale_session_with_active_mod_header(
     monkeypatch,
+    isolated_login_host_db,
 ):
     """过期 session 的 Mod 校验异常须返回 503，且不得继续执行宿主 API。"""
     from app.infrastructure.mods.mod_auth import ModContextMiddleware

@@ -299,10 +299,10 @@ export function useSettingsBasics() {
           if (confirmedWrites.get('deployment') !== fingerprint) await saveDeploymentSettings()
           if (!isCurrent()) return
           confirmedWrites.set('deployment', fingerprint)
-          outcome(t('settings.aiDeployMode'), true)
+          outcome(t('settings.deploymentSaveLabel'), true)
         } catch (error) {
           if (!isCurrent()) return
-          outcome(t('settings.aiDeployMode'), false)
+          outcome(t('settings.deploymentSaveLabel'), false)
           lines.push(errorMessage(error, t('settings.deploymentSaveFailed')))
           lines.push(t('settings.preferencesNotSubmitted'))
           settingsSaveSummary.value = lines.join('\n')

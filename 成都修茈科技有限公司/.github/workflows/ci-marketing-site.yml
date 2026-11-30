@@ -116,7 +116,7 @@ jobs:
           cp capabilities/feature/base-install-guide.html "$RUNNER_TEMP/regenerated-capability-pages/"
           cp capabilities/feature/base-settings.html "$RUNNER_TEMP/regenerated-capability-pages/"
       - name: Upload regenerated capability pages
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: regenerated-capability-pages-${{ github.run_id }}-${{ github.run_attempt }}
