@@ -644,6 +644,74 @@ def test_failed_queue_insert_rolls_back_idempotency_claim(admission_sessions, mo
     assert accepted.run_id == run.run_id and accepted.state == "queued"
 
 
+def test_plan_revision_cas_has_one_winner_on_admission_backend(admission_sessions):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
+
+    factory = admission_sessions
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    original = _failed_run(repository, new_ids=("new_0", "new_1"))
+    queue._ensure_schema()
+    candidates = [
+        prepare_plan_revision(original, _proposal(original, new_id=f"new_{index}"))
+        for index in range(2)
+    ]
+    barrier = threading.Barrier(2)
+
+    def publish(candidate):
+        barrier.wait(timeout=15)
+        return repository.commit_plan_revision(candidate, original)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        outcomes = list(workers.map(publish, candidates))
+    assert sorted(outcomes) == [False, True]
+    reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+    current = reopened.get(original.run_id)
+    assert current.metadata["plan_revision"]["version"] == 1
+    assert len(current.metadata["plan_revision"]["history"]) == 1
+    assert current.metadata["ai_cost_units_total"] == original.metadata["ai_cost_units_total"]
+    assert queue.get(original.run_id).state == "queued"
+    assert queue.claim("revision-worker", run_id=original.run_id, lease_seconds=60) is not None
+    assert queue.claim("duplicate-worker", run_id=original.run_id, lease_seconds=60) is None
+
+
+def test_plan_revision_commit_failure_restores_admission_backend(admission_sessions, monkeypatch):
+    from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
+
+    factory = admission_sessions
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    original = _failed_run(repository)
+    queue.enqueue(original)
+    queue.transition(original.run_id, "failed", error_code="permanent_failure")
+    before_queue = queue.get(original.run_id).to_dict()
+    candidate = prepare_plan_revision(original, _proposal(original))
+
+    def fail_after_flush(session):
+        session.flush()
+        raise RuntimeError("revision commit interrupted")
+
+    with monkeypatch.context() as commit_patch:
+        commit_patch.setattr(factory.class_, "commit", fail_after_flush)
+        with pytest.raises(RuntimeError, match="revision commit interrupted"):
+            repository.commit_plan_revision(candidate, original)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+    assert reopened.get(original.run_id).to_dict() == original.to_dict()
+    assert queue.get(original.run_id).to_dict() == before_queue
+    # Restart reconstructs from the committed snapshot, never a mutated in-flight object.
+    recovered = reopened.get(original.run_id)
+    retry = prepare_plan_revision(recovered, _proposal(recovered))
+    assert reopened.commit_plan_revision(retry, recovered)
+    assert queue.get(original.run_id).state == "queued"
+
+
 def test_expired_owner_cannot_renew_or_finish_before_replacement(tmp_path, monkeypatch):
     from app.application.agent_orchestrator import task_execution_sql_repository as sql_repo
 

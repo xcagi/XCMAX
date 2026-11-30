@@ -431,10 +431,43 @@ def runtime_file_evidence(
     }
     for identity, row in verified.items():
         calls = row["receipt"].get("tool_calls") or []
-        if row["read_only"] is not True or len(calls) != 1:
-            continue
         params = row.get("params") or {}
         input_data = params.get("input") if isinstance(params, dict) else None
+        revision = row["receipt"].get("plan_revision") or {}
+        if revision.get("version"):
+            # A revised child retains historical calls. Only a current, independently
+            # checked reader of the original requested file may supply its citation.
+            active = {
+                (item.get("node_id"), item.get("tool_id"), item.get("action"))
+                for item in revision.get("active_operations") or []
+                if isinstance(item, dict)
+            }
+            excluded = revision.get("superseded_step_ids") or []
+            original = (row.get("tool_id"), row.get("action"))
+            calls = [
+                call
+                for call in calls
+                if isinstance(call, dict)
+                and original == ("employee", "execute")
+                and params.get("employee_id") == "excel-full-read-employee"
+                and isinstance(input_data, dict)
+                and isinstance(input_data.get("file_path"), str)
+                and input_data.get("file_path") in verified_files
+                and call.get("status") == "completed"
+                and call.get("step_id")
+                and call["step_id"] not in excluded
+                and (call.get("node_id"), call.get("tool_id"), call.get("action")) in active
+                and (call.get("tool_id"), call.get("action")) == original
+                and isinstance(call.get("params"), dict)
+                and (call.get("params") or {}).get("employee_id") == params["employee_id"]
+                and isinstance(call["params"].get("input"), dict)
+                and ((call.get("params") or {}).get("input") or {}).get("file_path")
+                == input_data["file_path"]
+                and ((call.get("metadata") or {}).get("verification") or {}).get("status")
+                == "verified"
+            ]
+        if row["read_only"] is not True or len(calls) != 1:
+            continue
         call = calls[0]
         output = call.get("output") if isinstance(call, dict) else None
         data = output.get("data") if isinstance(output, dict) else None
@@ -446,22 +479,24 @@ def runtime_file_evidence(
             and isinstance(data, dict)
             and isinstance(readback := data.get("readback"), dict)
         ):
-            artifacts = row["receipt"].get("artifacts") or []
             proof = (call.get("metadata") or {}).get("verification") or {}
             checks = proof.get("checks") or []
-            if (
-                len(artifacts) == 1
+            artifacts = [
+                artifact
+                for artifact in row["receipt"].get("artifacts") or []
+                if isinstance(artifact, dict)
+                and artifact.get("metadata", {}).get("sha256") == readback.get("sha256")
                 and any(
                     check.get("source") == "run_artifact"
                     and check.get("status") == "passed"
                     and (check.get("evidence") or {}).get("sha256") == readback.get("sha256")
                     and (check.get("evidence") or {}).get("artifact_id")
-                    == artifacts[0].get("artifact_id")
+                    == artifact.get("artifact_id")
                     for check in checks
                     if isinstance(check, dict)
                 )
-                and artifacts[0].get("metadata", {}).get("sha256") == readback.get("sha256")
-            ):
+            ]
+            if len(artifacts) == 1:
                 if source := _file_source(readback, origin="verified_workbook_readback"):
                     sources[identity] = source
         upload_id = (row.get("params") or {}).get("upload_id")

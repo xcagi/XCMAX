@@ -47,11 +47,22 @@ _LOCAL_FAILURE_CODES = (
     | {
         "invalid_params",
         "business_rule",
+        "dependency_failed",
         "tool_bad_request",
         "tool_not_found",
         "tool_unavailable",
     }
 )
+
+
+def _interaction_wait_state(output: dict[str, Any]) -> str | None:
+    state = None
+    for row in execution_result_envelopes(output, include_execution=True):
+        if row.get("requires_approval"):
+            return "waiting_approval"
+        if row.get("requires_confirmation") or row.get("requires_user_decision"):
+            state = "waiting_user"
+    return state
 
 
 def _publish_tool_event(record: dict[str, Any]) -> None:
@@ -382,9 +393,7 @@ class LangGraphExecutionMixin:
             success is True
             and not execution_result_pending_state(output)
             and not execution_result_requires_reconciliation(output)
-            and not output.get("requires_confirmation")
-            and not output.get("requires_approval")
-            and not output.get("requires_user_decision")
+            and not _interaction_wait_state(output)
         )
 
     def _to_run_result(self, plan: PlanGraph, state: dict[str, Any]) -> WorkflowRunResult:
@@ -450,9 +459,10 @@ class LangGraphExecutionMixin:
                 output = outputs.get(node_id)
                 if not isinstance(output, dict):
                     continue
-                if output.get("requires_approval"):
+                wait_state = _interaction_wait_state(output)
+                if wait_state == "waiting_approval":
                     waiting_approval.append(node_id)
-                elif output.get("requires_confirmation") or output.get("requires_user_decision"):
+                elif wait_state == "waiting_user":
                     waiting_user.append(node_id)
 
         if waiting_approval or waiting_user:
@@ -520,11 +530,12 @@ class LangGraphExecutionMixin:
         parallel: bool = True,
         receipts_authoritative: bool = False,
     ) -> dict[str, Any]:
-        """Stream ``stream_mode="values"`` and checkpoint after each successful superstep.
+        """Stream ``stream_mode="values"`` and preserve progress and replay barriers.
 
-        A checkpoint is saved only when a superstep succeeds (no ``failure``) and the
-        count of executed nodes strictly grows — a failed superstep is never persisted.
-        The last yielded value is the final graph state (equivalent to ``invoke``).
+        Settled failures may resume from their successful siblings. An unknown or
+        interaction-pending receipt retains the whole superstep, including its stop
+        boundary, so a restart cannot silently authorize replay. The last yielded
+        value is the final graph state (equivalent to ``invoke``).
 
         When ``parallel=True``, real same-superstep batches containing more than one
         low-risk AND idempotent node are recorded under ``parallel_batches`` in the
@@ -588,7 +599,14 @@ class LangGraphExecutionMixin:
             executed = chunk.get("executed") or []
             failure = chunk.get("failure") or {}
             if len(executed) > last_saved and checkpointer is not None:
-                if failure:
+                unsettled = any(
+                    execution_result_pending_state(output)
+                    or execution_result_requires_reconciliation(output)
+                    or _interaction_wait_state(output)
+                    for output in (chunk.get("node_outputs") or {}).values()
+                    if isinstance(output, dict)
+                )
+                if failure and not unsettled:
                     # Parallel readers may share a failed LangGraph superstep.
                     # Persist only verified successful results from that batch so
                     # resume never replays them and never treats the failed node as

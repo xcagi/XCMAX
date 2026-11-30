@@ -99,7 +99,8 @@ def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
         run,
         plan=_plan(),
         execute=lambda tool_id, action, params: (
-            calls.append((tool_id, action, params)) or {"success": True}
+            calls.append((tool_id, action, params))
+            or {"success": True, "independently_verified": True}
         ),
         runtime_context={"tenant_id": "2"},
     )
@@ -289,6 +290,8 @@ def test_safe_compensation_obeys_original_cost_budget():
 
 
 def test_safe_compensation_uses_normal_step_boundary_and_stable_identity():
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
     service = _orchestrator_for_compensation()
     service._step_cost_units = lambda step: 1
     calls = []
@@ -311,10 +314,102 @@ def test_safe_compensation_uses_normal_step_boundary_and_stable_identity():
             {"_runtime_context": {"tenant_id": "attacker"}},
             runtime_context={"tenant_id": "owner"},
         )
-        assert result["success"] is True
+        assert result["success"] is False
+        assert result["error_code"] == "compensation_verification_required"
+        assert result["independently_verified"] is False
     assert len(calls) == 1
-    assert calls[0][1] == {"tenant_id": "owner"}
+    assert calls[0][1] == {
+        "tenant_id": "owner",
+        "tool_schema_digest": get_tool_action_spec("products", "query").schema_digest,
+    }
     assert calls[0][2] == {}
     assert run.status == "failed"
     assert run.error == "original failure"
     assert len(run.steps) == 1
+
+
+def test_local_compensation_preserves_independent_results_and_requires_readback(monkeypatch):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda tool, action: {"tool_id": tool, "action": "undo"},
+    )
+    run = _run(
+        *[
+            AgentStep(node_id=identity, tool_id="products", action="create", status="completed")
+            for identity in ("affected", "independent")
+        ]
+    )
+    calls = []
+    records = run_compensations(
+        run,
+        plan=_plan(),
+        runtime_context={},
+        affected_node_ids={"affected"},
+        execute=lambda tool, action, params: calls.append(action) or {"success": True},
+    )
+    assert calls == ["undo"]
+    assert records[0]["execution_succeeded"] is True
+    assert records[0]["success"] is False
+    assert run.metadata["compensated_node_ids"] == []
+    assert run.metadata["compensation_pending_node_ids"] == ["affected"]
+    assert run.steps[1].status == "completed"
+    run_compensations(
+        run,
+        plan=_plan(),
+        runtime_context={},
+        affected_node_ids={"affected"},
+        execute=lambda *args: calls.append("duplicate") or {"success": True},
+    )
+    assert calls == ["undo"]
+
+
+def test_pending_compensation_can_finish_by_readback_without_repeating_undo(monkeypatch):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda tool, action: {"tool_id": tool, "action": "undo"},
+    )
+    run = _run(
+        AgentStep(node_id="affected", tool_id="products", action="create", status="completed")
+    )
+    writes, readbacks = [], []
+    execute = lambda *args: writes.append(args) or {"success": True}
+    run_compensations(run, plan=_plan(), runtime_context={}, execute=execute)
+    assert run.metadata["compensation_pending_node_ids"] == ["affected"]
+    for accepted in (False, True):
+        run_compensations(
+            run,
+            plan=_plan(),
+            runtime_context={},
+            execute=execute,
+            reconcile=lambda *args: (
+                readbacks.append(args)
+                or {
+                    "success": True,
+                    "independently_verified": accepted,
+                }
+            ),
+        )
+    assert len(writes) == 1 and len(readbacks) == 2
+    assert run.metadata["compensated_node_ids"] == ["affected"]
+    assert run.metadata["compensation_pending_node_ids"] == []
+
+
+def test_compensation_readback_without_original_step_never_dispatches():
+    service = _orchestrator_for_compensation()
+    service._step_cost_units = lambda step: 0
+    service._execute_step = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("undo replayed")
+    )
+    run = _run()
+    result = execute_authorized_compensation(
+        service,
+        run,
+        "products",
+        "query",
+        {},
+        runtime_context={},
+        reconcile_only=True,
+    )
+    assert result["success"] is False
+    assert result["error_code"] == "compensation_original_receipt_missing"
+    assert run.steps == []

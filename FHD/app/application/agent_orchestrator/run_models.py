@@ -513,6 +513,17 @@ class AgentRun:
         }
 
 
+def active_plan_steps(run: AgentRun, *, include_compensations: bool = False) -> list[AgentStep]:
+    """Project executable steps; superseded receipts stay in the same run ledger."""
+    revision = run.metadata.get("plan_revision") or {}
+    superseded = set(revision.get("superseded_step_ids") or [])
+    if not include_compensations:
+        from app.application.agent_orchestrator.compensation import registered_compensation_steps
+
+        superseded.update(step.step_id for step in registered_compensation_steps(run))
+    return [step for step in run.steps if step.step_id not in superseded]
+
+
 def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
     return AgentRun(
         user_id=str(data.get("user_id") or ""),

@@ -17,6 +17,9 @@ import tomllib
 from collections import Counter, defaultdict
 from pathlib import Path
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 DEFAULT_NORECURSEDIRS = [
     "*.egg",
     ".*",
@@ -133,6 +136,17 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
     if not files:
         raise ValueError("Empty backend test source inventory")
     configuration["conftests"] = dict(sorted(conftests.items()))
+    from scripts.ci.pr_test_scope import fingerprint, read_scope
+
+    scope = read_scope(root.parent)
+    if scope is not None:
+        selected = scope["lanes"]["backend"]["tests"]
+        if not selected or not set(selected) <= set(files):
+            raise ValueError("PR scope contains missing or undiscoverable backend tests")
+        configuration["pr_scope_sha256"] = fingerprint(scope)
+        configuration["scope_measurement"] = scope["measurement"]
+        configuration["required_backend_nodes"] = scope["required_backend_nodes"]
+        files = {name: files[name] for name in selected}
     return configuration, dict(sorted(files.items()))
 
 
@@ -149,6 +163,11 @@ def configured_total() -> int:
 def plan(total: int) -> dict:
     if total not in SHARD_CHOICES:
         raise ValueError("Supported shard plans are 4, 8, 16, 24, 32, 48, and 64")
+    from scripts.ci.pr_test_scope import read_scope
+
+    scope = read_scope(Path(__file__).resolve().parents[3])
+    if scope is not None:
+        total = min(total, max(1, len(scope["lanes"]["backend"]["tests"])))
     return {"total": total, "matrix": {"shard": list(range(1, total + 1))}}
 
 
@@ -390,6 +409,12 @@ def verify(
         or set(assigned_files) != set(files)
     ):
         raise ValueError("Shard union differs from current source suite")
+    for required in configuration.get("required_backend_nodes", []):
+        matches = [
+            node for node in discovered if node == required or node.startswith(required + "[")
+        ]
+        if not matches or any(node_outcomes.get(node) != "passed" for node in matches):
+            raise ValueError("Required base/source business test did not pass: " + required)
     return {
         "mode": mode,
         "collected": len(selected),
@@ -402,6 +427,8 @@ def verify(
         "ramp_sha256": object_digest(sorted(ramp_nodes)),
         "collection_sha256": object_digest(sorted(selected)),
         "outcomes_sha256": object_digest(node_outcomes),
+        "measurement": configuration.get("scope_measurement", "full"),
+        "scope_sha256": configuration.get("pr_scope_sha256"),
     }
 
 
@@ -433,7 +460,7 @@ def main() -> None:
         return
     if args.command == "plan":
         result = plan(args.total)
-        outputs = {"total": str(args.total), "matrix": json.dumps(result["matrix"])}
+        outputs = {"total": str(result["total"]), "matrix": json.dumps(result["matrix"])}
     else:
         summaries = [
             verify(args.directory, configured_total(), mode, identity(), args.artifact_prefix)

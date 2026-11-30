@@ -213,6 +213,8 @@ def _closed_execution(
     owner: AgentRun,
     states: set[str] | frozenset[str],
     reject: Callable[[], NoReturn],
+    *,
+    no_effect: bool = False,
 ) -> Any:
     from app.application.agent_orchestrator.task_execution_models import _task_id_of
     from app.application.agent_orchestrator.task_models import tenant_id_of_run
@@ -233,15 +235,74 @@ def _closed_execution(
     elif (
         (execution.task_id, execution.user_id, execution.tenant_id)
         != (_task_id_of(owner), owner.user_id, tenant_id_of_run(owner))
-        or execution.state not in states
+        or (
+            execution.state not in states
+            and not (
+                no_effect
+                and execution.state == "unknown"
+                and execution.last_error_code == "needs_verification"
+            )
+        )
         or execution.lease_owner
         or execution.lease_expires_at
-        or execution.last_error_code == "needs_verification"
+        or (execution.last_error_code == "needs_verification" and not no_effect)
     ):
         reject()
-    if SessionBook(db).get("agent", tenant_id_of_run(owner), owner.run_id).get("effects"):
+    if SessionBook(db).get("agent", tenant_id_of_run(owner), owner.run_id).get("effects") and not (
+        no_effect and execution is not None
+    ):
         reject()
     return execution
+
+
+def _settle_original_no_effects(
+    db: Any, child: AgentRun, execution: Any, reject: Callable[[], NoReturn]
+) -> None:
+    """Settle original refusals under the already held child queue and run locks."""
+    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.domain.task_lifecycle.control import SessionBook, remember
+    from app.domain.task_lifecycle.results import execution_result_proven_not_executed
+
+    book, tenant = SessionBook(db), tenant_id_of_run(child)
+    body = book.get("agent", tenant, child.run_id)
+    effects = set(body.get("effects") or [])
+    if not effects:
+        if execution is not None and execution.last_error_code == "needs_verification":
+            reject()
+        return
+    proven = set()
+    for step in child.steps:
+        if step.step_id not in effects:
+            continue
+        calls = [call for call in child.tool_calls if call.step_id == step.step_id]
+        if (
+            calls
+            and replacement_effects_safe(child, step)
+            and all(
+                call.status == "failed" and execution_result_proven_not_executed(call.output)
+                for call in calls
+            )
+        ):
+            proven.add(step.step_id)
+    if execution is None or effects != proven:
+        reject()
+    now = utc_now_iso()
+    target = "failed" if execution.state == "unknown" else execution.state
+    remember(
+        body,
+        at=now,
+        source=execution.state,
+        target=target,
+        code="original_not_executed",
+        actor="xiaox_receipt_reconciliation",
+    )
+    body["effects"] = []
+    book.put("agent", tenant, child.run_id, body)
+    execution.state = target
+    execution.last_error_code = "original_not_executed"
+    execution.updated_at = now
 
 
 def _validate_settled_child_receipts(
@@ -256,7 +317,7 @@ def _validate_settled_child_receipts(
     from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.db.models.agent import AgentRunRecord
-    from app.infrastructure.xiaox.receipts import _failed_execution_receipt, read_call_receipt
+    from app.infrastructure.xiaox.receipts import failed_execution_receipt, read_call_receipt
 
     children = {}
     for call in calls.values():
@@ -276,7 +337,17 @@ def _validate_settled_child_receipts(
         observed = SQLAlchemyAgentRunRepository._record_to_run(record) if record else None
         if observed is None:
             reject()
-        _closed_execution(db, observed, AGENT_TERMINAL_STATES | {"blocked"}, reject)
+        no_effect = failed_execution_receipt(observed)
+        proven_no_effect = (
+            no_effect is not None and call.get("receipt", {}).get("execution") == no_effect
+        )
+        execution = _closed_execution(
+            db,
+            observed,
+            AGENT_TERMINAL_STATES | {"blocked"},
+            reject,
+            no_effect=proven_no_effect,
+        )
         record = (
             db.query(AgentRunRecord)
             .filter_by(run_id=child_id)
@@ -297,17 +368,15 @@ def _validate_settled_child_receipts(
         ):
             reject()
         if child.status in {"failed", "blocked"}:
-            no_effect = (
-                _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
-                if len(child.steps) == len(child.tool_calls) == 1
-                else None
-            )
+            no_effect = failed_execution_receipt(child)
             if not (
                 no_effect is not None
                 and receipt_state(call) == "failed"
                 and call["receipt"].get("execution") == no_effect
             ) and safe_continuation_error(child):
                 reject()
+            if proven_no_effect:
+                _settle_original_no_effects(db, child, execution, reject)
         children[child_id] = child
     # The receipt reader sees only the child snapshots locked in this transaction.
     reader: Any = SimpleNamespace(
@@ -551,9 +620,17 @@ def stage_continuation_checkpoint(
     return True
 
 
-def validate_synchronous_continuation_receipts(db: Any, parent: AgentRun) -> None:
-    """Recheck each child after the first CAS has fenced the original parent."""
-    calls = _synchronous_continuation_calls(parent)
+def validate_synchronous_continuation_receipts(
+    db: Any, parent: AgentRun, *, first_admission: bool = True
+) -> None:
+    """Lock original children after the parent queue and before its final run CAS."""
+    calls = (
+        _synchronous_continuation_calls(parent)
+        if first_admission
+        else (parent.metadata.get(_KEY) or {}).get("calls")
+    )
+    if not isinstance(calls, dict) or not calls:
+        raise XiaoxBindingError("reconciliation_required", "原续跑任务缺少已结清的子任务回执")
 
     def reject() -> NoReturn:
         raise XiaoxBindingError("reconciliation_required", "原同步子任务的执行权或回执尚未结清")
@@ -691,7 +768,7 @@ def resume_ready_xiaox_runs(
                     },
                 )
 
-            enqueue_resume(store, binding.run, enqueue)
+            enqueue_resume(store, binding.run, enqueue, receipt_continuation=True)
             count += 1
         except XiaoxBindingError:
             continue  # A concurrent control, changed owner or unknown effect wins.

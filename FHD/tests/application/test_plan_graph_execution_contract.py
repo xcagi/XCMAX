@@ -26,6 +26,12 @@ def _allow_synthetic_test_actor(monkeypatch):
         "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
         lambda *_args, **_kwargs: (None, None),
     )
+    # These graph-only actors have no live account. Mirror the synthetic
+    # permission stub at discovery while retaining the actual digest comparison.
+    monkeypatch.setattr(
+        "app.application.capability_catalog.authorized_tool_specs",
+        lambda _context, *, include_aiopen=False, specs=None: specs or {},
+    )
 
 
 def node(name, deps=()):
@@ -393,11 +399,10 @@ def test_partial_read_resume_preserves_each_attempt_output(parallel):
     expected = [(False, False), (True, True)] if parallel else [(True, True)]
     assert [(result.success, result.output["success"]) for result in attempts] == expected
 
+
 @pytest.mark.parametrize("select_shared", [True, False])
 def test_local_router_failure_preserves_alternative_route(select_shared):
-    bad, good, shared, alternate = [
-        node(name) for name in ("bad", "good", "shared", "alternate")
-    ]
+    bad, good, shared, alternate = [node(name) for name in ("bad", "good", "shared", "alternate")]
     bad.next = "shared"
     good.branches = [Branch(target="shared", condition={"key": "selected", "equals": True})]
     good.next = "alternate"
@@ -485,21 +490,27 @@ def test_unsettled_success_never_counts_as_completed(output):
 
 
 @pytest.mark.parametrize("parallel", [False, True])
-def test_user_decision_receipt_never_releases_dependent_node(parallel):
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "flag", ["requires_confirmation", "requires_approval", "requires_user_decision"]
+)
+def test_interaction_receipt_never_releases_dependent_node(parallel, nested, flag):
     waiting, dependent = node("waiting"), node("dependent", ["waiting"])
     calls = []
 
     def dispatch(tool_id, action, params):
         calls.append(params["keyword"])
         if params["keyword"] == "waiting":
-            return {"success": True, "requires_user_decision": True}
+            receipt = {"success": True, flag: True}
+            return {"success": True, "result": receipt} if nested else receipt
         return {"success": True}
 
     plan = PlanGraph(plan_id="decision-wait", intent="test", nodes=[waiting, dependent])
     result = WorkflowEngine(dispatch).run(plan, max_retries=0, parallel=parallel)
     assert not result.success
     assert calls == ["waiting"]
-    assert result.final_context["workflow_status"]["state"] == "waiting_user"
+    expected = "waiting_approval" if flag == "requires_approval" else "waiting_user"
+    assert result.final_context["workflow_status"]["state"] == expected
     assert result.final_context["workflow_status"]["waiting_node_ids"] == ["waiting"]
 
 
