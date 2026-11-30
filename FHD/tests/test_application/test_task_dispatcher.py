@@ -822,12 +822,23 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
 
     clock = _controlled_runtime_clock(monkeypatch)
     setup = _time_budget_bridge(
-        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+        trusted_actor,
+        monkeypatch,
+        tmp_path,
+        ledger_factory=admission_sessions,
+        runtime_config={},
     )
     _assert_time_ledger_dialect(setup, request)
     # The old scalar can include the synchronous child's time already. Missing
     # interval provenance cannot establish which part of this seven seconds did.
-    setup.store.update(setup.run.run_id, lambda _run, metadata: metadata.update(active_seconds=7.0))
+    # Freeze the pre-interval representation before any timed child is admitted;
+    # an already-initialized ledger must never be erased to recreate an old run.
+    setup.store.update(
+        setup.run.run_id,
+        lambda _run, metadata: metadata.update(
+            runtime_config={"max_active_seconds": 40.0}, active_seconds=7.0
+        ),
+    )
     child = _admit_deferred_timed_child(setup, monkeypatch)
     if old_evidence == "started_attempt":
         queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)

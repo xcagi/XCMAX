@@ -20,6 +20,7 @@ from typing import Any
 
 from app.application.agent_orchestrator.budget import (
     fold_runtime_time,
+    reconcile_runtime_time,
     runtime_time_exhausted,
     time_budget_write,
 )
@@ -194,8 +195,9 @@ class XiaoxBindingStore:
         *,
         generation: int | None = None,
         retry_failed: bool = False,
+        skip_unchanged: bool = False,
     ) -> XiaoxBinding:
-        """Retry only pure metadata changes, never replay a business callback."""
+        """Retry metadata CAS, never business callbacks."""
         for _ in range(8):
             previous = self.repository.get(run_id)
             if previous is None:
@@ -210,15 +212,16 @@ class XiaoxBindingStore:
             with time_budget_write(run_id):
                 mutation(current, metadata)
                 if self.repository.save_if_unchanged(
-                    current, previous, **({"allow_safe_retry": True} if retry_failed else {})
+                    current,
+                    previous,
+                    **({"allow_safe_retry": True} if retry_failed else {}),
+                    **({"skip_unchanged": True} if skip_unchanged else {}),
                 ):
                     return self.get(run_id)
         raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
 
     def reconcile_active_time(self, run_id: str) -> XiaoxBinding:
-        return self.update(
-            run_id, lambda run, metadata: fold_runtime_time(self.repository, run, metadata)
-        )
+        return reconcile_runtime_time(self, run_id)
 
     @staticmethod
     def _validate_goal(run: AgentRun, metadata: dict[str, Any]) -> str:
@@ -339,6 +342,7 @@ class XiaoxBindingStore:
             )
             metadata.setdefault("calls", {})
             run.metadata["runtime_type"] = "xiaox"
+            fold_runtime_time(self.repository, run, metadata)
 
         binding = self.update(run_id, grant)
         return XiaoxGrant(binding, tokens["mcp"], tokens["model"])
@@ -386,12 +390,19 @@ class XiaoxBindingStore:
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
     def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:
+        binding = self.get(run_id)
+        self._validate_current(binding.run, binding.metadata, generation, check_budget=False)
         binding = self.reconcile_active_time(run_id)
         self._validate_current(binding.run, binding.metadata, generation)
         return binding
 
     def _validate_current(
-        self, run: AgentRun, metadata: dict[str, Any], generation: int | None
+        self,
+        run: AgentRun,
+        metadata: dict[str, Any],
+        generation: int | None,
+        *,
+        check_budget: bool = True,
     ) -> None:
         self._validate_control(run)
         if metadata.get("revoked"):
@@ -399,7 +410,7 @@ class XiaoxBindingStore:
             raise XiaoxBindingError(code, "运行授权已结束")
         if float(metadata.get("expires_at", 0)) <= time.time():
             raise XiaoxBindingError("token_expired", "运行授权已过期")
-        if runtime_time_exhausted(run, metadata):
+        if check_budget and runtime_time_exhausted(run, metadata):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         if generation is not None and metadata.get("generation") != generation:
             raise XiaoxBindingError("token_invalid", "运行授权已被更新")

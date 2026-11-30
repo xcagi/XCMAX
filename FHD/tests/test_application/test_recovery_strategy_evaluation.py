@@ -23,7 +23,7 @@ from app.application.agent_orchestrator.recovery_learning import (
     observe_recovery_learning,
 )
 from app.application.agent_orchestrator.redecomposition import recovery_learning_candidate
-from app.application.agent_orchestrator.result_verification import summarize_verification
+from app.application.agent_orchestrator.result_verification import PROTOCOL, summarize_verification
 from app.application.agent_orchestrator.run_models import AgentStep
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -776,7 +776,14 @@ def test_adopted_sql_receipt_waits_for_original_host_verification(
         current = facts.reopen().get(run.run_id)
         raw = next(item for item in current.tool_calls if item.call_id == call.call_id)
         assert raw.output == call.output
-        assert not raw.metadata.get("verification")
+        assert raw.metadata["verification"] == {
+            "protocol": PROTOCOL,
+            "status": "pending",
+            "accepted": False,
+            "code": "awaiting_independent_readback",
+            "call_id": raw.call_id,
+            "checks": [],
+        }
         if observation == "terminal_unverified":
             current.status = "completed"
             _inject_sql_snapshot(facts, current)

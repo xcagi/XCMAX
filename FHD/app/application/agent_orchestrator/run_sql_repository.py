@@ -677,12 +677,21 @@ class SQLAlchemyAgentRunRepository:
         )
 
     def save_if_unchanged(
-        self, run: AgentRun, previous: AgentRun, *, allow_safe_retry: bool = False
+        self,
+        run: AgentRun,
+        previous: AgentRun,
+        *,
+        allow_safe_retry: bool = False,
+        skip_unchanged: bool = False,
     ) -> bool:
         """CAS the complete snapshot, retaining the row lock through task persistence."""
         with self.transaction() as db:
             return self.save_if_unchanged_in_session(
-                db, run, previous, allow_safe_retry=allow_safe_retry
+                db,
+                run,
+                previous,
+                allow_safe_retry=allow_safe_retry,
+                **({"skip_unchanged": True} if skip_unchanged else {}),
             )
 
     def commit_plan_revision(
@@ -837,6 +846,7 @@ class SQLAlchemyAgentRunRepository:
         allow_verified_xiaox_recovery: bool = False,
         checkpoint_recovery_at: str | None = None,
         allow_plan_revision: bool = False,
+        skip_unchanged: bool = False,
     ) -> bool:
         from app.application.agent_orchestrator.budget import fence_time_observations
         from app.db.models.agent import AgentRunRecord
@@ -859,6 +869,8 @@ class SQLAlchemyAgentRunRepository:
         )
         if matched != 1:
             return False
+        if skip_unchanged and run.to_dict() == previous.to_dict():
+            return True
         try:
             self.save_in_session(
                 db,

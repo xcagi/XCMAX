@@ -347,6 +347,8 @@ def development_approval_scope(run: Any, step: Any) -> dict:
         if set(params) - {"path", "content", "confirm"}:
             raise ValueError("development file operation contains unapproved controls")
         path = params.get("path")
+        if not isinstance(path, str):
+            raise ValueError("development path must be a nonempty relative path")
         scope["files"] = [development_file(root, path, missing=tool == "write_file")]
         if tool == "write_file":
             content = params.get("content")
@@ -575,14 +577,14 @@ def _junit(root: Path, report: str, test_files: list[str]) -> dict:
     if len(manifests) != 1:
         raise ValueError("native pytest collection evidence is unavailable")
     collected = json.loads(manifests[0])
-    actual = []
+    actual: list[str] = []
     for case in cases:
         identities = [
             p.get("value")
             for p in case.findall("./properties/property")
             if p.get("name") == "xcagi_development_nodeid"
         ]
-        if len(identities) != 1:
+        if len(identities) != 1 or not identities[0]:
             raise ValueError("native pytest case identity is unavailable")
         actual.append(identities[0])
     if (

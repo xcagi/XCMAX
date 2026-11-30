@@ -259,7 +259,6 @@ def _prepared_development_revision(state, monkeypatch):
     arguments["revision"]["reason"] = (
         "Read original source, preserve both approved versions, and test the final repair"
     )
-    arguments["revision"]["output_sources"] = {failed.steps[0].node_id: "write"}
     revised = state.bridge.invoke(state.grant.mcp_token, "revise_task_plan", arguments)
     assert revised["revision_committed"] is True and revised["verified"] is False
     state.execute_claim()

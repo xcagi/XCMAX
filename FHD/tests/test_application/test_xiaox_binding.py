@@ -634,9 +634,14 @@ def _binding_with_observed_time(actor, *, legacy=False):
     from app.application.agent_orchestrator.budget import record_runtime_time
     from app.application.agent_runtime.verification_budget import initialize_verification_budget
 
-    store, run, grant = make_binding(actor, runtime_config={"max_active_seconds": 40.0})
+    store, run, grant = make_binding(
+        actor, runtime_config={} if legacy else {"max_active_seconds": 40.0}
+    )
 
     def observed(parent, metadata):
+        # An original pre-interval binding first persisted its scalar budget;
+        # do not delete a newer time ledger to manufacture that historical shape.
+        metadata["runtime_config"].setdefault("max_active_seconds", 40.0)
         initialize_verification_budget(
             parent, metadata, context_window=32000, max_model_calls=24, total_seconds=40.0
         )
@@ -714,7 +719,7 @@ def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
 def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
     trusted_actor, damage
 ):
-    from app.application.agent_orchestrator.budget import runtime_time_remaining
+    from app.application.agent_orchestrator.budget import fold_runtime_time, runtime_time_remaining
 
     store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
     original = store.repository.get(run.run_id)
@@ -735,8 +740,13 @@ def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
         store.repository.save(changed)
     assert store.repository.get(run.run_id).to_dict() == original.to_dict()
 
-    # The ordinary host fold can migrate the representation, never the balance.
-    binding = store.reconcile_active_time(run.run_id)
+    # A read with no new activity preserves the historical snapshot. An explicit
+    # host fold can migrate the representation, never the balance.
+    assert store.reconcile_active_time(run.run_id).run.to_dict() == original.to_dict()
+    binding = store.update(
+        run.run_id,
+        lambda parent, metadata: fold_runtime_time(store.repository, parent, metadata),
+    )
     assert binding.metadata["active_seconds"] == 7.0
     assert binding.metadata["active_budget"]["initial_seconds"] == 7.0
     assert runtime_time_remaining(binding.run, binding.metadata) == 23.0

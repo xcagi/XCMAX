@@ -6,7 +6,10 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
 
 AI_COST_BUDGET_KEYS = (
     "ai_cost_budget_units",
@@ -187,7 +190,7 @@ def _stamp(value: Any) -> float:
     return _seconds(datetime.fromisoformat(str(value)).timestamp())
 
 
-def _union(intervals):
+def _union(intervals) -> list[list[float]]:
     merged: list[list[float]] = []
     for start, stop in sorted((_seconds(a), _seconds(b)) for a, b in intervals):
         if stop < start:
@@ -262,7 +265,12 @@ def runtime_time_remaining(run, metadata, *, now=None, verification=False) -> fl
             _seconds((metadata.get("verification_budget") or {}).get("seconds", 0)),
         )
     )
-    remaining = limit - projected["active_seconds"] - projected["active_reserved_seconds"] - reserve
+    remaining = (
+        limit
+        - _seconds(projected["active_seconds"])
+        - _seconds(projected["active_reserved_seconds"])
+        - reserve
+    )
     return min(0.0, remaining) if state.get("legacy_unresolved") and not verification else remaining
 
 
@@ -282,7 +290,10 @@ def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
     return bool(
         (metadata.get("active_started_at") is not None and phase_deadline(run, metadata) <= current)
         or (
-            metadata.get("active_budget")
+            (
+                metadata.get("active_budget")
+                or "max_active_seconds" in (metadata.get("runtime_config") or {})
+            )
             and runtime_time_remaining(
                 run,
                 metadata,
@@ -346,12 +357,23 @@ def _queue_observation(repository, segment):
         }
 
 
-def fold_runtime_time(repository, run, metadata, *, now=None) -> None:
+def reconcile_runtime_time(store: XiaoxBindingStore, run_id: str) -> XiaoxBinding:
+    return store.update(
+        run_id,
+        lambda run, metadata: fold_runtime_time(store.repository, run, metadata, initialize=False),
+        skip_unchanged=True,
+    )
+
+
+def fold_runtime_time(repository, run, metadata, *, now=None, initialize=True) -> None:
     """Fold original SQL child observations; model receipts never supply durations."""
     if "max_active_seconds" not in (metadata.get("runtime_config") or {}):
         return
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
+    original = metadata
+    if not initialize and "active_budget" not in metadata:
+        metadata = copy.deepcopy(metadata)
     current = time.time() if now is None else _seconds(now)
     state = _time_state(metadata)
     seen = set()
@@ -452,6 +474,16 @@ def fold_runtime_time(repository, run, metadata, *, now=None) -> None:
             - metadata["active_reserved_seconds"],
         )
         _time_totals(metadata)
+
+    if metadata is not original and any(
+        state.get(key) for key in ("measured", "unconfirmed", "legacy_unresolved")
+    ):
+        original.update(
+            {
+                key: metadata[key]
+                for key in ("active_budget", "active_seconds", "active_reserved_seconds")
+            }
+        )
 
 
 def prepare_child_time(repository, run):
@@ -768,7 +800,7 @@ def preserve_time_budget(run, previous) -> None:
         or old_context.get("source") == "xiaox_runtime"
     ):
         new_context = run.metadata.get("runtime_context") or {}
-        keys = ("parent_run_id", "parent_task_id", "root_run_id")
+        keys: tuple[str, ...] = ("parent_run_id", "parent_task_id", "root_run_id")
         if old_child or old_context.get("source") == "xiaox_runtime":
             keys += ("source",)
         if any(old_context.get(k) != new_context.get(k) for k in keys):

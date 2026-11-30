@@ -18,6 +18,7 @@ from app.application.agent_orchestrator.redecomposition import (
     recovery_learning_candidate,
 )
 from app.application.agent_orchestrator.result_verification import (
+    PROTOCOL,
     _accepted_report_valid,
     _binding_valid,
     latest_step_call,
@@ -449,14 +450,29 @@ def _adopted_outcome_unverified(run: AgentRun, history: dict[str, Any]) -> bool:
         if _accepted_report_valid(run, original, call) or _pending_step(run, original, call):
             continue
         # StepExecution durably saves the bound raw receipt before independent QC.
-        # Only that original active, report-free window is pending. A failed or
-        # unknown call, invalid binding, existing QC refusal, or terminal missing
-        # report still withdraws the recommendation.
+        # Only the original active window and its exact host pending placeholder
+        # can await QC. A failed or unknown call, invalid binding, existing QC
+        # refusal, or terminal missing report still withdraws the recommendation.
+        verification = call.metadata.get("verification")
         if (
             run.status in ACTIVE_STATES
             and step.status == "completed"
             and call.status == "completed"
-            and call.metadata.get("verification") in (None, {})
+            and (
+                verification in (None, {})
+                or (
+                    verification
+                    == {
+                        "protocol": PROTOCOL,
+                        "status": "pending",
+                        "accepted": False,
+                        "code": "awaiting_independent_readback",
+                        "call_id": call.call_id,
+                        "checks": [],
+                    }
+                    and verification["accepted"] is False
+                )
+            )
         ):
             try:
                 if _binding_valid(
