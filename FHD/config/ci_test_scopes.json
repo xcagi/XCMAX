@@ -871,6 +871,7 @@
         "FHD/app/infrastructure/db/mod_database_url.py",
         "FHD/app/desktop_runtime/database_profile.py",
         "FHD/app/desktop_runtime/deployment_modes.py",
+        "FHD/app/desktop_runtime/__init__.py",
         "FHD/app/fastapi_routes/desktop_runtime.py",
         "FHD/config/deployment_modes.yaml",
         "FHD/config/database_storage_modes.yaml",
