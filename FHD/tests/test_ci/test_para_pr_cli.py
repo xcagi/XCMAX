@@ -139,10 +139,29 @@ def test_same_second_server_date_cannot_rewind_elapsed_time(monkeypatch, elapsed
     assert integration.github_now() == before == NOW + timedelta(seconds=elapsed)
 
 
-def test_older_server_date_cannot_refresh_the_clock_anchor(monkeypatch):
+def test_response_interval_can_explain_older_server_date(monkeypatch):
+    monkeypatch.setattr(integration._API_CLOCK, "evidence", (NOW, 100), raising=False)
+    ticks = iter([100, 102, 102])
+    monkeypatch.setattr(integration.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(
+        integration.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout="HTTP/2.0 200 OK\nDate: Mon, 30 Nov 2026 18:00:00 GMT\n\n{}",
+        ),
+    )
+    integration.github("")
+    assert integration._API_CLOCK.evidence == (NOW + timedelta(seconds=2), 102)
+    assert integration.github_now() == NOW + timedelta(seconds=2)
+
+
+def test_unexplained_older_server_date_cannot_refresh_clock_anchor(monkeypatch):
     original = (NOW, 100)
     monkeypatch.setattr(integration._API_CLOCK, "evidence", original, raising=False)
-    monkeypatch.setattr(integration.time, "monotonic", lambda: 102)
+    ticks = iter([101.9, 102])
+    monkeypatch.setattr(integration.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(
         integration.subprocess,
         "run",
