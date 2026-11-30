@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           python -m pytest tests/test_routes/test_agent_task_scope_queries.py -q
           python -m ruff check app/fastapi_routes/domains/agent/task_routes.py tests/test_routes/test_agent_task_scope_queries.py
-          python -m black --check app/fastapi_routes/domains/agent/task_routes.py tests/test_routes/test_agent_task_scope_queries.py
+          python -m ruff format --check app/fastapi_routes/domains/agent/task_routes.py tests/test_routes/test_agent_task_scope_queries.py
 
       - name: Run affected frontend tests and type contract
         working-directory: FHD/frontend
