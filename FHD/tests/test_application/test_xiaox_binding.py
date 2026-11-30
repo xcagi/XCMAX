@@ -89,6 +89,36 @@ def test_enterprise_intelligence_limits_new_business_calls(trusted_actor, level)
         assert error.value.code == "autonomy_level_denied"
 
 
+def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
+    store, run, grant = make_binding(trusted_actor())
+    generation = grant.binding.metadata["generation"]
+    call, _ = store.claim_call(
+        run.run_id, "report", tool_id="shipment_orders", action="generate", params={},
+        read_only=True, generation=generation,
+    )
+    child_id = "run-child-report"
+    child = AgentRun(user_id=run.user_id, message="生成发货单", status="completed", run_id=child_id)
+    child.metadata["runtime_context"] = {"tenant_id": run.metadata["runtime_context"]["tenant_id"]}
+    from app.application.agent_orchestrator.run_models import AgentArtifact
+
+    child.artifacts.append(AgentArtifact(
+        artifact_type="file",
+        name="发货单.xlsx",
+        uri=f"/api/agent/runs/{child_id}/artifacts/art-1",
+        metadata={"run_id": child_id, "sha256": "a" * 64},
+    ))
+    store.repository.save(child)
+    store.record_call(
+        run.run_id,
+        "report",
+        child_run_id=child_id,
+        receipt={"task_id": call["child_task_id"], "run_id": child_id, "status": "completed"},
+    )
+    persisted = store.repository.get(run.run_id)
+    assert [artifact.name for artifact in persisted.artifacts] == ["发货单.xlsx"]
+    assert persisted.metadata["artifact_count"] == 1
+
+
 def test_concurrent_coordinators_and_stale_cleanup_are_fenced(trusted_actor):
     store, run, grant = make_binding(trusted_actor())
     with pytest.raises(XiaoxBindingError) as error:

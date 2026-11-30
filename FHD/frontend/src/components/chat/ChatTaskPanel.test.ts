@@ -90,10 +90,9 @@ describe('Visible Mac conversation task panel', () => {
     expect(view.emitted('switch-view')).toEqual([['products']])
   })
 
-  it('lets the user filter persisted tasks and clear history, while selecting the clicked task', async () => {
+  it('keeps the task list to results and files while still allowing selection and clearing', async () => {
     const { view } = await open({ taskList: [task], filteredTaskList: [task], activeTaskId: task.id })
-    await view.get('.task-filter-select').setValue('running')
-    expect(view.emitted('set-task-filter')).toEqual([['running']])
+    expect(view.find('.task-filter-select').exists()).toBe(false)
     await view.get('.task-toolbar > button').trigger('click')
     await view.get('.task-list-main').trigger('click')
     expect(view.emitted('clear-task-history')).toEqual([[]])
@@ -109,10 +108,9 @@ describe('Visible Mac conversation task panel', () => {
     expect(view.emitted('select-task')).toBeUndefined()
   })
 
-  it.each(['failed', 'cancelled'] as const)('does not display a success-like percentage for a %s task', async (status) => {
+  it.each(['failed', 'cancelled'] as const)('shows the %s task result and error without progress noise', async (status) => {
     const failed = { ...task, status, progress: 100, error: '模型服务不可用', summary: '没有创建订单' }
     const { view } = await open({ taskList: [failed], filteredTaskList: [failed], expandedTaskIds: [failed.id] })
-    expect(view.get('.task-list-meta').text()).not.toContain('100')
     expect(view.get('.task-error').text()).toBe('模型服务不可用')
     expect(view.text()).toContain('没有创建订单')
     await view.get('.task-list-detail button').trigger('click')
@@ -127,45 +125,21 @@ describe('Visible Mac conversation task panel', () => {
     expect(view.emitted('open-shipment-records')).toEqual([[]])
   })
 
-  it.each([false, true])('keeps workflow progress honest when started=%s', async (started) => {
-    const employee = { ...task, type: 'workflow_employee', progress: 50, payload: {
-      workflowProgressPct: 50, workflowProgressStarted: started, workflowProgressLabel: '等待业务消息',
-      workflowMonitorLine: '监听已就绪', workflowCurrentHint: '等待客户下达任务', workflowSteps: [
-        { id: 'receive', label: '接收', status: 'done' }, { id: 'approve', label: '审批', status: 'active' }, { id: 'write', label: '写入', status: 'pending' },
-      ],
-    } }
+  it('expands a task to its result and collapses without technical progress blocks', async () => {
+    const employee = { ...task, type: 'workflow_employee', progress: 50, summary: '已生成发货单', payload: { workflowProgressPct: 50 } }
     const { view } = await open({ taskList: [employee], filteredTaskList: [employee], expandedTaskIds: [employee.id] })
-    expect(view.get('[role=progressbar]').attributes('aria-valuenow')).toBe(started ? '50' : '0')
-    expect(view.get('.task-wf-progress-fill').attributes('style')).toContain(started ? '50%' : '0%')
-    expect(view.get('.task-wf-monitor-text').text()).toBe('监听已就绪')
-    expect(view.get('.task-workflow-hint').text()).toBe('等待客户下达任务')
-    expect(view.findAll('.task-workflow-step')).toHaveLength(3)
-    await view.setProps({ expandedTaskIds: [] })
+    expect(view.text()).toContain('已生成发货单')
+    expect(view.find('[role=progressbar]').exists()).toBe(false)
     expect(view.find('.task-workflow-body').exists()).toBe(false)
+    await view.setProps({ expandedTaskIds: [] })
     expect(view.get('.task-list-main').attributes('aria-expanded')).toBe('false')
   })
 
-  it('does not invent an independent workspace for a local task snapshot', async () => {
+  it('does not invent an independent workspace or runtime controls for a local task snapshot', async () => {
     const local = { ...task, type: 'agent_task', payload: { taskId: 'durable-1', serverBacked: false } }
-    const { view, router } = await open({ taskList: [local], filteredTaskList: [local], expandedTaskIds: [local.id] })
+    const { view } = await open({ taskList: [local], filteredTaskList: [local], expandedTaskIds: [local.id] })
     expect(view.find('.task-workspace-action').exists()).toBe(false)
-    await view.get('.agent-task-runtime .task-actions button').trigger('click')
-    expect(view.emitted('select-task')).toEqual([[local]])
-    expect(router.currentRoute.value.path).toBe('/')
-  })
-
-  it.each(['conversation', 'workspace', 'task'])('routes a durable waiting task using its %s identity', async (identity) => {
-    const durable = { ...task, type: 'agent_task', status: 'blocked' as const, payload: {
-      taskId: ' durable-1 ', serverBacked: true, rawRunStatus: 'waiting_user',
-      conversationId: identity === 'conversation' ? ' original-chat ' : '', workspaceId: identity === 'workspace' ? ' business-space ' : '',
-    } }
-    const { view, router } = await open({ taskList: [durable], filteredTaskList: [durable], expandedTaskIds: [durable.id] })
-    const target = view.get('.task-workspace-action a')
-    expect(target.text()).toBe('前往确认')
-    await view.get('.agent-task-runtime .task-actions button').trigger('click')
-    await flushPromises()
-    expect(router.currentRoute.value.params.taskId).toBe('durable-1')
-    expect(router.currentRoute.value.query.conversation).toBe(identity === 'conversation' ? 'original-chat' : identity === 'workspace' ? 'business-space' : 'durable-1')
+    expect(view.find('.agent-task-runtime button').exists()).toBe(false)
   })
 })
 

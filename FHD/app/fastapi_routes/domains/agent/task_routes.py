@@ -229,6 +229,10 @@ def _task_envelope(
     payload["active_run"] = (
         public_run_dict(active, read_run=orchestrator.get_run) if active is not None else None
     )
+    if include_runs and active is not None:
+        payload["active_run"] = _with_related_artifacts(
+            orchestrator, active, payload["active_run"]
+        )
     payload["capabilities"] = task_capabilities(active) if active is not None else {}
     if control_command is _UNSET:
         command = orchestrator.latest_task_control(active.run_id) if active is not None else None
@@ -237,6 +241,40 @@ def _task_envelope(
     payload["control_command"] = command.to_dict() if command is not None else None
     payload["execution"] = execution.to_dict() if execution is not None else None
     return cast("dict[str, Any]", payload)
+
+
+def _with_related_artifacts(
+    orchestrator: AgentOrchestrator, run: Any, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Expose business outputs produced by a Xiaox run's child tool runs."""
+    if payload.get("artifacts"):
+        return payload
+    calls = (getattr(run, "metadata", {}) or {}).get("xiaox_runtime") or {}
+    calls = calls.get("calls") if isinstance(calls, dict) else {}
+    if not isinstance(calls, dict):
+        return payload
+    artifacts: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for call in calls.values():
+        child_id = str(call.get("child_run_id") or "") if isinstance(call, dict) else ""
+        if not child_id:
+            continue
+        child = orchestrator.get_run(child_id)
+        if (
+            child is None
+            or child.user_id != run.user_id
+            or tenant_id_of_run(child) != tenant_id_of_run(run)
+        ):
+            continue
+        for artifact in public_run_dict(child).get("artifacts") or []:
+            key = (str(artifact.get("artifact_id") or ""), str(artifact.get("uri") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            artifacts.append(artifact)
+    if artifacts:
+        payload["artifacts"] = artifacts
+    return payload
 
 
 def _execution_map(tasks: list[Any]) -> dict[str, Any]:

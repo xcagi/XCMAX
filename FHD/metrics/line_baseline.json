@@ -1,5 +1,5 @@
 {
-  "lines": 2850563,
+  "lines": 2850506,
   "updated": "2026-12-01",
-  "note": "集成 PR fix/import-33-elt-hardening 功能新增：桌面端管理端员工包迁至 mods_admin 多根隔离（employee_pack_locations + 多根发现 + 测试），叠加前序会话回放与任务列表性能改动；净增随 rebase 后新基线重算；产品负责人（用户）指示提交 PR 合入。"
+  "note": "棘轮下调"
 }

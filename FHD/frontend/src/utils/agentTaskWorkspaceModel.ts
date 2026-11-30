@@ -219,8 +219,9 @@ export function taskSummariesToTaskItems(tasks: AgentTaskSummary[]): TaskItem[] 
       const updatedAt = timestamp(summary.updated_at || activeRun?.updated_at) || Date.now()
       const canonicalProgress = Number(summary.progress?.percent)
       const hasCanonicalProgress = Number.isFinite(canonicalProgress)
+      const summaryMetadata = asRecord(summary.metadata)
+      const summaryArtifacts = asArray<AgentArtifact>(summaryMetadata.artifacts)
       if (!base) {
-        const summaryMetadata = asRecord(summary.metadata)
         const businessResult = asRecord(summaryMetadata.business_result)
         return {
           id: `agent_task_${summary.task_id}`,
@@ -247,6 +248,7 @@ export function taskSummariesToTaskItems(tasks: AgentTaskSummary[]): TaskItem[] 
             execution: summary.execution,
             capabilities: capabilities || {},
             rawRunStatus: rawStatus,
+            artifacts: summaryArtifacts,
             finalOutput: Object.keys(businessResult).length ? { business_result: businessResult } : {},
           },
         }
@@ -270,6 +272,9 @@ export function taskSummariesToTaskItems(tasks: AgentTaskSummary[]): TaskItem[] 
           execution: summary.execution,
           capabilities: capabilities || asRecord(base.payload).capabilities || {},
           rawRunStatus: rawStatus,
+          artifacts: asRecord(base.payload).artifacts && asArray(asRecord(base.payload).artifacts).length
+            ? asRecord(base.payload).artifacts
+            : summaryArtifacts,
         },
       }
     })

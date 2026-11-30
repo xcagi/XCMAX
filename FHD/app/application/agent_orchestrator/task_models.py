@@ -236,6 +236,9 @@ def task_from_run(run: AgentRun, *, existing: AgentTask | None = None) -> AgentT
         "business_result": dict(run.final_output.get("business_result") or {})
         if isinstance(run.final_output.get("business_result"), dict)
         else {},
+        # Files must stay reachable from the lightweight task snapshot; the SSE
+        # payload deliberately omits full run evidence.
+        "artifacts": [artifact.to_dict() for artifact in run.artifacts[:20]],
     }
     current.updated_at = run.updated_at
     return current
