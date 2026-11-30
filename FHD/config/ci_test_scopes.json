@@ -341,7 +341,11 @@
         "FHD/mods/_employees/*-full-read-employee/*",
         "FHD/mods/_employees/excel-generate-employee/*",
         "FHD/mods/_employees/excel-qc-employee/*",
-        "FHD/mods/_employees/excel-template-write-employee/*"
+        "FHD/mods/_employees/excel-template-write-employee/*",
+        "FHD/app/application/shipment_excel_elt_app_service.py",
+        "FHD/app/application/shipment_excel_elt_fingerprint_store.py",
+        "FHD/app/fastapi_routes/domains/excel/excel_extract_shipment.py",
+        "FHD/app/infrastructure/auth/shipment_elt_access_gate.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_elt*.py",
@@ -382,7 +386,10 @@
         "FHD/tests/test_mods/test_excel_qc_preservation.py",
         "FHD/tests/test_mods/test_office_reader_model_egress.py",
         "FHD/tests/test_routes/test_employee_application_boundary.py",
-        "FHD/tests/test_routes/test_mobile_employee_authority.py"
+        "FHD/tests/test_routes/test_mobile_employee_authority.py",
+        "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
+        "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
+        "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py"
       ]
     },
     {
