@@ -392,3 +392,93 @@ def test_partial_read_resume_preserves_each_attempt_output(parallel):
     attempts = [result for result in replay.node_results if result.node_id == "bad"]
     expected = [(False, False), (True, True)] if parallel else [(True, True)]
     assert [(result.success, result.output["success"]) for result in attempts] == expected
+
+@pytest.mark.parametrize("select_shared", [True, False])
+def test_local_router_failure_preserves_alternative_route(select_shared):
+    bad, good, shared, alternate = [
+        node(name) for name in ("bad", "good", "shared", "alternate")
+    ]
+    bad.next = "shared"
+    good.branches = [Branch(target="shared", condition={"key": "selected", "equals": True})]
+    good.next = "alternate"
+    mandatory = node("mandatory", ["bad"])
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        calls.append(name)
+        if name == "bad":
+            return {"success": False, "error_code": "business_rule"}
+        return {"success": True, "selected": select_shared}
+
+    plan = PlanGraph(
+        plan_id="local-route-failure",
+        intent="test",
+        nodes=[bad, good, shared, alternate, mandatory],
+    )
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0)
+    assert not result.success
+    assert calls == ["bad", "good", "shared" if select_shared else "alternate"]
+    status = result.final_context["workflow_status"]
+    assert status["failed_nodes"] == ["bad"]
+    assert status["completed_nodes"] == sorted(calls[1:])
+    assert "mandatory" in status["blocked_nodes"]
+    assert "mandatory" not in calls
+
+
+def test_local_failure_with_multiple_affected_routers_blocks_shared_target():
+    root, left, right, shared, independent = [
+        node(name) for name in ("root", "left", "right", "shared", "independent")
+    ]
+    left.depends_on = ["root"]
+    right.depends_on = ["root"]
+    left.next = right.next = "shared"
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        calls.append(name)
+        if name == "root":
+            return {"success": False, "error_code": "business_rule"}
+        return {"success": True}
+
+    plan = PlanGraph(
+        plan_id="all-routes-affected",
+        intent="test",
+        nodes=[root, left, right, shared, independent],
+    )
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0)
+    assert not result.success
+    assert calls == ["root", "independent"]
+    assert result.final_context["workflow_status"]["blocked_nodes"] == ["left", "right", "shared"]
+
+
+def test_unknown_router_failure_does_not_release_independent_work():
+    bad, good, shared = [node(name) for name in ("bad", "good", "shared")]
+    bad.next = good.next = "shared"
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        calls.append(params["keyword"])
+        return {"success": False, "outcome": "unknown", "reconciliation_required": True}
+
+    plan = PlanGraph(plan_id="unknown-route", intent="test", nodes=[bad, good, shared])
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0)
+    assert not result.success
+    assert calls == ["bad"]
+    assert result.final_context["workflow_status"]["reconciliation_required_nodes"] == ["bad"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"success": True, "requires_confirmation": True},
+        {"success": True, "requires_approval": True},
+        {"success": True, "requires_user_decision": True},
+        {"success": True, "execution_accepted": True},
+        {"success": True, "outcome": "unknown"},
+    ],
+)
+def test_unsettled_success_never_counts_as_completed(output):
+    assert not WorkflowEngine._settled_node_success(True, output)
+    assert WorkflowEngine._settled_node_success(True, {"success": True})
