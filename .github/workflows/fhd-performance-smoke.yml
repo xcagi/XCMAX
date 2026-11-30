@@ -68,12 +68,13 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       XCAGI_TEST_AGENT_POSTGRES_URL: postgresql+psycopg://agent_test:agent-test-only@127.0.0.1:5432/agent_test
-      PERFORMANCE_RESULTS_DIR: ${{ runner.temp }}/FHD/performance-results
     steps:
       - uses: actions/checkout@v4
 
       - name: Install checksummed native k6 and Toxiproxy
         run: |
+          PERFORMANCE_RESULTS_DIR="$RUNNER_TEMP/FHD/performance-results"
+          printf 'PERFORMANCE_RESULTS_DIR=%s\n' "$PERFORMANCE_RESULTS_DIR" >> "$GITHUB_ENV"
           curl --fail --location --retry 3 --max-time 120 https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz -o "$RUNNER_TEMP/k6.tar.gz"
           printf '%s  %s\n' c7f03434854f837b6790ee81572e4b0f955241974c79a43cbb9f8d0fef069589 "$RUNNER_TEMP/k6.tar.gz" | sha256sum --check -
           tar -xzf "$RUNNER_TEMP/k6.tar.gz" -C "$RUNNER_TEMP"
