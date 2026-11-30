@@ -328,7 +328,7 @@ def validate_replanning_protocol(protocol, seed):
         for key in ("root_task_id", "input_sha256", "template_sha256", "event_id")
     }
     previous_time = float("-inf")
-    for name, rows in datasets.items():
+    for rows in datasets.values():
         if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
             raise ValueError(
                 "replanning requires bounded independent dataset partitions"
@@ -363,8 +363,8 @@ def validate_replanning_protocol(protocol, seed):
                 raise ValueError(
                     "replanning template label differs from its operator-reviewed source"
                 )
-            for key in seen:
-                if row[key] in seen[key]:
+            for key, observed_values in seen.items():
+                if row[key] in observed_values:
                     raise ValueError(
                         "replanning task/template/source leaks across partitions"
                     )
@@ -375,8 +375,8 @@ def validate_replanning_protocol(protocol, seed):
                 "replanning training/validation/holdout time windows overlap"
             )
         previous_time = max(times)
-        for key in seen:
-            seen[key].update(local[key])
+        for key, observed_values in seen.items():
+            observed_values.update(local[key])
     return frozen
 
 

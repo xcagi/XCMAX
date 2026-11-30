@@ -22,9 +22,9 @@ from retort_engine.evolution_contract import (
 )
 from retort_engine.evolution_evidence import run_comparison
 from retort_engine.evolution_optimizer import (
+    REPLANNING_PROMPT_PATH,
     CommandTrial,
     MeasuredTrialAdapter,
-    REPLANNING_PROMPT_PATH,
     optimize_measured,
     optimize_protocol,
     replanning_seed,
@@ -711,6 +711,7 @@ def test_original_container_cleanup_cannot_add_thirty_seconds(
     tmp_path, monkeypatch, reap_timeout
 ):
     from contextlib import nullcontext
+
     from retort_engine import evolution_evidence as evidence
 
     observed = {}

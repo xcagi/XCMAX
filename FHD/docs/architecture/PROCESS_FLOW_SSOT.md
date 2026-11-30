@@ -510,7 +510,7 @@ python scripts/dev/autonomy_operating_gate.py --profile replanning-evolution \
 
 #### 本轮冻结源码与验证
 
-行为验证基于本地 `87144fd28db4788669eddd300315c66efe4a00a5`，同步 main `322f1fab3a83d6f1309c237bfd794a2535f64590`；此后只补 SQL 超时边界 docstring、精确增长请求和本节记录。最终远端发布以 PR 的完整 tree/blob 核对，不把本地 SHA 冒称远端提交。采用的 #3809 源版本为 `5a351ab9e7d26f6024c0593dd4e17fd06e688b5a`；该来源 PR 后续 A02 集成版本不在本轮冻结范围内。
+行为验证基于本地 `87144fd28db4788669eddd300315c66efe4a00a5`，同步 main `322f1fab3a83d6f1309c237bfd794a2535f64590`；随后补 SQL 超时边界 docstring、精确增长请求和本节记录。首轮远端 CI 后修正 Retort 的五处等价字典迭代及导入顺序问题，按 CI 的 Ruff 0.17.6 重验整包 check、239文件 format --check 通过，原持久工作流范围再次31 passed / 2 skipped。最终远端发布以 PR 的完整 tree/blob 核对，不把本地 SHA 冒称远端提交。采用的 #3809 源版本为 `5a351ab9e7d26f6024c0593dd4e17fd06e688b5a`；该来源 PR 后续 A02 集成版本不在本轮冻结范围内。
 
 | 最终定向范围 | 实际结果与边界 |
 |---|---|
