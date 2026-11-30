@@ -367,6 +367,18 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
+        if name == "task_recovery_context":
+            from app.infrastructure.xiaox.plan_revisions import recovery_context
+
+            return recovery_context(self, binding, str(arguments.get("call_id") or ""))
+        if name == "revise_task_plan":
+            from app.infrastructure.xiaox.plan_revisions import submit_revision
+
+            return submit_revision(self, binding, arguments)
+        if name == "propose_task_strategies":
+            from app.infrastructure.xiaox.strategy_proposals import propose_strategies
+
+            return propose_strategies(self, binding, arguments)
         if name == "execute_action":
             from app.application.tool_execution_deadline import invocation_deadline
 

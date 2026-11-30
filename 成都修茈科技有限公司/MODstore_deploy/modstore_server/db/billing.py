@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     Boolean,
@@ -34,20 +35,23 @@ class PaymentFulfilmentReceipt(Base):
 class PlanTemplate(Base):
     __tablename__ = "plan_templates"
 
-    id = Column(String(64), primary_key=True)
-    name = Column(String(128), nullable=False)
-    description = Column(Text, default="")
-    price = Column(Numeric(12, 2), default=0.0)
-    features_json = Column(Text, default="[]")
-    quotas_json = Column(Text, default="{}")
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=True)
+    price: Mapped[Decimal] = mapped_column(Numeric(12, 2), default=0.0, nullable=True)
+    features_json: Mapped[str] = mapped_column(Text, default="[]", nullable=True)
+    quotas_json: Mapped[str] = mapped_column(Text, default="{}", nullable=True)
     # Empty means the historical contract. Never infer a new contract from a name.
-    membership_contract_json = Column(Text, default="")
-    is_active = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(UTC))
-    updated_at = Column(
+    membership_contract_json: Mapped[str] = mapped_column(Text, default="", nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(UTC), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
+        nullable=True,
     )
 
 
@@ -77,17 +81,25 @@ class PersonalPlanAllowanceClaim(Base):
 class UserPlan(Base):
     __tablename__ = "user_plans"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    plan_id = Column(String(64), ForeignKey("plan_templates.id"), nullable=False, index=True)
-    source_order_id = Column(String(64), default="", index=True)
-    membership_contract_json = Column(Text, default="")
-    started_at = Column(DateTime, default=lambda: datetime.now(UTC))
-    expires_at = Column(DateTime, nullable=True)
-    is_active = Column(Boolean, default=True, index=True)
-    created_at = Column(DateTime, default=lambda: datetime.now(UTC))
-    auto_renew = Column(Boolean, default=True, nullable=False)
-    renewal_fail_reason = Column(Text, default="")
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=False, index=True
+    )
+    plan_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("plan_templates.id"), nullable=False, index=True
+    )
+    source_order_id: Mapped[str] = mapped_column(String(64), default="", index=True, nullable=True)
+    membership_contract_json: Mapped[str] = mapped_column(Text, default="", nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(UTC), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(UTC), nullable=True
+    )
+    auto_renew: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    renewal_fail_reason: Mapped[str] = mapped_column(Text, default="", nullable=True)
 
 
 class Quota(Base):
@@ -110,15 +122,21 @@ class Quota(Base):
 class Entitlement(Base):
     __tablename__ = "entitlements"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    catalog_id = Column(Integer, ForeignKey("catalog_items.id"), nullable=True, index=True)
-    entitlement_type = Column(String(32), nullable=False, index=True)
-    source_order_id = Column(String(64), default="", index=True)
-    metadata_json = Column(Text, default="{}")
-    granted_at = Column(DateTime, default=lambda: datetime.now(UTC))
-    expires_at = Column(DateTime, nullable=True)
-    is_active = Column(Boolean, default=True, index=True)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=False, index=True
+    )
+    catalog_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("catalog_items.id"), nullable=True, index=True
+    )
+    entitlement_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    source_order_id: Mapped[str] = mapped_column(String(64), default="", index=True, nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}", nullable=True)
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(UTC), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True, nullable=True)
 
 
 class RefundRequest(Base):

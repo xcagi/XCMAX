@@ -376,10 +376,6 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
     from app import db as db_module
     from app.application.agent_orchestrator import cross_module_execution as execution
     from app.application.agent_orchestrator.cross_module_chain import project_rejected_approval
-    from app.application.agent_orchestrator.cross_module_execution import (
-        execute_claimed_cross_module,
-        load_cross_module_http_result,
-    )
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
     from app.db.models.elt import EltRun, EltRunRow
     from app.db.models.user import Session as UserSession
@@ -404,6 +400,12 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
     def snapshot(row):
         return {column.name: getattr(row, column.name) for column in row.__table__.columns}
 
+    def preview_row_snapshots(db, run_id):
+        return [
+            snapshot(row)
+            for row in db.query(EltRunRow).filter_by(run_id=run_id).order_by(EltRunRow.id)
+        ]
+
     with _execution_database(tmp_path, monkeypatch, "sqlite") as host:
         host_body = _task_body(host, "host-preview", _models("HOST"))
         host_created = _post_task(host, "host-preview")
@@ -420,15 +422,12 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
             )
             db.add(sentinel_product)
             db.flush()
-            host_product_before = snapshot(sentinel_product)
-            host_preview_before = snapshot(db.get(EltRun, host_preview_id))
-            host_rows_before = [
-                snapshot(row)
-                for row in db.query(EltRunRow)
-                .filter_by(run_id=host_preview_id)
-                .order_by(EltRunRow.id)
-            ]
-            host_approval_before = snapshot(db.get(host["approval_model"], host_approval_id))
+            host_records = {
+                host["product_model"]: snapshot(sentinel_product),
+                EltRun: snapshot(db.get(EltRun, host_preview_id)),
+                host["approval_model"]: snapshot(db.get(host["approval_model"], host_approval_id)),
+            }
+            host_rows_before = preview_row_snapshots(db, host_preview_id)
         binding = bind_agent_mod_scope(
             session_id="sid-reliability",
             user_id=str(host["user_id"]),
@@ -480,28 +479,26 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
                 sentinel = db.get(host["approval_model"], host_approval_id)
                 sentinel.status = "rejected"
                 db.flush()
-                host_approval_before = snapshot(sentinel)
+                host_records[host["approval_model"]] = snapshot(sentinel)
             with agent_mod_execution_scope(binding):
                 assert project_rejected_approval(run).status == "waiting_user"
             with host["factory"].begin() as db:
                 sentinel = db.get(host["approval_model"], host_approval_id)
-                assert snapshot(sentinel) == host_approval_before
+                assert snapshot(sentinel) == host_records[host["approval_model"]]
                 db.get(host["approval_model"], approval_id).status = "rejected"
                 sentinel.status = "pending"
                 db.flush()
-                host_approval_before = snapshot(sentinel)
+                host_records[host["approval_model"]] = snapshot(sentinel)
             with agent_mod_execution_scope(binding):
                 assert project_rejected_approval(run).status == "rejected"
             assert host["queue"].get(run.run_id).state == "rejected"
-            assert _product_models(host) == ["HOST-SENTINEL"]
-            assert execution_scopes == []
         elif scenario == "revoked":
             run = _queue_for_execution(host, created)
             assert (claim := host["queue"].claim("worker", lease_seconds=60, run_id=run.run_id))
             with host["factory"].begin() as db:
                 db.query(UserSession).one().entitled_mod_ids_json = "[]"
             with pytest.raises(AgentModAuthorizationError):
-                execute_claimed_cross_module(
+                execution.execute_claimed_cross_module(
                     AgentOrchestrator(),
                     run,
                     owner="worker",
@@ -510,8 +507,6 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
                     finish=True,
                     execution=claim,
                 )
-            assert _product_models(host) == ["HOST-SENTINEL"]
-            assert execution_scopes == []
         else:
             receipt_scopes = []
             original_get = SessionBook.get
@@ -527,6 +522,11 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
             ambient_request = Request(
                 {"type": "http", "path": "/api/approval/requests/1/approve", "headers": []}
             )
+
+            def assert_ambient_scope():
+                assert get_request_active_mod_id() == "unrelated-ambient-mod"
+                assert get_current_http_request() is ambient_request
+
             request_token = set_current_http_request(ambient_request)
             mod_token = set_request_active_mod_id("unrelated-ambient-mod")
             try:
@@ -537,46 +537,32 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
                 assert approved.status_code == 200, approved.text
                 assert approved.json()["success"] is True, approved.text
                 assert execution_scopes == [("private-products", None)]
-                assert get_request_active_mod_id() == "unrelated-ambient-mod"
-                assert get_current_http_request() is ambient_request
+                assert_ambient_scope()
                 monkeypatch.setattr(SessionBook, "get", observe_receipt)
-                receipt = load_cross_module_http_result(
+                receipt = execution.load_cross_module_http_result(
                     "1", checkpoint["idempotency_key"], runtime_context=context
                 )
                 assert receipt["body"]["data"]["run_id"] == run.run_id
                 assert receipt["body"]["data"]["stored_count"] == 2
                 assert receipt_scopes == [("private-products", None)]
-                assert get_request_active_mod_id() == "unrelated-ambient-mod"
-                assert get_current_http_request() is ambient_request
+                assert_ambient_scope()
                 with host["factory"].begin() as db:
                     db.query(UserSession).one().entitled_mod_ids_json = "[]"
                 with pytest.raises(AgentModAuthorizationError):
-                    load_cross_module_http_result(
+                    execution.load_cross_module_http_result(
                         "1", checkpoint["idempotency_key"], runtime_context=context
                     )
                 assert receipt_scopes == [("private-products", None)]
-                assert get_request_active_mod_id() == "unrelated-ambient-mod"
-                assert get_current_http_request() is ambient_request
+                assert_ambient_scope()
             finally:
                 reset_current_http_request(request_token)
                 reset_request_active_mod_id(mod_token)
             assert _product_models(host) == ["HOST-SENTINEL", "MOD-1", "MOD-2"]
         assert get_request_active_mod_id() == ""
         with host["factory"]() as db:
-            assert snapshot(db.get(EltRun, host_preview_id)) == host_preview_before
-            assert [
-                snapshot(row)
-                for row in db.query(EltRunRow)
-                .filter_by(run_id=host_preview_id)
-                .order_by(EltRunRow.id)
-            ] == host_rows_before
-            assert (
-                snapshot(db.get(host["product_model"], host_product_before["id"]))
-                == host_product_before
-            )
-            assert (
-                snapshot(db.get(host["approval_model"], host_approval_id)) == host_approval_before
-            )
+            for model, expected in host_records.items():
+                assert snapshot(db.get(model, expected["id"])) == expected
+            assert preview_row_snapshots(db, host_preview_id) == host_rows_before
             assert db.get(EltRun, body["params"]["run_id"]).executed_rows == (
                 2 if scenario == "execute" else 0
             )
@@ -585,6 +571,8 @@ def test_owned_import_restores_original_mod_for_execution_and_committed_receipt(
                 "sentinel": "host"
             }
             if scenario != "execute":
+                assert _product_models(host) == ["HOST-SENTINEL"]
+                assert execution_scopes == []
                 assert (
                     db.query(TaskLifecycleRecord)
                     .filter_by(

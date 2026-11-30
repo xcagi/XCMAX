@@ -528,7 +528,7 @@ class TestPostgresMigration:
             if statement.startswith("ALTER SEQUENCE "):
                 alterations.append(statement)
                 if phase == "later_sequence" and len(alterations) == 2:
-                    cursor.execute("SELECT 1 / 0")  # Real server error in the same transaction.
+                    conn.exec_driver_sql("SELECT 1 / 0")  # Real PG error in the same transaction.
 
         try:
             assert self.run_cli(monkeypatch, source, target, url, backup) == 1

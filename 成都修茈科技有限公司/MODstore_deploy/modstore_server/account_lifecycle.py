@@ -59,7 +59,8 @@ def _active_plan(session: Session, user_id: int, *, account_license: bool) -> Us
         if is_account_license_plan_id(row.plan_id) != account_license:
             continue
         expires_at = as_utc_aware(row.expires_at) if row.expires_at else None
-        if row.membership_contract_json and row.started_at and as_utc_aware(row.started_at) > now:
+        started_at = as_utc_aware(row.started_at) if row.started_at else None
+        if row.membership_contract_json and started_at is not None and started_at > now:
             continue
         if expires_at is None or expires_at > now:
             return row

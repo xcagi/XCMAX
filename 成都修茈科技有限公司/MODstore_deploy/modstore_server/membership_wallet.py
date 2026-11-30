@@ -273,10 +273,11 @@ def charge_ai(
         raise ValueError("insufficient AI credit")
     outstanding, allocations = value, []
     for grant in _available_grants(session, user_id, at):
-        take = min(outstanding, _amount(grant.remaining_amount))
+        remaining = _amount(grant.remaining_amount)
+        take = min(outstanding, remaining)
         if not take:
             break
-        grant.remaining_amount -= take
+        grant.remaining_amount = remaining - take
         allocations.append({"id": grant.id, "amount": str(take)})
         outstanding -= take
     wallet.balance = _amount(wallet.balance or ZERO) - outstanding
