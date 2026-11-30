@@ -147,9 +147,11 @@ def test_parallel_work_keeps_cheap_guards_and_publish_dependencies():
 @pytest.mark.parametrize(
     "path", ["FHD/.github/workflows/ci-cd.yml", ".github/workflows/fhd-ci-cd.yml"]
 )
-def test_pr_collection_and_aggregation_share_the_original_scope(path):
+def test_pr_and_push_collection_and_aggregation_share_the_original_scope(path):
     workflow = yaml.safe_load((ROOT / path).read_text())
     assert "github.event_name == 'pull_request'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "github.event_name == 'push'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "startsWith(github.ref, 'refs/heads/')" in workflow["env"]["CI_TEST_SCOPE"]
     jobs = workflow["jobs"]
     guard_commands = "\n".join(step.get("run", "") for step in jobs["guard-temp-scripts"]["steps"])
     assert '--scope-report "$CI_TEST_SCOPE"' in guard_commands
@@ -158,11 +160,13 @@ def test_pr_collection_and_aggregation_share_the_original_scope(path):
         checkout = next(
             step for step in steps if step.get("uses", "").startswith("actions/checkout@")
         )
-        assert checkout["with"]["fetch-depth"] >= 2
+        assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
         scope = next(
-            step for step in steps if step.get("name") == "Download the original PR test scope"
+            step
+            for step in steps
+            if step.get("name") == "Download the original affected test scope"
         )
-        assert scope["if"] == "github.event_name == 'pull_request'"
+        assert scope["if"] == "env.CI_TEST_SCOPE != ''"
         assert scope["with"] == {
             "name": "ci-classification-${{ github.run_attempt }}",
             "path": "FHD",
@@ -172,7 +176,15 @@ def test_pr_collection_and_aggregation_share_the_original_scope(path):
         for step in jobs["frontend-test"]["steps"]
         if "coverage_ratchet.py" in step.get("run", "")
     )
-    assert "github.event_name != 'pull_request'" in global_gate["if"]
+    assert "env.CI_TEST_SCOPE == ''" in global_gate["if"]
+    guard_checkout = next(
+        step
+        for step in jobs["guard-temp-scripts"]["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    )
+    assert (
+        guard_checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+    )
 
 
 @pytest.mark.parametrize(
@@ -182,13 +194,17 @@ def test_pr_collection_and_aggregation_share_the_original_scope(path):
 def test_both_mobile_platforms_use_the_same_scope_and_keep_builds(path):
     workflow = yaml.safe_load((ROOT / path).read_text())
     assert "github.event_name == 'pull_request'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "github.event_name == 'push'" in workflow["env"]["CI_TEST_SCOPE"]
+    assert "startsWith(github.ref, 'refs/heads/')" in workflow["env"]["CI_TEST_SCOPE"]
     jobs = workflow["jobs"]
     for name in ("test-and-apk", "test-and-ios"):
         steps = jobs[name]["steps"]
         checkout = next(
             step for step in steps if step.get("uses", "").startswith("actions/checkout@")
         )
-        assert checkout["with"]["fetch-depth"] >= 2
+        assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+        binding = next(step for step in steps if "Bind the shared scope" in step.get("name", ""))
+        assert binding["if"] == "env.CI_TEST_SCOPE != ''"
         commands = "\n".join(step.get("run", "") for step in steps)
         assert (
             'pr_test_scope.py create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"'

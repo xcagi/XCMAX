@@ -449,12 +449,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="打印机器可读结果")
     parser.add_argument("--source-sha", default="", help="核对实际 checkout 的源码 SHA")
     parser.add_argument("--report", type=Path, help="保存分类及源码身份 JSON")
-    parser.add_argument("--scope-report", type=Path, help="PR 合并树的可复验测试范围")
+    parser.add_argument(
+        "--scope-report", type=Path, help="真实 PR 合并树或 push 事件的可复验测试范围"
+    )
     args = parser.parse_args(argv)
     if args.source_sha and not args.all:
         parser.error("--source-sha requires --all")
     if args.scope_report is not None and not args.all:
         parser.error("--scope-report requires --all")
+    if (
+        os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and args.scope_report is not None
+        and (args.base or args.head)
+    ):
+        parser.error("push scope uses the original event, not caller-provided base/head")
 
     changed = _changed_files(args.base, args.head) if args.base and args.head else []
     bootstrap = (
@@ -483,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             changed = list(scope["paths"])
         decisions = {category: decide(category, changed) for category in CATEGORY_MODE}
         if bootstrap:
-            decisions.update({category: False for category in CATALOG_PRODUCT_CATEGORIES})
+            decisions.update(dict.fromkeys(CATALOG_PRODUCT_CATEGORIES, False))
         if scope is not None:
             for lane in ("backend", "frontend"):
                 decisions[lane] = bool(scope["lanes"][lane]["tests"])
@@ -506,6 +514,9 @@ def main(argv: list[str] | None = None) -> int:
         outputs = {"valid": "true", "source_sha": source}
         if scope is not None:
             report["pr_scope_sha256"] = fingerprint(scope)
+            report["measurement"] = scope["measurement"]
+            if "push" in scope:
+                report["push"] = scope["push"]
         for category, run in decisions.items():
             outputs[category] = str(run).lower()
             outputs[f"{category}_skip"] = str(not run).lower()

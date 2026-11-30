@@ -184,6 +184,8 @@ PR Fast CI
 
 PR 范围执行沿用原 `pr_test_scope.py` 和分片收集器：读取实际合并第一父的完整目录，绑定当前 merge SHA、原 head、原业务负控及范围覆盖率；缺失或未知路径不回退全量，也不从候选目录自授权。独立治理变更先让执行器与任务图映射正常合入主干，后续产品 PR 才能使用新增映射。新增或被直接修改的测试仍自动加入，删除第一父已选测试继续阻断。
 
+分支 push 复用同一范围执行器，读取 GitHub 原始事件 `before/after/ref/repository`，核对 `after`、checkout 与 `GITHUB_SHA`，并确认原 `before` 是当前提交祖先；缺失、零值、新建或强制更新分支、未知路径均阻断，不改用全量。可信目录只从 `before` 读取，多提交 push 以完整 `before→after` 差异选测；报告记为 `push-scope`，不伪造 PR 合并身份。PR 与 push 均保留 base/source 原业务地板及其必需场景列出的完整测试集合。schedule、workflow_dispatch 和 tag 继续原有显式全量语义，不属于分支 push 的范围选测。
+
 保留现有 11 个 required checks、测试全集及覆盖率基线，调整工作流依赖与报告成本。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
 
 | 环节 | 执行与验证口径 |

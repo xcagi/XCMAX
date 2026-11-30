@@ -32,7 +32,7 @@ permissions:
   contents: read
 
 env:
-  CI_TEST_SCOPE: ${{ github.event_name == 'pull_request' && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
+  CI_TEST_SCOPE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
 
 jobs:
   test-and-apk:
@@ -43,9 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      - name: Bind the shared PR scope to the actual merge tree
-        if: github.event_name == 'pull_request'
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Bind the shared scope to the actual PR merge or push event
+        if: env.CI_TEST_SCOPE != ''
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 ../scripts/ci/pr_test_scope.py create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"
@@ -69,7 +69,7 @@ jobs:
       - name: Flutter test
         run: env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost python3 ../scripts/ci/pr_test_scope.py run-mobile --output "${RUNNER_TEMP}/mobile-scope"
       - name: Preserve scoped test evidence
-        if: always() && github.event_name == 'pull_request'
+        if: always() && env.CI_TEST_SCOPE != ''
         uses: actions/upload-artifact@v4
         with:
           name: mobile-scope-${{ runner.os }}-${{ github.run_attempt }}
@@ -92,9 +92,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      - name: Bind the shared PR scope to the actual merge tree
-        if: github.event_name == 'pull_request'
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Bind the shared scope to the actual PR merge or push event
+        if: env.CI_TEST_SCOPE != ''
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 ../scripts/ci/pr_test_scope.py create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"
@@ -116,7 +116,7 @@ jobs:
       - name: Flutter test
         run: env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost python3 ../scripts/ci/pr_test_scope.py run-mobile --output "${RUNNER_TEMP}/mobile-scope"
       - name: Preserve scoped test evidence
-        if: always() && github.event_name == 'pull_request'
+        if: always() && env.CI_TEST_SCOPE != ''
         uses: actions/upload-artifact@v4
         with:
           name: mobile-scope-${{ runner.os }}-${{ github.run_attempt }}

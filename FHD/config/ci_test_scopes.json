@@ -123,17 +123,22 @@
     },
     {
       "name": "plan-graph-failure-continuity",
-      "reason": "LangGraph failure isolation, routing and checkpoints share settled results with PlanGraph execution contracts; verify preserved progress and suspended or unknown outcomes.",
+      "reason": "PlanGraph admission, LangGraph failure isolation, routing and checkpoints share authoritative tool policies and settled results; verify schema admission, preserved progress and suspended or unknown outcomes.",
       "paths": [
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
-        "FHD/app/infrastructure/workflow/langgraph_execution.py"
+        "FHD/app/infrastructure/workflow/langgraph_execution.py",
+        "FHD/app/application/workflow/planning_graph_policy.py"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
         "FHD/tests/test_application/test_workflow_checkpoint.py",
         "FHD/tests/test_application/test_workflow_checkpoint_db.py",
         "FHD/tests/langgraph_absorption/test_langgraph_runtime_contract.py",
-        "FHD/tests/test_workflow_langgraph_dependency.py"
+        "FHD/tests/test_workflow_langgraph_dependency.py",
+        "FHD/tests/test_application/test_planner_component_boundaries.py",
+        "FHD/tests/test_application/test_tool_schema_execution_contract.py",
+        "FHD/tests/test_application/test_goal_review_boundaries.py",
+        "FHD/tests/test_application/test_clarification_schema_inputs.py"
       ]
     },
     {

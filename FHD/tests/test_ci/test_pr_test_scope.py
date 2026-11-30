@@ -1,4 +1,4 @@
-"""Real merge trees and collectors reject missing, stale or narrowed PR scopes."""
+"""Real merge/push trees and collectors reject missing, stale or narrowed scopes."""
 
 import copy
 import hashlib
@@ -47,6 +47,7 @@ def merge_repo(tmp_path):
         "FHD/config/business_contract_floor.json": json.dumps(
             {"required_tests": {"core": "tests/test_core.py::test_core"}}
         ),
+        "FHD/config/business_contracts.json": json.dumps({"contracts": []}),
         "FHD/config/ci_test_scopes.json": json.dumps(
             {
                 "schema": 1,
@@ -57,6 +58,7 @@ def merge_repo(tmp_path):
                             "FHD/app/example.py",
                             "FHD/tests/test_example*.py",
                             "FHD/config/business_contract_floor.json",
+                            "FHD/config/business_contracts.json",
                             "FHD/config/ci_test_scopes.json",
                         ],
                         "backend": ["FHD/tests/test_example*.py"],
@@ -120,6 +122,56 @@ def test_scope_contains_changed_tests_and_base_business_floor(merge_repo, monkey
     )
 
 
+def test_backend_cli_exports_the_actual_scoped_partition_count(merge_repo, monkeypatch):
+    from scripts.ci import backend_shards
+
+    root, scope, _ = bind_scope(merge_repo, monkeypatch)
+    output = root.parent / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(backend_shards, "__file__", str(root / "FHD/scripts/ci/backend_shards.py"))
+    monkeypatch.setattr(sys, "argv", ["backend_shards.py", "plan", "--total", "32"])
+    backend_shards.main()
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert int(values["total"]) == len(scope["lanes"]["backend"]["tests"]) == 3
+    assert json.loads(values["matrix"])["shard"] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("changed", ["e2e/startup-readiness.spec.ts", "src/types/example.d.ts"])
+def test_frontend_scope_keeps_browser_specs_and_declarations_out_of_vitest(
+    merge_repo, monkeypatch, changed
+):
+    root, _, _ = merge_repo
+    for name, text in {
+        "vitest.config.js": "export default { test: { include: ['tests/**/*.test.ts'], coverage: { exclude: ['src/**/*.d.ts'] } } }",
+        "package.json": "{}",
+        "package-lock.json": "{}",
+        "vitest.polyfill.cjs": "",
+        "tests/unit.test.ts": "// native unit test",
+    }.items():
+        path = root / "FHD/frontend" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    catalog_path = root / "FHD/config/ci_test_scopes.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["groups"].append(
+        {
+            "name": "frontend",
+            "paths": ["FHD/frontend/*"],
+            "frontend": ["FHD/frontend/tests/unit.test.ts"],
+        }
+    )
+    catalog_path.write_text(json.dumps(catalog))
+    git(root, "add", "FHD")
+    git(root, "commit", "-qm", "original frontend native boundaries")
+    git(root, "checkout", "-qb", "frontend-boundary")
+    path = root / "FHD/frontend" / changed
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("throw Error('not executable by Vitest')\n")
+    root, head, source = merge_branch(root, "frontend-boundary")
+    scope = build_scope(root, source, head)
+    assert scope["lanes"]["frontend"] == {"tests": ["tests/unit.test.ts"], "coverage": []}
+
+
 @pytest.mark.parametrize(
     "corruption",
     ["missing-test", "foreign-source", "wrong-base", "changed-source", "changed-verifier"],
@@ -156,7 +208,7 @@ def test_unknown_path_never_falls_back_to_full_suite(merge_repo, deleted_test):
     head = git(root, "rev-parse", "HEAD")
     git(root, "checkout", "-q", "main")
     git(root, "merge", "--no-ff", "-qm", "other merge", "other")
-    with pytest.raises(ValueError, match="unmapped PR paths"):
+    with pytest.raises(ValueError, match="unmapped changed paths"):
         build_scope(root, git(root, "rev-parse", "HEAD"), head)
 
 
@@ -164,6 +216,163 @@ def test_missing_pr_manifest_is_not_a_full_run(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     with pytest.raises(ValueError, match="full-suite fallback is forbidden"):
         read_scope(tmp_path)
+
+
+def push_event(root, before, source, monkeypatch):
+    event = {
+        "before": before,
+        "after": source,
+        "ref": "refs/heads/main",
+        "repository": {"full_name": "example/scope"},
+        "created": False,
+        "deleted": False,
+        "forced": False,
+    }
+    event_file = root.parent / "push-event.json"
+    event_file.write_text(json.dumps(event))
+    for name, value in {
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_EVENT_PATH": str(event_file),
+        "GITHUB_SHA": source,
+        "GITHUB_REF": event["ref"],
+        "GITHUB_REPOSITORY": "example/scope",
+    }.items():
+        monkeypatch.setenv(name, value)
+    return event_file, event
+
+
+def test_push_before_spans_multiple_commits_and_executes_only_affected_tests(
+    merge_repo, monkeypatch
+):
+    root, head, _ = merge_repo
+    before = git(root, "rev-parse", "HEAD^1")
+    # A normal branch push can contain several single-parent commits.
+    git(root, "checkout", "-q", "feature")
+    (root / "FHD/tests/test_changed_second.py").write_text("def test_second(): assert True\n")
+    git(root, "add", "FHD/tests/test_changed_second.py")
+    git(root, "commit", "-qm", "second commit in the same push")
+    source = git(root, "rev-parse", "HEAD")
+    event_file, event = push_event(root, before, source, monkeypatch)
+    scope = build_scope(root, source)
+    assert scope["measurement"] == "push-scope"
+    assert scope["base_sha"] == before and scope["base_sha"] != head
+    assert {"FHD/app/example.py", "FHD/tests/test_changed_second.py"} <= set(scope["paths"])
+    manifest = root / "scope.json"
+    manifest.write_text(json.dumps(scope))
+    monkeypatch.setenv("CI_TEST_SCOPE", str(manifest))
+    assert read_scope(root) == scope
+    evidence = run_backend_scope(root, scope)
+    assert evidence["configuration"]["scope_measurement"] == "push-scope"
+    assert evidence["assigned_files"] == scope["lanes"]["backend"]["tests"]
+    assert "tests/test_unrelated.py" not in evidence["assigned_files"]
+    event["before"] = head
+    event_file.write_text(json.dumps(event))
+    with pytest.raises(ValueError, match="actual source/base mapping"):
+        read_scope(root)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-event",
+        "zero-before",
+        "missing-before",
+        "foreign-before",
+        "after",
+        "sha",
+        "ref",
+        "repository",
+        "created",
+        "deleted",
+        "forced",
+        "pr-head",
+    ],
+)
+def test_push_scope_rejects_unproven_event_identity(merge_repo, monkeypatch, fault):
+    root, head, source = merge_repo
+    before = git(root, "rev-parse", "HEAD^1")
+    event_file, event = push_event(root, before, source, monkeypatch)
+    if fault == "missing-event":
+        monkeypatch.delenv("GITHUB_EVENT_PATH")
+    elif fault == "zero-before":
+        event["before"] = "0" * 40
+    elif fault == "missing-before":
+        event["before"] = "f" * 40
+    elif fault == "foreign-before":
+        event["before"] = git(root, "commit-tree", f"{source}^{{tree}}", "-m", "unrelated root")
+    elif fault == "after":
+        event["after"] = before
+    elif fault == "sha":
+        monkeypatch.setenv("GITHUB_SHA", head)
+    elif fault == "ref":
+        event["ref"] = "refs/heads/another"
+    elif fault == "repository":
+        event["repository"]["full_name"] = "another/repo"
+    elif fault in {"created", "deleted", "forced"}:
+        event[fault] = True
+    event_file.write_text(json.dumps(event))
+    with pytest.raises(ValueError):
+        build_scope(root, source, head if fault == "pr-head" else "")
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", ""])
+def test_push_missing_manifest_never_falls_back_to_full_suite(tmp_path, monkeypatch, ref):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", ref)
+    with pytest.raises(ValueError, match="full-suite fallback is forbidden"):
+        read_scope(tmp_path)
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch", "push"])
+def test_explicit_full_events_retain_their_existing_semantics(tmp_path, monkeypatch, event):
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/FHD/v1")
+    assert read_scope(tmp_path) is None
+
+
+def test_push_cannot_authorize_a_mapping_added_in_the_same_push(merge_repo, monkeypatch):
+    root, _, before = merge_repo
+    catalog_path = root / "FHD/config/ci_test_scopes.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["groups"][0]["paths"].append("FHD/app/unreviewed.py")
+    catalog_path.write_text(json.dumps(catalog))
+    (root / "FHD/app/unreviewed.py").write_text("value = 1\n")
+    git(root, "add", "FHD")
+    git(root, "commit", "-qm", "mapping and product in same push")
+    source = git(root, "rev-parse", "HEAD")
+    push_event(root, before, source, monkeypatch)
+    with pytest.raises(ValueError, match="unmapped changed paths: FHD/app/unreviewed.py"):
+        build_scope(root, source)
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_scope_preserves_all_original_required_scenario_tests(merge_repo, monkeypatch, event):
+    root, _, _ = merge_repo
+    contracts = root / "FHD/config/business_contracts.json"
+    contracts.write_text(
+        json.dumps(
+            {
+                "contracts": [
+                    {"scenario_id": "core", "tests": ["tests/test_coverage.py::test_cover"]}
+                ]
+            }
+        )
+    )
+    git(root, "add", "FHD/config/business_contracts.json")
+    git(root, "commit", "-qm", "original required scenario has another test")
+    before = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-qb", "narrow-contract")
+    contracts.write_text(json.dumps({"contracts": []}))
+    root, head, source = merge_branch(root, "narrow-contract")
+    if event == "push":
+        push_event(root, before, source, monkeypatch)
+    scope = build_scope(root, source, head if event == "pull_request" else "")
+    assert scope["required_backend_nodes"] == [
+        "tests/test_core.py::test_core",
+        "tests/test_coverage.py::test_cover",
+    ]
+    assert "tests/test_coverage.py" in scope["lanes"]["backend"]["tests"]
+    assert "FHD/config/business_contracts.json" in scope["source_files"]
 
 
 def run_backend_scope(root, scope, *arguments, expected_exit_code=0):
@@ -258,7 +467,7 @@ def test_source_catalog_cannot_bootstrap_its_own_trust(merge_repo):
     git(root, "checkout", "-qb", "introduce-scope-catalog")
     catalog_path.write_bytes(catalog)
     root, head, source = merge_branch(root, "introduce-scope-catalog")
-    with pytest.raises(ValueError, match="trusted scope catalog absent from first parent"):
+    with pytest.raises(ValueError, match="trusted scope catalog absent from base"):
         build_scope(root, source, head)
 
 
@@ -286,7 +495,7 @@ def test_source_catalog_cannot_authorize_an_unmapped_production_path(merge_repo)
     catalog_path.write_text(json.dumps(catalog))
     (root / "FHD/app/unreviewed.py").write_text("value = 1\n")
     root, head, source = merge_branch(root, "self-map-new-source")
-    with pytest.raises(ValueError, match="unmapped PR paths: FHD/app/unreviewed.py"):
+    with pytest.raises(ValueError, match="unmapped changed paths: FHD/app/unreviewed.py"):
         build_scope(root, source, head)
 
 
@@ -582,7 +791,11 @@ def test_mobile_runner_preserves_raw_events_and_real_failures(
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr("scripts.ci.pr_test_scope.subprocess.run", flutter)
-    scope = {"source_sha": source, "lanes": {"mobile": {"tests": selected}}}
+    scope = {
+        "measurement": "pr-scope",
+        "source_sha": source,
+        "lanes": {"mobile": {"tests": selected}},
+    }
     output = tmp_path / "evidence"
     if outcome == "success":
         summary = run_mobile(tmp_path, scope, output)

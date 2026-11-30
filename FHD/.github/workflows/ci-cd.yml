@@ -67,7 +67,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CI_TEST_SCOPE: ${{ github.event_name == 'pull_request' && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
+  CI_TEST_SCOPE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
   PYTHON_VERSION: "3.11"
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -313,8 +313,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          # 保留 HEAD~1 给手动运行；PR/base 与 push/before 在下方精确补取。
-          fetch-depth: 2
+          # PR 保留双父；分支 push 保留完整 before→after 祖先链用于来源核对。
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
 
       - name: Block new temporary scripts
         shell: bash
@@ -549,9 +549,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 2
-      - name: Download the original PR test scope
-        if: github.event_name == 'pull_request'
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
         uses: actions/download-artifact@v8
         with:
           name: ci-classification-${{ github.run_attempt }}
@@ -669,9 +669,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 2
-      - name: Download the original PR test scope
-        if: github.event_name == 'pull_request'
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
         uses: actions/download-artifact@v8
         with:
           name: ci-classification-${{ github.run_attempt }}
@@ -810,9 +810,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 2
-      - name: Download the original PR test scope
-        if: github.event_name == 'pull_request'
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
         uses: actions/download-artifact@v8
         with:
           name: ci-classification-${{ github.run_attempt }}
@@ -876,9 +876,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 2
-      - name: Download the original PR test scope
-        if: github.event_name == 'pull_request'
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
         uses: actions/download-artifact@v8
         with:
           name: ci-classification-${{ github.run_attempt }}
@@ -903,7 +903,7 @@ jobs:
         working-directory: frontend
         run: node ../scripts/ci/frontend_shards.mjs merge shards
       - name: Frontend global coverage ratchet gate
-        if: needs.guard-temp-scripts.outputs.frontend == 'true' && github.event_name != 'pull_request'
+        if: needs.guard-temp-scripts.outputs.frontend == 'true' && env.CI_TEST_SCOPE == ''
         working-directory: frontend
         run: python ../scripts/dev/coverage_ratchet.py --check --require-frontend
       - name: Upload merged JUnit report
