@@ -28,7 +28,7 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "1c3e83fd632402d0c231b336379fa878efe867c2",
-      "head_blob": "d692c347ea764eab0dbe6c3b85c0f7c547bb7810",
+      "head_blob": "96df792cb2051cda85dbb46333c64930dfd0170e",
       "before_lines": 1570,
       "after_lines": 1589,
       "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
