@@ -256,7 +256,7 @@ def propose_strategies(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[
         }
         results = []
         for proposal in batch.candidates:
-            result = {
+            result: dict[str, Any] = {
                 "candidate_id": proposal.candidate_id,
                 "status": "rejected",
                 "error_code": "",
