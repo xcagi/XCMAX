@@ -659,7 +659,8 @@
         "FHD/app/domain/shared_services/user_preference_service.py",
         "FHD/app/application/tenant_workspace_prefs.py",
         "FHD/app/application/tenant_subscription_app_service.py",
-        "FHD/app/fastapi_routes/market_bridge/membership.py"
+        "FHD/app/fastapi_routes/market_bridge/membership.py",
+        "FHD/app/fastapi_routes/market_account.py"
       ],
       "backend": [
         "FHD/tests/test_tenant_workspace_prefs.py",
@@ -671,7 +672,9 @@
         "FHD/tests/test_routes/test_mobile_workspace_prefs.py",
         "FHD/tests/test_routes/test_auth_subscription_register.py",
         "FHD/tests/test_routes/test_market_account_oidc_bridge.py",
-        "FHD/tests/test_middleware/test_subscription_gate.py"
+        "FHD/tests/test_middleware/test_subscription_gate.py",
+        "FHD/tests/routes/test_market_account.py",
+        "FHD/tests/test_routes/test_market_account*.py"
       ]
     },
     {
@@ -691,7 +694,13 @@
         "FHD/config/database_storage_modes.generated.json",
         "FHD/scripts/dev/deployment_modes_ssot.py",
         "FHD/scripts/dev/database_storage_ssot.py",
-        "FHD/scripts/verify_mod_db_routing.py"
+        "FHD/scripts/verify_mod_db_routing.py",
+        "FHD/app/desktop_runtime/db.py",
+        "FHD/app/db/ensure_mod_postgres.py",
+        "FHD/scripts/bootstrap_mod_dbs.py",
+        "FHD/scripts/migrate_mod_dbs.py",
+        "FHD/XCAGI/xcagi-backend-with-db.cmd",
+        "FHD/.env.example"
       ],
       "backend": [
         "FHD/tests/test_application/test_db_mod_isolation_flag.py",
@@ -710,7 +719,9 @@
         "FHD/tests/test_db/test_init_db_ext2.py",
         "FHD/tests/test_phase6_p16_backend.py",
         "FHD/tests/test_shell/test_mod_database_gate.py",
-        "FHD/tests/test_dev/test_ssot_plugins.py"
+        "FHD/tests/test_dev/test_ssot_plugins.py",
+        "FHD/tests/test_db/test_init_db_cov.py",
+        "FHD/tests/test_db/test_ensure_mod_postgres.py"
       ]
     },
     {
@@ -804,7 +815,8 @@
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/service/*Test.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/WalletConcurrencyTest.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/LlmWalletServiceIntegrationTest.java",
-        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/FlywayPostgresMigrationTest.java"
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/FlywayPostgresMigrationTest.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/UserRepository.java"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_contract.py",
