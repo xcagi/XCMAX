@@ -52,6 +52,10 @@ streams:
         - { type: "task.worker_recovered", const: TASK_WORKER_RECOVERED }
         - { type: "task.recovery_blocked", const: TASK_RECOVERY_BLOCKED }
       runtime:
+        - { type: "runtime.replanning.local_observed", const: RUNTIME_REPLANNING_LOCAL_OBSERVED, payload_fields: [decision_id, observation_sha256] }
+        - { type: "runtime.goal.inventory.started", const: RUNTIME_GOAL_INVENTORY_STARTED, payload_fields: [job_id, goal_digest, input_digest] }
+        - { type: "runtime.goal.inventory.frozen", const: RUNTIME_GOAL_INVENTORY_FROZEN, payload_fields: [job_id, original_goal_digest, goal_digest, inventory_digest] }
+        - { type: "runtime.goal.inventory.recovered", const: RUNTIME_GOAL_INVENTORY_RECOVERED, payload_fields: [job_id, generation] }
         - { type: "runtime.input_answered", const: RUNTIME_INPUT_ANSWERED, payload_fields: [question, answer] }
         - { type: "runtime.codex.started", const: RUNTIME_CODEX_STARTED, payload_fields: [thread_id] }
         - { type: "runtime.codex.finished", const: RUNTIME_CODEX_FINISHED, payload_fields: [runtime_status, business_completed, receipt_count] }

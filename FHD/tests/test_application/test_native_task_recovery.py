@@ -23,15 +23,26 @@ from app.application.agent_orchestrator import (
     AgentRun,
     SQLAlchemyAgentRunRepository,
     task_dispatcher,
+    tool_permission,
 )
-from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
+from app.application.agent_orchestrator.approval_grant import (
+    authorization_scope_hash,
+    issue_approval_grant,
+)
 from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
+from app.application.agent_orchestrator.stale_run_reconciler import reconcile_stale_running_runs
 from app.application.agent_orchestrator.task_background import task_execution_context
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+from app.application.workflow.workflow_types import (
+    ApprovalRequest,
+    ApprovalStatus,
+    PlanGraph,
+    WorkflowNode,
+    plan_to_dict,
+)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -160,12 +171,22 @@ def _finish_with_startup(
     set_agent_run_repository_for_tests(repository)
     try:
         assert task_dispatcher.start_agent_task_dispatcher() is dispatcher
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and queue.get(run_id).state in {
-            "queued",
-            "running",
-            "claimed",
-        }:
+        started = time.monotonic()
+        deadline = started + 10
+        while time.monotonic() < deadline:
+            state = queue.get(run_id).state
+            awaiting_readback = (
+                expected_status == "completed"
+                and state == "blocked"
+                and (repository.get(run_id).metadata.get("interrupted") or {}).get("reason")
+                == "checkpoint_readback_pending"
+            )
+            if awaiting_readback:
+                # The original dispatcher retries observer CAS conflicts every
+                # 30s. Receipt projection can win the first startup observation.
+                deadline = started + 40
+            if state not in {"queued", "running", "claimed"} and not awaiting_readback:
+                break
             time.sleep(0.02)
         stored = repository.get(run_id)
         assert stored.status == expected_status, stored.to_dict()
@@ -202,7 +223,6 @@ def _assert_unverified_not_replayable(repository, queue, run, actor):
 def test_real_executor_resumes_crashed_read_claim_under_replacement_queue_lease(
     trusted_actor, tmp_path, monkeypatch
 ):
-    from app.application.agent_orchestrator import tool_permission
     from app.db.models.purchase_unit import PurchaseUnit
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -296,7 +316,6 @@ with worker_claim_scope(repo, execution, execution.lease_owner):
 def test_read_takeover_fences_live_duplicate_and_stale_worker_completion(
     trusted_actor, tmp_path, monkeypatch
 ):
-    from app.application.agent_orchestrator import tool_permission
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
@@ -513,6 +532,7 @@ raise SystemExit(99)
     assert observation["observation_id"] == events[0].event_id
     assert reconcile_pending_observations(repository=repository)["recovered"] == 0
     assert repository.get(run.run_id).steps[0].observations == observations
+    assert stored.metadata["verification"]["accepted"] is True
     assert [step.step_id for step in stored.steps] == [step.step_id for step in run.steps]
     assert stored.metadata["checkpoint"]["thread_id"] == checkpoint_thread
     with sqlite3.connect(path) as db:
@@ -530,15 +550,12 @@ raise SystemExit(99)
 def test_restart_preserves_exact_queued_approval_before_first_write(
     trusted_actor, monkeypatch, open_effect, approval_source
 ):
-    from app.application.agent_orchestrator.approval_grant import issue_approval_grant
     from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
-    from app.application.agent_orchestrator.stale_run_reconciler import reconcile_stale_running_runs
     from app.application.workflow.approval_persistence import (
         claim_agent_approval,
         persist_agent_run_link,
         persist_workflow_approval,
     )
-    from app.application.workflow.workflow_types import ApprovalRequest, ApprovalStatus
     from app.infrastructure.tenant_scope import tenant_scope
 
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")

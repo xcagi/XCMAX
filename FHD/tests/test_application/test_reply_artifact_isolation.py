@@ -29,6 +29,7 @@ def test_reply_artifacts_never_write_even_with_spoofed_target(
 
     state = dynamic_chat_runtime
     state.actions = []
+    state.inventory_kind = "reply"
     state.reply = "这是一段说明。"
     state.review = lambda prompt: fixture_goal_review(prompt, kind="reply")
     service = Mock()

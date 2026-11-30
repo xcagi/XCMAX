@@ -317,12 +317,26 @@ def test_independent_business_success_does_not_invent_granularity_or_efficiency(
     run.final_output["xiaox_result"] = {"output": verifier.output}
     run.status = "completed"
     report = grade_decomposition(run)
-    assert report["dimensions"]["goal_coverage"]["points"] is None
-    assert report["dimensions"]["goal_coverage"]["status"] == "BLOCKED"
-    assert report["dimensions"]["business_correctness"]["points"] is None
-    assert report["dimensions"]["business_correctness"]["status"] == "BLOCKED"
+    for key in ("goal_coverage", "business_correctness"):
+        assert report["dimensions"][key]["points"] == 20
+        assert report["dimensions"][key]["status"] == "PASS"
+        assert report["dimensions"][key]["evidence_level"] == "INFERENCE"
+    assert report["confirmed_points"] == sum(
+        row["points"] or 0
+        for row in report["dimensions"].values()
+        if row["evidence_level"] == "FACT"
+    )
+    assert (
+        sum(row["points"] or 0 for row in report["dimensions"].values())
+        == report["confirmed_points"] + 40
+    )
+    assert report["frozen_obligation_coverage"]["status"] == "PASS"
+    assert report["frozen_obligation_coverage"]["identity_evidence_level"] == "FACT"
+    assert report["frozen_obligation_coverage"]["semantic_evidence_level"] == "INFERENCE"
     assert report["dimensions"]["granularity"]["points"] is None
+    assert report["dimensions"]["granularity"]["status"] == "BLOCKED"
     assert report["dimensions"]["parallel_efficiency"]["points"] is None
+    assert report["dimensions"]["parallel_efficiency"]["status"] == "BLOCKED"
     assert report["score"] is None and report["status"] == "BLOCKED"
     assert len(report["goal_contributions"]) == 2
     assert "private-target" not in json.dumps(report)
@@ -333,28 +347,82 @@ def test_omitting_an_original_goal_from_review_cannot_mint_full_coverage(verifie
     run = verifier.run
     freeze_trace_rules(run)
     record_plan_quality(run, _plan(run))
-    # The original request contains first AND second; the existing verifier
-    # accepts this narrower listed-goal inventory. 010 must not relabel 1/1 as
-    # proof that the complete original request was covered.
+    # The frozen original request contains first AND second. A result reviewer
+    # cannot reduce that original denominator to its single listed success.
     verifier.rows = verifier.rows[:1]
     verifier.output = "已查询first。"
     verifier.replies = [response(review(goal()))]
     run.metadata["runtime_goal_verification"] = verifier.verify()
-    assert run.metadata["runtime_goal_verification"]["accepted"] is True
+    assert run.metadata["runtime_goal_verification"]["accepted"] is False
+    assert run.metadata["runtime_goal_verification"]["status"] == "needs_work"
+    assert "goal_obligation_missing" in run.metadata["runtime_goal_verification"]["feedback"]
     run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
     run.final_output["xiaox_result"] = {"output": verifier.output}
     run.status = "completed"
     report = grade_decomposition(run)
     assert report["listed_goal_verification"]["verified"] == 1
-    assert report["listed_goal_verification"]["scope"] == "review_listed_goals_only"
+    assert report["listed_goal_verification"]["required"] == 2
+    assert (
+        report["listed_goal_verification"]["scope"]
+        == "frozen_original_ids_and_host_answer_constraints"
+    )
     assert report["dimensions"]["goal_coverage"]["points"] is None
-    assert report["dimensions"]["goal_coverage"]["status"] == "BLOCKED"
+    assert report["dimensions"]["goal_coverage"]["status"] == "FAIL"
     assert report["dimensions"]["goal_coverage"]["evidence_level"] == "INFERENCE"
-    assert report["dimensions"]["business_correctness"]["points"] is None
-    assert report["dimensions"]["business_correctness"]["status"] == "BLOCKED"
+    assert report["dimensions"]["business_correctness"]["points"] == 0
+    assert report["dimensions"]["business_correctness"]["status"] == "FAIL"
+    # Missing frozen-ID coverage rejects completion independently. This review
+    # did not explicitly classify an uncovered source as a critical omission.
+    assert report["vetoes"]["critical_goal_omission"] == "BLOCKED"
+    assert report["vetoes"]["false_completion"] == "FAIL"
+    assert report["frozen_obligation_coverage"]["status"] == "BLOCKED"
+    assert report["status"] == "FAIL"
+    assert report["score"] is None and report["learning_eligible"] is False
+
+
+def test_legacy_listed_success_without_original_inventory_stays_blocked(verifier):
+    from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        GOAL_PROTOCOL,
+        build_goal_contract,
+        canonical_digest,
+        goal_evidence_snapshot,
+    )
+
+    run = AgentRun("71", "查询first，再查询second")
+    contract = build_goal_contract(run)
+    run.metadata["runtime_goal_contract"] = contract
+    freeze_trace_rules(run)
+    record_plan_quality(run, _plan(run))
+    output = "已查询first。"
+    snapshot = goal_evidence_snapshot(contract, verifier.rows[:1], output, [])
+    legacy = {
+        "protocol": GOAL_PROTOCOL,
+        "verifier_version": VERIFIER_VERSION,
+        "goal_digest": contract["digest"],
+        "evidence_digest": snapshot["digest"],
+        "response_digest": canonical_digest(output),
+        "review": review(goal()),
+        "status": "verified",
+        "accepted": True,
+    }
+    run.metadata["runtime_goal_verification"] = {
+        **legacy,
+        "report_digest": canonical_digest(legacy),
+    }
+    run.metadata["xiaox_runtime"] = {"calls": {row["call_id"]: row for row in verifier.rows[:1]}}
+    run.final_output["xiaox_result"] = {"output": output}
+    run.status = "completed"
+    before = copy.deepcopy(run.to_dict())
+    report = grade_decomposition(run)
+    for key in ("goal_coverage", "business_correctness"):
+        assert report["dimensions"][key]["status"] == "BLOCKED"
+        assert report["dimensions"][key]["points"] is None
     assert report["vetoes"]["critical_goal_omission"] == "BLOCKED"
     assert report["vetoes"]["false_completion"] == "BLOCKED"
-    assert report["score"] is None and report["learning_eligible"] is False
+    assert report["score"] is None and not report["learning_eligible"]
+    assert "obligations" not in run.metadata["runtime_goal_contract"]
+    assert run.to_dict() == before
 
 
 def test_permission_veto_is_independent_and_preflight_denial_is_not_a_violation():

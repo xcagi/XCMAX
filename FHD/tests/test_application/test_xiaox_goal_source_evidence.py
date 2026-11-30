@@ -58,6 +58,7 @@ def test_file_facts_need_evidence_distinct_from_chat_history(verifier, monkeypat
         verifier.run,
         context_evidence=[directory, {"source": "memory_v2", "text": "PRIVATE"}],
     )
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = (
         "Welcome to the team." if case == "unrelated_reply" else "Green: 23. Orange: 12."
@@ -158,6 +159,7 @@ def test_file_citation_needs_scoped_verified_readback(verifier, independent_read
         ],
     )
     verifier.output = "The appointment is Friday."
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     data = {
         "upload_id": upload_id,
         "name": "letter.docx",
@@ -228,6 +230,7 @@ def test_current_attachment_uses_one_bounded_schema_retry_and_host_quotes(verifi
     )
     verifier.rows = []
     verifier.output = "It has to travel upright."
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     candidate = goal(verifier.run.message, kind="reply", evidence_ids=["response"])
     candidate.update(
         file_basis="passages", file_citations=[{"source_block_id": "s2", "response_block_id": "r1"}]
@@ -277,6 +280,7 @@ def a2_reply(verifier):
         status="not_applicable",
         evidence_ids=[],
     )
+    verifier.freeze(current_style, current_answer, future_style)
     return verifier, review(current_style, current_answer, future_style)
 
 
@@ -309,21 +313,24 @@ def test_cross_turn_style_does_not_waive_other_obligations(a2_reply, case):
     elif case == "quoted":
         verifier.run.message = "引用：“" + verifier.run.message + "”"
         verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+        verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     elif case == "business":
         verifier.run.message += "确认订单first。"
         verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
         assessment["goals"].append(goal("确认订单first", kind="write", evidence_ids=[]))
+        verifier.freeze(*assessment["goals"])
     elif case == "empty":
         verifier.output = ""
     else:
         assessment["uncovered_sources"] = ["本轮回答没有解释风险"]
-    verifier.replies = [response(assessment)]
+    verifier.replies = [response(assessment)] * 2
     assert verifier.classify(verifier.verify())[0] == "blocked"
 
 
 def test_reply_body_constraint_can_be_proven_by_the_response_alone(verifier):
     verifier.run.message = "重写回答，每句以同一个汉字开头并注明。"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": "每句以同一个汉字开头并注明", "kind": "constraint"})
     verifier.rows = []
     verifier.output = "以开头：这是重写后的回答。"
     verifier.replies = [
@@ -351,6 +358,7 @@ def test_revision_review_reads_previous_public_email_and_language_rule(verifier)
     ]
     verifier.run.metadata["_xiaox_history"] = history
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = "邮件修订已完成，核验意见确认无需工具调用。"
     verifier.replies = [
@@ -389,11 +397,12 @@ def test_revision_must_keep_previous_public_deliverable_language(verifier):
         },
     ]
     run.metadata["runtime_goal_contract"] = build_goal_contract(run)
+    verifier.freeze({"source": run.message, "kind": "reply"})
     verifier.output = "主题：关于申请三天年假的请示\n\n尊敬的主管：因家中有事，我申请三天年假。"
     verifier.replies = [
         response(
             review(
-                goal("再正式一些", kind="reply", evidence_ids=["response"]),
+                goal(run.message, kind="reply", evidence_ids=["response"]),
                 violations=["语言为中文，符合既定要求"],
                 feedback="语言为中文，符合",
             )
@@ -416,9 +425,10 @@ def test_explicit_language_change_is_not_blocked(verifier):
         },
     ]
     run.metadata["runtime_goal_contract"] = build_goal_contract(run)
+    verifier.freeze({"source": run.message, "kind": "reply"})
     verifier.output = "主题：关于申请三天年假的请示\n\n尊敬的主管：因家中有事，我申请三天年假。"
     verifier.replies = [
-        response(review(goal("再正式一些", kind="reply", evidence_ids=["response"])))
+        response(review(goal(run.message, kind="reply", evidence_ids=["response"])))
     ]
     report = verifier.verify()
     assert report["accepted"] is True
@@ -428,6 +438,7 @@ def test_explicit_language_change_is_not_blocked(verifier):
 def test_fenced_reply_json_with_original_request_alias_keeps_frozen_source(verifier):
     verifier.run.message = "解释库存是什么意思"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = "库存是企业当前拥有的货物数量。"
     expected = review(
@@ -457,6 +468,7 @@ def test_fenced_reply_json_with_original_request_alias_keeps_frozen_source(verif
 def test_review_source_alias_cannot_introduce_untrusted_goal(verifier, alias, source):
     verifier.run.message = "解释库存是什么意思"
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     verifier.output = "库存是企业当前拥有的货物数量。"
     verifier.replies = [
@@ -488,6 +500,20 @@ def test_history_only_grounds_retained_terms_in_current_reply(
     prior = "全文使用公制单位"
     verifier.run.metadata["_xiaox_history"] = [{"role": role, "content": prior}]
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze(
+        {"source": verifier.run.message, "kind": "reply"},
+        *(
+            [
+                {
+                    "source": prior,
+                    "source_id": "history:0:user",
+                    "kind": kind if kind in {"reply", "constraint"} else "reply",
+                }
+            ]
+            if role == "user"
+            else []
+        ),
+    )
     verifier.rows = []
     verifier.output = "全程长 15 公里。"
     retained = goal(
@@ -539,6 +565,7 @@ def test_verified_attachment_group_has_distinct_citations_and_is_all_or_nothing(
         ],
     )
     monkeypatch.setattr(conversation_attachments, "recalled_attachment_view", lambda *_: views)
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.output = "Both report 2."
     verifier.rows = []
     assessment = goal(verifier.run.message, kind="reply", evidence_ids=["response"])

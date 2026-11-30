@@ -17,6 +17,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 
 @pytest.fixture
@@ -39,6 +40,17 @@ def dynamic_runtime(trusted_actor, monkeypatch, tmp_path):
     parent.metadata.update(runtime_type="xiaox", runtime_context=actor.context)
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(
+        parent,
+        [
+            {"source": "查看产品", "kind": "read"},
+            {
+                "source": "按结果处理客户",
+                "kind": "write",
+                "acceptance": "依据前序产品读取结果处理客户；写入仍须满足原审批与权限。",
+            },
+        ],
+    )
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)

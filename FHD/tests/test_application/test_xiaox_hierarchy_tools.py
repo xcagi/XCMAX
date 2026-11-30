@@ -53,6 +53,29 @@ def test_live_scope_before_plan_commit(bridge_setup):
     assert result["hierarchy"]["version"] == 1 and not result["hierarchy"]["completed"]
 
 
+def test_original_obligations_are_read_back_before_declaring_local_acceptance(bridge_setup):
+    setup = bridge_setup
+    before = setup.store.get(setup.run.run_id).run
+    original = copy.deepcopy(before.metadata["runtime_goal_contract"]["obligations"]["goals"])
+    read = setup.bridge.invoke(setup.grant.mcp_token, "task_plan_read", {})
+    assert read["original_obligations"] == original
+    assert read["original_obligations_status"] == "frozen"
+    assert all(row["acceptance"] and row["source_id"] for row in read["original_obligations"])
+    proposal = _proposal(setup)
+    proposal["requirements"] = [
+        {"requirement_id": row["goal_id"], "source": row["source"]} for row in original
+    ]
+    proposal["nodes"][0]["covers"] = [row["goal_id"] for row in original]
+    setup.bridge.invoke(setup.grant.mcp_token, "task_plan_revise", proposal)
+    after = setup.store.get(setup.run.run_id).run
+    decision = after.metadata["replanning_decisions"][-1]
+    assert decision["local_contract"]["status"] == "available"
+    assert decision["local_contract"]["goal_ids"] == sorted(row["goal_id"] for row in original)
+    assert after.metadata["xiaox_runtime"]["calls"] == {}
+    assert not after.metadata.get("replanning_local_outcomes")
+    assert after.metadata["runtime_goal_contract"] == before.metadata["runtime_goal_contract"]
+
+
 def test_unbound_action_cannot_bypass_plan(bridge_setup):
     setup = bridge_setup
     proposal = _proposal(setup)

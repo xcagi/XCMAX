@@ -4,16 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 from app.application.agent_runtime import gateway
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-from app.infrastructure.xiaox.binding import XiaoxBindingStore
-from app.infrastructure.xiaox.queued_runtime import execute_queued_runtime
+from app.db.models.agent import AgentTaskExecutionRecord
+from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, canonical_digest
+from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+from app.infrastructure.xiaox.queued_runtime import (
+    _ClaimedRuntimeRepository,
+    enqueue_resume,
+    execute_queued_runtime,
+    recover_abandoned_goal_verification,
+    stage_queued_request,
+)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
@@ -34,11 +45,189 @@ def worker(state, execution, owner):
 
 
 def expire(state, run_id):
-    from app.db.models.agent import AgentTaskExecutionRecord
 
     with state.actor.factory.begin() as db:
         row = db.get(AgentTaskExecutionRecord, run_id)
         row.lease_expires_at = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+
+def _inventory_crash_state(actor, monkeypatch, *, phase, claimed):
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_runtime.goal_admission import (
+        advance_goal_inventory,
+        prepare_goal_inventory,
+    )
+    from app.infrastructure.xiaox import queued_runtime
+    from tests.fixtures.xiaox_goal_review import settle_inventory_response
+
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
+    monkeypatch.setattr(queued_runtime, "get_task_execution_repository", lambda: queue)
+    run = AgentRun(str(actor.user_id), "解释库存含义", intent="xiaox.runtime")
+    run.metadata.update(
+        runtime_type="xiaox",
+        runtime_context=copy.deepcopy(actor.context),
+        xiaox_runtime={
+            "version": 1,
+            "generation": 0,
+            "coordinator_active": False,
+            "revoked": True,
+            "calls": {},
+        },
+        _xiaox_system_prompt="原服务器说明",
+        runtime_completion_mode="reply",
+    )
+    contract = build_goal_contract(run)
+    run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    run.add_event("runtime.goal.bound", data={"goal_digest": contract["digest"]})
+    turn = "inventory-original"
+    key = canonical_digest({"turn_id": turn, "owner": run.user_id})
+    queued_runtime.admit_runtime_request(run, key, "original-request", turn)
+    if claimed:
+        queued_runtime.stage_queued_request(
+            run,
+            key,
+            {
+                "task": run.message,
+                "input_data": None,
+                "history": [],
+                "answer_to_waiting_input": False,
+            },
+        )
+    repository.save(run)
+    if claimed:
+        queue.enqueue(run)
+        assert queue.claim("lost-inventory-worker", lease_seconds=60) is not None
+    store = XiaoxBindingStore(repository)
+    store.create(
+        run.run_id,
+        runtime_config={
+            "provider_id": "fixture",
+            "route_identity": "fixed",
+            "max_active_seconds": 120,
+            "max_model_calls": 24,
+            "context_window": 32000,
+        },
+    )
+
+    def prepare(parent, metadata):
+        parent.status = "running"
+        if claimed:
+            worker_turn = parent.metadata["_xiaox_queued_request"]["worker_turn_id"]
+            worker_key = canonical_digest({"turn_id": worker_turn, "owner": parent.user_id})
+            queued_runtime.admit_runtime_request(parent, worker_key, "worker-request", worker_turn)
+        metadata.update(
+            active_seconds=1,
+            active_started_at=time.time() - 1,
+            deadline_at=time.time() + 60,
+            execution_deadline_at=time.time() + 45,
+            expires_at=time.time() - 1,
+        )
+        prepare_goal_inventory(parent, metadata)
+        settle_inventory_response(
+            parent,
+            {
+                "obligations": [
+                    {
+                        "source_id": "request",
+                        "source": parent.message,
+                        "kind": "reply",
+                        "acceptance": "准确解释库存含义",
+                    }
+                ],
+                "unresolved": [],
+            },
+        )
+        if phase != "extract":
+            job = advance_goal_inventory(parent, metadata)
+            goals = json.loads(job["request"]["input"][1]["content"])["candidate_obligations"]
+            settle_inventory_response(
+                parent,
+                {
+                    "obligations": [
+                        {
+                            "goal_id": item["goal_id"],
+                            "verdict": "supported",
+                            "reason": "独立核对原文",
+                        }
+                        for item in goals
+                    ],
+                    "omissions": [],
+                    "unresolved": [],
+                },
+            )
+            if phase == "frozen":
+                advance_goal_inventory(parent, metadata)
+
+    store.update(run.run_id, prepare)
+    if claimed:
+        expire(SimpleNamespace(actor=actor), run.run_id)
+        execution = queue.claim("new-inventory-worker", lease_seconds=120)
+        assert execution is not None and execution.recovery_count == 1
+        store = XiaoxBindingStore(
+            queued_runtime._ClaimedRuntimeRepository(repository, execution, "new-inventory-worker")
+        )
+    return SimpleNamespace(repository=repository, queue=queue, store=store, run_id=run.run_id)
+
+
+@pytest.mark.parametrize("phase", ["extract", "review", "frozen"])
+@pytest.mark.parametrize("claimed", [False, True])
+def test_inventory_process_loss_reuses_original_sql_and_original_queue(
+    trusted_actor, monkeypatch, phase, claimed
+):
+    from app.application.agent_runtime.goal_admission import INVENTORY_KEY
+    from app.application.agent_runtime.goal_verification_task import (
+        enqueue_pending_goal_verifications,
+    )
+
+    state = _inventory_crash_state(
+        trusted_actor(role="admin"), monkeypatch, phase=phase, claimed=claimed
+    )
+    before = state.store.get(state.run_id).run
+    assert recover_abandoned_goal_verification(state.store, state.run_id, claimed=claimed)
+    parked = state.store.get(state.run_id).run
+    assert parked.status == ("queued" if claimed else "blocked")
+    assert parked.metadata["xiaox_runtime"]["coordinator_active"] is False
+    if not claimed:
+        assert enqueue_pending_goal_verifications(repository=state.repository) == 1
+        assert enqueue_pending_goal_verifications(repository=state.repository) == 0
+    after = state.store.get(state.run_id).run
+    assert after.status == "queued" and state.queue.get(state.run_id) is not None
+    assert after.metadata[INVENTORY_KEY]["recovery_count"] == 1
+    assert after.metadata[INVENTORY_KEY]["job_id"] == before.metadata[INVENTORY_KEY]["job_id"]
+    assert after.metadata["runtime_goal_contract"] == before.metadata["runtime_goal_contract"]
+    assert (
+        after.metadata["xiaox_runtime"]["model_requests"]
+        == before.metadata["xiaox_runtime"]["model_requests"]
+    )
+    assert after.llm_calls == before.llm_calls and not after.tool_calls
+    assert not after.metadata["xiaox_runtime"].get("thread_id")
+    assert (
+        after.metadata["xiaox_runtime"]["active_seconds"]
+        >= before.metadata["xiaox_runtime"]["active_seconds"]
+    )
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_inventory_process_loss_never_replays_unknown_model_charge(
+    trusted_actor, monkeypatch, claimed
+):
+
+    state = _inventory_crash_state(
+        trusted_actor(role="admin"), monkeypatch, phase="extract", claimed=claimed
+    )
+
+    def unknown(_run, metadata):
+        next(iter(metadata["model_requests"].values()))["state"] = "unknown"
+        metadata["model_reconciliation_required"] = True
+
+    state.store.update(state.run_id, unknown)
+    before = state.store.get(state.run_id).run.to_dict()
+    assert not recover_abandoned_goal_verification(state.store, state.run_id, claimed=claimed)
+    assert state.store.get(state.run_id).run.to_dict() == before
 
 
 @pytest.mark.parametrize("uncertain", [False, True])
@@ -69,7 +258,6 @@ def test_claimed_queue_worker_settles_chat_without_a_view(runtime_entry, monkeyp
     from app.application.task_conversation_store import task_conversation_store
     from app.db.models import AIConversation
     from app.infrastructure.tenant_scope import tenant_scope
-    from app.infrastructure.xiaox.queued_runtime import _ClaimedRuntimeRepository
 
     state = runtime_entry
     monkeypatch.setattr(
@@ -348,7 +536,6 @@ def test_expired_claim_cannot_admit_a_turn_and_fresh_claim_recovers_generation_z
 def test_lost_queue_finish_reads_returned_runtime_result_without_another_turn(
     runtime_entry, queue_result_saved
 ):
-    from app.infrastructure.xiaox.queued_runtime import _ClaimedRuntimeRepository
 
     state = runtime_entry
     run_id = create(state)
@@ -413,7 +600,6 @@ def test_lost_worker_with_unconfirmed_receipt_never_replays(runtime_entry, unset
 
 
 def _parked_runtime(state, monkeypatch):
-    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 
     async def pending_child(**kwargs):
         state.calls.append(kwargs)
@@ -456,7 +642,6 @@ def test_pending_child_result_parks_the_queue_instead_of_reporting_worker_failur
 
 
 def _stage_continuation(run, _metadata):
-    from app.infrastructure.xiaox.queued_runtime import stage_queued_request
 
     key = "original-receipt-followup"
     run.metadata["runtime_requests"][key] = {
@@ -480,8 +665,6 @@ def _stage_continuation(run, _metadata):
 def test_yielded_queue_wait_is_persisted_before_the_same_parent_is_requeued(
     runtime_entry, monkeypatch, active_status
 ):
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-    from app.infrastructure.xiaox.queued_runtime import enqueue_resume
 
     state = runtime_entry
     run_id = _parked_runtime(state, monkeypatch)
@@ -523,10 +706,7 @@ def test_yielded_queue_wait_is_persisted_before_the_same_parent_is_requeued(
 def test_active_parent_requeue_requires_its_original_yielded_queue(
     runtime_entry, monkeypatch, invalid
 ):
-    from app.db.models.agent import AgentTaskExecutionRecord
     from app.domain.task_lifecycle.control import SessionBook
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-    from app.infrastructure.xiaox.queued_runtime import enqueue_resume
 
     state = runtime_entry
     run_id = _parked_runtime(state, monkeypatch)
@@ -572,7 +752,6 @@ def test_active_parent_requeue_requires_its_original_yielded_queue(
 
 
 def test_failed_requeue_rolls_back_both_run_checkpoints_and_the_queue(runtime_entry, monkeypatch):
-    from app.infrastructure.xiaox.queued_runtime import enqueue_resume
 
     state = runtime_entry
     run_id = _parked_runtime(state, monkeypatch)
@@ -654,7 +833,6 @@ def test_answer_queued_for_same_parent_preserves_new_input_and_original_scope(
 @pytest.mark.parametrize("tamper", ["unbound", "tenant", "owner", "parent", "mod"])
 def test_parent_queue_claim_does_not_authorize_forged_or_foreign_children(runtime_entry, tamper):
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
-    from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_orchestrator.tool_permission import begin_idempotent_replay
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 

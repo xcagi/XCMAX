@@ -58,7 +58,9 @@
         "FHD/app/fastapi_routes/workspace_prefs_routes.py",
         "FHD/app/fastapi_routes/xcmax_admin.py",
         "FHD/app/infrastructure/auth/dependencies.py",
-        "FHD/app/infrastructure/experience_readback.py"
+        "FHD/app/infrastructure/experience_readback.py",
+        "FHD/app/domain/task_lifecycle/replanning_outcomes.py",
+        "FHD/tests/test_replanning_local_outcomes.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -75,6 +77,7 @@
         "FHD/tests/test_application/test_employee*.py",
         "FHD/tests/test_application/test_enterprise_*.py",
         "FHD/tests/test_application/test_goal_verification*.py",
+        "FHD/tests/test_application/test_goal_obligation_inventory.py",
         "FHD/tests/test_application/test_plan_confirmation*.py",
         "FHD/tests/test_application/test_planner_*.py",
         "FHD/tests/test_application/test_queue_approval*.py",
@@ -123,7 +126,8 @@
         "FHD/tests/domain/test_hierarchical_plan.py",
         "FHD/tests/test_agent_runtime_hierarchy_integration.py",
         "FHD/tests/test_application/test_replanning_learning_integration.py",
-        "FHD/tests/test_neuro_bus/test_experience_readback.py"
+        "FHD/tests/test_neuro_bus/test_experience_readback.py",
+        "FHD/tests/test_replanning_local_outcomes.py"
       ]
     },
     {
@@ -445,7 +449,9 @@
         "FHD/app/application/replanning_experience.py",
         "FHD/app/application/replanning_evolution.py",
         "FHD/assets/contracts/openapi.json",
-        "FHD/scripts/dev/neuro_bus_events_ssot.py"
+        "FHD/scripts/dev/neuro_bus_events_ssot.py",
+        "FHD/app/domain/task_lifecycle/replanning_outcomes.py",
+        "FHD/tests/test_replanning_local_outcomes.py"
       ],
       "backend": [
         "FHD/tests/neuro/test_*.py",
@@ -461,7 +467,8 @@
         "FHD/tests/test_services/test_neuro_event_publisher_mixin.py",
         "FHD/tests/test_ci/test_workflow_gate_contracts.py",
         "FHD/tests/test_application/test_replanning_evolution.py",
-        "FHD/tests/test_application/test_replanning_learning_integration.py"
+        "FHD/tests/test_application/test_replanning_learning_integration.py",
+        "FHD/tests/test_replanning_local_outcomes.py"
       ]
     },
     {

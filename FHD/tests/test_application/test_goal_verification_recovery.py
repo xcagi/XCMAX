@@ -48,6 +48,12 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     fault = getattr(request, "param", "settled_timeout")
     after_commit = "_after_" in fault
     reply_only = fault.endswith("_after_reply")
+    state.inventory_kind = "reply" if reply_only else "write"
+    if fault.startswith("queued_") and not reply_only:
+        state.inventory_requirements = [
+            {"source": f"创建客户 {name}", "kind": "write"},
+            {"source": "解释其业务用途", "kind": "reply"},
+        ]
     if "process_loss" in fault:
         finish = xiaox_runtime.finish_verification
 
@@ -146,16 +152,10 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
             raise httpx.ReadTimeout("injected response loss after request admission")
         value = fixture_goal_review(prompt, kind="reply" if reply_only else "write")
         if fault.endswith("_after_needs_work"):
-            value["goals"].append(
-                {
-                    "goal_id": "missing-explanation",
-                    "source_id": "request",
-                    "source": prompt["original_request"]["text"],
-                    "kind": "reply",
-                    "status": "unmet",
-                    "evidence_ids": [],
-                    "reason": "The original business purpose still needs explaining.",
-                }
+            value["goals"][1].update(
+                status="unmet",
+                evidence_ids=[],
+                reason="The original business purpose still needs explaining.",
             )
         # Metering completes in the real gateway, but the local verifier sees
         # its own deadline elapse before accepting the response. No wall sleep.

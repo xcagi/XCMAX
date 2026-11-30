@@ -50,6 +50,7 @@ def test_sync_clarification_result_requires_its_own_committed_delivery(
         return "可售库存表示当前可以出售的产品数量。"
 
     state.script = script
+    state.inventory_kind = "reply"
     state.review = lambda prompt: fixture_goal_review(prompt, kind="reply")
     context, queued, ack = queue_chat(state, monkeypatch)
     waiting = state.drain(queued["run_id"])
@@ -201,6 +202,7 @@ def test_control_after_answer_commit_prevents_synchronous_continuation(
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
     state = dynamic_chat_runtime
+    state.inventory_kind = "reply"
     state.script = lambda binding, text: state.bridge.invoke(
         state.token, "request_input", {"question": "请确认库存解释采用哪个口径？"}
     )["question"]

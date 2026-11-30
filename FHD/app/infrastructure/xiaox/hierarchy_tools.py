@@ -79,11 +79,16 @@ def invoke_plan_tool(
     except HierarchyError as exc:
         raise XiaoxBindingError(exc.code, str(exc)) from exc
     history, history_status = _hierarchy_strategy_history(bridge, binding)
+    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
+
+    obligations = original_obligations(binding.run)
     return {
         "success": True,
         "verified": False,
         "planning_only": True,
         "original_goal": binding.run.metadata["runtime_goal_contract"]["request"]["text"],
+        "original_obligations": obligations,
+        "original_obligations_status": "frozen" if obligations else "unavailable",
         "hierarchy": view,
         "resources": {
             "budget_units": binding.run.metadata.get("ai_cost_budget_units"),
@@ -162,6 +167,7 @@ def _hierarchy_strategy_history(
             mod_id=mod_id_of_run(binding.run),
             allowed_actions=actions,
             limit=3,
+            deadline=deadline,
         )
         if time.monotonic() >= deadline:
             raise ReadbackUnavailable("recall_timeout")

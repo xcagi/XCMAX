@@ -22,9 +22,13 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_permission import redact
+from app.application.agent_runtime import instructions as runtime_instructions
 from app.application.agent_runtime.configuration import (
     RuntimeSetupError,
     get_account_runtime_settings,
+)
+from app.application.agent_runtime.instructions import (
+    frozen_developer_instructions as _frozen_developer_instructions,
 )
 from app.application.agent_runtime.instructions import goal_instructions as _goal_instructions
 from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
@@ -633,6 +637,12 @@ async def run_runtime_task_async(
 
             queue = durable_queue(repository)
         if not is_resume:
+            from app.application.agent_orchestrator.run_terminal_metrics import observed_source_sha
+
+            policy = runtime_instructions.parse_decomposition_policy(
+                runtime_instructions.DECOMPOSITION_POLICY
+            )
+            developer_instructions = _goal_instructions(system_prompt, policy=policy)
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
@@ -645,6 +655,14 @@ async def run_runtime_task_async(
                 runtime_route=route.runtime_identity(),
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
+                runtime_decomposition_policy=policy,
+                runtime_decomposition_policy_digest=canonical_digest(policy),
+                _xiaox_developer_instructions=developer_instructions,
+                runtime_developer_instruction_digest=canonical_digest(developer_instructions),
+                runtime_replanning_strategy_digest=canonical_digest(
+                    runtime_instructions.REPLANNING_STRATEGY_PROMPT
+                ),
+                runtime_planning_source_sha=observed_source_sha(),
                 runtime_completion_mode=completion_mode,
                 **(
                     {"runtime_requested_deliverable": "action_plan", "plan_delivery_version": 1}
@@ -802,7 +820,7 @@ async def run_runtime_task_async(
             result = await run_xiaox_agent(
                 run_id=resolved_id,
                 task=task,
-                system_prompt=_goal_instructions(system_prompt),
+                system_prompt=_frozen_developer_instructions(parent, system_prompt),
                 config=config,
                 binding_store=store,
                 history=history,

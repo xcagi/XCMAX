@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 
 import pytest
@@ -18,6 +19,8 @@ from app.domain.task_lifecycle.replanning import (
 )
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_runtime import Store, Transport
+from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
@@ -63,7 +66,9 @@ def test_revision_freezes_original_state_and_replay_does_not_duplicate_credit(hi
     assert replay.run.to_dict() == second.run.to_dict()
 
 
-@pytest.mark.parametrize("field", ["features", "behavior_probability", "before_state"])
+@pytest.mark.parametrize(
+    "field", ["features", "behavior_probability", "before_state", "local_contract"]
+)
 def test_resigning_original_decision_cannot_change_its_sql_history(hierarchy_actor, field):
     store, run, grant = make_binding(hierarchy_actor)
     original = revise(store, run, grant, revision(node())).run.to_dict()
@@ -128,6 +133,35 @@ def test_stale_save_and_policy_rollout_preserve_original_prompt_and_decisions(hi
     )
     with pytest.raises(ValueError, match="inflight planning policy cannot change"):
         reloaded.update(run.run_id, lambda parent, _: parent.metadata.pop(POLICY_KEY))
+
+
+@pytest.mark.parametrize("has_admission_identity", [False, True])
+def test_first_sdk_turn_retains_admission_source_after_rollout(
+    setup_runtime, monkeypatch, has_admission_identity
+):
+    invoke, _ = setup_runtime
+    store = Store(goal_kind="reply")
+    store.run.metadata["_xiaox_developer_instructions"] = "可信员工说明"
+    if has_admission_identity:
+        store.run.metadata.update(
+            runtime_planning_source_sha="a" * 40,
+            runtime_replanning_strategy_digest="b" * 64,
+        )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_terminal_metrics.observed_source_sha",
+        lambda: "c" * 40,
+    )
+    monkeypatch.setattr(
+        "app.application.agent_runtime.instructions.REPLANNING_STRATEGY_PROMPT",
+        "newly deployed guidance",
+    )
+    transport = Transport(store)
+    result = asyncio.run(invoke(store, transport, completion_mode="reply"))
+    assert result["ok"] is True
+    policy = store.run.metadata[POLICY_KEY]
+    assert policy["instructions"] == transport.started[0] == "可信员工说明"
+    assert policy["source_sha"] == ("a" * 40 if has_admission_identity else None)
+    assert policy["strategy_sha256"] == ("b" * 64 if has_admission_identity else None)
 
 
 @pytest.mark.parametrize("middle_state", ["completed", "reserved", "unknown"])

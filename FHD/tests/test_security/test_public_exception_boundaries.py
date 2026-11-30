@@ -630,6 +630,9 @@ def test_recovered_write_no_effect_receipt_requires_verified_goal(
     else:
         assert "execution" not in produced
     contract = original.metadata["runtime_goal_contract"]
+    [obligation] = contract["obligations"]["goals"]
+    assert obligation["source_id"] == "request" and obligation["source"] == original.message
+    assert obligation["kind"] == "write"
     output = "已完成原客户记录并核验"
     snapshot = goal_evidence_snapshot(contract, rows, output)
     report = {
@@ -642,7 +645,7 @@ def test_recovered_write_no_effect_receipt_requires_verified_goal(
         "review": {
             "goals": [
                 {
-                    "goal_id": "customer-goal",
+                    "goal_id": obligation["goal_id"],
                     "source_id": "request",
                     "source": original.message,
                     "kind": "write",

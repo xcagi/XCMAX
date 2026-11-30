@@ -67,6 +67,14 @@ def test_owned_multimodal_xiaox_goals_preserve_effects_and_approval(tmp_path, ta
     assert contract["scope"]["run_id"] == run["run_id"]
     assert contract["scope"]["owner_id"] == run["user_id"]
     assert run["metadata"]["runtime_goal_digest"] == contract["digest"]
+    obligations = contract["obligations"]["goals"]
+    assert [
+        {key: value for key, value in item.items() if key != "goal_id"} for item in obligations
+    ] == task["runtime_obligations"]
+    events = [event["event_type"] for event in run["events"]]
+    assert events.index("runtime.goal.inventory.frozen") < events.index(
+        "runtime.xiaox.turn.started"
+    )
     assert run["metadata"]["runtime_type"] == "xiaox"
     assert "runtime_frozen_plan" not in run["metadata"]
     source = run["artifacts"][0]
@@ -101,6 +109,13 @@ def test_owned_multimodal_xiaox_goals_preserve_effects_and_approval(tmp_path, ta
         assert report["goal_digest"] == contract["digest"]
         expected_review = copy.deepcopy(task["runtime_review"])
         for goal in expected_review["goals"]:
+            original = [
+                item
+                for item in obligations
+                if all(goal[key] == item[key] for key in ("source_id", "source", "kind"))
+            ]
+            assert len(original) == 1
+            goal["goal_id"] = original[0]["goal_id"]
             indexes = goal.pop("action_indexes")
             goal["evidence_ids"] = (
                 ["response"]
@@ -142,6 +157,40 @@ def test_owned_multimodal_xiaox_goals_preserve_effects_and_approval(tmp_path, ta
     else:
         assert not run["tool_calls"]
         assert run["metadata"].get("dataset_ingest_count", 0) == 0
+
+
+@pytest.mark.parametrize("fault", ["omitted", "changed_kind", "foreign_id"])
+def test_owned_input_inventory_is_independent_of_result_review_and_rejects_changes(fault):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from evals.owned_attachment_eval import _scripted_model_response
+    from evals.run_agent_eval import load_tasks
+
+    task = next(row for row in load_tasks() if row["id"] == "owned_pdf_explicit_knowledge_import")
+    # The pre-execution declarations remain available without any result script
+    # or action receipt. The separate review must not echo a shortened candidate.
+    task.pop("runtime_review")
+    task.pop("runtime_actions")
+    prompt = {
+        "task": "extract_original_goal_obligations",
+        "original_request": {"text": task["message"]},
+    }
+    assert _scripted_model_response(task, prompt) == {
+        "obligations": task["runtime_obligations"],
+        "unresolved": [],
+    }
+    declared = [
+        {"goal_id": "goal_" + canonical_digest(item)[:40], **item}
+        for item in task["runtime_obligations"]
+    ]
+    prompt.update(task="review_original_goal_obligations", candidate_obligations=declared)
+    assert len(_scripted_model_response(task, prompt)["obligations"]) == 2
+    if fault == "omitted":
+        declared.pop()
+    elif fault == "changed_kind":
+        declared[0]["kind"] = "reply"
+    else:
+        declared[0]["goal_id"] = "foreign-goal"
+    assert _scripted_model_response(task, prompt) is None
 
 
 @pytest.mark.parametrize(

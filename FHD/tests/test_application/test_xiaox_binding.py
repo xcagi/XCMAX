@@ -209,16 +209,28 @@ def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_a
     [None, [{"tool_id": "customers", "action": "create", "params": {"unit_name": "changed"}}]],
 )
 def test_goal_cannot_change_after_grant_even_after_repository_reopen(trusted_actor, changed):
+    from app.db.models.agent import AgentRunRecord
+
     actor = trusted_actor()
     store, run, grant = make_binding(
         actor,
     )
     parent = store.repository.get(run.run_id)
     if changed is None:
+        original = copy.deepcopy(parent.metadata["runtime_goal_contract"])
         parent.metadata.pop("runtime_goal_contract")
+        store.repository.save(parent)
+        assert store.repository.get(run.run_id).metadata["runtime_goal_contract"] == original
+        # Ordinary stale saves preserve the contract; inject actual source loss
+        # beneath that safeguard to exercise the binding's fail-closed checks.
+        with actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, run.run_id)
+            payload = json.loads(record.payload_json)
+            payload["metadata"].pop("runtime_goal_contract")
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
     else:
         parent.message = "已被替换的原始目标"
-    store.repository.save(parent)
+        store.repository.save(parent)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
     for check in (
         lambda: reopened.authenticate(grant.mcp_token),

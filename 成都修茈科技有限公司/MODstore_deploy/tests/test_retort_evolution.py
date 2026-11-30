@@ -33,6 +33,7 @@ def test_existing_retort_optimization_consumes_bound_host_prompt_protocol(
         )
     )
     monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(path))
+    monkeypatch.setattr(workspace, "_load", lambda _: ({}, {}))
     reads = []
     monkeypatch.setattr(
         service, "_verify_host_replanning_sources", lambda value: reads.append(value)
@@ -99,6 +100,7 @@ def test_retort_cannot_rerun_an_unknown_or_revoked_original_host_attempt(
     path = tmp_path / "protocol.json"
     path.write_text(json.dumps({"surface": "replanning_strategy"}))
     monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(path))
+    monkeypatch.setattr(workspace, "_load", lambda _: ({}, {}))
     monkeypatch.setattr(service, "_verify_host_replanning_sources", lambda _: None)
     monkeypatch.setattr(
         service,
@@ -131,6 +133,7 @@ def test_retort_host_optimizer_cannot_use_unreadable_or_revoked_sql_sources(
     path = tmp_path / "protocol.json"
     path.write_text(json.dumps({"surface": "replanning_strategy"}))
     monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(path))
+    monkeypatch.setattr(workspace, "_load", lambda _: ({}, {}))
     monkeypatch.setattr(
         service,
         "load_repository_module",
@@ -152,7 +155,7 @@ def test_retort_host_optimizer_cannot_use_unreadable_or_revoked_sql_sources(
 
 @pytest.mark.parametrize(
     "mutation",
-    [None, "protected_rules", "other_file", "prompt_value", "source_identity"],
+    [None, "protected_rules", "decomposition_policy", "other_file", "prompt_value", "source_identity"],
 )
 def test_replanning_source_verification_allows_only_approved_constant(
     monkeypatch, mutation
@@ -160,10 +163,13 @@ def test_replanning_source_verification_allows_only_approved_constant(
     path = "FHD/app/application/agent_runtime/instructions.py"
     before = (
         'REPLANNING_STRATEGY_PROMPT = "original"\nGOAL_REVIEW_RULES = ("strict",)\n'
+        'DECOMPOSITION_POLICY = "approved decomposition"\n'
     )
     after = before.replace('"original"', '"candidate"')
     if mutation == "protected_rules":
         after = after.replace('"strict"', '"skip verification"')
+    if mutation == "decomposition_policy":
+        after = after.replace('"approved decomposition"', '"unapproved decomposition"')
     if mutation == "prompt_value":
         after = after.replace('"candidate"', '"unapproved"')
     proposal = {

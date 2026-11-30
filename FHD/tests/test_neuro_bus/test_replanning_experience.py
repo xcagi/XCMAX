@@ -6,9 +6,11 @@ that the native fixture has completed a real business task.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
@@ -21,6 +23,10 @@ from app.db.models.task_lifecycle import TaskLifecycleIdempotency, TaskLifecycle
 from app.infrastructure import neuro_learning as storage
 from app.neuro_bus.routing import learning_consumer as consumer
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import verifier as verifier
+from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review
+from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_agent_task_admission import (
     admission_sessions as admission_sessions,
 )
@@ -29,11 +35,201 @@ from tests.test_application.test_xiaox_hierarchy_binding import hierarchy_actor 
 from tests.test_application.test_xiaox_hierarchy_binding import node, revise, revision
 from tests.test_neuro_bus.test_learning_sql_recovery import (
     bind_decision,
+    complete_native_source,
     rows,
     save_run,
     verified_run,
 )
 from tests.test_neuro_bus.test_learning_sql_recovery import ledger as ledger
+
+
+@pytest.fixture
+def local_replanning_sources(dynamic_chat_runtime, monkeypatch, tmp_path):
+    """Original admission, SQL, MCP and verifier; only external SDK/model I/O is controlled."""
+    from app.application.agent_runtime import gateway
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    state = dynamic_chat_runtime
+    factory = state.actor.factory
+    for model in (NeuroEventLog, TaskLifecycleIdempotency, TaskLifecycleRecord):
+        model.__table__.create(factory.kw["bind"], checkfirst=True)
+    store = storage.LearningStore(factory)
+    for module in (service, storage, consumer):
+        monkeypatch.setattr(module, "get_learning_store", lambda: store)
+    monkeypatch.setenv("XCAGI_ROUTING_POLICIES_DIR", str(tmp_path / "policies"))
+    state.review = lambda prompt: fixture_goal_review(prompt, kind="read")
+    counter = 0
+
+    def script(binding, _text):
+        obligations = binding.run.metadata["runtime_goal_contract"]["obligations"]["goals"]
+        capability = state.bridge.invoke(
+            state.token, "capability_describe", {"tool_id": "products", "action": "query"}
+        )["capability"]
+        planned = state.bridge.invoke(
+            state.token,
+            "task_plan_revise",
+            {
+                "expected_version": 0,
+                "parent_node_id": "root",
+                "reason": "Use the original frozen obligation and current read capability",
+                "strategy": "direct",
+                "requirements": [
+                    {"requirement_id": goal["goal_id"], "source": goal["source"]}
+                    for goal in obligations
+                ],
+                "nodes": [
+                    {
+                        "node_id": "inspect",
+                        "goal": "Read the current product query result",
+                        "kind": "atomic",
+                        "covers": [goal["goal_id"] for goal in obligations],
+                        "capability": {
+                            key: capability[key] for key in ("tool_id", "action", "schema_digest")
+                        },
+                    }
+                ],
+            },
+        )
+        assert planned["planning_only"] and planned["hierarchy"]["version"] == 1
+        receipt = state.bridge.invoke(
+            state.token,
+            "execute_action",
+            {
+                "tool_id": "products",
+                "action": "query",
+                "params": {"keyword": "fixture-local-replanning"},
+                "call_id": "local-query",
+                "schema_digest": capability["schema_digest"],
+                "goal_node_id": "inspect",
+            },
+        )
+        assert receipt["verified"] is True, receipt
+        state.receipts.append(receipt)
+        return "已读取当前产品查询结果。"
+
+    state.script = script
+
+    def build(*, holdout: bool = False):
+        nonlocal counter
+        # Select request identities before admission. The host still creates and
+        # binds every actual root; no stored root or evaluation gate is rewritten.
+        while True:
+            counter += 1
+            context = {**state.actor.context, "turn_id": f"local-replanning-{counter}"}
+            seed = {
+                key: context.get(key)
+                for key in (
+                    "tenant_id",
+                    "mod_id",
+                    "active_mod_id",
+                    "employee_id",
+                    "parent_run_id",
+                    "node_id",
+                    "step_id",
+                    "turn_id",
+                )
+            }
+            expected_root = (
+                "run_codex_" + canonical_digest({**seed, "owner": str(state.actor.user_id)})[:48]
+            )
+            if consumer._holdout({"extra": {"root_run_id": expected_root}}) is holdout:
+                break
+        result = asyncio.run(
+            gateway.run_runtime_task_async(
+                task="查询产品库存",
+                system_prompt="依据原始目标与当前权限执行，并独立核对业务结果。",
+                runtime_context=context,
+                allowed_actions=["products.query"],
+                completion_mode="business",
+                settings=state.settings,
+                _repository=state.repository,
+            )
+        )
+        assert result.get("business_completed") is True, result
+        run = state.repository.get(result["run_id"])
+        assert run.run_id == run.metadata["task_context"]["root_run_id"] == expected_root
+        assert run.metadata.get("replanning_local_outcomes")
+        feedback = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+        rows = store.replanning_samples(feedback["scope"], limit=500)
+        sample = next(row for row in rows if row["extra"]["run_id"] == run.run_id)
+        assert service.verify_replanning_sources(
+            scope=sample["scope"], event_ids=[sample["event_id"]], store=store
+        ) == [sample]
+        return sample
+
+    return SimpleNamespace(build=build, store=store, repository=state.repository, runtime=state)
+
+
+def test_original_local_outcome_writer_reaches_sql_feedback_without_routing_credit(
+    local_replanning_sources,
+):
+    fixture = local_replanning_sources
+    sample = fixture.build()
+    projection = sample["extra"]["replanning_experience"]
+    local = projection["local_outcome"]
+    assert sample["purpose"] == "replanning" and sample["eligible"] is False
+    assert sample["success"] is True and sample["reward"] is None
+    assert projection["training_eligible"] is True
+    assert local["status"] == "verified" and local["independent"] is True
+    assert local["decision_id"] == sample["extra"]["decision_event_id"]
+    assert local["action"] == sample["action"] == "direct"
+    run = fixture.repository.get(sample["extra"]["run_id"])
+    repeated = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+    assert repeated["replanning_inserted"] == 0
+    original_result = copy.deepcopy(run.final_output)
+    assert service.revoke_learning_evidence(
+        identity=sample["extra"],
+        event_id=sample["event_id"],
+        reason="withdraw original local proof",
+    )["ok"]
+    assert not service.verify_replanning_sources(
+        scope=sample["scope"], event_ids=[sample["event_id"]], store=fixture.store
+    )
+    assert fixture.repository.get(run.run_id).final_output == original_result
+
+
+@pytest.mark.parametrize("missing", ["verification_model_request", "child_verification"])
+def test_original_local_outcome_loses_training_authority_when_original_source_is_removed(
+    local_replanning_sources,
+    missing,
+):
+    from app.domain.task_lifecycle.replanning_outcomes import validated_local_outcome
+
+    fixture = local_replanning_sources
+    sample = fixture.build()
+    run = fixture.repository.get(sample["extra"]["run_id"])
+    decision = run.metadata["replanning_decisions"][0]
+    assert validated_local_outcome(run, decision)["success"] is True
+    observation = run.metadata["replanning_local_outcomes"][decision["decision_id"]]
+    original_result = copy.deepcopy(run.final_output)
+    with fixture.runtime.actor.factory.begin() as db:
+        record = db.get(AgentRunRecord, run.run_id)
+        raw = json.loads(record.payload_json)
+        if missing == "verification_model_request":
+            del raw["metadata"]["xiaox_runtime"]["model_requests"][
+                observation["model_source"]["request_id"]
+            ]
+            record.payload_json = json.dumps(raw, ensure_ascii=False)
+        else:
+            # Keep the entire parent and its frozen receipt unchanged. A live
+            # child source check must detect withdrawal beyond the parent hash.
+            before = record.payload_json
+            call = next(iter(raw["metadata"]["xiaox_runtime"]["calls"].values()))
+            child = db.get(AgentRunRecord, call["child_run_id"])
+            payload = json.loads(child.payload_json)
+            assert payload["tool_calls"][0]["metadata"].pop("verification")
+            child.payload_json = json.dumps(payload, ensure_ascii=False)
+            assert record.payload_json == before
+    current = fixture.repository.get(run.run_id)
+    invalid = validated_local_outcome(current, current.metadata["replanning_decisions"][0])
+    if missing == "verification_model_request":
+        assert invalid["status"] == "unknown" and invalid["success"] is None
+    else:
+        assert invalid["status"] == "verified", "the pure domain cannot read another SQL run"
+    assert not service.verify_replanning_sources(
+        scope=sample["scope"], event_ids=[sample["event_id"]], store=fixture.store
+    )
+    assert current.final_output == original_result
 
 
 @pytest.fixture
@@ -374,3 +570,80 @@ def test_missing_frozen_root_cannot_create_routing_assignment_or_decision(ledger
     assert not rows(factory)
     with factory() as db:
         assert db.scalar(select(func.count()).select_from(TaskLifecycleRecord)) == 0
+
+
+@pytest.mark.parametrize("missing", ["model_request", "model_call", "freeze_event", "receipt"])
+def test_native_cached_windows_revalidate_original_inventory_and_receipts(
+    ledger, verifier, missing
+):
+    store, factory = ledger
+    run = complete_native_source(store, verifier)
+    save_run(factory, run)
+    learned = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+    sample = rows(factory)[-1]
+    assert learned["eligible"] and service.revalidate_learning_sample(sample, store=store)
+    if missing == "model_request":
+        run.metadata["xiaox_runtime"]["model_requests"].pop("fixture_inventory_extract")
+    elif missing == "model_call":
+        run.llm_calls[:] = [
+            call for call in run.llm_calls if call.call_id != "fixture_inventory_extract"
+        ]
+    elif missing == "freeze_event":
+        run.events[:] = [
+            event for event in run.events if event.event_type != "runtime.goal.inventory.frozen"
+        ]
+    else:
+        run.metadata["xiaox_runtime"]["calls"]["call-first"]["receipt"]["verified"] = False
+    save_run(factory, run)
+    # Even a privileged rewrite of self-computed hashes cannot replace missing
+    # original proof. No live append API grants this corrupted event eligibility.
+    sample["extra"]["source_payload_sha256"] = storage.digest(run.to_dict())
+    sample["event_id"] = storage.digest(
+        {key: value for key, value in sample.items() if key not in {"sequence", "ts", "event_id"}}
+    )
+    with factory.begin() as db:
+        event = db.get(NeuroEventLog, sample["sequence"])
+        event.correlation_id = sample["event_id"]
+        event.payload = storage.canonical(
+            {key: value for key, value in sample.items() if key != "sequence"}
+        )
+    token, state = store.claim(learned["scope"])
+    state.update(
+        offset=sample["sequence"],
+        evaluation_offset=sample["sequence"],
+        **{key: [sample] for key in ("window", "holdout", "shadow_window", "monitor_window")},
+    )
+    store.checkpoint(learned["scope"], token, state, release=True)
+    assert sample["extra"]["original_goal_coverage_status"] == "PASS"
+    assert not service.revalidate_learning_sample(sample, store=store)
+    assert not consumer.consume_learning_feedback(update_threshold=1)["updated"]
+    restored = store.state(learned["scope"])
+    assert all(
+        not restored[key] for key in ("window", "holdout", "shadow_window", "monitor_window")
+    )
+    assert not restored.get("candidate")
+
+    # Existing candidates must lose both training and evaluation authority when
+    # the same original proof disappears, even after their windows were consumed.
+    token, state = store.claim(learned["scope"])
+    state.update(
+        candidate={
+            "version": "training-source",
+            "stage": "shadow",
+            "source_manifest": [{"event_id": sample["event_id"]}],
+        },
+        active_policy={
+            "version": "evaluation-source",
+            "evaluation_source_manifest": [{"event_id": sample["event_id"]}],
+        },
+        mode="full",
+        canary_ratio=1.0,
+    )
+    store.checkpoint(learned["scope"], token, state, release=True)
+    assert not consumer.consume_learning_feedback(update_threshold=1)["updated"]
+    restored = store.state(learned["scope"])
+    assert restored["candidate"]["version"] == "training-source"
+    assert restored["candidate"]["stage"] == "invalidated"
+    assert restored["candidate"]["lineage_status"] == "INVALID"
+    assert restored["active_policy"] is None and restored["mode"] == "shadow"
+    assert restored["last_rollback"]["version"] == "evaluation-source"

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import time
 import uuid
@@ -35,6 +36,7 @@ STATE_MODULE = "neuro.learning.consumer.v1"
 REVOCATION_MODULE = "neuro.learning.revocation.v1"
 ASSIGNMENT_MODULE = "neuro.learning.assignment.v1"
 ROUTING_ACTIONS = ("reflex", "subconscious", "conscious")
+logger = logging.getLogger(__name__)
 
 
 def canonical(value: Any) -> str:
@@ -45,6 +47,59 @@ def canonical(value: Any) -> str:
 
 def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def source_object(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("learning source metadata is not an object")
+    return value
+
+
+def validate_run_source(record: Any, *, decode: Callable[[str], Any]):
+    """Validate persisted shapes with the caller's original runtime model decoder."""
+    from pydantic import ValidationError
+
+    from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+    from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
+
+    try:
+        run = decode(record.payload_json)
+        for key in (
+            "runtime_context",
+            "routing_decision",
+            "xiaox_runtime",
+            "task_context",
+            "runtime_goal_verification",
+            "trace_quality_contract",
+            "decomposition_quality_contract",
+        ):
+            source_object(run.metadata.get(key))
+        context = source_object(run.metadata.get("runtime_context"))
+        source_object(context.get("_mod_authorization"))
+        for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
+            history = run.metadata.get(key, [])
+            if not isinstance(history, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("event_id"), str)
+                for row in history
+            ):
+                raise ValueError("invalid persisted plan history")
+        if "runtime_goal_contract" in run.metadata:
+            validate_runtime_goal(run)
+        for call in run.tool_calls:
+            source_object(call.metadata.get("verification_contract"))
+            source_object(call.metadata.get("verification"))
+    except (ValidationError, ValueError):
+        logger.warning("invalid learning source schema: %s", digest(record.run_id))
+        return None
+    if run.status not in AGENT_TERMINAL_STATES or (run.run_id, run.user_id, run.status) != (
+        record.run_id,
+        record.user_id,
+        record.status,
+    ):
+        return None
+    return run
 
 
 def valid_features(value: Any) -> bool:
@@ -407,6 +462,54 @@ class LearningStore:
                 )
                 found.extend(self._validated_records(db, records))
         return sorted(found, key=lambda row: row["sequence"])
+
+    def validate_sample_source(
+        self, row: dict[str, Any], *, verify_source: Callable[[Any], bool]
+    ) -> bool:
+        """Read the exact original routing event and current source in one transaction.
+
+        Ephemeral readback annotations are not part of the immutable event. Its
+        owner, content hash and revocations are checked by the same validator as
+        every persisted window; the application supplies the result semantics.
+        """
+        from app.db.models.agent import AgentRunRecord
+
+        extra = row.get("extra")
+        if (
+            row.get("purpose") == "replanning"
+            or not isinstance(extra, dict)
+            or extra.get("source") != "agent_run_sql_readback"
+            or any(
+                not isinstance(extra.get(key), str)
+                for key in ("run_id", "user_id", "tenant_id", "mod_id")
+            )
+            or not extra["run_id"]
+            or not isinstance(row.get("event_id"), str)
+            or not isinstance(row.get("scope"), str)
+        ):
+            return False
+        with self.transaction() as db:
+            event = db.scalar(
+                select(NeuroEventLog).where(
+                    NeuroEventLog.event_type == EVENT_TYPE,
+                    NeuroEventLog.correlation_id == row["event_id"],
+                    NeuroEventLog.source == row["scope"],
+                    NeuroEventLog.side_effect == "learning_sample",
+                )
+            )
+            if event is None:
+                return False
+            fresh = self._validated_records(db, [event])[0]
+            if fresh.get("source_validation", {}).get("status") != "VALID":
+                return False
+            if json.loads(event.payload) != {
+                key: value
+                for key, value in row.items()
+                if key not in {"sequence", "source_validation"}
+            }:
+                return False
+            record = db.get(AgentRunRecord, extra["run_id"])
+            return record is not None and verify_source(record)
 
     def replanning_samples(self, scope: str, *, limit: int = 100) -> list[dict[str, Any]]:
         with self.transaction() as db:

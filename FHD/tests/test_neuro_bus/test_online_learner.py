@@ -610,7 +610,7 @@ def test_native_critic_uses_real_bce_without_invented_propensity(
 
 
 def test_conditional_projection_contract_does_not_grant_coverage_authority(ledger, monkeypatch):
-    """Controlled grader boundary only; real native goals currently remain BLOCKED."""
+    """Controlled grader boundary only; this test does not measure model quality."""
     store, factory = ledger
     run = verified_run(monkeypatch)
     report = {
@@ -796,7 +796,10 @@ def test_untrusted_decomposition_projection_cannot_become_retrievable(ledger):
     assert rows(factory)[0]["decomposition_experience_eligible"] is False
 
 
-def test_native_public_plan_stays_diagnostic_without_frozen_obligations(ledger, verifier):
+@pytest.mark.parametrize("original_inventory_available", [True, False])
+def test_native_public_plan_experience_revalidates_original_obligations(
+    ledger, verifier, original_inventory_available
+):
     from app.application.agent_orchestrator.run_trace_quality import (
         freeze_decomposition_rules,
         freeze_trace_rules,
@@ -852,23 +855,29 @@ def test_native_public_plan_stays_diagnostic_without_frozen_obligations(ledger, 
     run.final_output["xiaox_result"] = {"output": verifier.output}
     run.status = "completed"
     run.add_event("run.completed")
+    if not original_inventory_available:
+        runtime["model_requests"].pop("fixture_inventory_extract")
     save_run(factory, run)
     result = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
-    assert not result["decomposition_experience_eligible"]
+    assert result["decomposition_experience_eligible"] is original_inventory_available
     sample = rows(factory)[-1]
-    assert not sample["eligible"] and sample["reward"] is None
+    assert not sample["eligible"]  # Public SDK plans do not establish routing propensity.
+    assert sample["reward"] == (1.0 if original_inventory_available else None)
     found = service.recall_decomposition_experiences(
         identity={"user_id": run.user_id, "tenant_id": "7", "mod_id": ""},
         intent=run.intent,
         available_actions={("products", "query")},
         rule_set_sha256=rules["rule_set_sha256"],
     )
-    assert found == []
+    assert len(found) == (1 if original_inventory_available else 0)
     pattern = sample["extra"]["decomposition_experience"]
-    assert pattern["kind"] == "diagnostic"
-    assert pattern["listed_goal_verification"]["original_obligation_coverage"] == "BLOCKED"
+    assert pattern["kind"] == ("success_pattern" if original_inventory_available else "diagnostic")
+    assert pattern["listed_goal_verification"]["original_obligation_coverage"] == (
+        "PASS" if original_inventory_available else "BLOCKED"
+    )
     assert pattern["source_scope"] == "sdk_public_plan_observations_not_executable_plan_graphs"
     assert pattern["node_count"] is pattern["dependency_count"] is None
     assert pattern["nodes"] == [] and len(pattern["observed_actions"]) == 2
-    assert pattern["goal_contributions"] and pattern["training_eligible"] is False
+    assert bool(pattern["goal_contributions"]) is original_inventory_available
+    assert pattern["training_eligible"] is False
     assert "query requested records" not in json.dumps(pattern)

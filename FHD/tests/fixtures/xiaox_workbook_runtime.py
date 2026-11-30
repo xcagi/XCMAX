@@ -31,6 +31,7 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 
 @pytest.fixture
@@ -115,6 +116,16 @@ def workbook_runtime(trusted_actor, monkeypatch, tmp_path, request):
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)
+    store.update(
+        parent.run_id,
+        lambda current, _metadata: freeze_inventory(
+            current,
+            [
+                {"source": "按原模板写入两格并保存公式", "kind": "write"},
+                {"source": "然后读回工作簿", "kind": "read"},
+            ],
+        ),
+    )
 
     def forbid_model(*args, **kwargs):
         pytest.fail("the bundled writer/QC must not add a model planner")

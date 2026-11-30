@@ -14,7 +14,7 @@ from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 
 def test_repeated_lifecycle_events_publish_once_and_keep_terminal_item(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     start, message, finish = completed("已核对的答复")
     late_start = event(
         "item/started",
@@ -52,7 +52,7 @@ def test_repeated_lifecycle_events_publish_once_and_keep_terminal_item(setup_run
 
 def test_conflicting_item_completion_cannot_replace_original_candidate(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     start, original, finish = completed("原始答复")
     conflicting = copy.deepcopy(original)
     conflicting["payload"]["item"]["text"] = "另一任务的伪造答复"
@@ -80,7 +80,7 @@ def test_conflicting_item_completion_cannot_replace_original_candidate(setup_run
 @pytest.mark.parametrize("identity", ["threadId", "turnId", "itemId"])
 def test_inner_event_identity_cannot_override_the_authenticated_envelope(setup_runtime, identity):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     start, message, finish = completed("不能交付的跨身份答复")
     message["payload"][identity] = "foreign"
     result = asyncio.run(
@@ -95,7 +95,7 @@ def test_inner_event_identity_cannot_override_the_authenticated_envelope(setup_r
 
 def test_identical_unsequenced_text_deltas_are_not_mistaken_for_duplicate_events(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     start, _, finish = completed()
     delta = event("item/agentMessage/delta", {"delta": "哈"}, item_id="message-one")
     result = asyncio.run(

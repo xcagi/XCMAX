@@ -161,11 +161,52 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     Runtime/goal/delivery writers already use the existing whole-run SQL CAS.
     Execution and approval retain their original receipt-specific write paths.
     """
-    for key in ("trace_quality_contract", "decomposition_quality_contract"):
+    for key in (
+        "trace_quality_contract",
+        "decomposition_quality_contract",
+        "runtime_decomposition_policy",
+        "runtime_decomposition_policy_digest",
+        "_xiaox_developer_instructions",
+        "runtime_developer_instruction_digest",
+        "runtime_replanning_strategy_digest",
+        "runtime_planning_source_sha",
+    ):
         if key in previous.metadata:
             if key in run.metadata and run.metadata[key] != previous.metadata[key]:
                 raise ValueError("frozen quality contract cannot change")
             run.metadata[key] = copy.deepcopy(previous.metadata[key])
+    if previous.metadata.get("runtime_goal_contract") is not None:
+        original = previous.metadata["runtime_goal_contract"]
+        current = run.metadata.get("runtime_goal_contract", original)
+        if cas and current != original:
+            if original.get("obligations") is not None or current.get("obligations") is None:
+                raise ValueError("original goal contract cannot change")
+            from app.application.agent_runtime.goal_admission import require_goal_inventory
+
+            require_goal_inventory(run)
+        elif not cas:
+            for key in (
+                "runtime_goal_contract",
+                "runtime_goal_digest",
+                "runtime_goal_inventory_task",
+            ):
+                if key in previous.metadata:
+                    run.metadata[key] = copy.deepcopy(previous.metadata[key])
+                else:
+                    run.metadata.pop(key, None)
+    old_inventory = previous.metadata.get("runtime_goal_inventory_task")
+    if cas and old_inventory:
+        new_inventory = run.metadata.get("runtime_goal_inventory_task")
+        if not isinstance(new_inventory, dict) or any(
+            new_inventory.get(key) != old_inventory.get(key)
+            for key in ("version", "job_id", "goal_digest", "input_digest", "answers")
+        ):
+            raise ValueError("original goal inventory input cannot change")
+        if old_inventory.get("state") == "frozen" and any(
+            new_inventory.get(key) != old_inventory.get(key)
+            for key in ("state", "phase", "request", "request_digest", "inventory_digest")
+        ):
+            raise ValueError("frozen goal inventory cannot change")
     for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
         old = previous.metadata.get(key, [])
         new = run.metadata.get(key, [])

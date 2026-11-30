@@ -20,6 +20,13 @@ on:
       - "FHD/app/application/agent_runtime/**"
       - "FHD/app/infrastructure/xiaox/**"
       - "FHD/app/domain/task_lifecycle/**"
+      - "FHD/app/application/replanning_experience.py"
+      - "FHD/app/application/neuro_learning.py"
+      - "FHD/app/infrastructure/neuro_learning.py"
+      - "FHD/app/neuro_bus/routing/**"
+      - "FHD/tests/test_replanning_local_outcomes.py"
+      - "FHD/tests/test_neuro_bus/test_replanning_experience.py"
+      - "FHD/tests/test_neuro_bus/test_replanning_consumer.py"
       - "FHD/pyproject.toml"
       - "FHD/uv.lock"
       - "FHD/ops/deploy/requirements-dev.txt"
@@ -96,6 +103,12 @@ jobs:
         run: |
           uv sync --frozen --extra server-api --extra dev
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install the locked Torch version for original learning contracts
+        run: |
+          torch_version="$(python -c 'import tomllib; from pathlib import Path; print(next(p["version"] for p in tomllib.loads(Path("uv.lock").read_text())["package"] if p["name"] == "torch"))')"
+          uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu "torch==$torch_version"
+          python -c 'import torch; print(torch.__version__); assert hasattr(torch, "Tensor")'
 
       - name: Verify transport faults and durable continuity
         env:

@@ -6,6 +6,7 @@ The screen is synthetic. These tests do not claim deployed UI/customer acceptanc
 from __future__ import annotations
 
 import json
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -24,8 +25,13 @@ from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 from tests.test_application.test_aiopen_agent_bridge import bridge as _screen_fixture
 from tests.test_application.test_aiopen_agent_bridge import sessions as _sessions_fixture
+
+# The screen fixture replaces httpx.Client. Load the SDK's real HTTP base first,
+# so this module remains independently runnable without prior SDK imports.
+import_module("openai")
 
 screen_bridge = _screen_fixture
 sessions = _sessions_fixture
@@ -47,6 +53,7 @@ def dynamic_screen(screen_bridge, sessions, monkeypatch, tmp_path):
     parent.metadata.update(runtime_type="xiaox", runtime_context=context)
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(parent, [{"source": parent.message, "kind": "write"}])
     screen.repository.save(parent)
     store = XiaoxBindingStore(screen.repository)
     grant = store.create(parent.run_id)

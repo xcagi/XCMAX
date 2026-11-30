@@ -9,9 +9,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from app.domain.task_lifecycle.goal_review_models import VERIFIER_VERSION as VERIFIER_VERSION
+
 JOB_KEY = "runtime_goal_verification_task"
 JOB_HEADER = "x-xcagi-verification-job"
-VERIFIER_VERSION = 2
 
 
 def initialize_verification_budget(

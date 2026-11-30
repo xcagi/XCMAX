@@ -27,6 +27,10 @@ def recover_abandoned_goal_verification(
     now: float | None = None,
 ) -> bool:
     """Retire a lost review owner; the existing lease and queue own its continuation."""
+    from app.application.agent_runtime.goal_admission import (
+        INVENTORY_KEY,
+        inventory_recovery_ready,
+    )
     from app.application.agent_runtime.goal_verification_task import (
         _current_rows,
         _identity,
@@ -47,11 +51,22 @@ def recover_abandoned_goal_verification(
 
     observed = store.get(run_id)
     metadata = observed.metadata
-    job = observed.run.metadata.get(JOB_KEY) or {}
+    inventory = not observed.run.metadata.get(JOB_KEY) and bool(
+        observed.run.metadata.get(INVENTORY_KEY)
+    )
+    job_key = INVENTORY_KEY if inventory else JOB_KEY
+    kind = "inventory" if inventory else "verification"
+    resumable_states = {"running", "frozen"} if inventory else {"pending", "needs_work"}
+    job = observed.run.metadata.get(job_key) or {}
     current_time = time.time() if now is None else now
     if (
         observed.run.status not in {"planning", "running", "retrying"}
-        or job.get("state") not in {"running", "pending", "needs_work", "verified", "blocked"}
+        or job.get("state")
+        not in (
+            {"running", "frozen"}
+            if inventory
+            else {"running", "pending", "needs_work", "verified", "blocked"}
+        )
         or job.get("generation") != metadata.get("generation")
         or not metadata.get("coordinator_active")
         or (not claimed and float(metadata.get("expires_at") or 0) > current_time)
@@ -88,9 +103,12 @@ def recover_abandoned_goal_verification(
     store._validate_control(observed.run)
     rows = store.receipt_snapshot(run_id)
     binding = store.get(run_id)
-    if job.get("job_id") != _identity(binding.run, rows, job.get("output", ""))[
-        "job_id"
-    ] or resume_error(store, binding, rows):
+    checkpoint_valid = (
+        inventory_recovery_ready(binding.run)
+        if inventory
+        else job.get("job_id") == _identity(binding.run, rows, job.get("output", ""))["job_id"]
+    )
+    if not checkpoint_valid or resume_error(store, binding, rows):
         return False
     verify_artifact_bytes(rows)
     # Only already observed active time survives a crash. A fresh receipt read
@@ -116,7 +134,7 @@ def recover_abandoned_goal_verification(
             raise denied
 
     def recover(run: AgentRun, current: dict[str, Any]) -> None:
-        checkpoint = run.metadata.get(JOB_KEY) or {}
+        checkpoint = run.metadata.get(job_key) or {}
         if (
             current.get("generation") != metadata.get("generation")
             or checkpoint.get("job_id") != job.get("job_id")
@@ -125,12 +143,16 @@ def recover_abandoned_goal_verification(
             or (run.metadata.get("runtime_requests", {}).get(worker_key) or {}).get("state")
             != "admitted"
             or model_unsettled(current)
-            or checkpoint.get("job_id")
-            != _identity(run, _current_rows(current), checkpoint.get("output", ""))["job_id"]
+            or (
+                not inventory_recovery_ready(run)
+                if inventory
+                else checkpoint.get("job_id")
+                != _identity(run, _current_rows(current), checkpoint.get("output", ""))["job_id"]
+            )
         ):
             raise XiaoxBindingError("goal_verification_changed", "原核验检查点或请求已变化")
         current_rows = _current_rows(current)
-        if checkpoint["state"] != "running":
+        if not inventory and checkpoint["state"] != "running":
             report = run.metadata.get("runtime_goal_verification") or {}
             if (
                 report.get("verifier_version") != VERIFIER_VERSION
@@ -165,7 +187,8 @@ def recover_abandoned_goal_verification(
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务活跃预算记录无效")
         current["active_seconds"] = accumulated + max(0, stopped - started)
         current.pop("active_started_at", None)
-        interrupted_verification(run, current, cancelled=False)
+        if not inventory:
+            interrupted_verification(run, current, cancelled=False)
         checkpoint["next_attempt_at"] = 0
         limit = float((current.get("runtime_config") or {}).get("max_active_seconds") or 0)
         if checkpoint["state"] != "verified" and (
@@ -175,25 +198,26 @@ def recover_abandoned_goal_verification(
         compensating = checkpoint.get("state") == "needs_work"
         if compensating and not compensable_verification(run, current_rows):
             raise XiaoxBindingError("goal_verification_changed", "原核验缺口或剩余预算已变化")
-        retryable = checkpoint.get("state") in {"pending", "needs_work"}
+        retryable = checkpoint.get("state") in resumable_states
+        interrupted_code = f"goal_{kind}_interrupted"
         current.update(
             revoked=True,
             coordinator_active=False,
             token_hashes={},
-            close_reason="goal_verification_interrupted",
+            close_reason=interrupted_code,
         )
         result = {
             **base_runtime_result(run.run_id),
             "execution_state": "blocked",
-            "exit_status": "goal_verification_required",
-            "verification_state": checkpoint["state"],
+            "exit_status": f"goal_{kind}_required",
+            f"{kind}_state": checkpoint["state"],
             "retryable": retryable,
             "resume_required": retryable,
-            "error_code": "goal_verification_interrupted",
+            "error_code": interrupted_code,
             "output": (
-                "原业务回执已保留，独立核验将在原任务继续。"
+                "原独立核验资料已保留，将在原任务继续。"
                 if retryable
-                else "原业务回执已保留，独立核验的原任务预算已耗尽。"
+                else "原核验资料已保留，原任务预算已耗尽。"
             ),
             **(
                 {"terminal_code": checkpoint["terminal_code"]}
@@ -203,7 +227,7 @@ def recover_abandoned_goal_verification(
         }
         run.status = "blocked"
         run.error = ""
-        if checkpoint["state"] == "verified":
+        if not inventory and checkpoint["state"] == "verified":
             result = {
                 **base_runtime_result(run.run_id),
                 "output": checkpoint["output"],
@@ -239,8 +263,8 @@ def recover_abandoned_goal_verification(
         if claimed:
             return_queue_result(run, pending["request_key"], result)
         run.add_event(
-            "runtime.goal.verification.recovered",
-            "原核验执行者已退出，仅恢复核验",
+            f"runtime.goal.{kind}.recovered",
+            "原核验执行者已退出，保留原输入与已结算证据",
             {
                 "job_id": checkpoint["job_id"],
                 "generation": current["generation"],
@@ -248,19 +272,23 @@ def recover_abandoned_goal_verification(
         )
 
     def requeue(run: AgentRun) -> None:
-        checkpoint = run.metadata[JOB_KEY]
-        if checkpoint["state"] in {"pending", "needs_work"}:
+        checkpoint = run.metadata[job_key]
+        if checkpoint["state"] in resumable_states:
             compensating = checkpoint["state"] == "needs_work"
-            key = f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
+            key = (
+                f"{checkpoint['job_id']}_{checkpoint['generation']}"
+                if inventory
+                else f"{'compensate_' if compensating else ''}{checkpoint['job_id']}_{checkpoint['attempts']}"
+            )
             if key in run.metadata["runtime_requests"]:
                 raise XiaoxBindingError("binding_conflict", "原核验恢复请求已存在")
+            if inventory:
+                checkpoint["recovery_count"] += 1
             run.metadata["runtime_requests"][key] = {
                 "digest": checkpoint["job_id"],
                 "state": "admitted",
                 "created_at": utc_now_iso(),
-                "source": "independent_goal_compensation"
-                if compensating
-                else "independent_goal_verification",
+                "source": f"independent_goal_{'compensation' if compensating else kind}",
             }
             stage_queued_request(
                 run,
@@ -314,7 +342,7 @@ def recover_abandoned_goal_verification(
             recover(current, current.metadata["xiaox_runtime"])
             if not store.repository.save_if_unchanged_in_session(db, current, previous):
                 raise XiaoxBindingError("binding_conflict", "原核验执行权已变化，未恢复队列")
-            if current.metadata[JOB_KEY]["state"] in {"pending", "needs_work"}:
+            if current.metadata[job_key]["state"] in resumable_states:
                 parked = copy.deepcopy(current)
                 requeue(current)
                 if not store.repository.save_if_unchanged_in_session(db, current, parked):

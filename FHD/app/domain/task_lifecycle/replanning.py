@@ -274,6 +274,9 @@ def decision_for_revision(
             "alternatives": copy.deepcopy(proposal.get("alternatives") or []),
         },
     }
+    from app.domain.task_lifecycle.replanning_outcomes import local_contract_for_revision
+
+    body["local_contract"] = local_contract_for_revision(run, plan, proposal, body)
     return {**body, "decision_sha256": canonical_digest(body)}
 
 
@@ -292,6 +295,9 @@ def record_replanning_decision(
 
 def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     """Stale saves cannot erase learning evidence; CAS cannot rewrite its past."""
+    from app.domain.task_lifecycle.replanning_outcomes import preserve_local_outcomes
+
+    preserve_local_outcomes(run, previous, cas=cas)
     _preserve_policy(run, previous, cas=cas)
     old_pin = previous.metadata.get(CRITIC_KEY) if previous else None
     pin = run.metadata.get(CRITIC_KEY)
@@ -363,7 +369,7 @@ def preserve_replanning_evidence(run: Any, previous: Any, *, cas: bool) -> None:
 
 
 def pin_planning_instructions(
-    run: Any, text: str, *, source_sha: str | None, strategy_sha256: str
+    run: Any, text: str, *, source_sha: str | None, strategy_sha256: str | None
 ) -> str:
     """Resume with the exact original instruction bytes after a source rollout."""
     if POLICY_KEY in run.metadata:

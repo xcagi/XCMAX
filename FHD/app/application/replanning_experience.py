@@ -15,10 +15,26 @@ from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.infrastructure.neuro_learning import LearningStore, digest, scope_for
 
 
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        from app.infrastructure.experience_readback import ReadbackUnavailable
+
+        raise ReadbackUnavailable("recall_timeout")
+
+
+def _receipt_facts(receipt: dict[str, Any]) -> dict[str, Any]:
+    value = {key: item for key, item in receipt.items() if key != "child_updated_at"}
+    if isinstance(value.get("state_dimensions"), dict):
+        value["state_dimensions"] = {
+            key: item for key, item in value["state_dimensions"].items() if key != "delivery_status"
+        }
+    return value
+
+
 def _replanning_decisions(run) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Validate original host revision receipts, never reconstruct choices after outcomes."""
-    from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.neuro_learning import _source_task_context
     from app.domain.task_lifecycle.replanning import (
         DECISIONS_KEY,
         FEATURE_SCHEMA,
@@ -31,6 +47,7 @@ def _replanning_decisions(run) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     decisions = run.metadata.get(DECISIONS_KEY, [])
     if not isinstance(decisions, list) or len(decisions) > 64:
         raise ValueError("invalid original replanning decision window")
+    task = _source_task_context(run) if decisions else {}
     events = {event.event_id: (index, event) for index, event in enumerate(run.events, 1)}
     found, seen = [], set()
     for decision in decisions:
@@ -62,8 +79,8 @@ def _replanning_decisions(run) -> list[tuple[dict[str, Any], dict[str, Any]]]:
             != (run.run_id, run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
             or decision.get("goal_contract_digest")
             != (run.metadata.get("runtime_goal_contract") or {}).get("digest")
-            or decision.get("root_run_id") != task_context_of(run)["root_run_id"]
-            or decision.get("task_id") != task_context_of(run)["task_id"]
+            or decision.get("root_run_id") != task["root_run_id"]
+            or decision.get("task_id") != task["task_id"]
             or decision.get("before_plan_digest") != state.get("plan_digest")
             or decision.get("before_state_sha256") != digest(state)
             or type(decision.get("before_version")) is not int
@@ -99,6 +116,66 @@ def _replanning_decisions(run) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     return found
 
 
+def _local_outcome(
+    run, decision: dict[str, Any], *, store: LearningStore, deadline: float | None = None
+) -> dict[str, Any]:
+    # Preserve existing uncredited projections; a later deployment cannot add a
+    # contract to a decision that was already executed without one.
+    if "local_contract" not in decision:
+        return {"status": "unavailable", "success": None, "evidence_sha256": None}
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
+    from app.application.agent_runtime.goal_verification_task import verify_artifact_bytes
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+    from app.domain.task_lifecycle.replanning_outcomes import validated_local_outcome
+    from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    outcome = validated_local_outcome(run, decision)
+    if outcome.get("status") == "verified":
+        _check_deadline(deadline)
+        unavailable = ""
+        try:
+            require_goal_inventory(run)
+        except AgentRuntimeContractError:
+            unavailable = "original_goal_inventory_unavailable"
+        if not unavailable:
+            observed = run.metadata["replanning_local_outcomes"][decision["decision_id"]]
+            calls = run.metadata["xiaox_runtime"]["calls"]
+            rows = [{"call_id": key, **calls[key]} for key in observed["receipt_manifest"]]
+            original = XiaoxBindingStore(
+                SQLAlchemyAgentRunRepository(session_factory=store._factory, auto_create=False)
+            )
+            try:
+                for row in rows:
+                    _check_deadline(deadline)
+                    current = read_call_receipt(original, XiaoxBinding(run), row)
+                    _check_deadline(deadline)
+                    # A delivery ACK and its row timestamp do not alter the
+                    # original business execution or independent verification.
+                    if _receipt_facts(current) != _receipt_facts(row["receipt"]):
+                        raise XiaoxBindingError("local_receipt_changed", "原局部核验业务回执已变化")
+                _check_deadline(deadline)
+                verify_artifact_bytes(rows)
+                _check_deadline(deadline)
+            except XiaoxBindingError as exc:
+                unavailable = (
+                    "original_local_artifact_unavailable"
+                    if exc.code == "goal_artifact_changed"
+                    else "original_local_receipt_unavailable"
+                )
+        if unavailable:
+            return {
+                **outcome,
+                "status": "unknown",
+                "independent": False,
+                "success": None,
+                "evidence_sha256": None,
+                "reason": unavailable,
+            }
+    return outcome
+
+
 def _replanning_experience(
     run,
     decision: dict[str, Any],
@@ -107,11 +184,19 @@ def _replanning_experience(
     verified: bool,
     failed: bool,
     evidence_sha256: str,
+    store: LearningStore,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Root results are context; no repeated terminal reward is assigned to revisions."""
     from app.domain.task_lifecycle.replanning import replanning_summary
 
     accounting = replanning_summary(run)
+    local_outcome = _local_outcome(run, decision, store=store, deadline=deadline)
+    trainable = (
+        local_outcome.get("status") == "verified"
+        and local_outcome.get("independent") is True
+        and type(local_outcome.get("success")) is bool
+    )
     kept = {
         key: value for key, value in decision.items() if key not in {"model_identity", "estimates"}
     }
@@ -140,9 +225,11 @@ def _replanning_experience(
             "success": True if verified else False if failed else None,
             "evidence_sha256": evidence_sha256,
         },
-        "local_outcome": {"status": "unavailable", "success": None, "evidence_sha256": None},
-        "credit_assignment": "independent_local_attribution_unavailable",
-        "training_eligible": False,
+        "local_outcome": local_outcome,
+        "credit_assignment": "independently_verified_local_outcome"
+        if trainable
+        else "independent_local_attribution_unavailable",
+        "training_eligible": trainable,
         "behavior_probability": None,
         "reward": None,
         "accounting": {
@@ -151,7 +238,9 @@ def _replanning_experience(
             "revision_interval": accounting["decisions"].get(decision["decision_id"]),
         },
         "observed_at": run.updated_at,
-        "interpretation": "observed_strategy_and_root_result_not_causal_revision_credit",
+        "interpretation": "observed_local_outcome_not_causal_strategy_advantage"
+        if trainable
+        else "observed_strategy_and_root_result_not_causal_revision_credit",
         "permission_granted": False,
         "applicability_verified": False,
     }
@@ -170,6 +259,7 @@ def _record_replanning_outcomes(
             verified=verified,
             failed=failed,
             evidence_sha256=extra["evidence_sha256"],
+            store=store,
         )
         results.append(
             store.append(
@@ -180,7 +270,9 @@ def _record_replanning_outcomes(
                     "action": decision["selected_strategy"],
                     "outcome": "feedback:replanning_outcome",
                     "reward": None,
-                    "success": None,
+                    "success": projection["local_outcome"]["success"]
+                    if projection["training_eligible"]
+                    else None,
                     "extra": {
                         **{
                             key: value
@@ -207,7 +299,13 @@ def _record_replanning_outcomes(
     return results
 
 
-def verify_replanning_sources(*, scope: str, event_ids: list[str]) -> list[dict[str, Any]]:
+def verify_replanning_sources(
+    *,
+    scope: str,
+    event_ids: list[str],
+    store: LearningStore | None = None,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
     """Resolve review/training references to current scoped host evidence, not caller labels."""
     from pydantic import ValidationError
 
@@ -218,11 +316,14 @@ def verify_replanning_sources(*, scope: str, event_ids: list[str]) -> list[dict[
         get_learning_store,
     )
 
-    store = get_learning_store()
+    _check_deadline(deadline)
+    store = store or get_learning_store()
     rows = store.refresh_samples(scope, [{"event_id": value} for value in event_ids])
+    _check_deadline(deadline)
     found, checked = [], {}
     with store.transaction() as db:
         for row in rows:
+            _check_deadline(deadline)
             extra = row.get("extra", {})
             if (
                 row.get("purpose") != "replanning"
@@ -290,16 +391,22 @@ def verify_replanning_sources(*, scope: str, event_ids: list[str]) -> list[dict[
                 verified=outcome["verified"],
                 failed=outcome["failed"],
                 evidence_sha256=outcome["evidence_sha256"],
+                store=store,
+                deadline=deadline,
             )
             if (
                 extra.get("replanning_experience") == expected
                 and extra.get("evidence_sha256") == outcome["evidence_sha256"]
                 and extra.get("input_sha256") == decision["goal_contract_digest"]
                 and extra.get("before_state_sha256") == digest(decision["before_state"])
+                and extra.get("task_id") == decision["task_id"]
+                and extra.get("root_run_id") == decision["root_run_id"]
+                and extra.get("host_event_id") == decision["event_id"]
+                and extra.get("feature_schema") == decision["feature_schema"]
                 and row.get("action") == decision["selected_strategy"]
                 and row.get("features") == decision["features"]
                 and row.get("reward") is None
-                and row.get("success") is None
+                and row.get("success") is expected["local_outcome"]["success"]
             ):
                 found.append(row)
     return found
@@ -312,6 +419,7 @@ def recall_replanning_experiences(
     mod_id: str,
     allowed_actions: set[str] | set[tuple[str, str]] | list[str] | None,
     limit: int = 3,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Use current permissions and revocable SQL evidence for structural planning advice."""
     if not user_id or allowed_actions is None:
@@ -322,10 +430,18 @@ def recall_replanning_experiences(
     scope = scope_for({"user_id": user_id, "tenant_id": tenant_id, "mod_id": mod_id})
     from app.application.neuro_learning import get_learning_store
 
-    samples = get_learning_store().replanning_samples(scope)
-    rows = verify_replanning_sources(scope=scope, event_ids=[row["event_id"] for row in samples])
+    _check_deadline(deadline)
+    store = get_learning_store()
+    samples = store.replanning_samples(scope)
+    rows = verify_replanning_sources(
+        scope=scope,
+        event_ids=[row["event_id"] for row in samples],
+        store=store,
+        deadline=deadline,
+    )
     groups: dict[str, list[dict[str, Any]]] = {}
     for row in reversed(rows):
+        _check_deadline(deadline)
         projection = row["extra"]["replanning_experience"]
         if (
             type(projection["root_outcome"]["success"]) is not bool

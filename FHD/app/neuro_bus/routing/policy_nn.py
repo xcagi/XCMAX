@@ -132,12 +132,215 @@ def _valid_lineage(scope: str, candidate: dict[str, Any]) -> bool:
         )
     ):
         return False
-    refreshed = get_learning_store().refresh_samples(scope, manifest)
-    return {row.get("event_id") for row in refreshed} == event_ids and all(
-        row.get("source_validation", {}).get("status") == "VALID"
-        and row.get("purpose", "routing") == candidate.get("purpose", "routing")
-        for row in refreshed
+    store = get_learning_store()
+    refreshed = store.refresh_samples(scope, manifest)
+    if {row.get("event_id") for row in refreshed} != event_ids:
+        return False
+    purpose = candidate.get("purpose", "routing")
+    for row in refreshed:
+        if (
+            row.get("source_validation", {}).get("status") != "VALID"
+            or row.get("purpose", "routing") != purpose
+        ):
+            return False
+        extra = row.get("extra")
+        if (
+            purpose == "routing"
+            and isinstance(extra, dict)
+            and extra.get("source") == ("agent_run_sql_readback")
+        ):
+            from app.application.neuro_learning import revalidate_learning_sample
+
+            if not revalidate_learning_sample(row, store=store):
+                return False
+    if purpose == "replanning":
+        current = replanning_source_rows(store, scope, manifest)
+        return set(current) == event_ids and replanning_lineage_current(manifest, current)
+    current = {row["event_id"]: row for row in refreshed}
+    return all(
+        ref.get("sample_sha256") is None
+        or ref["sample_sha256"] == learning_sample_sha256(current[ref["event_id"]])
+        for ref in manifest
     )
+
+
+def learning_sample_sha256(row: dict[str, Any]) -> str:
+    """Bind an artifact to the exact observation, excluding transient readback metadata."""
+    from app.infrastructure.neuro_learning import digest
+
+    return digest(
+        {key: value for key, value in row.items() if key not in {"sequence", "source_validation"}}
+    )
+
+
+def replanning_local_label(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Check the training shape after authoritative SQL/domain revalidation."""
+    from app.domain.task_lifecycle.replanning import FEATURE_SCHEMA, STRATEGIES
+
+    extra = row.get("extra")
+    if not isinstance(extra, dict):
+        return None
+    experience = extra.get("replanning_experience")
+    if not isinstance(experience, dict):
+        return None
+    local = experience.get("local_outcome")
+    if (
+        not isinstance(local, dict)
+        or row.get("purpose") != "replanning"
+        or row.get("replanning_experience_eligible") is not True
+        or row.get("source_validation", {}).get("status") != "VALID"
+        or experience.get("training_eligible") is not True
+        or local.get("status") != "verified"
+        or local.get("independent") is not True
+        or type(row.get("success")) is not bool
+        or local.get("success") is not row["success"]
+        or row.get("reward") is not None
+        or experience.get("behavior_probability") is not None
+        or extra.get("feature_schema") != FEATURE_SCHEMA
+        or row.get("action") not in STRATEGIES
+        or local.get("action") != row["action"]
+        or local.get("decision_id") != extra.get("decision_event_id")
+        or not valid_features(row.get("features"))
+        or any(
+            not isinstance(extra.get(key), str) or not extra[key]
+            for key in ("root_run_id", "task_id")
+        )
+        or any(
+            not isinstance(local.get(key), str)
+            or len(local[key]) != 64
+            or any(char not in "0123456789abcdef" for char in local[key])
+            for key in ("decision_id", "evidence_sha256", "contract_sha256")
+        )
+        or not isinstance(local.get("goal_ids"), list)
+        or not local["goal_ids"]
+        or any(not isinstance(value, str) or not value for value in local["goal_ids"])
+        or len(set(local["goal_ids"])) != len(local["goal_ids"])
+    ):
+        return None
+    return local
+
+
+def observed_replanning_metrics(model: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Score only executed actions; absent propensities do not identify policy value."""
+    from app.domain.task_lifecycle.replanning import STRATEGIES
+
+    spec = getattr(model, "model_spec", None)
+    if (
+        torch is None
+        or nn is None
+        or not rows
+        or not isinstance(spec, dict)
+        or type(spec.get("hidden_dim")) is not int
+        or spec["hidden_dim"] <= 0
+        or spec != policy_model_spec("replanning", hidden=spec["hidden_dim"])
+        or any(replanning_local_label(row) is None for row in rows)
+    ):
+        return {"available": False, "reason": "verified_local_labels_or_critic_unavailable"}
+    device = next(model.parameters()).device
+    features = torch.tensor([r["features"] for r in rows], dtype=torch.float32, device=device)
+    if not bool(torch.isfinite(features).all().item()):
+        return {"available": False, "reason": "nonfinite_evaluation_features"}
+    with torch.no_grad():
+        logits = model(features)
+        if tuple(logits.shape) != (len(rows), len(STRATEGIES)) or not bool(
+            torch.isfinite(logits).all().item()
+        ):
+            return {"available": False, "reason": "invalid_critic_predictions"}
+        indices = torch.tensor(
+            [STRATEGIES.index(r["action"]) for r in rows], dtype=torch.long, device=device
+        )
+        selected = logits.gather(1, indices[:, None]).squeeze(1)
+        targets = torch.tensor([r["success"] for r in rows], dtype=torch.float32, device=device)
+        losses = nn.functional.binary_cross_entropy_with_logits(selected, targets, reduction="none")
+        errors = (selected.sigmoid() - targets).square()
+        if not bool(torch.isfinite(losses).all().item()):
+            return {"available": False, "reason": "nonfinite_evaluation_loss"}
+        bce, brier = losses.tolist(), errors.tolist()
+    coverage = {}
+    for action in STRATEGIES:
+        positions = [index for index, row in enumerate(rows) if row["action"] == action]
+        coverage[action] = {
+            "count": len(positions),
+            "root_count": len({rows[index]["extra"]["root_run_id"] for index in positions}),
+            "positive": sum(rows[index]["success"] for index in positions),
+            "negative": sum(not rows[index]["success"] for index in positions),
+            "bce": sum(bce[index] for index in positions) / len(positions) if positions else None,
+            "brier": sum(brier[index] for index in positions) / len(positions)
+            if positions
+            else None,
+        }
+    return {
+        "available": True,
+        "count": len(rows),
+        "root_count": len({row["extra"]["root_run_id"] for row in rows}),
+        "goal_count": len(
+            {
+                (row["extra"]["root_run_id"], goal_id)
+                for row in rows
+                for goal_id in row["extra"]["replanning_experience"]["local_outcome"]["goal_ids"]
+            }
+        ),
+        "bce": sum(bce) / len(rows),
+        "brier": sum(brier) / len(rows),
+        "action_coverage": coverage,
+        "unobserved_actions": [
+            action for action, values in coverage.items() if not values["count"]
+        ],
+        "interpretation": "observed_action_prediction_not_causal_or_policy_value_evidence",
+    }
+
+
+def replanning_source_rows(store, scope: str, references: list[dict[str, Any]]) -> dict[str, Any]:
+    from app.application.neuro_learning import verify_replanning_sources
+
+    ids = sorted({ref["event_id"] for ref in references})
+    return (
+        {
+            row["event_id"]: row
+            for row in verify_replanning_sources(scope=scope, event_ids=ids, store=store)
+        }
+        if ids
+        else {}
+    )
+
+
+def replanning_lineage_current(references: list[dict[str, Any]], current: dict[str, Any]) -> bool:
+    return (
+        bool(references)
+        and len({ref["event_id"] for ref in references}) == len(references)
+        and all(
+            ref["event_id"] in current
+            and replanning_local_label(current[ref["event_id"]]) is not None
+            and ref.get("sample_sha256") == learning_sample_sha256(current[ref["event_id"]])
+            for ref in references
+        )
+    )
+
+
+def evaluate_replanning_candidate(
+    scope: str, candidate: dict[str, Any], rows: list[dict[str, Any]]
+) -> dict[str, Any]:
+    model = load_learned_policy(scope, candidate, purpose="replanning")
+    frozen = candidate["experiment"]["baseline_artifact"]
+    baseline = load_learned_policy(scope, frozen, purpose="replanning")
+    observed = observed_replanning_metrics(model, rows)
+    reference = observed_replanning_metrics(baseline, rows)
+    measured = observed.get("available") is True and reference.get("available") is True
+    return {
+        "method": "executed_action_bce_brier",
+        "count": len(rows),
+        "task_ids": sorted({row["extra"]["root_run_id"] for row in rows}),
+        "candidate": observed,
+        "baseline": reference,
+        "measured": measured,
+        "bce_improvement": reference["bce"] - observed["bce"] if measured else None,
+        "brier_improvement": reference["brier"] - observed["brier"] if measured else None,
+        "policy_value_estimate": None,
+        "policy_value_reason": "native_behavior_probability_unavailable",
+        "release_authorized": False,
+        "baseline_sha256": frozen["sha256"],
+        "source_manifest": candidate["evaluation_source_manifest"],
+    }
 
 
 def _artifact_spec(metadata: dict[str, Any], purpose: str) -> dict[str, Any]:

@@ -2,10 +2,266 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+VERIFIER_VERSION = 2
+INVENTORY_VERSION = 1
+INVENTORY_PROTOCOL = "xcmax.agent-goal-obligations.v1"
+REPAIRABLE_GOAL_REVIEW_ERRORS = (
+    "goal_id_duplicate:",
+    "goal_source_unknown:",
+    "goal_source_mismatch:",
+    "goal_obligation_unknown:",
+    "goal_obligation_changed:",
+)
+
+
+class GoalRequirement(BaseModel):
+    """An independently extracted obligation, never a plan or execution claim."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    source_id: str = Field(min_length=1, max_length=200)
+    source: str = Field(min_length=1, max_length=4000)
+    kind: Literal["reply", "read", "write", "constraint", "planned_action"]
+    acceptance: str = Field(min_length=1, max_length=4000)
+
+
+class GoalInventoryDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    obligations: list[GoalRequirement] = Field(min_length=1, max_length=64)
+    unresolved: list[str] = Field(max_length=64)
+
+
+class GoalInventoryJudgment(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    goal_id: str = Field(min_length=1, max_length=80)
+    verdict: Literal["supported", "unsupported"]
+    reason: str = Field(min_length=1, max_length=4000)
+
+
+class GoalInventoryReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    obligations: list[GoalInventoryJudgment] = Field(min_length=1, max_length=64)
+    omissions: list[GoalRequirement] = Field(max_length=64)
+    unresolved: list[str] = Field(max_length=64)
+
+
+def unique_goal_json(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate key in goal review JSON")
+    return result
+
+
+def goal_json_text(value: str) -> str:
+    text = value.strip()
+    lines = text.splitlines()
+    if len(lines) >= 3 and lines[0].lower() in {"```", "```json"} and lines[-1] == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return text
+
+
+def readonly_goal_response_text(raw: dict[str, Any]) -> str:
+    """The shared goal adapter accepts text/reasoning, never executable calls."""
+    items = raw.get("output")
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict)
+        or item.get("type") not in {"message", "reasoning"}
+        or item.get("status") not in (None, "completed")
+        or (
+            item.get("type") == "message"
+            and (
+                not isinstance(item.get("content"), list)
+                or any(
+                    not isinstance(part, dict)
+                    or part.get("type") != "output_text"
+                    or not isinstance(part.get("text"), str)
+                    for part in item["content"]
+                )
+            )
+        )
+        for item in items
+    ):
+        raise ValueError("Goal response contains a tool request, refusal or invalid content")
+    return "".join(
+        part["text"] for item in items if item["type"] == "message" for part in item["content"]
+    )
+
+
+def goal_inventory_response(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or raw.get("status") != "completed":
+        raise ValueError("Goal inventory response is incomplete")
+    value = json.loads(
+        goal_json_text(readonly_goal_response_text(raw)), object_pairs_hook=unique_goal_json
+    )
+    json.dumps(value, allow_nan=False)
+    if not isinstance(value, dict):
+        raise ValueError("Goal inventory response must be an object")
+    return value
+
+
+def inventory_obligations(
+    contract: dict[str, Any], draft: Any, answers: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    """Bind model meaning to exact original sources and host-generated stable IDs."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    parsed = GoalInventoryDraft.model_validate(draft)
+    if parsed.unresolved:
+        raise ValueError("Goal inventory has unresolved original requirements")
+    sources = goal_source_catalogue(contract, answers)
+    obligations = []
+    seen = set()
+    for requirement in parsed.obligations:
+        row = requirement.model_dump()
+        source = sources.get(requirement.source_id)
+        if (
+            source is None
+            or requirement.source not in source["text"]
+            or requirement.kind not in source["allowed_kinds"]
+        ):
+            raise ValueError("Goal inventory changes an original source or its authority")
+        identity = "goal_" + canonical_digest(row)[:40]
+        if identity in seen:
+            raise ValueError("Goal inventory repeats an obligation")
+        seen.add(identity)
+        obligations.append({"goal_id": identity, **row})
+    if not any(row["source_id"] == "request" for row in obligations) or (
+        "objective" in sources and not any(row["source_id"] == "objective" for row in obligations)
+    ):
+        raise ValueError("Goal inventory omits the current request or host objective")
+    return obligations
+
+
+def reviewed_inventory_obligations(
+    contract: dict[str, Any], draft: Any, assessment: Any, answers: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    obligations = inventory_obligations(contract, draft, answers)
+    review = GoalInventoryReview.model_validate(assessment)
+    identities = [row.goal_id for row in review.obligations]
+    if (
+        len(identities) != len(set(identities))
+        or set(identities) != {row["goal_id"] for row in obligations}
+        or review.omissions
+        or review.unresolved
+        or any(row.verdict != "supported" for row in review.obligations)
+    ):
+        raise ValueError(
+            "Independent goal inventory review found omitted or unsupported obligations"
+        )
+    return obligations
+
+
+def validate_inventory_contract(contract: dict[str, Any]) -> None:
+    """Validate the embedded commitment; live use additionally reads original SQL calls."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    inventory = contract.get("obligations")
+    if inventory is None:
+        return  # Legacy raw contracts remain readable, never sufficient for completion.
+    if (
+        not isinstance(inventory, dict)
+        or set(inventory)
+        != {"protocol", "goal_digest", "answers", "goals", "sources", "evidence_level", "digest"}
+        or inventory.get("protocol") != INVENTORY_PROTOCOL
+        or inventory.get("evidence_level") != "model_inference"
+        or not isinstance(inventory.get("answers"), list)
+        or not isinstance(inventory.get("goals"), list)
+        or not isinstance(inventory.get("sources"), dict)
+        or set(inventory["sources"]) != {"extract", "review"}
+        or inventory.get("digest")
+        != canonical_digest({key: value for key, value in inventory.items() if key != "digest"})
+    ):
+        raise ValueError("Invalid original goal inventory commitment")
+    raw = {key: value for key, value in contract.items() if key not in {"obligations", "digest"}}
+    if inventory["goal_digest"] != canonical_digest(raw):
+        raise ValueError("Goal inventory belongs to another original request")
+    expected = inventory_obligations(
+        contract,
+        {
+            "obligations": [
+                {key: value for key, value in row.items() if key != "goal_id"}
+                for row in inventory["goals"]
+            ],
+            "unresolved": [],
+        },
+        inventory["answers"],
+    )
+    if expected != inventory["goals"]:
+        raise ValueError("Goal inventory stable identities changed")
+
+
+def obligation_review_errors(
+    contract: dict[str, Any],
+    goals: Sequence[Any],
+    answers: Sequence[dict[str, Any]],
+    *,
+    require_completion: bool,
+) -> list[str]:
+    inventory = contract.get("obligations")
+    if not isinstance(inventory, dict) or not isinstance(inventory.get("goals"), list):
+        return []  # Legacy fact/provenance diagnostics do not grant global completion.
+    expected = {row["goal_id"]: row for row in review_obligations(contract, answers)}
+    seen = set()
+    errors = []
+    for goal in goals:
+        original = expected.get(goal.goal_id)
+        same_source = [
+            row
+            for row in expected.values()
+            if row["source_id"] == goal.source_id and row["source"] == goal.source
+        ]
+        # A wrong ID may point to another kind. Repair only the ID when the
+        # unchanged source and kind already match an original frozen obligation.
+        kind_matches_source = any(goal.kind == row["kind"] for row in same_source)
+        if not kind_matches_source and (
+            (original and goal.kind != original["kind"]) or same_source
+        ):
+            errors.append(f"goal_obligation_kind_changed: 目标 {goal.goal_id} 改变了原业务交付类型")
+        elif original is None:
+            errors.append(f"goal_obligation_unknown: 目标 {goal.goal_id} 不属于原冻结清单")
+        elif any(getattr(goal, key) != original[key] for key in ("source_id", "source", "kind")):
+            errors.append(f"goal_obligation_changed: 目标 {goal.goal_id} 改变了原义务或交付类型")
+        seen.add(goal.goal_id)
+    if require_completion:
+        errors.extend(
+            f"goal_obligation_missing: 原冻结目标 {identity} 未提供逐项核验"
+            for identity in expected.keys() - seen
+        )
+    return errors
+
+
+def review_obligations(
+    contract: dict[str, Any], answers: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    """Later host answers add full-source constraints without replacing original IDs."""
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    inventory = contract.get("obligations") or {}
+    if not inventory:
+        raise ValueError(
+            "goal_inventory_missing: original obligations were not frozen before execution"
+        )
+    original = inventory.get("answers") or []
+    if list(answers[: len(original)]) != original:
+        raise ValueError("Original goal clarification sources changed")
+    return [
+        *(inventory.get("goals") or []),
+        *[
+            {
+                "goal_id": "answer_" + canonical_digest(answer)[:40],
+                "source_id": answer["source_id"],
+                "source": answer["answer"].strip(),
+                "kind": "constraint",
+                "acceptance": "核对该宿主补答对原目标的澄清、否定和限制；不得替换原目标或授予新的业务权限",
+            }
+            for answer in answers[len(original) :]
+        ],
+    ]
 
 
 class PlanToolAction(BaseModel):
@@ -214,6 +470,16 @@ def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
             and goal["source"] in request
         ):
             goal["source_id"] = "request"
+        elif isinstance(goal, dict) and goal.get("source_id") == "history":
+            matches = [
+                key
+                for key, value in goal_source_catalogue(contract).items()
+                if key.startswith("history:")
+                and isinstance(goal.get("source"), str)
+                and goal["source"] in value["text"]
+            ]
+            if len(matches) == 1:
+                goal["source_id"] = matches[0]
     return raw
 
 

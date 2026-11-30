@@ -818,6 +818,7 @@ class XiaoxBindingStore:
             HierarchyRevision,
             revise_hierarchy,
         )
+        from app.domain.task_lifecycle.replanning_outcomes import original_obligations
 
         try:
             normalized = HierarchyRevision.model_validate(proposal).model_dump(mode="json")
@@ -899,6 +900,7 @@ class XiaoxBindingStore:
                     calls=metadata.get("calls") or {},
                     allowed_actions=metadata.get("allowed_actions"),
                     budget_units=run.metadata.get("ai_cost_budget_units"),
+                    original_obligations=original_obligations(run),
                 )
             except HierarchyError as exc:
                 raise XiaoxBindingError(exc.code, str(exc)) from exc

@@ -248,6 +248,7 @@ def revise_hierarchy(
     calls: dict[str, dict[str, Any]],
     allowed_actions: list[str] | None = None,
     budget_units: int | None = None,
+    original_obligations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate one local proposal; the original run repository performs its CAS."""
     try:
@@ -287,10 +288,19 @@ def revise_hierarchy(
             if revision.requirements is not None
             else [{"requirement_id": "original", "source": original_goal}]
         )
+        original = {row["goal_id"]: row for row in original_obligations or []}
+        mapped = (
+            bool(original)
+            and len(requirements) == len(original)
+            and {row["requirement_id"] for row in requirements} == original.keys()
+            and all(
+                row["source"] == original[row["requirement_id"]]["source"] for row in requirements
+            )
+        )
         if (
             not requirements
             or len({row["requirement_id"] for row in requirements}) != len(requirements)
-            or any(row["source"] not in original_goal for row in requirements)
+            or (not mapped and any(row["source"] not in original_goal for row in requirements))
         ):
             _reject("hierarchy_requirement_invalid", "需求必须唯一且绑定原始目标连续原文")
         plan = {

@@ -173,3 +173,40 @@ def test_native_critic_advice_requires_separate_current_approval(accepted_policy
         )
         is None
     )
+
+
+@pytest.mark.parametrize("manifest_field", ["source_manifest", "evaluation_source_manifest"])
+def test_cached_routing_model_rechecks_original_inventory_semantics(
+    accepted_policy, monkeypatch, manifest_field
+):
+    from app.application import neuro_learning as service
+    from app.infrastructure import neuro_learning as storage
+
+    _, _, _, manifest = accepted_policy
+    entries = json.loads(manifest.read_text())
+    entries["policies"][0].update(scope="a" * 64, **{manifest_field: [{"event_id": "e" * 64}]})
+    manifest.write_text(json.dumps(entries))
+    row = {
+        "event_id": "e" * 64,
+        "purpose": "routing",
+        "source_validation": {"status": "VALID"},
+        "extra": {"source": "agent_run_sql_readback"},
+    }
+    from types import SimpleNamespace
+
+    store = SimpleNamespace(refresh_samples=lambda scope, refs: [row])
+    monkeypatch.setattr(storage, "get_learning_store", lambda: store)
+    accepted = [True]
+    checks = []
+
+    def revalidate(value, *, store):
+        checks.append(value["event_id"])
+        return accepted[0]
+
+    monkeypatch.setattr(service, "revalidate_learning_sample", revalidate)
+    first = policy_nn.load_active_policy(scope="a" * 64)
+    assert first is not None
+    assert policy_nn.load_active_policy(scope="a" * 64) is first
+    accepted[0] = False
+    assert policy_nn.load_active_policy(scope="a" * 64) is None
+    assert checks == ["e" * 64] * 3

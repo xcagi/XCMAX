@@ -46,6 +46,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from app.utils.time import utc_now_naive
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 pytestmark = [
     pytest.mark.e2e,
@@ -212,6 +213,17 @@ def browser_runtime(tmp_path, monkeypatch, trusted_actor):
         (store.create(runs[0].run_id).mcp_token, store.create(runs[1].run_id).mcp_token),
         SQLAlchemyTaskExecutionRepository(session_factory=actor.factory),
     )
+    for run in runs:
+        store.update(
+            run.run_id,
+            lambda current, _metadata: freeze_inventory(
+                current,
+                [
+                    {"source": "Submit", "kind": "write"},
+                    {"source": "verify the controlled fixture", "kind": "read"},
+                ],
+            ),
+        )
     try:
         yield runtime
     finally:

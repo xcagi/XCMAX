@@ -274,16 +274,14 @@ def test_native_trace_self_report_cannot_bypass_independent_readback(ledger, mon
     assert rows(factory)[-1]["success"] is None
 
 
-@pytest.mark.parametrize("status", ["completed", "succeeded"])
-def test_native_listed_goals_preserve_routing_attribution_without_full_goal_reward(
-    ledger, verifier, status
-):
+def complete_native_source(store, verifier, status="completed"):
     from app.application.agent_orchestrator.run_trace_quality import freeze_trace_rules, grade_trace
+    from app.application.agent_orchestrator.trace_observation import inspect_observation
 
-    store, factory = ledger
     run = verifier.run
     run.intent = "xiaox.runtime"
     bind_decision(store, run)
+    assert inspect_observation(run)["status"] == "PASS"
     freeze_trace_rules(run)
     run.add_event("run.started")
     verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
@@ -296,15 +294,27 @@ def test_native_listed_goals_preserve_routing_attribution_without_full_goal_rewa
     run.add_event("run.completed")
     run.metadata["trace_quality"] = grade_trace(run)
     assert run.metadata["trace_quality"]["status"] == "PASS"
+    return run
+
+
+@pytest.mark.parametrize("status", ["completed", "succeeded"])
+def test_native_frozen_goals_bind_routing_reward_to_original_sql(ledger, verifier, status):
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+
+    store, factory = ledger
+    run = complete_native_source(store, verifier, status)
     save_run(factory, run)
     learned = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
-    assert not learned["eligible"] and learned["inserted"]
+    assert learned["eligible"] and learned["inserted"]
     sample = storage.LearningStore(factory).samples(learned["scope"], 0)[-1]
-    assert sample["reward"] is None and sample["success"] is None
-    assert sample["extra"]["original_goal_coverage_status"] == "BLOCKED"
+    assert sample["reward"] == 1.0 and sample["success"] is True
+    assert sample["extra"]["original_goal_coverage_status"] == "PASS"
     assert sample["extra"]["trace_quality_sha256"] == grade_trace(run)["sha256"]
     assert sample["extra"]["routing_attribution"] == "verified"
     assert sample["sla_hit"] is None
+    dimension = grade_trace(run)["decomposition_quality"]["dimensions"]["goal_coverage"]
+    assert dimension["evidence_level"] == "INFERENCE"
+    assert service.revalidate_learning_sample(sample, store=store)
     assert not service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)[
         "inserted"
     ]
@@ -333,7 +343,7 @@ def test_native_review_cannot_shorten_the_reward_goal_denominator(ledger, verifi
     verifier.output = "已查询first。"
     verifier.replies = [response(review(goal()))]
     report = verifier.verify()
-    assert report["accepted"] is True  # Existing verifier only proves its listed goal.
+    assert report["accepted"] is False  # The review cannot omit the second frozen original ID.
     run.metadata["runtime_goal_verification"] = report
     run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
     run.final_output["xiaox_result"] = {"output": verifier.output}
@@ -347,7 +357,7 @@ def test_native_review_cannot_shorten_the_reward_goal_denominator(ledger, verifi
     projection = sample["extra"]["decomposition_experience"]
     assert projection["kind"] == "diagnostic"
     listed = projection["listed_goal_verification"]
-    assert listed["required"] == listed["verified"] == 1
+    assert listed["required"] == 2 and listed["verified"] != 2
     assert listed["original_obligation_coverage"] == "BLOCKED"
 
 

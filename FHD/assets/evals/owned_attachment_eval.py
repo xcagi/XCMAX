@@ -17,9 +17,45 @@ def _scripted_model_response(task: dict, prompt: dict) -> dict | None:
     The positive judgement is fixture data, never inferred from a tool's success.
     Production still independently checks ownership, receipt and goal digests.
     """
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    if prompt.get("original_request", {}).get("text") != task["message"]:
+        return None
+    # These are original-input declarations in the eval catalog. Neither the
+    # inventory extraction nor its separate review reads execution judgements.
+    requirements = task.get("runtime_obligations")
+    if not isinstance(requirements, list) or not requirements:
+        return None
+    if any(
+        not isinstance(item, dict)
+        or set(item) != {"source_id", "source", "kind", "acceptance"}
+        or any(not isinstance(value, str) or not value.strip() for value in item.values())
+        or item["source_id"] != "request"
+        or item["source"] not in task["message"]
+        for item in requirements
+    ):
+        return None
+    declared = [{"goal_id": "goal_" + canonical_digest(item)[:40], **item} for item in requirements]
+    if prompt.get("task") == "extract_original_goal_obligations":
+        return {"obligations": json.loads(json.dumps(requirements)), "unresolved": []}
+    if prompt.get("task") == "review_original_goal_obligations":
+        if prompt.get("candidate_obligations") != declared:
+            return None
+        return {
+            "obligations": [
+                {
+                    "goal_id": item["goal_id"],
+                    "verdict": "supported",
+                    "reason": "Matches the independently declared original-input fixture.",
+                }
+                for item in declared
+            ],
+            "omissions": [],
+            "unresolved": [],
+        }
     if (
         prompt.get("task") != "verify_runtime_goal"
-        or prompt.get("original_request", {}).get("text") != task["message"]
+        or prompt.get("original_obligations") != declared
         or not isinstance(task.get("runtime_review"), dict)
     ):
         return None
@@ -34,6 +70,14 @@ def _scripted_model_response(task: dict, prompt: dict) -> dict | None:
         return None
     result = json.loads(json.dumps(task["runtime_review"]))
     for goal in result["goals"]:
+        original = [
+            item
+            for item in declared
+            if all(goal.get(key) == item[key] for key in ("source_id", "source", "kind"))
+        ]
+        if len(original) != 1:
+            return None
+        goal["goal_id"] = original[0]["goal_id"]
         selected = goal.pop("action_indexes", [])
         goal["evidence_ids"] = (
             ["response"]
@@ -75,7 +119,13 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
     repository = SQLAlchemyAgentRunRepository(session_factory=host_db.HostSessionLocal)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=host_db.HostSessionLocal)
     state = SimpleNamespace(
-        repository=repository, queue=queue, inputs=[], reviews=[], receipts=[], servers=[]
+        repository=repository,
+        queue=queue,
+        inputs=[],
+        reviews=[],
+        inventory_requests=[],
+        receipts=[],
+        servers=[],
     )
     stack.enter_context(
         patch.dict("os.environ", {"XCAGI_DIALOGUE_MEMORY_DIR": str(root / "dialogue")})
@@ -119,7 +169,10 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
         body = json.loads(request.content)
         assert body["tools"] == [] and body["store"] is False
         prompt = json.loads(body["input"][1]["content"])
-        state.reviews.append(prompt)
+        if prompt.get("task") == "verify_runtime_goal":
+            state.reviews.append(prompt)
+        else:
+            state.inventory_requests.append(prompt)
         review = _scripted_model_response(task, prompt)
         return httpx.Response(
             200,

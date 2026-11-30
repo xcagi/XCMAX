@@ -397,12 +397,19 @@ def test_compensation_validation_allows_original_unmet_objective_without_declari
     }
     contract = build_goal_contract(verifier.run)
     verifier.run.metadata["runtime_goal_contract"] = contract
+    verifier.freeze(
+        {"source": "查询first", "kind": "read"},
+        {"source": "查询second", "source_id": "objective", "kind": "read"},
+        {"source": "再查询second", "kind": "read"},
+    )
+    contract = verifier.run.metadata["runtime_goal_contract"]
     verifier.rows = verifier.rows[:1]
     raw = review(
         goal(),
         goal(
             "查询second", goal_id="second", source_id="objective", status="unmet", evidence_ids=[]
         ),
+        goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
     )
     snapshot = goal_evidence_snapshot(contract, verifier.rows, verifier.output)
     assert valid_compensation_review(raw, contract, snapshot, verifier.output)
