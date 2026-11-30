@@ -19,8 +19,9 @@ jobs:
     timeout-minutes: 15
     env:
       SOURCE_SHA: 3d2cf687b682fea04bfc329f5790c2dfe87ffde9
+      SOURCE_TREE: 93b107c6c59bed4fc9e8871111b5a9574e0f01df
       EXPECTED_MAIN: dd83f485e74fd809fdf31ff0407486bd70839285
-      EXPECTED_TARGET: b8696141f40d85f0351c4d1c5ff6aa12043fbf17
+      EXPECTED_TARGET: 8c230e008c5cde990cb674fd0894f02d4419f193
       TARGET_BRANCH: codex/c12ae5a093ef/root
     steps:
       - name: Checkout integration trigger
@@ -29,21 +30,22 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - name: Merge current main without losing verified B08 source
+      - name: Merge verified source and current main without losing concurrent work
         shell: bash
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git rev-parse "$SOURCE_SHA^{tree}")" = "$SOURCE_TREE"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$EXPECTED_MAIN"
           test "$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)" = "$EXPECTED_TARGET"
-          git fetch --no-tags origin "$EXPECTED_MAIN"
+          git fetch --no-tags origin "$SOURCE_SHA" "$EXPECTED_MAIN" "$EXPECTED_TARGET"
 
-          # Discard the trigger-only workflow commit. The published target history
-          # contains the verified source and real main, never the staging workflow.
-          git reset --hard "$SOURCE_SHA"
+          # Start from the current PR head so every concurrent commit remains an
+          # ancestor. The trigger-only workflow never enters the published tree.
+          git reset --hard "$EXPECTED_TARGET"
+          git merge --no-ff "$SOURCE_SHA" -m 'merge: retain verified B08 source'
 
           set +e
           git merge --no-ff --no-commit "$EXPECTED_MAIN"
@@ -99,13 +101,31 @@ jobs:
 
           git add FHD/CHANGELOG.md FHD/config/ci_test_scopes.json
           test -z "$(git diff --name-only --diff-filter=U)"
-          mapfile -t changed < <(git diff --cached --name-only "$SOURCE_SHA" | LC_ALL=C sort)
-          mapfile -t expected < <(printf '%s\n' FHD/CHANGELOG.md FHD/config/ci_test_scopes.json | LC_ALL=C sort)
-          test "${changed[*]}" = "${expected[*]}"
           git diff --cached --check
-          git commit -m 'merge: integrate verified B08 and desktop scope mainline'
-          test "$(git rev-parse HEAD^1)" = "$SOURCE_SHA"
-          test "$(git rev-parse HEAD^2)" = "$EXPECTED_MAIN"
+          git commit -m 'merge: synchronize verified governance with main'
+
+          git merge-base --is-ancestor "$EXPECTED_TARGET" HEAD
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          git merge-base --is-ancestor "$EXPECTED_MAIN" HEAD
+          mapfile -d '' -t changed < <(
+            git diff --name-only -z "$EXPECTED_TARGET"...HEAD | LC_ALL=C sort -z
+          )
+          expected=(
+            FHD/CHANGELOG.md
+            FHD/config/ci_test_scopes.json
+            '成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py'
+            '成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py'
+            '成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py'
+            '成都修茈科技有限公司/MODstore_deploy/tests/test_change_merge.py'
+          )
+          mapfile -d '' -t expected_sorted < <(
+            printf '%s\0' "${expected[@]}" | LC_ALL=C sort -z
+          )
+          test "${#changed[@]}" -eq "${#expected_sorted[@]}"
+          for index in "${!expected_sorted[@]}"; do
+            test "${changed[$index]}" = "${expected_sorted[$index]}"
+          done
+          git diff --check "$EXPECTED_TARGET"...HEAD
 
           remote_target="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
           test "$remote_target" = "$EXPECTED_TARGET"
