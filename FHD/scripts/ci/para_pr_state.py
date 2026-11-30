@@ -11,9 +11,11 @@ from itertools import combinations
 from typing import Callable
 from urllib.parse import quote
 
+from scripts.ci.measure_required_checks import collect_pr_checks
 from scripts.ci.para_pr_coordination import (
     REPOSITORY,
     REPOSITORY_ID,
+    GitHubAPIError,
     snapshot_digest,
     validate_snapshot,
 )
@@ -45,11 +47,15 @@ def pages(read: Callable, path: str, *, key: str | None = None) -> list[dict]:
     for page in range(1, 101):
         response = read(f"{path}{join}per_page=100&page={page}")
         items = response.get(key) if key and isinstance(response, dict) else response
-        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        if (
+            not isinstance(items, list)
+            or len(items) > 100
+            or any(not isinstance(item, dict) for item in items)
+        ):
             raise SnapshotBlocked(f"invalid page: {path}")
         if key:
             count = response.get("total_count")
-            if type(count) is not int or (total is not None and total != count):
+            if type(count) is not int or count < 0 or (total is not None and total != count):
                 raise SnapshotBlocked(f"inventory count missing or changed: {path}")
             total = count
         for item in items:
@@ -66,6 +72,15 @@ def pages(read: Callable, path: str, *, key: str | None = None) -> list[dict]:
 
 
 def pull_identity(pull: dict) -> list:
+    if (
+        type(pull.get("number")) is not int
+        or pull["number"] <= 0
+        or pull.get("state") not in {"open", "closed"}
+        or type(pull.get("draft")) is not bool
+    ):
+        raise SnapshotBlocked("invalid PR identity or state")
+    full_sha(pull["head"]["sha"])
+    full_sha(pull["base"]["sha"])
     return [
         pull["number"],
         pull["head"]["sha"],
@@ -76,6 +91,11 @@ def pull_identity(pull: dict) -> list:
         pull.get("updated_at"),
         (pull["base"].get("repo") or {}).get("id"),
         (pull["head"].get("repo") or {}).get("id"),
+        pull["head"].get("ref"),
+        (pull["base"].get("repo") or {}).get("full_name"),
+        (pull["head"].get("repo") or {}).get("full_name"),
+        pull.get("merged_at"),
+        pull.get("merge_commit_sha") if pull["state"] == "closed" else None,
     ]
 
 
@@ -89,66 +109,80 @@ def required_checks(branch: dict) -> list[dict]:
     if (
         not isinstance(checks, list)
         or not checks
-        or any(not row.get("context") or type(row.get("app_id")) is not int for row in checks)
+        or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("context"), str)
+            or not row["context"]
+            or type(row.get("app_id")) is not int
+            or row["app_id"] <= 0
+            for row in checks
+        )
     ):
         raise SnapshotBlocked("required check App bindings unavailable")
-    if set(policy.get("contexts", [])) - {row["context"] for row in checks}:
+    if set(policy.get("contexts", [])) != {row["context"] for row in checks} or len(
+        {(row["context"], row["app_id"]) for row in checks}
+    ) != len(checks):
         raise SnapshotBlocked("incomplete required check policy")
     return sorted(checks, key=lambda row: (row["context"], row["app_id"]))
 
 
-def check_evidence(read: Callable, sha: str, required: list[dict]) -> dict:
-    runs = pages(read, f"commits/{sha}/check-runs?filter=latest", key="check_runs")
-    statuses = pages(read, f"commits/{sha}/statuses")
-    if any(row.get("head_sha") != sha for row in runs):
-        raise SnapshotBlocked("check result belongs to another HEAD")
-    missing, failed, pending = [], [], []
-    for item in required:
-        matched = [
-            row
-            for row in runs
-            if row.get("name") == item["context"]
-            and (row.get("app") or {}).get("id") == item["app_id"]
-        ]
-        if not matched:
-            missing.append(item["context"])
-            continue
-        latest = max(matched, key=lambda row: row["id"])
-        if latest.get("status") != "completed":
-            pending.append(item["context"])
-        elif latest.get("conclusion") != "success":
-            failed.append(item["context"])
-    latest_status = {}
-    for item in statuses:
-        context = item.get("context")
-        if not context:
-            raise SnapshotBlocked("commit status identity missing")
-        if context not in latest_status or item["id"] > latest_status[context]["id"]:
-            latest_status[context] = item
-    for context, row in latest_status.items():
-        if row.get("state") in {"error", "failure"}:
-            failed.append("status:" + context)
-        elif row.get("state") != "success":
-            pending.append("status:" + context)
-    return {
-        "head_sha": sha,
-        "status": "FAIL" if failed else "BLOCKED" if missing or pending else "PASS",
-        "missing": missing,
-        "failed": failed,
-        "pending": pending,
-        "runs": [
-            {
-                "id": row["id"],
-                "name": row.get("name"),
-                "app_id": (row.get("app") or {}).get("id"),
-                "status": row.get("status"),
-                "conclusion": row.get("conclusion"),
-                "url": row.get("html_url"),
-            }
-            for row in runs
-        ],
-        "commit_statuses": sorted(latest_status.values(), key=lambda row: row["context"]),
+def protection_rules(read, required):
+    """Unknown administration policy permits observation, never integration."""
+    result = {
+        "complete": False,
+        "protection": None,
+        "rulesets": None,
+        "required_approving_review_count": None,
+        "blockers": [],
     }
+    try:
+        policy = read("branches/main/protection")
+        result["protection"] = policy
+        if required_checks({"protected": True, "protection": policy}) != required:
+            raise SnapshotBlocked("full protection required checks changed")
+        reviews = policy["required_pull_request_reviews"]
+        count = 0 if reviews is None else reviews["required_approving_review_count"]
+        if type(count) is not int or count < 0:
+            raise ValueError("unknown required approval count")
+        result["required_approving_review_count"] = count
+        if reviews is not None and any(
+            reviews.get(key) is not False
+            for key in ("require_code_owner_reviews", "require_last_push_approval")
+        ):
+            result["blockers"].append(
+                "code-owner or last-push approval policy needs independent verification"
+            )
+    except GitHubAPIError as error:
+        result["blockers"].append(f"protection unavailable: HTTP {error.status_code}")
+    except (KeyError, TypeError, ValueError) as error:
+        if isinstance(error, SnapshotBlocked):
+            raise
+        result["blockers"].append("approval policy is incomplete")
+    try:
+        result["rulesets"] = pages(read, "rulesets?includes_parents=true")
+        if result["rulesets"]:
+            result["blockers"].append("additional rulesets need independent verification")
+    except GitHubAPIError as error:
+        result["blockers"].append(f"rulesets unavailable: HTTP {error.status_code}")
+    result["complete"] = not result["blockers"]
+    return result
+
+
+def check_evidence(read, sha, required, *, number=None, base_sha=None, verify_runs=False):
+    """Observe exact API facts; checkout proof is a separate, currently blocked gate."""
+    try:
+        return collect_pr_checks(
+            REPOSITORY,
+            full_sha(sha),
+            required,
+            api=read,
+            paginate=lambda path, **kwargs: pages(read, path, **kwargs),
+            number=number,
+            base_sha=base_sha,
+            verify_runs=verify_runs,
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise SnapshotBlocked(str(error)) from error
 
 
 def review_evidence(read: Callable, read_threads: Callable, number: int) -> dict:
@@ -161,7 +195,19 @@ def review_evidence(read: Callable, read_threads: Callable, number: int) -> dict
     latest = {}
     for row in reviews:
         author = (row.get("user") or {}).get("login")
-        if author and row.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+        if (
+            type(row.get("id")) is not int
+            or row["id"] <= 0
+            or not isinstance(author, str)
+            or not author
+            or row.get("state")
+            not in {"PENDING", "COMMENTED", "APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+        ):
+            raise SnapshotBlocked("review identity or state is unknown")
+        author = author.casefold()
+        if row.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            if author in latest and latest[author]["id"] > row["id"]:
+                continue
             latest[author] = {
                 "id": row["id"],
                 "state": row["state"],
@@ -183,24 +229,32 @@ def included(read: Callable, source: str, target: str) -> bool:
         raise SnapshotBlocked("comparison source identity mismatch")
     if data.get("status") not in {"ahead", "behind", "diverged", "identical"}:
         raise SnapshotBlocked("commit ancestry unavailable")
-    return data["status"] in {"ahead", "identical"} and data.get("behind_by") == 0
+    if type(data.get("behind_by")) is not int or data["behind_by"] < 0:
+        raise SnapshotBlocked("comparison ancestry count is unknown")
+    if data["status"] in {"ahead", "identical"}:
+        if data["behind_by"] != 0 or (data.get("merge_base_commit") or {}).get("sha") != source:
+            raise SnapshotBlocked("comparison ancestry is inconsistent")
+        return True
+    return False
 
 
 def _read_pull(read, read_threads, number, main, required):
     pull = read(f"pulls/{number}")
     if pull.get("number") != number or (pull["base"].get("repo") or {}).get("id") != REPOSITORY_ID:
         raise SnapshotBlocked("pull repository identity mismatch")
+    if type(pull.get("merged")) is not bool or pull["merged"] and pull["state"] != "closed":
+        raise SnapshotBlocked("GitHub merge state is unknown")
     head = full_sha(pull["head"]["sha"])
     files = pages(read, f"pulls/{number}/files")
     if len(files) != pull.get("changed_files"):
         raise SnapshotBlocked(f"PR #{number} file list is incomplete")
     reviews = review_evidence(read, read_threads, number)
-    checks = check_evidence(read, head, required)
+    checks = check_evidence(read, head, required, number=number, base_sha=pull["base"]["sha"])
     merge_sha = pull.get("merge_commit_sha") if pull.get("merged") is True else None
     in_main = included(read, merge_sha, main) if merge_sha else False
     observed = "ANALYZED" if pull["state"] == "open" else "BLOCKED"
     if merge_sha:
-        observed = "MERGED" if in_main else "INTEGRATED_PENDING_MAIN"
+        observed = "MERGED" if in_main else "UNKNOWN"
     if pull_identity(read(f"pulls/{number}")) != pull_identity(pull):
         raise SnapshotBlocked(f"PR #{number} changed during collection")
     return {
@@ -316,14 +370,79 @@ def dependency_graph(pulls):
     }
 
 
-def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None):
-    validate_snapshot(snapshot, now=now or datetime.now(UTC), require_complete=True)
+def integration_readiness(snapshot, pull) -> None:
+    """Additional live-fact gate; independent lifecycle receipts remain required."""
+    validate_snapshot(snapshot, require_complete=True)
+    rules = snapshot.get("rules") or {}
+    if (
+        rules.get("complete") is not True
+        or rules.get("rulesets") != []
+        or rules.get("blockers") != []
+    ):
+        raise SnapshotBlocked(
+            "complete branch protection and rulesets are required for integration"
+        )
+    required = required_checks({"protected": True, "protection": rules.get("protection")})
+    review_policy = rules["protection"]["required_pull_request_reviews"]
+    approvals = 0 if review_policy is None else review_policy.get("required_approving_review_count")
+    if (
+        required != snapshot["required_checks"]
+        or type(approvals) is not int
+        or approvals < 0
+        or approvals != rules.get("required_approving_review_count")
+    ):
+        raise SnapshotBlocked("integration approval policy is unknown")
+    if review_policy is not None and any(
+        review_policy.get(key) is not False
+        for key in ("require_code_owner_reviews", "require_last_push_approval")
+    ):
+        raise SnapshotBlocked("complex approval policy requires independent verification")
+    if (
+        pull.get("github_state") != "open"
+        or pull.get("github_merged") is not False
+        or pull.get("draft") is not False
+        or "hold-merge" in pull.get("labels", [])
+    ):
+        raise SnapshotBlocked("integration PR is closed, draft or held")
+    reviews = pull.get("reviews")
+    if pull.get("unresolved_threads") != [] or not isinstance(reviews, dict):
+        raise SnapshotBlocked("review evidence is incomplete or unresolved")
+    if any(row.get("state") not in {"APPROVED", "DISMISSED"} for row in reviews.values()):
+        raise SnapshotBlocked("review changes are unresolved")
+    approved = sum(
+        row["state"] == "APPROVED"
+        and row.get("commit_id") == pull["head_sha"]
+        and row.get("association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+        for row in reviews.values()
+    )
+    if approved < approvals:
+        raise SnapshotBlocked("current HEAD requires more eligible approvals")
+    checks = pull.get("checks") or {}
+    if (
+        checks.get("status") != "PASS"
+        or checks.get("head_sha") != pull["head_sha"]
+        or checks.get("base_sha") != pull["base_sha"]
+        or checks.get("pull_request_number") != pull["number"]
+        or checks.get("failed") != []
+        or checks.get("missing") != []
+        or checks.get("pending") != []
+    ):
+        raise SnapshotBlocked("current required checks are not successful")
+    # Raw API greens and caller-supplied booleans cannot attest the tested source.
+    raise SnapshotBlocked("independent tested-source receipt adapter is unavailable")
+
+
+def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, clock=None):
+    clock = clock or (lambda: now or datetime.now(UTC))
+    validate_snapshot(snapshot, now=clock(), require_complete=True)
     branch = read("branches/main")
     if (
         branch["commit"]["sha"] != snapshot["main_sha"]
         or required_checks(branch) != snapshot["required_checks"]
     ):
         raise SnapshotBlocked("main or required check policy changed")
+    if protection_rules(read, snapshot["required_checks"]) != snapshot.get("rules"):
+        raise SnapshotBlocked("branch protection or rulesets changed")
     current = pages(read, "pulls?state=open&sort=created&direction=asc")
     expected = {
         row["number"]: row["_identity"]
@@ -337,7 +456,16 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None):
         row = pulls[number]
         if pull_identity(read(f"pulls/{number}")) != row["_identity"]:
             raise SnapshotBlocked(f"PR #{number} changed")
-        if check_evidence(read, row["head_sha"], snapshot["required_checks"]) != row["checks"]:
+        if (
+            check_evidence(
+                read,
+                row["head_sha"],
+                snapshot["required_checks"],
+                number=number,
+                base_sha=row["base_sha"],
+            )
+            != row["checks"]
+        ):
             raise SnapshotBlocked(f"PR #{number} CI changed independently of HEAD")
         reviews = review_evidence(read, read_threads, number)
         if any(row[key] != value for key, value in reviews.items()):
@@ -347,17 +475,20 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None):
     final_open = pages(read, "pulls?state=open&sort=created&direction=asc")
     if {row["number"]: pull_identity(row) for row in final_open} != expected:
         raise SnapshotBlocked("open PR inventory changed during validation")
+    if protection_rules(read, snapshot["required_checks"]) != snapshot.get("rules"):
+        raise SnapshotBlocked("branch protection or rulesets changed during validation")
     final_branch = read("branches/main")
     if (
         final_branch["commit"]["sha"] != snapshot["main_sha"]
         or required_checks(final_branch) != snapshot["required_checks"]
     ):
         raise SnapshotBlocked("main or required check policy changed during validation")
-    validate_snapshot(snapshot, now=now or datetime.now(UTC), require_complete=True)
+    validate_snapshot(snapshot, now=clock(), require_complete=True)
 
 
-def collect_snapshot(read: Callable, read_threads: Callable, *, now=None):
-    started = now or datetime.now(UTC)
+def collect_snapshot(read: Callable, read_threads: Callable, *, now=None, clock=None):
+    clock = clock or (lambda: now or datetime.now(UTC))
+    started = clock()
     if started.tzinfo is None:
         raise SnapshotBlocked("snapshot clock must be timezone-aware")
     repo = read("")
@@ -368,6 +499,7 @@ def collect_snapshot(read: Callable, read_threads: Callable, *, now=None):
         raise SnapshotBlocked("repository stable identity mismatch")
     branch = read("branches/main")
     main, required = full_sha(branch["commit"]["sha"]), required_checks(branch)
+    rules = protection_rules(read, required)
     opened = pages(read, "pulls?state=open&sort=created&direction=asc")
     closed = read("pulls?state=closed&sort=updated&direction=desc&per_page=30&page=1")
     if not isinstance(closed, list):
@@ -379,6 +511,28 @@ def collect_snapshot(read: Callable, read_threads: Callable, *, now=None):
         pulls = list(
             pool.map(lambda number: _read_pull(read, read_threads, number, main, required), numbers)
         )
+    initial = {row["number"]: pull_identity(row) for row in opened + closed}
+    for pull in pulls:
+        if pull["_identity"] != initial[pull["number"]]:
+            raise SnapshotBlocked("PR list and detail identities disagree")
+        if not pull["merge_sha"] or pull["main_inclusion"] or pull["base_ref"] == "main":
+            continue
+        parents = [
+            row
+            for row in pulls
+            if row["number"] != pull["number"]
+            and (row["head_repository"], row["head_ref"])
+            == (pull["base_repository"], pull["base_ref"])
+        ]
+        pull["parent_inclusion"] = "UNKNOWN"
+        if len(parents) == 1 and included(read, pull["merge_sha"], parents[0]["head_sha"]):
+            pull["engineering_observation"] = "INTEGRATED_PENDING_MAIN"
+            pull["parent_inclusion"] = {
+                "pr": parents[0]["number"],
+                "head_sha": parents[0]["head_sha"],
+                "included_sha": pull["merge_sha"],
+                "source": "github_compare",
+            }
     issues = pages(read, "issues?state=open&sort=updated&direction=desc")
     authorities = []
     for path in AUTHORITY_PATHS:
@@ -397,6 +551,7 @@ def collect_snapshot(read: Callable, read_threads: Callable, *, now=None):
         "complete": True,
         "recent_closed_limit": 30,
         "required_checks": required,
+        "rules": rules,
         "pulls": sorted(pulls, key=lambda row: row["number"]),
         "graph": dependency_graph(pulls),
         "authorities": authorities,
@@ -419,7 +574,7 @@ def collect_snapshot(read: Callable, read_threads: Callable, *, now=None):
         ],
     }
     result["snapshot_id"] = snapshot_digest(result)
-    assert_live_snapshot(result, read, read_threads, numbers=numbers, now=now)
+    assert_live_snapshot(result, read, read_threads, numbers=numbers, clock=clock)
     return result
 
 
@@ -505,7 +660,7 @@ def lifecycle_transition(record, target, pull, *, snapshot_id, main_sha, evidenc
             raise SnapshotBlocked("independent receipt identity required")
         try:
             proof = verify_receipt(copy.deepcopy(evidence))
-        except Exception as error:
+        except (TypeError, ValueError, KeyError, OSError, RuntimeError) as error:
             raise SnapshotBlocked("independent receipt resolution failed") from error
         bindings = {
             "receipt_id": receipt_id,

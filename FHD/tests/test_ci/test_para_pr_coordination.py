@@ -10,6 +10,8 @@ import base64
 import copy
 import hashlib
 import json
+import os
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -34,7 +36,14 @@ def snapshot(*, now=NOW, main=MAIN, head=HEAD, complete=True):
         "complete": complete,
         "blockers": [] if complete else ["review inventory unavailable"],
         "pulls": [
-            {"number": 3809, "head_sha": head, "github_state": "open", "github_merged": False}
+            {
+                "number": 3809,
+                "head_sha": head,
+                "base_sha": main,
+                "base_ref": "main",
+                "github_state": "open",
+                "github_merged": False,
+            }
         ],
     }
     value["snapshot_id"] = coordination.snapshot_digest(value)
@@ -79,6 +88,8 @@ def test_claims_are_immutable_and_disjoint_scopes_can_run_in_parallel():
         owner="agent-b",
         session="session-b",
         scopes=["FHD/frontend"],
+        source_head=MAIN,
+        source_pr=None,
         token="d" * 32,
     )
     assert before["claims"] == {}
@@ -248,7 +259,14 @@ def test_non_main_head_requires_explicit_pr_even_when_only_one_matches():
 def test_same_head_prs_require_explicit_identity_and_keep_it_bound():
     facts = snapshot()
     facts["pulls"].append(
-        {"number": 3810, "head_sha": HEAD, "github_state": "open", "github_merged": False}
+        {
+            "number": 3810,
+            "head_sha": HEAD,
+            "base_sha": MAIN,
+            "base_ref": "main",
+            "github_state": "open",
+            "github_merged": False,
+        }
     )
     facts["snapshot_id"] = coordination.snapshot_digest(facts)
     initial = coordination.new_state(facts, now=NOW)
@@ -365,7 +383,7 @@ class FakeGitHub:
             if path == f"git/refs/heads/{coordination.STATE_BRANCH}" and method == "PATCH":
                 assert body["force"] is False
                 parents = [entry["sha"] for entry in self.commits[body["sha"]]["parents"]]
-                if self.ref not in parents:
+                if self.ref != body["sha"] and self.ref not in parents:
                     raise coordination.GitHubAPIError("not a fast forward", 422)
                 self.ref = body["sha"]
                 return self._reference()
@@ -408,7 +426,13 @@ def test_real_concurrent_sibling_writes_have_one_winner_and_no_lost_claims():
     store = coordination.GitHubStateStore(api)
     revision = store.initialize(snapshot(), now=NOW)
     one = claimed()
-    two = claimed(task_id="frontend", scopes=["FHD/frontend"], token="d" * 32)
+    two = claimed(
+        task_id="frontend",
+        scopes=["FHD/frontend"],
+        token="d" * 32,
+        source_head=MAIN,
+        source_pr=None,
+    )
     api.patch_barrier = threading.Barrier(2)
 
     def publish(value):
@@ -426,7 +450,14 @@ def test_real_concurrent_sibling_writes_have_one_winner_and_no_lost_claims():
     assert all(body["force"] is False for _, method, body in api.calls if method == "PATCH")
     api.patch_barrier = None
     if "runtime" in winner["claims"]:
-        recomputed = claimed(winner, task_id="frontend", scopes=["FHD/frontend"], token="d" * 32)
+        recomputed = claimed(
+            winner,
+            task_id="frontend",
+            scopes=["FHD/frontend"],
+            token="d" * 32,
+            source_head=MAIN,
+            source_pr=None,
+        )
     else:
         recomputed = claimed(winner)
     store.write(new_revision, recomputed)
@@ -470,3 +501,268 @@ def test_blob_tampering_is_detected_before_state_is_used():
     api.blobs[blob_sha] = api.blobs[blob_sha].replace(b'"epoch":0', b'"epoch":1')
     with pytest.raises(coordination.CoordinationBlocked, match="content mismatch"):
         store.read()
+
+
+def test_same_pr_has_one_owner_even_when_the_scopes_are_disjoint():
+    first = claimed()
+    with pytest.raises(coordination.LeaseConflict, match="source PR"):
+        claimed(first, task_id="other", scopes=["FHD/frontend"], token="d" * 32)
+
+
+@pytest.mark.parametrize("field,value", [("base_sha", "e" * 40), ("base_ref", "another-parent")])
+def test_base_drift_requires_a_new_generation_instead_of_silent_renewal(field, value):
+    first = claimed()
+    facts = snapshot(now=NOW + timedelta(seconds=20))
+    facts["pulls"][0][field] = value
+    facts["snapshot_id"] = coordination.snapshot_digest(facts)
+    refreshed = coordination.refresh_snapshot(first, facts, now=NOW + timedelta(seconds=20))
+    old = credentials(refreshed, now=NOW + timedelta(seconds=20))
+    for operation in (coordination.check_claim, coordination.renew, coordination.release):
+        with pytest.raises(coordination.CoordinationBlocked, match="main or source"):
+            operation(refreshed, **old)
+    next_state = claimed(refreshed, now=NOW + timedelta(seconds=20), token="d" * 32)
+    assert next_state["claims"]["runtime"]["source_base"] == {
+        "sha": facts["pulls"][0]["base_sha"],
+        "ref": facts["pulls"][0]["base_ref"],
+    }
+    assert next_state["claims"]["runtime"]["generation"] > first["claims"]["runtime"]["generation"]
+    with pytest.raises(coordination.CoordinationBlocked, match="fencing"):
+        coordination.check_claim(next_state, **old)
+
+
+def test_missing_source_base_cannot_be_silently_bound():
+    facts = snapshot()
+    facts["pulls"][0].pop("base_sha")
+    facts["snapshot_id"] = coordination.snapshot_digest(facts)
+    with pytest.raises(coordination.CoordinationBlocked, match="source base"):
+        claimed(coordination.new_state(facts, now=NOW))
+
+
+def test_old_lease_without_a_base_binding_requires_reclaim():
+    original = claimed()
+    original["claims"]["runtime"].pop("source_base")
+    with pytest.raises(coordination.CoordinationBlocked, match="main or source"):
+        coordination.renew(original, **credentials(original))
+    replacement = claimed(original, token="d" * 32)
+    assert replacement["claims"]["runtime"]["generation"] == 2
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "epoch",
+        "events",
+        "claims",
+        "owner",
+        "lifecycle",
+        "lifecycle_history",
+        "time",
+    ],
+)
+def test_a_fresh_ref_does_not_authorize_regressing_history_or_fences(corruption):
+    api = FakeGitHub()
+    store = coordination.GitHubStateStore(api)
+    initial = store.initialize(snapshot(), now=NOW)
+    owned = claimed()
+    owned["lifecycle"]["3809"] = {"state": "IMPLEMENTING", "events": [{"to": "IMPLEMENTING"}]}
+    revision = store.write(initial, owned)
+    proposal = coordination.renew(owned, **credentials(owned))
+    if corruption == "epoch":
+        proposal["epoch"] = 0
+    elif corruption == "events":
+        proposal["events"][0]["kind"] = "REPLACED"
+    elif corruption == "claims":
+        proposal["claims"].clear()
+    elif corruption == "owner":
+        proposal["claims"]["runtime"]["owner"] = "another-owner"
+    elif corruption == "lifecycle":
+        proposal["lifecycle"].clear()
+    elif corruption == "lifecycle_history":
+        proposal["lifecycle"]["3809"]["events"] = [{"to": "CLOSED"}]
+    else:
+        proposal["updated_at"] = (NOW - timedelta(seconds=1)).isoformat()
+    writes_before = sum(method != "GET" for _, method, _ in api.calls)
+    with pytest.raises(coordination.CoordinationBlocked):
+        store.write(revision, proposal)
+    assert api.ref == revision
+    assert sum(method != "GET" for _, method, _ in api.calls) == writes_before
+
+
+def test_store_rechecks_ref_after_reading_immutable_objects():
+    api = FakeGitHub()
+    store = coordination.GitHubStateStore(api)
+    initial = store.initialize(snapshot(), now=NOW)
+    current = store.write(initial, claimed())
+
+    def moving(path, method="GET", body=None):
+        result = api(path, method, body)
+        if path.startswith("git/blobs/"):
+            api.ref = initial
+        return result
+
+    with pytest.raises(coordination.CompareAndSwapConflict, match="changed during read"):
+        coordination.GitHubStateStore(moving).read()
+    assert current != api.ref
+
+
+def test_a_successful_api_write_is_not_success_without_exact_readback():
+    api = FakeGitHub()
+    store = coordination.GitHubStateStore(api)
+    initial = store.initialize(snapshot(), now=NOW)
+
+    def moving(path, method="GET", body=None):
+        result = api(path, method, body)
+        if method == "PATCH":
+            api.ref = initial
+        return result
+
+    with pytest.raises(coordination.CompareAndSwapConflict, match="exact readback"):
+        coordination.GitHubStateStore(moving).write(initial, claimed())
+
+
+class GitBackedApi(FakeGitHub):
+    """Real local Git object identities and non-forced pushes, with a fixed second."""
+
+    def __init__(self, root):
+        super().__init__()
+        self.objects, self.remote = root / "objects.git", root / "remote.git"
+        for location in (self.objects, self.remote):
+            subprocess.run(["git", "init", "--bare", "--quiet", str(location)], check=True)
+        self.environment = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Fixture",
+            "GIT_AUTHOR_EMAIL": "fixture@example.test",
+            "GIT_COMMITTER_NAME": "Fixture",
+            "GIT_COMMITTER_EMAIL": "fixture@example.test",
+            "GIT_AUTHOR_DATE": NOW.isoformat(),
+            "GIT_COMMITTER_DATE": NOW.isoformat(),
+        }
+
+    def git(self, *args, input=None, check=True):
+        return subprocess.run(
+            ["git", "--git-dir", str(self.objects), *args],
+            input=input,
+            text=True,
+            capture_output=True,
+            check=check,
+            env=self.environment,
+        )
+
+    def __call__(self, path, method="GET", body=None):
+        objects = {"git/blobs", "git/trees", "git/commits"}
+        is_ref = method == "POST" and path == "git/refs" or method == "PATCH"
+        if not (method == "POST" and path in objects or is_ref):
+            return super().__call__(path, method, body)
+        if method == "PATCH" and self.patch_barrier:
+            self.patch_barrier.wait(timeout=5)
+        with self.lock:
+            self.calls.append((path, method, copy.deepcopy(body)))
+            if is_ref:
+                if method == "POST" and self.ref is not None:
+                    raise coordination.GitHubAPIError("ref exists", 422)
+                assert method == "POST" or body["force"] is False
+                pushed = self.git(
+                    "push",
+                    "--quiet",
+                    str(self.remote),
+                    body["sha"] + ":refs/heads/" + coordination.STATE_BRANCH,
+                    check=False,
+                )
+                if pushed.returncode:
+                    raise coordination.GitHubAPIError("non-fast-forward", 422)
+                self.ref = body["sha"]
+                return self._reference()
+            if path == "git/blobs":
+                raw = body["content"].encode("utf-8")
+                sha = self.git("hash-object", "-w", "--stdin", input=body["content"]).stdout.strip()
+                self.blobs[sha] = raw
+            elif path == "git/trees":
+                entries = {row["path"]: row for row in self.trees.get(body.get("base_tree"), [])}
+                entries.update({row["path"]: row for row in body["tree"]})
+                rows = sorted(entries.values(), key=lambda row: row["path"])
+                listing = "".join(
+                    row["mode"] + " " + row["type"] + " " + row["sha"] + "\t" + row["path"] + "\n"
+                    for row in rows
+                )
+                sha = self.git("mktree", input=listing).stdout.strip()
+                self.trees[sha] = rows
+            else:
+                parents = [argument for parent in body["parents"] for argument in ("-p", parent)]
+                sha = self.git(
+                    "commit-tree", body["tree"], *parents, input=body["message"]
+                ).stdout.strip()
+                self.commits[sha] = {
+                    "sha": sha,
+                    "tree": {"sha": body["tree"]},
+                    "parents": [{"sha": parent} for parent in body["parents"]],
+                }
+                return self.commits[sha]
+            return {"sha": sha}
+
+
+def test_same_payload_in_the_same_second_has_only_one_real_git_cas_winner(tmp_path):
+    api = GitBackedApi(tmp_path)
+    store = coordination.GitHubStateStore(api)
+    revision = store.initialize(snapshot(), now=NOW)
+    tree = api.commits[revision]["tree"]["sha"]
+    command = ("commit-tree", tree, "-p", revision)
+    # Git accepts repeated no-op pushes; merely sharing a parent is not enough.
+    same = api.git(*command, input="old fixed proposal message").stdout.strip()
+    assert api.git(*command, input="old fixed proposal message").stdout.strip() == same
+    for _ in range(2):
+        assert (
+            api.git("push", "--quiet", str(api.remote), same + ":refs/heads/control").returncode
+            == 0
+        )
+    value = claimed()
+    api.patch_barrier = threading.Barrier(2)
+
+    def publish(_):
+        try:
+            return store.write(revision, value)
+        except coordination.CompareAndSwapConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(publish, range(2)))
+    assert sum(result is not None for result in results) == 1
+    assert store.read() == (next(result for result in results if result is not None), value)
+    proposals = [body["sha"] for _, method, body in api.calls if method == "PATCH"]
+    assert len(set(proposals)) == 2
+
+
+def test_complete_flag_cannot_erase_an_explicit_source_blocker():
+    facts = snapshot()
+    facts["blockers"] = ["GitHub review query returned 403"]
+    facts["snapshot_id"] = coordination.snapshot_digest(facts)
+    original = coordination.new_state(facts, now=NOW)
+    with pytest.raises(coordination.CoordinationBlocked, match="incomplete"):
+        claimed(original)
+
+
+@pytest.mark.parametrize("changed_source", ["closed_pr", "different_main"])
+def test_temporary_source_drift_does_not_unlock_a_live_scope(changed_source):
+    original = claimed()
+    later = NOW + timedelta(seconds=20)
+    facts = snapshot(now=later, main="e" * 40 if changed_source == "different_main" else MAIN)
+    if changed_source == "closed_pr":
+        facts["pulls"][0]["github_state"] = "closed"
+    facts["snapshot_id"] = coordination.snapshot_digest(facts)
+    moved = coordination.refresh_snapshot(original, facts, now=later)
+    with pytest.raises(coordination.LeaseConflict, match="scope"):
+        claimed(
+            moved,
+            task_id="other",
+            owner="agent-b",
+            session="session-b",
+            source_pr=None,
+            source_head=facts["main_sha"],
+            token="d" * 32,
+            now=later,
+        )
+    restored_at = NOW + timedelta(seconds=40)
+    restored = coordination.refresh_snapshot(moved, snapshot(now=restored_at), now=restored_at)
+    renewed = coordination.renew(restored, **credentials(restored, now=restored_at))
+    coordination.check_claim(renewed, **credentials(renewed, now=restored_at))
+    assert set(renewed["claims"]) == {"runtime"}
+    assert renewed["claims"]["runtime"]["generation"] == original["claims"]["runtime"]["generation"]

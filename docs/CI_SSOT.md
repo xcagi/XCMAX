@@ -8,7 +8,7 @@
 
 本节是所有 AI 的工程协调规则入口，产品边界仍由[产品宪章](../specs/product-lines-3-plus-2.md)维护。GitHub 是 PR 开闭、HEAD、base、合入和 CI 的权威事实源；固定仓库为 `xcagi/XCMAX`，稳定仓库 ID 为 `1262665373`。历史仓库名称不能绕过身份核验或既有合入队列。
 
-共享台账位于 `refs/heads/automation/engineering-state` 的 `engineering-state.json`，由既有 Para 工具维护。它保存工程快照、任务责任、文件范围、租约代际及生命周期审计，作为协调视图；不另建项目管理服务或 Agent Runtime。写入以读取到的提交为唯一父提交，通过 Git 原生非强制快进实现 CAS；冲突、未知写入结果或权限错误须回读，不能清空或强推覆盖台账。
+共享台账位于 `refs/heads/automation/engineering-state` 的 `engineering-state.json`，由既有 Para 工具维护。它保存工程快照、任务责任、文件范围、租约代际及生命周期审计，作为协调视图；不另建项目管理服务或 Agent Runtime。写入以读取到的提交为唯一父提交，每份提案使用独立 UUID，经 Git 非强制快进实现 CAS，并准确回读 ref 与内容；相同 payload 同一秒也不能共享提案身份。epoch、租约及审计历史不能倒退；冲突或未知结果须回读，不能清空或强推覆盖。
 
 从仓库根执行 `python FHD/scripts/ci/para_pr_integration.py <命令>`；完整参数以对应子命令 `--help` 为准。
 
@@ -16,19 +16,21 @@
 |---|---|
 | `snapshot` | 只读全量采集，供首次预览；不读取或写入共享台账。 |
 | `refresh` / `refresh --initialize` | 全量采集并 CAS 发布共享快照；仅显式 `--initialize` 可创建缺失台账，已有台账不会被重置。 |
-| `claim` | 登记任务、owner、session、source HEAD 与相对路径范围；非 main HEAD 必须显式给出 `--source-pr`，同 SHA 的不同 PR 不能互相替代。 |
-| `renew` | 当前持有者凭 token 与 generation 续约；main、source PR 或 HEAD 已变时须重新分析、认领，不能续用旧执行权。 |
+| `claim` | 登记任务、owner、session、source HEAD/base 与范围；非 main HEAD 必须指定 `--source-pr`，同一 PR 只有一个当前责任任务，重叠范围不得重复认领。 |
+| `renew` | 当前持有者凭 token 与 generation 续约；main、source PR、HEAD 或 base SHA/ref 改变时须重新分析并认领。来源暂时失配不会释放其他任务的有效范围。 |
 | `check --path <路径>` | 只读核验租约与所报修改范围，最终回读台账版本及有效期；必须提供路径，可重复 `--path`，不隐式续约。 |
 | `release` | 释放当前持有者的租约；不关闭 PR，也不删除分支。 |
 | `transition --target <工作状态> --reason <依据>` | 持有效 PR 租约按合法顺序记录工作状态，保留审计；不执行 GitHub 合并或关闭。 |
 
 `snapshot` 与 `refresh` 读取全部开放 PR（包括 Draft）、最近 30 个已关闭 PR（包括已合入项）、准确 HEAD/base、文件清单、必需检查及评审，并核对 main 和权威文档来源。其余命令消费同一共享快照，再回源核对相关事实，不各自另采一份全量状态。分页不全、身份缺失、CI/评审/开放 PR 清单变化或网络及权限阻塞均不得当作通过。
 
-快照有效期为 **300 秒**；施工租约为 **60–1800 秒，默认 600 秒**。保留 `claim` 返回的 task、owner、session、token 和 generation。开始或恢复任务、修改源码、提交、更新 PR 和集成前必须核验当前范围；路径清单须覆盖本轮全部修改，重命名包含旧、新路径。相同 main/HEAD 的快照更新后可显式续约；main 或 HEAD 改变、租约过期或被接管后，旧执行者必须停止。不能把历史聊天 SHA、旧 CI 绿灯或本地快照文件当成当前授权。
+快照有效期为 **300 秒**；施工租约为 **60–1800 秒，默认 600 秒**。生产协调 CLI 使用认证 GitHub 响应的 Date 与单调时间计时，在最后回源及写入回读后复验租约，不采信各 AI 的本机时钟。保留 task、owner、session、token 和 generation；开始或恢复任务、修改、提交、更新 PR 前必须核验全部改动路径，重命名包含旧、新路径。来源、代际或有效期不符即停止；历史聊天 SHA、旧绿灯和本地快照不能授权施工。
+
+既有 hygiene 工作流每 15 分钟及 PR 开放、重开、同步、编辑、就绪、关闭事件先调用 `refresh --initialize`；所有事件固定检出本仓 `main`，不执行 PR 源码。写台账与提醒标签分属最小权限 job，刷新失败保存 `BLOCKED` 回执并阻断后续标签写入；15 分钟调度不延长 300 秒鲜度限制。
 
 依赖图使用实际 base 分支及修改文件形成关系和潜在冲突。**文件重叠不等于业务重复或功能完整覆盖**；函数、接口、迁移顺序和语义关系未获证据时保留 `UNKNOWN`，不能仅凭标题、重叠文件或 PR 数量关闭工作。
 
-既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护继续生效。队列统一领取 `main-integration` 租约，核对完整修改路径及重命名来源，在实际写入前复查当前事实与执行权；未通过的队首阻止后续项越过。合入引起 main 变化后，下一轮先 `refresh` 再分析和认领，不沿用旧快照。详见[自治闭环](#自治闭环autonomy)。
+既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护仍是必要边界。**当前独立集成回执 producer 与受信解析器尚未接通，实际 merge 入口保持 BLOCKED，即使 CI 全绿也不自动集成。**接通后仍须 `main-integration` 租约、完整路径、最终事实复验和足够的请求有效期，不能跳过队首或沿用旧 main。详见[自治闭环](#自治闭环autonomy)。
 
 GitHub 实际开闭/合入事实与工程验收状态分别记录。CLI 只开放 `ANALYZED`、`CLAIMED`、`IMPLEMENTING`、`BLOCKED`、`READY_FOR_REVIEW`、`REVIEW_FIXING` 的合法转换，不接受本地 `--proof` 自报成功。集成、成功、关闭及替代处置需要独立回执 producer 与受信解析器；尚未接通时保持 **BLOCKED**。生命周期合同要求回执绑定 PR 编号、HEAD、main、snapshot、操作与回执身份，并核验对应测试、语义和主线复验；AI Review workflow success、机器人评论或 `ci_passed` 不能替代这些证据。
 

@@ -3,6 +3,7 @@ import json
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
@@ -217,6 +218,13 @@ class LeaseFacts:
             return {"id": coordination.REPOSITORY_ID, "full_name": coordination.REPOSITORY}
         if path == "branches/main":
             return copy.deepcopy(self.branch)
+        if path == "branches/main/protection":
+            return {
+                **copy.deepcopy(self.branch["protection"]),
+                "required_pull_request_reviews": None,
+            }
+        if path.startswith("rulesets?includes_parents=true"):
+            return []
         if path.startswith("pulls?state=open"):
             return [copy.deepcopy(self.pull)]
         if path.startswith(("pulls?state=closed", "issues?")):
@@ -272,7 +280,32 @@ class MemoryStateStore:
 
 
 @pytest.fixture
-def lease_environment():
+def independent_source_boundary(monkeypatch):
+    """Lease unit tests isolate independent acceptance; real source gates have their own negatives."""
+    collect = engineering_state.check_evidence
+
+    def observation(*args, **kwargs):
+        evidence = collect(*args, **kwargs)
+        if not any(evidence[key] for key in ("missing", "failed", "pending")):
+            evidence["status"] = "PASS"
+        return evidence
+
+    monkeypatch.setattr(engineering_state, "check_evidence", observation)
+    monkeypatch.setattr(engineering_state, "integration_readiness", lambda snapshot, pull: None)
+
+
+@pytest.fixture
+def independent_receipt_boundary(monkeypatch, independent_source_boundary):
+    """Lease tests isolate the unimplemented independent receipt producer.
+
+    The production entry remains blocked and is tested separately below.
+    This fixture is never a GitHub or semantic acceptance receipt.
+    """
+    monkeypatch.setattr(integration, "_require_integration_receipt", lambda state, pull: None)
+
+
+@pytest.fixture
+def lease_environment(independent_receipt_boundary):
     facts = LeaseFacts()
     store = MemoryStateStore(facts.snapshot())
     clock = [NOW]
@@ -303,7 +336,7 @@ def test_real_lease_binds_main_head_and_releases(lease_environment):
     assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
 
 
-def test_directory_claim_covers_all_files_and_renamed_source():
+def test_directory_claim_covers_all_files_and_renamed_source(independent_receipt_boundary):
     facts = LeaseFacts()
     facts.files = [{"filename": f"FHD/app/file_{i}.py"} for i in range(300)]
     facts.files[0]["previous_filename"] = "docs/old.py"
@@ -363,7 +396,7 @@ def test_queue_blocks_before_handler_on_changed_evidence(monkeypatch, lease_envi
 
 
 @pytest.mark.parametrize("not_ready", ["failed_ci", "review_veto", "thread", "held", "draft"])
-def test_collected_but_unready_facts_do_not_authorize_claim(not_ready):
+def test_collected_but_unready_facts_do_not_authorize_claim(not_ready, independent_source_boundary):
     facts = LeaseFacts()
     if not_ready == "failed_ci":
         facts.runs[0]["conclusion"] = "failure"
@@ -564,3 +597,224 @@ def test_delivery_preparation_requires_refresh_then_is_idempotent(lease_environm
             assert client.check_merge_snapshot(pr) == (True, "ok")
             assert client.merge_pr(2, expected_head_sha=SHA) == (True, "ok", "d" * 40)
         assert [method for method, _, _ in mutations] == ["POST", "POST", "PUT"]
+
+
+@pytest.mark.parametrize("forged_ready", [False, True])
+def test_green_checks_and_stored_success_cannot_replace_independent_receipt(
+    forged_ready, independent_source_boundary
+):
+    facts = LeaseFacts()
+    store = MemoryStateStore(facts.snapshot())
+    if forged_ready:
+        store.state["lifecycle"]["2"] = {
+            "state": "READY_FOR_INTEGRATION",
+            "head_sha": SHA,
+            "proof": {"verified": True, "semantic_safety": {"status": "PASS"}},
+        }
+    with pytest.raises(coordination.CoordinationBlocked, match="independent_"):
+        with integration.integration_lease(
+            2,
+            SHA,
+            dry_run=False,
+            store=store,
+            read=facts.read,
+            read_threads=facts.read_threads,
+            clock=lambda: NOW,
+        ):
+            pytest.fail("unresolved receipt allowed a real write")
+    assert not store.writes
+
+
+def test_live_queue_keeps_raw_api_greens_blocked_without_independent_source():
+    facts = LeaseFacts()
+    snapshot = facts.snapshot()
+    assert snapshot["pulls"][0]["checks"]["status"] == "BLOCKED"
+    assert snapshot["pulls"][0]["checks"]["source_proof"] == "UNKNOWN"
+    store = MemoryStateStore(snapshot)
+    with pytest.raises(coordination.CoordinationBlocked, match="CI or review evidence"):
+        with integration.integration_lease(
+            2,
+            SHA,
+            dry_run=False,
+            store=store,
+            read=facts.read,
+            read_threads=facts.read_threads,
+            clock=lambda: NOW,
+        ):
+            pytest.fail("raw API green enabled integration")
+    assert not store.writes
+
+
+def test_release_failure_preserves_original_failure_and_clears_context(lease_environment):
+    _, store, _, acquire = lease_environment
+    with pytest.raises(ValueError, match="original work failed") as error:
+        with acquire(2, SHA, dry_run=False):
+            store.fail_read = True
+            raise ValueError("original work failed")
+    assert "Lease release also blocked" in "\n".join(error.value.__notes__)
+    assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
+
+
+def test_near_expiry_cannot_authorize_a_bounded_http_write(lease_environment):
+    _, _, clock, acquire = lease_environment
+    with acquire(2, SHA, dry_run=False):
+        clock[0] += timedelta(seconds=260)
+        valid, reason = integration.check_integration_lease(2, SHA)
+        assert not valid and "bounded write interval" in reason
+
+
+def test_direct_managed_branch_update_requires_same_live_lease(monkeypatch):
+    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    http = MagicMock()
+    monkeypatch.setattr(client, "branch_update_client", http)
+    assert client.update_pr_branch(2, SHA) == (False, "integration_lease_required")
+    http.put.assert_not_called()
+
+
+def test_authenticated_date_is_used_instead_of_runner_wall_clock(monkeypatch):
+    monkeypatch.setattr(integration._API_CLOCK, "evidence", None, raising=False)
+    monkeypatch.setattr(integration.time, "monotonic", lambda: 100)
+    run = MagicMock(
+        return_value=SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout='HTTP/2.0 200 OK\nDate: Mon, 30 Nov 2026 18:00:00 GMT\n\n{"ok":true}',
+        )
+    )
+    monkeypatch.setattr(integration.subprocess, "run", run)
+    assert integration.github("") == {"ok": True}
+    assert integration.github_now() == NOW
+    assert "--include" in run.call_args.args[0] and run.call_args.kwargs["timeout"] == 35
+    monkeypatch.setattr(integration.time, "monotonic", lambda: 100.25)
+    assert integration.github_now() == NOW + timedelta(seconds=0.25)
+    monkeypatch.setattr(integration.time, "monotonic", lambda: 161)
+    with pytest.raises(coordination.CoordinationBlocked, match="fresh GitHub Date"):
+        integration.github_now()
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "",
+        "Date: yesterday",
+        "Date: Mon, 30 Nov 2026 18:00:00 GMT\nDate: Mon, 30 Nov 2026 18:00:00 GMT",
+    ],
+)
+def test_missing_malformed_duplicate_server_date_blocks(monkeypatch, date):
+    monkeypatch.setattr(
+        integration.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout=f"HTTP/2.0 200 OK\n{date}\n\n{{}}",
+        ),
+    )
+    with pytest.raises(coordination.CoordinationBlocked, match="Date"):
+        integration.github("")
+
+
+def _thread_transport(monkeypatch, *, count=101, mutate=None):
+    identity = {"number": 2, "head": {"sha": SHA}}
+    monkeypatch.setattr(integration, "github", lambda _: copy.deepcopy(identity))
+    calls = []
+
+    def query(endpoint, method, body):
+        assert endpoint == "graphql" and method == "POST"
+        cursor = body["variables"]["cursor"]
+        start = int(cursor or 0)
+        nodes = [
+            {"id": str(index), "isResolved": True, "isOutdated": False}
+            for index in range(start, min(start + 100, count))
+        ]
+        page = {
+            "totalCount": count,
+            "nodes": nodes,
+            "pageInfo": {
+                "hasNextPage": start + 100 < count,
+                "endCursor": str(start + len(nodes)),
+            },
+        }
+        result = {
+            "data": {
+                "repository": {
+                    "databaseId": coordination.REPOSITORY_ID,
+                    "pullRequest": {"number": 2, "headRefOid": SHA, "reviewThreads": page},
+                }
+            }
+        }
+        calls.append(cursor)
+        if mutate:
+            mutate(result, len(calls))
+        return result
+
+    monkeypatch.setattr(integration, "_api", query)
+    return calls
+
+
+def test_graphql_double_scan_preserves_all_101_review_threads(monkeypatch):
+    calls = _thread_transport(monkeypatch)
+    rows = integration.github_review_threads(2)
+    assert len(rows) == 101 and rows[-1]["id"] == "100"
+    assert calls == [None, "100", None, "100"]
+
+
+@pytest.mark.parametrize("invalid", ["head", "number", "count", "bool", "duplicate", "drift"])
+def test_graphql_identity_pagination_and_second_scan_fail_closed(monkeypatch, invalid):
+    def mutate(result, call):
+        pull = result["data"]["repository"]["pullRequest"]
+        threads = pull["reviewThreads"]
+        if invalid == "head":
+            pull["headRefOid"] = "f" * 40
+        elif invalid == "number":
+            pull["number"] = 3
+        elif invalid == "count":
+            threads["totalCount"] += 1
+        elif invalid == "bool":
+            threads["pageInfo"]["hasNextPage"] = 0
+        elif invalid == "duplicate":
+            threads["nodes"][1]["id"] = threads["nodes"][0]["id"]
+        elif call == 2:
+            threads["nodes"][0]["isResolved"] = False
+
+    _thread_transport(monkeypatch, count=2, mutate=mutate)
+    with pytest.raises(ValueError):
+        integration.github_review_threads(2)
+
+
+@pytest.mark.parametrize("delay_after_write", [False, True])
+def test_claim_never_returns_pass_after_network_work_exhausts_lease(monkeypatch, delay_after_write):
+    facts = LeaseFacts()
+    store = MemoryStateStore(facts.snapshot())
+    clock = [NOW]
+    original = store.write if delay_after_write else integration.claim
+
+    def delayed(*args, **kwargs):
+        value = original(*args, **kwargs)
+        clock[0] += timedelta(seconds=61)
+        return value
+
+    if delay_after_write:
+        monkeypatch.setattr(store, "write", delayed)
+    else:
+        monkeypatch.setattr(integration, "claim", delayed)
+    args = SimpleNamespace(
+        action="claim",
+        task="slow-claim",
+        owner="worker",
+        session="slow-session",
+        scope=["FHD"],
+        path=["FHD/app/runtime.py"],
+        source_head=SHA,
+        source_pr=2,
+        ttl=60,
+    )
+    with pytest.raises(coordination.CoordinationBlocked, match="expired"):
+        integration.engineering_command(
+            args,
+            read=facts.read,
+            read_threads=facts.read_threads,
+            store=store,
+            clock=lambda: clock[0],
+        )
+    assert len(store.writes) == int(delay_after_write)

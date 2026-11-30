@@ -9,12 +9,15 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import local
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -40,8 +43,31 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 WINDOW_CLOSED = "integration_window_closed"
 
 
+_API_CLOCK = local()
+
+
+def github_now() -> datetime:
+    """Use the authenticated server Date and a monotonic elapsed interval."""
+    evidence = getattr(_API_CLOCK, "evidence", None)
+    elapsed = time.monotonic() - evidence[1] if evidence else 61
+    if evidence is None or not 0 <= elapsed <= 60:
+        raise CoordinationBlocked("fresh GitHub Date evidence is required")
+    return evidence[0] + timedelta(seconds=elapsed)
+
+
 def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
-    command = ["gh", "api", "--method", method, "-H", "X-GitHub-Api-Version: 2022-11-28", endpoint]
+    if endpoint != "graphql" and not endpoint.startswith(f"repos/{REPOSITORY}/"):
+        raise CoordinationBlocked("repository-bound API endpoint required")
+    command = [
+        "gh",
+        "api",
+        "--include",
+        "--method",
+        method,
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        endpoint,
+    ]
     if body is not None:
         command.extend(["--input", "-"])
     result = subprocess.run(
@@ -50,6 +76,7 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
         text=True,
         capture_output=True,
         check=False,
+        timeout=35,
     )
     if result.returncode:
         code = re.search(r"HTTP\s+(\d{3})", result.stderr)
@@ -57,7 +84,22 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
             f"GitHub {method} {endpoint} failed: {result.stderr.strip()[:240]}",
             status_code=int(code[1]) if code else 0,
         )
-    return json.loads(result.stdout) if result.stdout.strip() else None
+    headers, separator, payload = result.stdout.replace("\r\n", "\n").partition("\n\n")
+    dates = [
+        line.partition(":")[2].strip()
+        for line in headers.splitlines()
+        if line.partition(":")[0].casefold() == "date"
+    ]
+    if not separator or not headers.startswith("HTTP/") or len(dates) != 1:
+        raise CoordinationBlocked("unambiguous GitHub Date header required")
+    try:
+        observed = parsedate_to_datetime(dates[0])
+        if observed.tzinfo is None or observed.utcoffset() != timedelta(0):
+            raise ValueError("Date must be UTC")
+    except (TypeError, ValueError) as exc:
+        raise CoordinationBlocked("invalid GitHub Date header") from exc
+    _API_CLOCK.evidence = observed, time.monotonic()
+    return json.loads(payload) if payload.strip() else None
 
 
 def github(path: str, method: str = "GET", body: dict | None = None) -> Any:
@@ -66,50 +108,96 @@ def github(path: str, method: str = "GET", body: dict | None = None) -> Any:
 
 
 def github_review_threads(number: int) -> list[dict]:
+    """Read two complete, identity-bound GraphQL scans; never accept a partial page."""
     query = """query($owner:String!,$name:String!,$number:Int!,$cursor:String) {
       repository(owner:$owner,name:$name) { databaseId pullRequest(number:$number) {
-        reviewThreads(first:100,after:$cursor) {
-          nodes { id isResolved isOutdated } pageInfo { hasNextPage endCursor }
+        number headRefOid reviewThreads(first:100,after:$cursor) {
+          totalCount nodes { id isResolved isOutdated }
+          pageInfo { hasNextPage endCursor }
         }
       }}
     }"""
+    if type(number) is not int or number < 1:
+        raise ValueError("positive review PR identity required")
+    identity = github(f"pulls/{number}")
+    head = identity["head"]["sha"]
+    if identity.get("number") != number or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("review PR identity unavailable")
     owner, name = REPOSITORY.split("/")
-    cursor, rows = None, []
-    for _ in range(100):
-        data = _api(
-            "graphql",
-            "POST",
-            {
-                "query": query,
-                "variables": {
-                    "owner": owner,
-                    "name": name,
-                    "number": number,
-                    "cursor": cursor,
+
+    def scan():
+        cursor, rows, seen, cursors, total = None, [], set(), set(), None
+        for _ in range(100):
+            data = _api(
+                "graphql",
+                "POST",
+                {
+                    "query": query,
+                    "variables": {
+                        "owner": owner,
+                        "name": name,
+                        "number": number,
+                        "cursor": cursor,
+                    },
                 },
-            },
-        )
-        if data.get("errors"):
-            raise ValueError("review thread query failed")
-        repo = data["data"]["repository"]
-        if repo.get("databaseId") != REPOSITORY_ID:
-            raise ValueError("review repository identity changed")
-        result = repo["pullRequest"]["reviewThreads"]
-        nodes = result["nodes"]
-        if not isinstance(nodes, list) or any(
-            type(row.get("isResolved")) is not bool for row in nodes
-        ):
-            raise ValueError("invalid review thread page")
-        rows.extend(nodes)
-        page = result["pageInfo"]
-        if page["hasNextPage"] is False:
-            if len({row["id"] for row in rows}) != len(rows):
-                raise ValueError("review threads changed during pagination")
-            return rows
-        if not page.get("endCursor") or page["endCursor"] == cursor:
-            raise ValueError("review thread cursor did not advance")
-        cursor = page["endCursor"]
-    raise ValueError("review thread pagination limit exceeded")
+            )
+            if not isinstance(data, dict) or data.get("errors"):
+                raise ValueError("review thread query failed")
+            repo = (data.get("data") or {}).get("repository") or {}
+            pull = repo.get("pullRequest") or {}
+            if (
+                repo.get("databaseId") != REPOSITORY_ID
+                or pull.get("number") != number
+                or pull.get("headRefOid") != head
+            ):
+                raise ValueError("review repository or HEAD identity changed")
+            result = pull.get("reviewThreads") or {}
+            count, nodes, page = (
+                result.get("totalCount"),
+                result.get("nodes"),
+                result.get("pageInfo"),
+            )
+            if (
+                type(count) is not int
+                or count < 0
+                or total is not None
+                and count != total
+                or not isinstance(nodes, list)
+                or len(nodes) > 100
+                or not isinstance(page, dict)
+                or type(page.get("hasNextPage")) is not bool
+            ):
+                raise ValueError("invalid or changing review thread page")
+            total = count
+            for row in nodes:
+                if (
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("id"), str)
+                    or not row["id"]
+                    or row["id"] in seen
+                    or type(row.get("isResolved")) is not bool
+                    or type(row.get("isOutdated")) is not bool
+                ):
+                    raise ValueError("duplicate or malformed review thread")
+                seen.add(row["id"])
+                rows.append(row)
+            if len(rows) > total:
+                raise ValueError("review thread count exceeded")
+            if not page["hasNextPage"]:
+                if len(rows) != total:
+                    raise ValueError("incomplete review thread collection")
+                return rows
+            cursor = page.get("endCursor")
+            if not nodes or not isinstance(cursor, str) or not cursor or cursor in cursors:
+                raise ValueError("review thread cursor did not advance")
+            cursors.add(cursor)
+        raise ValueError("review thread pagination limit exceeded")
+
+    first, second = scan(), scan()
+    final = github(f"pulls/{number}")
+    if first != second or final.get("number") != number or final["head"]["sha"] != head:
+        raise ValueError("review evidence changed during collection")
+    return second
 
 
 def yesterday_main_pulls(now: datetime, read=github) -> dict[int, dict]:
@@ -170,11 +258,12 @@ _INTEGRATION_STATE_ERRORS = (
     TypeError,
     AttributeError,
     OSError,
+    subprocess.SubprocessError,
 )
 
 
 def _integration_pull(state, number, head_sha, read, read_threads, now):
-    from scripts.ci.para_pr_state import assert_live_snapshot
+    from scripts.ci.para_pr_state import assert_live_snapshot, integration_readiness
 
     snapshot = state["snapshot"]
     assert_live_snapshot(snapshot, read, read_threads, numbers=(number,), now=now)
@@ -202,7 +291,17 @@ def _integration_pull(state, number, head_sha, read, read_threads, now):
         raise CoordinationBlocked("integration CI or review evidence is not ready")
     if pull.get("draft") is not False or "hold-merge" in pull.get("labels", []):
         raise CoordinationBlocked("integration PR is draft or held")
+    integration_readiness(snapshot, pull)
     return pull
+
+
+def _require_integration_receipt(state, pull):
+    # No trusted producer/resolver currently maps the original task and semantic
+    # acceptance into the lifecycle contract. Stored JSON is not that authority.
+    record = state["lifecycle"].get(str(pull["number"]), {})
+    if record.get("state") != "READY_FOR_INTEGRATION":
+        raise CoordinationBlocked("independent_ready_for_integration_receipt_required")
+    raise CoordinationBlocked("independent_integration_receipt_adapter_unavailable")
 
 
 def _integration_paths(pull):
@@ -230,7 +329,7 @@ def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, 
     try:
         _, state = active["store"].read()
         check_claim(state, **active["binding"], paths=active["paths"], now=active["clock"]())
-        _integration_pull(
+        pull = _integration_pull(
             state,
             number,
             expected_head_sha,
@@ -238,9 +337,15 @@ def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, 
             active["read_threads"],
             active["clock"](),
         )
+        _require_integration_receipt(state, pull)
         # Network reads above may overlap a lease takeover or snapshot refresh.
         _, latest = active["store"].read()
-        check_claim(latest, **active["binding"], paths=active["paths"], now=active["clock"]())
+        lease = check_claim(
+            latest, **active["binding"], paths=active["paths"], now=active["clock"]()
+        )
+        remaining = datetime.fromisoformat(lease["expires_at"]) - active["clock"]()
+        if remaining < timedelta(seconds=45):
+            raise CoordinationBlocked("lease lacks a bounded write interval; renew explicitly")
     except _INTEGRATION_STATE_ERRORS as exc:
         return False, f"integration_state_blocked:{exc}"
     return True, "ok"
@@ -261,13 +366,14 @@ def integration_lease(
     read = github if read is None else read
     read_threads = github_review_threads if read_threads is None else read_threads
     store = GitHubStateStore(read) if store is None else store
-    clock = (lambda: datetime.now(UTC)) if clock is None else clock
+    clock = github_now if clock is None else clock
     revision, state = store.read()
     pull = _integration_pull(state, number, head_sha, read, read_threads, clock())
     paths, scopes = _integration_paths(pull)
     if dry_run:
         yield
         return
+    _require_integration_receipt(state, pull)
     claimed = claim(
         state,
         task_id="main-integration",
@@ -305,12 +411,16 @@ def integration_lease(
             raise CoordinationBlocked(reason)
         yield
     finally:
+        original_error = sys.exc_info()[1]
         _ACTIVE_INTEGRATION_LEASE.reset(context_token)
-        revision, current = store.read()
-        # Releasing does not authorise a merge or require main to stay unchanged.
-        # A refreshed/replaced lease must never be overwritten by this worker.
-        released = release(current, **binding, now=clock())
-        store.write(revision, released)
+        try:
+            revision, current = store.read()
+            released = release(current, **binding, now=clock())
+            store.write(revision, released)
+        except _INTEGRATION_STATE_ERRORS as cleanup_error:
+            if original_error is None:
+                raise
+            original_error.add_note(f"Lease release also blocked: {cleanup_error}")
 
 
 def process_integration_queue(
@@ -393,7 +503,9 @@ def report_yesterday() -> None:
             stream.write("\n".join(summary) + "\n")
 
 
-def engineering_command(args, *, read=github, read_threads=github_review_threads, store=None):
+def engineering_command(
+    args, *, read=github, read_threads=github_review_threads, store=None, clock=None
+):
     """Refresh full facts once; consumers fence the shared view against GitHub."""
     from scripts.ci.para_pr_state import (
         assert_live_snapshot,
@@ -401,27 +513,34 @@ def engineering_command(args, *, read=github, read_threads=github_review_threads
         lifecycle_transition,
     )
 
+    if clock is None and args.action in {"snapshot", "refresh"}:
+        read("")  # Seed the authenticated Date before starting collection.
+    clock = github_now if clock is None else clock
     snapshot = (
-        collect_snapshot(read, read_threads) if args.action in {"snapshot", "refresh"} else None
+        collect_snapshot(read, read_threads, clock=clock)
+        if args.action in {"snapshot", "refresh"}
+        else None
     )
     if args.action == "snapshot":
         return snapshot
     if args.action == "check" and not args.path:
         raise CoordinationBlocked("scope validation requires at least one changed path")
     store = store or GitHubStateStore(read)
-    now = datetime.now(UTC)
+    revision, state = None, None
     try:
         revision, state = store.read()
+        now = clock()
     except StateNotInitialized:
         if args.action != "refresh" or not args.initialize:
             raise
-        assert_live_snapshot(snapshot, read, read_threads, now=now)
-        revision = store.initialize(snapshot, now=now)
+        assert_live_snapshot(snapshot, read, read_threads, clock=clock)
+        revision = store.initialize(snapshot, now=clock())
         return {
             "status": "INITIALIZED",
             "revision": revision,
             "snapshot_id": snapshot["snapshot_id"],
         }
+    prior_state = state
     if args.action == "refresh":
         state = refresh_snapshot(state, snapshot, now=now)
     else:
@@ -432,8 +551,9 @@ def engineering_command(args, *, read=github, read_threads=github_review_threads
             else state["claims"].get(args.task, {}).get("source_pr")
         )
         assert_live_snapshot(
-            snapshot, read, read_threads, numbers=[source_pr] if source_pr else [], now=now
+            snapshot, read, read_threads, numbers=[source_pr] if source_pr else [], clock=clock
         )
+    now = clock()
     if args.action == "claim":
         state = claim(
             state,
@@ -498,16 +618,39 @@ def engineering_command(args, *, read=github, read_threads=github_review_threads
                 }
             )
     affected = [state["claims"][args.task]["source_pr"]] if args.action != "refresh" else []
-    assert_live_snapshot(snapshot, read, read_threads, numbers=[n for n in affected if n])
+    assert_live_snapshot(
+        snapshot, read, read_threads, numbers=[n for n in affected if n], clock=clock
+    )
     if args.action == "check":
         latest_revision, latest = store.read()
         if latest_revision != revision:
             raise CoordinationBlocked(
                 "coordination changed during live validation; reread before acting"
             )
-        check_claim(latest, **{**credentials, "now": datetime.now(UTC)}, paths=args.path)
+        check_claim(latest, **{**credentials, "now": clock()}, paths=args.path)
     else:
+        if args.action != "refresh":
+            lease = state["claims"][args.task]
+            final_binding = {
+                key: lease[key]
+                for key in (
+                    "task_id",
+                    "owner",
+                    "session",
+                    "token",
+                    "generation",
+                    "snapshot_id",
+                )
+            }
+            check_claim(
+                prior_state if args.action == "release" else state,
+                **final_binding,
+                paths=args.path,
+                now=clock(),
+            )
         revision = store.write(revision, state)
+        if args.action not in {"refresh", "release"}:
+            check_claim(state, **final_binding, paths=args.path, now=clock())
     result = {
         "status": "PASS",
         "action": args.action,
@@ -563,7 +706,15 @@ def main(argv=None) -> int:
     try:
         result = engineering_command(args)
         status = 0
-    except (CoordinationBlocked, GitHubAPIError, ValueError, OSError, KeyError) as error:
+    except (
+        CoordinationBlocked,
+        GitHubAPIError,
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as error:
         result, status = {"status": "BLOCKED", "reason": str(error)}, 1
     rendered = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     if args.output:

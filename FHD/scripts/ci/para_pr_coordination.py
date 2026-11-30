@@ -16,6 +16,7 @@ import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 REPOSITORY = "xcagi/XCMAX"
 REPOSITORY_ID = 1262665373
@@ -76,7 +77,7 @@ def _identifier(value: Any, label: str) -> str:
 
 
 def _sha(value: Any, label: str = "SHA") -> str:
-    if not isinstance(value, str) or not _SHA.fullmatch(value):
+    if not isinstance(value, str) or not _SHA.fullmatch(value) or value == "0" * 40:
         raise CoordinationBlocked(f"invalid {label}")
     return value
 
@@ -149,7 +150,7 @@ def validate_snapshot(
         _sha(pull.get("head_sha"), "snapshot PR head SHA")
         if pull.get("github_state") not in {"open", "closed"}:
             raise CoordinationBlocked("snapshot PR state is unknown")
-    if require_complete and snapshot["complete"] is not True:
+    if require_complete and (snapshot["complete"] is not True or snapshot["blockers"]):
         raise CoordinationBlocked("live snapshot is incomplete")
     if now is not None:
         age = (_now(now) - observed).total_seconds()
@@ -188,7 +189,7 @@ def scopes_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
-def _source(snapshot: dict, source_head: str, source_pr: int | None) -> None:
+def _source(snapshot: dict, source_head: str, source_pr: int | None) -> dict | None:
     _sha(source_head, "source head")
     if source_pr is None:
         if source_head == snapshot["main_sha"]:
@@ -206,6 +207,7 @@ def _source(snapshot: dict, source_head: str, source_pr: int | None) -> None:
     ]
     if not matches:
         raise CoordinationBlocked("source head is not a current main or open PR identity")
+    return matches[0]
 
 
 def validate_state(state: dict) -> None:
@@ -228,6 +230,7 @@ def validate_state(state: dict) -> None:
         raise CoordinationBlocked("invalid fencing epoch")
     _time(state.get("created_at"), "state created_at")
     _time(state.get("updated_at"), "state updated_at")
+    generations = set()
     for task_id, lease in state["claims"].items():
         _identifier(task_id, "task ID")
         if not isinstance(lease, dict) or lease.get("task_id") != task_id:
@@ -247,6 +250,15 @@ def validate_state(state: dict) -> None:
             raise CoordinationBlocked("lease scopes are not canonical")
         _sha(lease.get("main_sha"), "lease main SHA")
         _sha(lease.get("source_head"), "lease source head")
+        if lease["generation"] in generations:
+            raise CoordinationBlocked("duplicate lease generation")
+        generations.add(lease["generation"])
+        if lease.get("source_base") is not None:
+            base = lease["source_base"]
+            if not isinstance(base, dict) or set(base) != {"sha", "ref"}:
+                raise CoordinationBlocked("invalid source base binding")
+            _sha(base["sha"], "source base SHA")
+            _identifier(base["ref"], "source base ref")
         if not isinstance(lease.get("snapshot_id"), str) or not _DIGEST.fullmatch(
             lease["snapshot_id"]
         ):
@@ -325,7 +337,12 @@ def _current_binding(lease: dict, snapshot: dict) -> bool:
     if lease["main_sha"] != snapshot["main_sha"]:
         return False
     try:
-        _source(snapshot, lease["source_head"], lease.get("source_pr"))
+        pull = _source(snapshot, lease["source_head"], lease.get("source_pr"))
+        if pull is not None and lease.get("source_base") != {
+            "sha": pull.get("base_sha"),
+            "ref": pull.get("base_ref"),
+        }:
+            return False
     except CoordinationBlocked:
         return False
     return True
@@ -352,7 +369,15 @@ def claim(
         raise CoordinationBlocked("claim needs a fresh hexadecimal token of at least 32 characters")
     ttl = _ttl(ttl_seconds)
     paths = normalize_scopes(scopes)
-    _source(snapshot, source_head, source_pr)
+    pull = _source(snapshot, source_head, source_pr)
+    source_base = (
+        None
+        if pull is None
+        else {
+            "sha": _sha(pull.get("base_sha"), "source base SHA"),
+            "ref": _identifier(pull.get("base_ref"), "source base ref"),
+        }
+    )
     for existing in state["claims"].values():
         if existing["token"] == token:
             raise CoordinationBlocked("claim token has already been used")
@@ -362,12 +387,15 @@ def claim(
             continue
         if _time(existing["renewed_at"], "renewed_at") > _now(now):
             raise CoordinationBlocked("existing lease timestamp is from the future")
-        if not _current_binding(existing, snapshot):
-            continue
+        # Drift fences writes but cannot release another task's live scope.
         if existing["task_id"] == task_id:
-            raise LeaseConflict("task already has a current owner; renew the existing lease")
+            if _current_binding(existing, snapshot):
+                raise LeaseConflict("task already has a current owner; renew the existing lease")
+            continue
         if any(scopes_overlap(left, right) for left in paths for right in existing["scopes"]):
             raise LeaseConflict(f"scope is owned by task {existing['task_id']}")
+        if source_pr is not None and existing.get("source_pr") == source_pr:
+            raise LeaseConflict(f"source PR is owned by task {existing['task_id']}")
     result = copy.deepcopy(state)
     result["epoch"] += 1
     previous = result["claims"].get(task_id)
@@ -379,6 +407,7 @@ def claim(
         "main_sha": snapshot["main_sha"],
         "source_head": source_head,
         "source_pr": source_pr,
+        "source_base": source_base,
         "snapshot_id": snapshot_id,
         "generation": result["epoch"],
         "token": token,
@@ -543,6 +572,44 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
+def _validate_progress(previous: dict, state: dict) -> None:
+    """A fresh ref cannot authorize dropping another worker's history or fence."""
+    old_events = previous["events"]
+    if (
+        state["epoch"] < previous["epoch"]
+        or state["created_at"] != previous["created_at"]
+        or _time(state["updated_at"], "updated_at") < _time(previous["updated_at"], "updated_at")
+        or state["events"][: len(old_events)] != old_events
+        or len(state["events"]) <= len(old_events)
+        or _time(state["snapshot"]["observed_at"], "observed_at")
+        < _time(previous["snapshot"]["observed_at"], "observed_at")
+        or not previous["claims"].keys() <= state["claims"].keys()
+        or not previous["lifecycle"].keys() <= state["lifecycle"].keys()
+    ):
+        raise CompareAndSwapConflict("state epoch, records or audit history regressed")
+    mutable = {"expires_at", "renewed_at", "released_at", "status", "snapshot_id"}
+    for task_id, lease in state["claims"].items():
+        old = previous["claims"].get(task_id)
+        if old and lease["generation"] == old["generation"]:
+            immutable = (old.keys() | lease.keys()) - mutable
+            if (
+                any(lease.get(key) != old.get(key) for key in immutable)
+                or old["status"] == "RELEASED"
+                and lease["status"] != "RELEASED"
+                or _time(lease["renewed_at"], "renewed_at") < _time(old["renewed_at"], "renewed_at")
+            ):
+                raise CompareAndSwapConflict(
+                    "lease identity or renewal changed without a new fence"
+                )
+        elif lease["generation"] <= previous["epoch"]:
+            raise CompareAndSwapConflict("lease generation was reused or regressed")
+    for number, old in previous["lifecycle"].items():
+        new = state["lifecycle"][number]
+        before, after = old.get("events", []), new.get("events", [])
+        if after[: len(before)] != before or new != old and len(after) <= len(before):
+            raise CompareAndSwapConflict("lifecycle history regressed")
+
+
 class GitHubStateStore:
     """A fixed Git ref, with immutable parent commits as a compare-and-swap fence.
 
@@ -622,6 +689,8 @@ class GitHubStateStore:
         except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CoordinationBlocked("engineering state cannot be decoded") from exc
         validate_state(state)
+        if self._ref() != revision:
+            raise CompareAndSwapConflict("state changed during read; reread it")
         return revision, state
 
     def _commit(self, state: dict, parent: str | None) -> str:
@@ -649,7 +718,7 @@ class GitHubStateStore:
             "git/commits",
             method="POST",
             body={
-                "message": "chore(coordination): record shared engineering state",
+                "message": f"chore(coordination): record shared engineering state {uuid4().hex}",
                 "tree": tree_sha,
                 "parents": parents,
             },
@@ -669,7 +738,8 @@ class GitHubStateStore:
             pass
         else:
             raise CompareAndSwapConflict("engineering state already exists; reread it")
-        commit_sha = self._commit(new_state(snapshot, now=now), None)
+        state = new_state(snapshot, now=now)
+        commit_sha = self._commit(state, None)
         try:
             ref = self.api(
                 "git/refs",
@@ -682,14 +752,21 @@ class GitHubStateStore:
             raise
         if (ref.get("object") or {}).get("sha") != commit_sha:
             raise CoordinationBlocked("initialization receipt is uncertain; reread state")
-        return commit_sha
+        return self._readback(commit_sha, state)
+
+    def _readback(self, revision: str, state: dict) -> str:
+        observed, contents = self.read()
+        if observed != revision or contents != state:
+            raise CompareAndSwapConflict("write no longer matches its exact readback")
+        return revision
 
     def write(self, expected_revision: str, state: dict) -> str:
         _sha(expected_revision, "expected state revision")
         validate_state(state)
-        self._repository()
-        if self._ref() != expected_revision:
+        current, previous = self.read()
+        if current != expected_revision:
             raise CompareAndSwapConflict("state revision changed; reread and recompute")
+        _validate_progress(previous, state)
         commit_sha = self._commit(state, expected_revision)
         try:
             ref = self.api(
@@ -705,4 +782,4 @@ class GitHubStateStore:
             raise
         if (ref.get("object") or {}).get("sha") != commit_sha:
             raise CoordinationBlocked("write receipt is uncertain; reread state")
-        return commit_sha
+        return self._readback(commit_sha, state)

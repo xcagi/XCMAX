@@ -141,6 +141,48 @@ def test_candidate_execution_and_publication_have_separate_credentials():
     )
 
 
+@pytest.mark.parametrize(
+    "path", ["FHD/.github/workflows/ci-cd.yml", ".github/workflows/fhd-ci-cd.yml"]
+)
+@pytest.mark.parametrize(
+    "name", ["docker-build-fhd-api-pr", "docker-build-fhd-api", "release-verify"]
+)
+def test_release_work_requires_successful_direct_gates_after_classified_skip(path, name):
+    job = workflow(path)["jobs"][name]
+    dependencies = [
+        "backend-test",
+        "frontend-test",
+        "frontend-e2e",
+        "browser-agent-integration",
+        *([] if name == "release-verify" else ["security-scan", "container-scan"]),
+        "pack-verify",
+        "arch-fitness",
+    ]
+    assert job["needs"] == dependencies
+    # A verified aggregate can succeed after a legally skipped shard. Avoid the
+    # implicit ancestor success() check without admitting any failed direct gate.
+    condition = " ".join(job["if"].split())
+    prefix = "${{ !cancelled() && " + " && ".join(
+        f"needs.{dependency}.result == 'success'" for dependency in dependencies
+    )
+    assert condition.startswith(prefix + " && ")
+    expected_branches = {
+        "docker-build-fhd-api-pr": (
+            "github.event_name != 'schedule' && "
+            "!(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/FHD/v')) && "
+        ),
+        "docker-build-fhd-api": (
+            "github.event_name != 'schedule' && github.event_name != 'pull_request' && "
+            "(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/FHD/v')) && "
+        ),
+        "release-verify": "",
+    }
+    assert condition.removeprefix(prefix + " && ") == (
+        expected_branches[name] + "needs.backend-test.outputs.skip != 'true' }}"
+    )
+    assert not job.get("continue-on-error", False)
+
+
 def test_privileged_review_and_scan_load_only_the_protected_controller():
     review_workflow = workflow(".github/workflows/fhd-ai-review.yml")
     assert review_workflow["on"]["pull_request"]["branches"] == ["main"]

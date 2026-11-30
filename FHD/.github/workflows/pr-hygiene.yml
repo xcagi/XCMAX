@@ -1,31 +1,76 @@
 name: pr-hygiene
 
-# Age is a backlog signal, never authorization to discard unintegrated work.
-# Read shared engineering state and report commit-bound review candidates.
-# Closing PRs and deleting refs require coordinated receipts and writer fencing;
-# neither mutation is offered here. Labels are advisory, not ownership leases.
+# Refresh shared facts from trusted main; age never authorizes discarding work.
+# Labels remain advisory. This workflow cannot close PRs or delete branches.
 on:
   schedule:
-    - cron: "45 13 * * *"  # 每天 21:45（北京时间）
+    - cron: "*/15 * * * *"
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review, closed]
   workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: read
-  issues: write
+  checks: read
+  statuses: read
+  issues: read
 
 concurrency:
   group: pr-hygiene
   cancel-in-progress: false
 
 jobs:
-  pr-hygiene:
-    if: github.ref == 'refs/heads/main'
+  refresh-engineering-state:
+    if: >-
+      github.repository == 'xcagi/XCMAX' &&
+      (github.event_name == 'pull_request_target' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          repository: xcagi/XCMAX
+          ref: main
+          persist-credentials: false
+      - name: Refresh the shared coordination view
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 FHD/scripts/ci/para_pr_integration.py refresh --initialize
+          --output "${RUNNER_TEMP}/engineering-state.json"
+      - name: Preserve refresh evidence, including blocked reads
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engineering-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/engineering-state.json
+          if-no-files-found: error
+
+  pr-hygiene:
+    needs: refresh-engineering-state
+    if: >-
+      github.repository == 'xcagi/XCMAX' &&
+      (github.event_name == 'pull_request_target' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: xcagi/XCMAX
+          ref: main
           persist-credentials: false
       - name: Read engineering state and retain unverified work
         env:

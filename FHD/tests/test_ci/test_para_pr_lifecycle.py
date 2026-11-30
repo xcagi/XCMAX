@@ -174,6 +174,18 @@ def test_receipt_resolution_error_is_blocked():
         transition("MERGED", case("MERGED"), resolver=Mock(side_effect=RuntimeError("offline")))
 
 
+def test_unexpected_receipt_failure_propagates_instead_of_returning_an_advanced_state():
+    data = case("MERGED")
+    before = deepcopy(data)
+    with pytest.raises(ArithmeticError, match="unexpected resolver failure"):
+        transition(
+            "MERGED",
+            data,
+            resolver=Mock(side_effect=ArithmeticError("unexpected resolver failure")),
+        )
+    assert data == before
+
+
 @pytest.mark.parametrize("target", DELIVERY_STATES)
 @pytest.mark.parametrize("section", ["required_tests", "semantic_safety"])
 @pytest.mark.parametrize("status", ["FAIL", "BLOCKED", "UNKNOWN", True, None])

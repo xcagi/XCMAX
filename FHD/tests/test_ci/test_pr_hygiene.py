@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import runpy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -423,18 +424,70 @@ def test_cli_records_expired_shared_snapshot_as_blocked(tmp_path):
     assert api.calls == [] and api.writes == []
 
 
-def test_workflow_reduces_write_permissions_and_preserves_readback_artifact():
-    source = ROOT / "FHD/.github/workflows/pr-hygiene.yml"
-    workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
-    assert workflow["permissions"] == {
+@pytest.mark.parametrize(
+    "relative", ["FHD/.github/workflows/pr-hygiene.yml", ".github/workflows/fhd-pr-hygiene.yml"]
+)
+def test_workflow_reduces_write_permissions_and_preserves_readback_artifact(relative):
+    workflow = yaml.load((ROOT / relative).read_text(), Loader=yaml.BaseLoader)
+    read_permissions = {
         "contents": "read",
         "pull-requests": "read",
-        "issues": "write",
+        "checks": "read",
+        "statuses": "read",
+        "issues": "read",
     }
-    job = workflow["jobs"]["pr-hygiene"]
-    assert job["if"] == "github.ref == 'refs/heads/main'"
-    commands = "\n".join(step.get("run", "") for step in job["steps"])
-    assert "pr_hygiene.py --apply-labels" in commands
-    assert "DELETE" not in commands and '"state": "closed"' not in commands
-    upload = next(step for step in job["steps"] if "upload-artifact" in step.get("uses", ""))
-    assert upload["if"] == "always()" and upload["with"]["if-no-files-found"] == "error"
+    assert workflow["permissions"] == read_permissions
+    assert set(workflow["jobs"]) == {"refresh-engineering-state", "pr-hygiene"}
+    refresh, hygiene_job = (
+        workflow["jobs"]["refresh-engineering-state"],
+        workflow["jobs"]["pr-hygiene"],
+    )
+    assert refresh["permissions"] == {**read_permissions, "contents": "write"}
+    assert hygiene_job["permissions"] == {**read_permissions, "issues": "write"}
+    assert hygiene_job["needs"] == "refresh-engineering-state"
+    for name, job in workflow["jobs"].items():
+        assert job["if"] == (
+            "github.repository == 'xcagi/XCMAX' && "
+            "(github.event_name == 'pull_request_target' || github.ref == 'refs/heads/main')"
+        )
+        assert "continue-on-error" not in job and not job["if"].startswith("always()")
+        checkouts = [step for step in job["steps"] if "actions/checkout@" in step.get("uses", "")]
+        assert len(checkouts) == 1
+        assert checkouts[0]["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+        assert checkouts[0]["with"] == {
+            "repository": REPOSITORY,
+            "ref": "main",
+            "persist-credentials": "false",
+        }
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        assert "DELETE" not in commands and '"state": "closed"' not in commands
+        assert "github.event." not in commands and "|| true" not in commands
+        assert all("continue-on-error" not in step for step in job["steps"])
+        upload = next(step for step in job["steps"] if "upload-artifact@" in step.get("uses", ""))
+        assert upload["if"] == "always()" and upload["with"]["if-no-files-found"] == "error"
+        filename = "engineering-state" if name == "refresh-engineering-state" else "pr-hygiene"
+        assert upload["with"]["path"] == "${{ runner.temp }}/" + filename + ".json"
+    refresh_commands = "\n".join(step.get("run", "") for step in refresh["steps"])
+    assert "para_pr_integration.py refresh --initialize" in refresh_commands
+    assert '--output "${RUNNER_TEMP}/engineering-state.json"' in refresh_commands
+    hygiene_commands = "\n".join(step.get("run", "") for step in hygiene_job["steps"])
+    assert "pr_hygiene.py --apply-labels" in hygiene_commands
+
+
+def test_workflow_refreshes_scheduled_and_stacked_pr_events_without_pr_code():
+    source = (ROOT / "FHD/.github/workflows/pr-hygiene.yml").read_text()
+    workflow = yaml.load(source, Loader=yaml.BaseLoader)
+    assert workflow["on"]["schedule"] == [{"cron": "*/15 * * * *"}]
+    assert workflow["on"]["pull_request_target"] == {
+        "types": ["opened", "reopened", "synchronize", "edited", "ready_for_review", "closed"]
+    }
+    assert "workflow_dispatch" in workflow["on"] and "pull_request" not in workflow["on"]
+    assert workflow["concurrency"] == {"group": "pr-hygiene", "cancel-in-progress": "false"}
+    assert "github.event.pull_request" not in source
+
+
+def test_hygiene_root_mirror_is_generated_by_the_existing_publisher():
+    publisher = runpy.run_path(str(ROOT / "scripts/dev/publish_ci_workflows_to_root.py"))
+    name, expected = publisher["_render_fhd"](ROOT / "FHD/.github/workflows/pr-hygiene.yml")
+    assert name == "fhd-pr-hygiene.yml"
+    assert (ROOT / ".github/workflows" / name).read_text() == expected

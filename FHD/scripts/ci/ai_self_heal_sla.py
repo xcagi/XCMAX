@@ -507,6 +507,14 @@ class GitHubClient:
         """
         if self.branch_update_client is None:
             return False, "branch_update_token_missing"
+        if not _valid_sha(expected_head_sha):
+            return False, "invalid_head_sha"
+        if _is_managed_repository(self.repo):
+            from scripts.ci.para_pr_integration import check_integration_lease
+
+            leased, reason = check_integration_lease(pr_number, expected_head_sha)
+            if not leased:
+                return False, reason
         url = f"{GITHUB_API}/repos/{self.repo}/pulls/{pr_number}/update-branch"
         resp = self.branch_update_client.put(url, json={"expected_head_sha": expected_head_sha})
         if resp.status_code == 202:
