@@ -87,7 +87,8 @@ def resume_error(
 ) -> str:
     if error := run_lifecycle.continuation_conversation_error(binding.run, binding.context):
         return error
-    if model_unsettled(binding.metadata):
+    metadata = binding.metadata
+    if model_unsettled(metadata):
         return "原模型请求或计量结果尚待核对，禁止自动恢复"
     for row in rows:
         if receipt_state(row) == "unknown":
@@ -95,7 +96,7 @@ def resume_error(
         child_id = str(row.get("child_run_id") or "")
         child = store.repository.get(child_id) if child_id else None
         if child is not None and child.status in {"failed", "blocked"}:
-            original = binding.metadata.get("calls", {}).get(str(row.get("call_id")))
+            original = metadata.get("calls", {}).get(str(row.get("call_id")))
             no_effect = (
                 _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
                 if len(child.steps) == len(child.tool_calls) == 1
@@ -261,7 +262,10 @@ def read_call_receipt(
     store: XiaoxBindingStore, binding: XiaoxBinding, call: dict[str, Any]
 ) -> dict[str, Any]:
     """Read business truth, never turn completion or MCP transport success."""
-    store._validate_goal(binding.run, binding.metadata)
+    # Borrow the existing detached host snapshot read-only. Copying its whole
+    # call ledger for every child makes collection work grow quadratically.
+    metadata = binding.run.metadata["xiaox_runtime"]
+    store._validate_goal(binding.run, metadata)
     if (call.get("tool_id"), call.get("action")) == ("xcmax_workflow", "execute"):
         return {**_unknown(call), "error_code": "retired_runtime_contract"}
     child_run_id = str(call.get("child_run_id") or "")
@@ -279,7 +283,6 @@ def read_call_receipt(
                 return _unknown(call)
             child = store.repository.get(task.active_run_id)
     if child is None:
-        metadata = binding.metadata
         if (
             not child_run_id
             and call.get("state") == "claimed"

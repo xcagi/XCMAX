@@ -38,6 +38,9 @@ def _source(
     tool_id="result_fixture",
     action="read",
     value=None,
+    output=None,
+    spec=None,
+    status="completed",
 ):
     identity = f"run-result-{index}"
     context = {
@@ -53,8 +56,10 @@ def _source(
         action=action,
         params=params or {"index": index},
         attempt_count=1,
-        status="completed",
-        output={"success": True, "data": {"index": index if value is None else value}},
+        status=status,
+        output=copy.deepcopy(output)
+        if output is not None
+        else {"success": True, "data": {"index": index if value is None else value}},
     )
     call = ToolCall(
         step.step_id,
@@ -62,7 +67,7 @@ def _source(
         step.tool_id,
         step.action,
         params=copy.deepcopy(step.params),
-        status="completed",
+        status=status,
         output=copy.deepcopy(step.output),
         metadata={"attempt_count": 1},
     )
@@ -70,7 +75,7 @@ def _source(
         user_id=str(context["user_id"]),
         message="read original result",
         run_id=identity,
-        status="completed",
+        status=status,
         steps=[step],
         tool_calls=[call],
         final_output=copy.deepcopy(step.output),
@@ -92,13 +97,15 @@ def _source(
             },
         },
     )
-    spec = ToolActionSpecV2(
+    spec = spec or ToolActionSpecV2(
         tool_id=step.tool_id,
         action=step.action,
         read_only=True,
         policy={"result_semantics": "control" if control else "factual"},
         output_schema={"type": "object", "required": ["success"]},
     )
+    # Real readback requires the host's execution address as well as actor scope.
+    context = {**context, "run_id": run.run_id, "step_id": step.step_id, "node_id": step.node_id}
     freeze_verification_contract(run, step, call, spec, context)
     bind_execution_receipt(call)
     verify_step_result(run=run, step=step, call=call, context=context)
@@ -427,6 +434,227 @@ def test_hierarchy_thousand_call_aliases_share_one_original_readback_and_budget(
     assert store.receipt_snapshot(run.run_id) == rows
     cas.assert_not_called()
     assert store.get(run.run_id).run.metadata["ai_cost_units_total"] == 1
+
+
+def _real_sql_receipt_batch(actor, count, *, no_effect=False):
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.db.models.product import Product
+    from app.infrastructure.tenant_scope import owned_tenant_scope
+    from app.utils.json_safe import json_safe
+
+    store, parent, grant = make_binding(actor)
+    with owned_tenant_scope(actor.tenant_id), actor.factory.begin() as db:
+        products = [
+            Product(tenant_id=actor.tenant_id, name=f"Original {index}", model_number=f"P-{index}")
+            for index in range(count)
+        ]
+        db.add_all(products)
+        db.flush()
+        originals = [
+            json_safe(
+                {column.name: getattr(row, column.name) for column in Product.__table__.columns}
+            )
+            for row in products
+        ]
+    calls, children = {}, []
+    spec = get_tool_action_spec("business_db", "read")
+    assert spec is not None and spec.read_only
+    for index, original in enumerate(originals):
+        output = (
+            {
+                "success": False,
+                "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+            }
+            if no_effect
+            else {"success": True, "data": [original]}
+        )
+        child = _source(
+            f"sql-{index}",
+            parent,
+            context=actor.context,
+            tool_id="business_db",
+            action="read",
+            params={"entity": "products", "id": original["id"]},
+            output=output,
+            spec=spec,
+            status="failed" if no_effect else "completed",
+        )
+        if not no_effect:
+            report = child.tool_calls[0].metadata["verification"]
+            assert report["status"] == "verified", report
+            assert any(
+                check["source"] == "business_readback" and check["status"] == "passed"
+                for check in report["checks"]
+            )
+        child.metadata["ai_cost_units_total"] = 0 if no_effect else 1
+        children.append(child)
+        calls[f"c{index:04d}"] = {
+            "child_task_id": child.metadata["task_context"]["task_id"],
+            "child_run_id": child.run_id,
+            "fingerprint": canonical_digest(
+                {"tool_id": "business_db", "action": "read", "params": child.steps[0].params}
+            ),
+            "tool_id": "business_db",
+            "action": "read",
+            "params": copy.deepcopy(child.steps[0].params),
+            "generation": grant.binding.metadata["generation"],
+            "created_at": f"{index:04d}",
+            "state": "submitted",
+            "receipt": {},
+            "read_only": True,
+            "reservation_units": 1,
+            "reservation_state": "reserved",
+        }
+    with store.repository.transaction() as db:
+        for child in children:
+            store.repository.save_in_session(db, child)
+    calls["alias"] = copy.deepcopy(calls["c0000"])
+
+    def register(run, metadata):
+        metadata["calls"] = calls
+        run.metadata.update(
+            ai_cost_budget_units=count + 1, ai_cost_units_total=0, reserved_cost_units=count
+        )
+
+    store.update(parent.run_id, register)
+    return store, parent, calls, originals
+
+
+def _bound_parent_metadata_copies(monkeypatch, parent_id, call_count):
+    from app.infrastructure.xiaox.binding import XiaoxBinding
+
+    original = XiaoxBinding.metadata.fget
+    copied = {"call_rows": 0}
+
+    def read(binding):
+        value = original(binding)
+        if binding.run_id == parent_id:
+            copied["call_rows"] += len(value.get("calls", {}))
+            # A complete batch may copy its input/output a bounded number of
+            # times. It must not recopy C parent rows for each of U children.
+            assert copied["call_rows"] <= 4 * call_count, (
+                "whole-parent metadata copy work exceeded the linear batch budget",
+                copied["call_rows"],
+                call_count,
+            )
+        return value
+
+    monkeypatch.setattr(XiaoxBinding, "metadata", property(read))
+    return copied
+
+
+def test_real_sql_thousand_distinct_receipts_bound_parent_copy_work(monkeypatch, trusted_actor):
+    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+    from app.db.models.product import Product
+    from app.infrastructure.tenant_scope import owned_tenant_scope
+    from app.utils.json_safe import json_safe
+
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(role="admin")
+    store, parent, original_calls, original_products = _real_sql_receipt_batch(actor, 1000)
+    task_ids = {call["child_task_id"] for call in original_calls.values()}
+    child_ids = {call["child_run_id"] for call in original_calls.values()}
+    with owned_tenant_scope(actor.tenant_id), actor.factory() as db:
+        assert (
+            db.query(AgentTaskRecord).filter(AgentTaskRecord.task_id.in_(task_ids)).count() == 1000
+        )
+        assert db.query(AgentRunRecord).filter(AgentRunRecord.run_id.in_(child_ids)).count() == 1000
+    frozen_parent = store.repository.get(parent.run_id)
+    copied = _bound_parent_metadata_copies(monkeypatch, parent.run_id, len(original_calls))
+    original_cas = SQLAlchemyAgentRunRepository.save_if_unchanged
+    commits = []
+
+    def count_cas(repository, current, previous, **kwargs):
+        if current.run_id == parent.run_id:
+            commits.append(current.run_id)
+        return original_cas(repository, current, previous, **kwargs)
+
+    monkeypatch.setattr(SQLAlchemyAgentRunRepository, "save_if_unchanged", count_cas)
+    rows = store.receipt_snapshot(parent.run_id)
+    assert len(rows) == 1001 and commits == [parent.run_id]
+    assert {row["child_task_id"] for row in rows} == task_ids
+    assert {row["child_run_id"] for row in rows} == child_ids
+    for row in rows:
+        assert all(
+            row[key] == original_calls[row["call_id"]][key]
+            for key in (
+                "child_task_id",
+                "child_run_id",
+                "fingerprint",
+                "tool_id",
+                "action",
+                "params",
+                "generation",
+            )
+        )
+        receipt = row["receipt"]
+        assert (
+            receipt["verified"] and receipt["contract_checked"] and receipt["status"] == "completed"
+        )
+        assert receipt["result_manifest"]["complete"]
+        assert [source["run_id"] for source in receipt["result_manifest"]["sources"]] == [
+            row["child_run_id"]
+        ]
+    settled = store.repository.get(parent.run_id)
+    assert settled.metadata["ai_cost_units_total"] == 1000
+    assert settled.metadata["reserved_cost_units"] == 0
+    for key in ("runtime_goal_contract", "runtime_goal_digest", "runtime_context"):
+        assert settled.metadata[key] == frozen_parent.metadata[key]
+    before_reopen = settled.to_dict()
+    copied["call_rows"] = 0
+    commits.clear()
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    assert reopened.receipt_snapshot(parent.run_id) == rows
+    assert commits == [] and reopened.repository.get(parent.run_id).to_dict() == before_reopen
+    with owned_tenant_scope(actor.tenant_id), actor.factory() as db:
+        observed = [
+            json_safe(
+                {column.name: getattr(row, column.name) for column in Product.__table__.columns}
+            )
+            for row in db.query(Product).order_by(Product.id)
+        ]
+    assert observed == original_products  # receipt collection cannot replay a business write
+
+
+def test_real_sql_resume_failures_bound_parent_copy_work(monkeypatch, trusted_actor):
+    from app.infrastructure.xiaox.receipts import resume_error
+
+    store, parent, calls, _ = _real_sql_receipt_batch(
+        trusted_actor(role="admin"), 8, no_effect=True
+    )
+    rows = store.receipt_snapshot(parent.run_id)
+    assert len(rows) == 9 and all(row["receipt"]["status"] == "failed" for row in rows)
+    assert all(row["receipt"]["execution"]["committed"] is False for row in rows)
+    before = store.repository.get(parent.run_id).to_dict()
+    _bound_parent_metadata_copies(monkeypatch, parent.run_id, len(calls))
+    assert resume_error(store, store.get(parent.run_id), rows) == ""
+    assert store.repository.get(parent.run_id).to_dict() == before
+
+
+def test_real_receipt_read_preserves_binding_snapshot_and_return_ownership(
+    monkeypatch, trusted_actor
+):
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    store, parent, _, _ = _real_sql_receipt_batch(trusted_actor(role="admin"), 2)
+    store.receipt_snapshot(parent.run_id)
+    binding = store.get(parent.run_id)
+    call = binding.run.metadata["xiaox_runtime"]["calls"]["c0000"]
+    before = copy.deepcopy(binding.run.to_dict())
+    child_before = copy.deepcopy(store.repository.get(call["child_run_id"]).to_dict())
+    receipt = read_call_receipt(store, binding, call)
+    assert receipt["verified"] is True
+    assert binding.run.to_dict() == before
+    # A consumer may edit its returned representation without changing the
+    # supplied binding, its original persisted receipt or the child SQL row.
+    receipt["tool_calls"][0]["output"]["data"][0]["name"] = "Consumer edit"
+    receipt["result_manifest"]["sources"][0]["evidence"][0]["output"]["data"][0]["name"] = (
+        "Another consumer edit"
+    )
+    assert binding.run.to_dict() == before
+    assert store.repository.get(parent.run_id).to_dict() == before
+    assert store.repository.get(call["child_run_id"]).to_dict() == child_before
 
 
 @pytest.mark.parametrize(

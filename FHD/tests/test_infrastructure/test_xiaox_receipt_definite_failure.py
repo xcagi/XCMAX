@@ -8,11 +8,11 @@ from unittest.mock import Mock
 import pytest
 
 from app.application.agent_orchestrator import result_verification
-from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
+from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.infrastructure.xiaox import receipts
-from app.infrastructure.xiaox.binding import XiaoxBindingStore
+from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
 
 
 @pytest.mark.parametrize(
@@ -95,7 +95,6 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = child
     binding = _receipt_binding()
-    binding.run_id = "parent"
     result = receipts.read_call_receipt(
         XiaoxBindingStore(repository),
         binding,
@@ -108,15 +107,22 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
 
 
 def _receipt_binding():
-    return SimpleNamespace(
-        run=SimpleNamespace(user_id="owner", metadata={"runtime_context": {"tenant_id": "tenant"}}),
-        metadata={
-            "version": 1,
-            "generation": 1,
-            "coordinator_active": True,
-            "revoked": False,
-            "expires_at": 10**12,
-        },
+    return XiaoxBinding(
+        AgentRun(
+            user_id="owner",
+            message="Read the original persisted receipt",
+            run_id="parent",
+            metadata={
+                "runtime_context": {"tenant_id": "tenant"},
+                "xiaox_runtime": {
+                    "version": 1,
+                    "generation": 1,
+                    "coordinator_active": True,
+                    "revoked": False,
+                    "expires_at": 10**12,
+                },
+            },
+        )
     )
 
 
