@@ -63,11 +63,51 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           python "$RUNNER_TEMP/fix-pr3731-xsender-grid.py"
           cd FHD/frontend
+          original_sha="$(sha512sum compat-x-sender.tgz | cut -d' ' -f1)"
           npm pack x-sender@1.4.6 --ignore-scripts --pack-destination "$RUNNER_TEMP"
           python scripts/vendor_x_sender.py "$RUNNER_TEMP/x-sender-1.4.6.tgz" compat-x-sender.tgz
           python scripts/vendor_x_sender.py "$RUNNER_TEMP/x-sender-1.4.6.tgz" "$RUNNER_TEMP/compat-x-sender-repeat.tgz"
           cmp compat-x-sender.tgz "$RUNNER_TEMP/compat-x-sender-repeat.tgz"
-          npm install --package-lock-only --ignore-scripts
+          rebuilt_sha="$(sha512sum compat-x-sender.tgz | cut -d' ' -f1)"
+          test "$rebuilt_sha" != "$original_sha"
+          python - <<'PY'
+          from __future__ import annotations
+
+          import base64
+          import hashlib
+          import json
+          import tarfile
+          from pathlib import Path
+
+          archive = Path("compat-x-sender.tgz")
+          with tarfile.open(archive, "r:gz") as package:
+              manifest_file = package.extractfile("package/package.json")
+              esm_file = package.extractfile("package/lib/XSender.mjs")
+              umd_file = package.extractfile("package/lib/XSender.umd.js")
+              if manifest_file is None or esm_file is None or umd_file is None:
+                  raise SystemExit("rebuilt x-sender archive is missing required members")
+              manifest = json.load(manifest_file)
+              esm = esm_file.read().decode("utf-8")
+              umd = umd_file.read().decode("utf-8")
+          if manifest.get("version") != "1.4.6-xcagi.2":
+              raise SystemExit(f"unexpected rebuilt version: {manifest.get('version')!r}")
+          for label, source in (("esm", esm), ("umd", umd)):
+              if "xcagiText" not in source or '"Grid"===s.type' not in source:
+                  raise SystemExit(f"{label} archive member lacks the grid normalization patch")
+
+          integrity = "sha512-" + base64.b64encode(hashlib.sha512(archive.read_bytes()).digest()).decode()
+          lock_path = Path("package-lock.json")
+          lock = json.loads(lock_path.read_text(encoding="utf-8"))
+          entry = lock["packages"]["node_modules/x-sender"]
+          if entry.get("version") != "1.4.6-xcagi.1":
+              raise SystemExit(f"unexpected prior lock version: {entry.get('version')!r}")
+          if entry.get("resolved") != "file:compat-x-sender.tgz":
+              raise SystemExit(f"unexpected x-sender lock source: {entry.get('resolved')!r}")
+          entry["version"] = "1.4.6-xcagi.2"
+          entry["integrity"] = integrity
+          lock_path.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps({"version": entry["version"], "integrity": integrity}))
+          PY
           npx prettier --write src/utils/xSenderLifecycle.test.ts
           cd ../..
           rm "$REPAIR_SCRIPT_PATH" "$WORKFLOW_PATH"
