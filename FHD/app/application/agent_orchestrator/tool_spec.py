@@ -117,7 +117,11 @@ class ToolActionSpecV2:
                 trusted_workbook_reader,
             )
 
-            if trusted_workbook_reader(params):
+            from app.application.agent_orchestrator.verification_development import (
+                trusted_development_reader,
+            )
+
+            if trusted_workbook_reader(params) or trusted_development_reader(params):
                 return True
         return (
             bool(self.read_only_if_unset)

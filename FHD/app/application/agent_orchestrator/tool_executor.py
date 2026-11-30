@@ -608,6 +608,15 @@ class AgentToolExecutor:
         )
         if approval_denied is not None:
             return approval_denied
+        from app.application.agent_orchestrator.verification_development import (
+            development_action,
+            development_preflight,
+        )
+
+        if (validation.tool_id, validation.action) == ("employee", "execute") and development_action(params)[1]:
+            runtime_context, development_denied = development_preflight(step, dict(runtime_context or {}))
+            if development_denied is not None:
+                return _pre_dispatch_refusal(development_denied)
         employee_denied = _employee_runtime_gate_denial(
             validation.tool_id, validation.action or step.action, params, context
         )

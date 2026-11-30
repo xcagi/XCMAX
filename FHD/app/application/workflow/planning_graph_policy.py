@@ -140,6 +140,13 @@ def effective_execution_policy(
     if (tool_id, action) == ("employee", "execute"):
         from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
 
+        from app.application.agent_orchestrator.verification_development import (
+            development_execution_policy,
+        )
+
+        development = development_execution_policy(params)
+        if development is not None:
+            return normalize_workflow_risk(development[0], default="high"), development[1]
         if trusted_workbook_reader(params):
             return "low", True
     return normalized, bool(idempotent)
