@@ -1,0 +1,141 @@
+name: Merge PR 3872 onto current main
+
+on:
+  push:
+    branches:
+      - codex/merge-pr3872-main-20261201-v2
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merge-pr3872-main-20261201-v2
+  cancel-in-progress: false
+
+jobs:
+  merge-verify-publish:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      SOURCE_HEAD: 6c4c4a4440f30834bfdffacd2dcfaa1001e47936
+      BASE_SHA: d2704d21d075fba97ca3d4813c6e54b65f174a40
+      EXPECTED_MAIN: 1e0fc56f29e484a0a69dab089155920f6c5aa2c9
+      TARGET_BRANCH: codex/recovery-goal-closure-20261130
+      WORKFLOW_PATH: .github/workflows/zz-merge-pr3872-main.yml
+      MERGE_SCRIPT_PATH: .github/scripts/zz-merge-pr3872-main.py
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout exact bootstrap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify bootstrap identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git merge-base "$SOURCE_HEAD" HEAD)" = "$SOURCE_HEAD"
+          mapfile -t changed < <(git diff --name-only "$SOURCE_HEAD"...HEAD | LC_ALL=C sort)
+          test "${#changed[@]}" -eq 2
+          test "${changed[0]}" = "$MERGE_SCRIPT_PATH"
+          test "${changed[1]}" = "$WORKFLOW_PATH"
+          cp "$MERGE_SCRIPT_PATH" "$RUNNER_TEMP/merge-pr3872-main.py"
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up governed uv installer
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            FHD/requirements-server-api.txt
+            FHD/ops/deploy/requirements-dev.txt
+            FHD/uv.lock
+            FHD/pyproject.toml
+            FHD/packages/**/pyproject.toml
+
+      - name: Install governed backend verification dependencies
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest_pin="$(python "$GITHUB_WORKSPACE/FHD/scripts/dev/check_requirements_lock.py" --pytest-pin)"
+          [[ "$pytest_pin" =~ ^pytest==[0-9]+(\.[0-9]+){2}$ ]]
+          uv pip install --system --python "$(command -v python)" -r requirements-server-api.txt -r ops/deploy/requirements-dev.txt "$pytest_pin"
+          uv pip check --system --python "$(command -v python)"
+
+      - name: Merge current main with bounded conflict resolution
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch origin \
+            "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/heads/$TARGET_BRANCH:refs/remotes/origin/$TARGET_BRANCH"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_MAIN"
+          test "$(git rev-parse refs/remotes/origin/$TARGET_BRANCH)" = "$SOURCE_HEAD"
+          git checkout --detach "$SOURCE_HEAD"
+          set +e
+          git merge --no-ff --no-commit "$EXPECTED_MAIN"
+          merge_rc=$?
+          set -e
+          test "$merge_rc" -eq 1
+          test -f .git/MERGE_HEAD
+          python "$RUNNER_TEMP/merge-pr3872-main.py"
+          cd FHD
+          python scripts/dev/check_net_deletion.py --update --force --reason '合并最新主干并保留PR3872原父目标恢复、动态重拆、独立核验与浏览器关闭证明合同'
+          cd ..
+          git add -A
+          git diff --cached --check
+          git commit -m 'merge: update PR 3872 to current main'
+
+      - name: Run affected recovery and database regressions
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest \
+            tests/test_application/test_agent_task_admission.py \
+            tests/test_db/test_agent_schema_concurrency.py \
+            tests/test_application/test_approval_session_renewal.py \
+            tests/test_infrastructure/test_checkpoint_bridge.py \
+            tests/test_application/test_goal_verification_recovery.py \
+            -q
+
+      - name: Run repository preflight and freeze generated records
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/dev/push_preflight.py --fix --base "$EXPECTED_MAIN"
+          cd ..
+          git add -A
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m 'chore(agent): refresh PR 3872 merged governance records'
+          fi
+          cd FHD
+          python scripts/dev/push_preflight.py --fix --base "$EXPECTED_MAIN"
+          cd ..
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test ! -e "$WORKFLOW_PATH"
+          test ! -e "$MERGE_SCRIPT_PATH"
+          git merge-base --is-ancestor "$SOURCE_HEAD" HEAD
+          git merge-base --is-ancestor "$EXPECTED_MAIN" HEAD
+
+      - name: Publish under exact source and main leases
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin \
+            "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/heads/$TARGET_BRANCH:refs/remotes/origin/$TARGET_BRANCH"
+          test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_MAIN"
+          test "$(git rev-parse refs/remotes/origin/$TARGET_BRANCH)" = "$SOURCE_HEAD"
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"
