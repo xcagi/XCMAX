@@ -115,7 +115,7 @@ class RelayTaskQueue:
         task_id = _request_task_id(user_id, relay_id, client_request_id)
         safe_kind = (kind or "codex.invoke").strip()[:64] or "codex.invoke"
 
-        def original_task():
+        def original_task() -> dict[str, Any] | None:
             original = self.ports.get_task(user_id=user_id, task_id=task_id)
             if original is not None:
                 _same_request(
