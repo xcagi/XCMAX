@@ -126,6 +126,7 @@
       "name": "plan-graph-failure-continuity",
       "reason": "PlanGraph admission, dependency data contracts, resource-constrained scheduling and LangGraph routing/checkpoints share authoritative tool policies and settled results; verify typed state, concurrency, preserved progress and unknown outcomes.",
       "paths": [
+        "FHD/app/infrastructure/workflow/checkpoint_bridge.py",
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
         "FHD/app/infrastructure/workflow/langgraph_execution.py",
         "FHD/app/application/workflow/planning_graph_policy.py",
@@ -199,6 +200,8 @@
         "FHD/scripts/ci/backend_shard*.py",
         "FHD/scripts/ci/frontend_shard*.mjs",
         "FHD/scripts/ci/pr_test_scope.py",
+        "FHD/scripts/ci/trusted_backend_controls.py",
+        "FHD/scripts/dev/check_business_contract_evidence.py",
         "FHD/scripts/ci/para_pr_integration.py",
         "FHD/config/ci_test_scopes.json",
         "scripts/dev/change_classifier.py",
@@ -220,6 +223,7 @@
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
         "FHD/tests/test_ci/test_pr_test_scope.py",
+        "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_ci/test_para_pr_integration.py",
         "FHD/tests/release_gate/test_para_nightly_release.py",
         "FHD/tests/test_ci/test_business_contract_evidence.py",
@@ -429,6 +433,7 @@
         "FHD/app/infrastructure/llm/client.py",
         "FHD/app/infrastructure/llm/invoke.py",
         "FHD/app/infrastructure/llm/model_*.py",
+        "FHD/app/infrastructure/llm/response_completion.py",
         "FHD/app/infrastructure/llm/structured_output.py",
         "FHD/app/infrastructure/llm/token_estimator.py"
       ],
