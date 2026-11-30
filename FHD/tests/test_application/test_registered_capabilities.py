@@ -872,12 +872,15 @@ def test_pre_unified_batch_run_is_read_before_any_new_task_can_be_published(
     assert not str((original.metadata.get("task_context") or {}).get("task_id") or "").startswith(
         "task_erp_"
     )
+    # Review the exact durable graph, including its host-frozen contracts.
+    reviewed_plan = plan_from_dict(original.metadata["plan"])
+    assert reviewed_plan is not None
     approvals = ApprovalService()
     approvals.create_approval_request(
         plan_id=plan.plan_id,
         node=node,
         runtime_context=old_context,
-        plan=plan,
+        plan=reviewed_plan,
         require_persistence=True,
         request_id=legacy_id,
     )
