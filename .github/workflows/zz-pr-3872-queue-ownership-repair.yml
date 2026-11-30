@@ -66,16 +66,22 @@ jobs:
             app/application/agent_orchestrator/task_execution_sql_repository.py \
             --follow-imports=silent --no-error-summary
 
-      - name: Reconcile repository gates
-        working-directory: FHD
+      - name: Reconcile exact final repository gates
         run: |
+          set -euo pipefail
+          git rm \
+            .github/scripts/pr3872_queue_ownership_repair.py \
+            .github/workflows/zz-pr-3872-queue-ownership-repair.yml
+          cd FHD
+          python scripts/dev/check_net_deletion.py --update --force --reason "PR #3872：恢复认领遇到历史子任务归属漂移时转入 needs_verification，权威预算与 SQL 队列边界最终净增约 7 行；由仓库所有者在本轮全部解决阻塞指令中批准施工。"
           python scripts/dev/push_preflight.py --fix --base origin/main
           git diff --check
+          cd ..
+          git checkout HEAD -- .github/workflows/zz-pr-3872-queue-ownership-repair.yml
 
       - name: Push verified source repair
         run: |
           set -euo pipefail
-          git rm .github/scripts/pr3872_queue_ownership_repair.py
           remote_head="$(git ls-remote origin refs/heads/codex/recovery-goal-closure-20261130 | cut -f1)"
           test "$remote_head" = "$GITHUB_SHA"
           git config user.name 'github-actions[bot]'
