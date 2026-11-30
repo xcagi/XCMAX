@@ -1,0 +1,152 @@
+name: Repair PR 3731 XSender grid normalization
+
+on:
+  push:
+    branches:
+      - codex/fix-pr3731-xsender-grid-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fix-pr3731-xsender-grid-20261201
+  cancel-in-progress: false
+
+jobs:
+  repair-verify-publish:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    env:
+      SOURCE_HEAD: 884bba9803e2f3a385406b2719092f0e5263c483
+      BASE_SHA: d2704d21d075fba97ca3d4813c6e54b65f174a40
+      TARGET_BRANCH: codex/fix-pr3731-xsender-grid-20261201
+      WORKFLOW_PATH: .github/workflows/zz-fix-pr3731-xsender-grid.yml
+      REPAIR_SCRIPT_PATH: .github/scripts/zz-fix-pr3731-xsender-grid.py
+      NODE_VERSION: "22.22.2"
+      PYTHON_VERSION: "3.11"
+    steps:
+      - name: Checkout exact bootstrap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify exact bootstrap identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$SOURCE_HEAD" HEAD
+          mapfile -t changed < <(git diff --name-only "$SOURCE_HEAD"...HEAD | LC_ALL=C sort)
+          test "${#changed[@]}" -eq 2
+          test "${changed[0]}" = "$REPAIR_SCRIPT_PATH"
+          test "${changed[1]}" = "$WORKFLOW_PATH"
+          cp "$REPAIR_SCRIPT_PATH" "$RUNNER_TEMP/fix-pr3731-xsender-grid.py"
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up pinned Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: FHD/frontend/package-lock.json
+
+      - name: Apply bounded source repair and rebuild the deterministic package
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python "$RUNNER_TEMP/fix-pr3731-xsender-grid.py"
+          cd FHD/frontend
+          npm pack x-sender@1.4.6 --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          python scripts/vendor_x_sender.py "$RUNNER_TEMP/x-sender-1.4.6.tgz" compat-x-sender.tgz
+          python scripts/vendor_x_sender.py "$RUNNER_TEMP/x-sender-1.4.6.tgz" "$RUNNER_TEMP/compat-x-sender-repeat.tgz"
+          cmp compat-x-sender.tgz "$RUNNER_TEMP/compat-x-sender-repeat.tgz"
+          npm install --package-lock-only --ignore-scripts
+          npx prettier --write src/utils/xSenderLifecycle.test.ts
+          cd ../..
+          rm "$REPAIR_SCRIPT_PATH" "$WORKFLOW_PATH"
+          cd FHD
+          python scripts/dev/check_net_deletion.py --update --force --reason '修复原生XSender在浏览器直接替换Grid后读取缺失childNodes，并补充生命周期与冷暖启动回归'
+          cd ..
+          git add -A
+          git diff --cached --check
+          git commit -m 'fix(chat): normalize browser-replaced XSender grids'
+
+      - name: Install locked frontend dependencies
+        working-directory: FHD/frontend
+        shell: bash
+        run: bash ../scripts/ci/npm_ci_with_network_retry.sh
+
+      - name: Run native lifecycle, lint and type contracts
+        working-directory: FHD/frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test -- src/utils/xSenderLifecycle.test.ts
+          npx eslint src/utils/xSenderLifecycle.test.ts
+          npm run type-check:build
+
+      - name: Install Chromium and run the exact cold-warm readiness regression
+        working-directory: FHD/frontend
+        shell: bash
+        env:
+          E2E_VITE_MOCK_API: "1"
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:5001
+        run: |
+          set -euo pipefail
+          npx playwright install --with-deps chromium
+          npm run dev -- --host 127.0.0.1 --port 5001 >"$RUNNER_TEMP/pr3731-vite.log" 2>&1 &
+          vite_pid=$!
+          trap 'kill "$vite_pid" 2>/dev/null || true; cat "$RUNNER_TEMP/pr3731-vite.log"' EXIT
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:5001/ >/dev/null && break
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:5001/ >/dev/null
+          npx playwright test e2e/startup-readiness.spec.ts --reporter=line
+
+      - name: Verify exact growth evidence and repository preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head HEAD --pr-merge-sha HEAD
+          cd FHD
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          cd ..
+          git add -A
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m 'chore(chat): refresh XSender repair governance records'
+          fi
+          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head HEAD --pr-merge-sha HEAD
+          cd FHD
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          cd ..
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Verify final scope and publish under exact source lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t changed < <(git diff --name-only -z "$SOURCE_HEAD"...HEAD | LC_ALL=C sort -z)
+          for path in "${changed[@]}"; do
+            case "$path" in
+              FHD/CHANGELOG.md|FHD/frontend/README.md|FHD/frontend/compat-x-sender.tgz|FHD/frontend/package-lock.json|FHD/frontend/scripts/vendor_x_sender.py|FHD/frontend/src/utils/xSenderLifecycle.test.ts|FHD/metrics/line_baseline.json|config/source_growth_reviews.json|FHD/capabilities/*|成都修茈科技有限公司/capabilities/*)
+                ;;
+              *)
+                echo "::error::Unexpected final path: $path"
+                exit 1
+                ;;
+            esac
+          done
+          test ! -e "$WORKFLOW_PATH"
+          test ! -e "$REPAIR_SCRIPT_PATH"
+          remote_head="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"
