@@ -118,7 +118,8 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
-        "FHD/tests/test_application/test_redecomposition_decisions.py"
+        "FHD/tests/test_application/test_redecomposition_decisions.py",
+        "FHD/tests/test_application/test_recovery_strategy*.py"
       ]
     },
     {
@@ -649,6 +650,26 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_register_workflow_employee_catalog.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
+      ]
+    },
+    {
+      "name": "employee-development-tools",
+      "reason": "The original employee dispatcher shares pytest, filesystem and workspace authority; retain existing specialized-tool, process-cleanup, write-preview, approval and executor consumers.",
+      "paths": [
+        "FHD/app/mod_sdk/employee_tools/quality.py",
+        "FHD/app/mod_sdk/employee_tools/workspace.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_employee_specialized_tools.py",
+        "FHD/tests/test_application/test_employee_specialized_tools_ext.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools_cov.py",
+        "FHD/tests/test_mod_sdk/test_employee_tool_component_boundaries.py",
+        "FHD/tests/test_application/test_write_approval_flow.py",
+        "FHD/tests/test_application/test_write_preview.py",
+        "FHD/tests/test_application/test_reviewed_query_executor_boundary.py",
+        "FHD/tests/test_application/test_enterprise_acceptance.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision*.py"
       ]
     }
   ]
