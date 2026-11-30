@@ -409,9 +409,11 @@ def candidate_quality(run: AgentRun) -> dict[str, Any]:
         for node in candidates[(link["batch_id"], link["candidate_id"])][1]["revision"]["nodes"]
     }
     verified_calls = [
-        latest_step_call(run, step).call_id
+        call.call_id
         for step in run.steps
-        if step.node_id in replacement_ids and verified_effect_receipt(run, step)
+        if step.node_id in replacement_ids
+        and verified_effect_receipt(run, step)
+        and (call := latest_step_call(run, step)) is not None
     ]
     report = summarize_verification(run)
     outcome = (

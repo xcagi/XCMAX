@@ -295,7 +295,7 @@ def propose_strategies(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[
                     ],
                     resource_facts=strategy_resource_facts(binding),
                 )
-                result.update(status="viable", assessment=assessment)
+                result.update({"status": "viable", "assessment": assessment})
             except (
                 PlanRevisionError,
                 RedecompositionBlocked,
