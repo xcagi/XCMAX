@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     env:
+      SOURCE_BRANCH: codex/recovery-goal-closure-20261130
       SOURCE_SHA: 320370f9f7ae1e4565615bd397bbd4d6c8b968a1
       RESULT_BRANCH: codex/repair-3872-ci-result-v2-20261201
     steps:
@@ -31,7 +32,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          test "$(git rev-parse "origin/$SOURCE_BRANCH")" = "$SOURCE_SHA"
+          git cat-file -e "${SOURCE_SHA}^{commit}"
           git reset --hard "$SOURCE_SHA"
           python - <<'PY'
           from pathlib import Path
