@@ -1,0 +1,180 @@
+name: Stage exact PR 3872 repair
+
+on:
+  push:
+    branches:
+      - codex/repair-3872-ci-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repair-pr-3872-ci
+  cancel-in-progress: false
+
+jobs:
+  repair-and-verify:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      SOURCE_SHA: 973bb3e4c43ab5d4263b882ee68054163c457776
+    steps:
+      - name: Checkout trigger commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Restore exact source and apply bounded repairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          git reset --hard "$SOURCE_SHA"
+          python - <<'PY'
+          from pathlib import Path
+
+          lifecycle = Path('FHD/app/application/agent_orchestrator/worker_process_lifecycle.py')
+          text = lifecycle.read_text(encoding='utf-8')
+          old_signature = '    def close(self, *, observed=()) -> bool:\n'
+          new_signature = (
+              '    def close(\n'
+              '        self, *, observed=(), receipt_timeout: float = 3.0\n'
+              '    ) -> bool:\n'
+          )
+          if text.count(old_signature) != 1:
+              raise SystemExit('OwnedWorker.close signature drifted')
+          text = text.replace(old_signature, new_signature, 1)
+          old_deadline = '                    deadline = time.monotonic() + 3\n'
+          new_deadline = (
+              '                    deadline = time.monotonic() + max(\n'
+              '                        0.0, min(float(receipt_timeout), 30.0)\n'
+              '                    )\n'
+          )
+          if text.count(old_deadline) != 1:
+              raise SystemExit('OwnedWorker lifecycle deadline drifted')
+          lifecycle.write_text(text.replace(old_deadline, new_deadline, 1), encoding='utf-8')
+
+          browser = Path('FHD/app/application/agent_orchestrator/browser_tool_process.py')
+          text = browser.read_text(encoding='utf-8')
+          old = '            clean = self._owned.close(observed=observed)\n'
+          new = (
+              '            clean = self._owned.close(\n'
+              '                observed=observed,\n'
+              '                receipt_timeout=max(\n'
+              '                    3.0, min(15.0, float(self.config.timeout_seconds))\n'
+              '                ),\n'
+              '            )\n'
+          )
+          if text.count(old) != 1:
+              raise SystemExit('Browser cleanup call drifted')
+          browser.write_text(text.replace(old, new, 1), encoding='utf-8')
+
+          changelog = Path('FHD/CHANGELOG.md')
+          text = changelog.read_text(encoding='utf-8')
+          entry = (
+              '- 延长浏览器隔离工作进程的专用关闭证明窗口，在高负载下等待原监督进程完成 Chromium '
+              '树回收；仍保留有界超时、失败关闭和禁止旧会话重建。\n'
+          )
+          marker = '## Unreleased\n'
+          if entry not in text:
+              if not text.startswith(marker):
+                  raise SystemExit('Unreleased heading moved')
+              changelog.write_text(marker + entry + text[len(marker):], encoding='utf-8')
+          PY
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+
+      - name: Install locked backend and browser dependencies
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen --extra server-api --extra dev
+          npm --prefix scripts/autonomy/runtime_tools/browser_mcp_deps ci --ignore-scripts
+          cd scripts/autonomy/runtime_tools/browser_mcp_deps
+          npx --no-install playwright install --with-deps chromium
+
+      - name: Format exact affected files
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            app/application/agent_orchestrator/worker_process_lifecycle.py
+            app/application/agent_orchestrator/browser_tool_process.py
+            tests/test_application/test_task_execution_queue_sql.py
+          )
+          uv run --no-sync ruff format "${files[@]}"
+          uv run --no-sync ruff format --check "${files[@]}"
+          uv run --no-sync ruff check "${files[@]}"
+
+      - name: Verify browser worker cleanup and live MCP behavior
+        working-directory: FHD
+        env:
+          XCAGI_BROWSER_MCP_LIVE: '1'
+          XCAGI_SKIP_INTENT_LLM: '1'
+          PYTHONPATH: ${{ github.workspace }}/FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest \
+            tests/test_application/test_browser_mcp_live.py \
+            tests/test_application/test_browser_tool_process.py \
+            tests/test_application/test_browser_agent_loop.py \
+            tests/test_application/test_browser_goal_contract.py \
+            tests/test_application/test_mcp_browser_contract.py \
+            tests/test_infrastructure/test_mcp_persistent_sessions.py \
+            -q -o addopts= --tb=short
+
+      - name: Verify queue settlement and worker lifecycle controls
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest \
+            tests/test_application/test_task_execution_queue_sql.py \
+            tests/test_application/test_tool_process_cleanup.py \
+            -q -o addopts= --tb=short
+
+      - name: Record necessary maintenance growth and preflight
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/dev/check_net_deletion.py --update --force \
+            --reason 'PR #3872 browser worker cleanup proof window and exact regression formatting'
+          python scripts/dev/push_preflight.py --fix --base "$SOURCE_SHA"
+
+      - name: Publish clean verified repair branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add \
+            FHD/CHANGELOG.md \
+            FHD/app/application/agent_orchestrator/worker_process_lifecycle.py \
+            FHD/app/application/agent_orchestrator/browser_tool_process.py \
+            FHD/tests/test_application/test_task_execution_queue_sql.py \
+            FHD/metrics/line_baseline.json \
+            '成都修茈科技有限公司/capabilities/feature/ai-task-workspace.html'
+          git add -u
+          git diff --cached --check
+          test -z "$(git status --porcelain=v1 --untracked-files=all | grep '^??' || true)"
+          git commit -m 'fix(runtime): close browser workers with bounded proof window'
+          remote_head="$(git ls-remote origin refs/heads/codex/repair-3872-ci-20261201 | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git push origin HEAD:codex/repair-3872-ci-20261201
