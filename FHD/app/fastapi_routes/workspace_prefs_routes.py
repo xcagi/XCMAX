@@ -242,9 +242,10 @@ async def _try_grant_market_entitlements(
 
 
 @router.get("/prefs")
-def get_workspace_prefs_endpoint(request: Request, response: Response):
+def get_workspace_prefs_endpoint(request: Request, response: Response | None = None):
     """读取当前登录用户所属租户/会话的工作区偏好。"""
-    response.headers["Cache-Control"] = "private, no-store"
+    if response is not None:
+        response.headers["Cache-Control"] = "private, no-store"
     try:
         user = resolve_session_user(request)
         if user is None:
@@ -254,8 +255,7 @@ def get_workspace_prefs_endpoint(request: Request, response: Response):
         try:
             identity = workspace_life_identity(user.id)
         except ValueError:
-            # Legacy incomplete ownership must not revoke ordinary preference
-            # reads. It supplies no identity or certification to new AI actions.
+            # Legacy incomplete ownership cannot revoke reads or certify new AI actions.
             logger.warning("workspace life ownership is not yet verified", exc_info=True)
             identity = None
         return {
