@@ -1,13 +1,38 @@
+import copy
 import json
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 from scripts.ci import ai_self_heal_sla as sla
+from scripts.ci import para_pr_coordination as coordination
 from scripts.ci import para_pr_integration as integration
+from scripts.ci import para_pr_state as engineering_state
 
 SHA = "a" * 40
+MAIN = "b" * 40
+NOW = datetime(2026, 11, 30, 18, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def queue_lease_adapter(monkeypatch):
+    """Only order/business tests replace the shared-state I/O boundary.
+
+    The real lease, claim and live-fact checks are exercised separately below.
+    """
+    calls = []
+
+    @contextmanager
+    def adapter(number, head_sha, *, dry_run):
+        calls.append((number, head_sha, dry_run))
+        yield
+
+    monkeypatch.setattr(integration, "integration_lease", adapter)
+    return calls
 
 
 @pytest.mark.parametrize(
@@ -51,7 +76,7 @@ def _pull(number, *, head=SHA, labels=(), merged=False):
 
 
 @pytest.mark.parametrize("head", [SHA, "f" * 40])
-def test_queue_cannot_skip_an_unready_or_changed_head(monkeypatch, head):
+def test_queue_cannot_skip_an_unready_or_changed_head(monkeypatch, head, queue_lease_adapter):
     monkeypatch.setattr(integration, "integration_window_open", lambda: True)
     get_pr = MagicMock(side_effect=[_pull(3, merged=True), _pull(2, head=head)])
     handler = MagicMock(return_value="skipped")
@@ -106,7 +131,7 @@ def test_integration_respects_unresolved_review_veto(monkeypatch):
     ],
 )
 def test_scheduled_workflow_uses_only_the_ordered_queue(
-    monkeypatch, window_open, hold_first, behind_second, merge_order
+    monkeypatch, window_open, hold_first, behind_second, merge_order, queue_lease_adapter
 ):
     monkeypatch.setenv("GITHUB_TOKEN", "fake")
     monkeypatch.setenv("GITHUB_REPOSITORY", integration.REPOSITORY)
@@ -120,6 +145,7 @@ def test_scheduled_workflow_uses_only_the_ordered_queue(
     monkeypatch.setattr(sla, "_append_stale", MagicMock())
     client = MagicMock(spec=sla.GitHubClient)
     client.repo = integration.REPOSITORY
+    client.verify_managed_repository.return_value = (True, "ok")
     client.get_pr.side_effect = lambda number: _pull(
         number, labels=["hold-merge"] if hold_first and number == 9 else []
     )
@@ -147,3 +173,394 @@ def test_scheduled_workflow_uses_only_the_ordered_queue(
         client.update_pr_branch.assert_called_once_with(1, SHA)
     else:
         client.update_pr_branch.assert_not_called()
+
+
+class LeaseFacts:
+    """Local GitHub responses; this is not live GitHub or production evidence."""
+
+    def __init__(self):
+        self.pull = _pull(2)
+        self.pull.update(updated_at=NOW.isoformat(), changed_files=1)
+        repo = {"id": coordination.REPOSITORY_ID, "full_name": coordination.REPOSITORY}
+        self.pull["base"].update(sha=MAIN, repo=repo)
+        self.pull["head"]["repo"] = repo
+        self.branch = {
+            "commit": {"sha": MAIN},
+            "protected": True,
+            "protection": {
+                "required_status_checks": {
+                    "contexts": ["contract"],
+                    "checks": [{"context": "contract", "app_id": 15368}],
+                }
+            },
+        }
+        self.files = [{"filename": "FHD/app/runtime.py", "status": "modified"}]
+        self.runs = [
+            {
+                "id": 1,
+                "head_sha": SHA,
+                "name": "contract",
+                "app": {"id": 15368},
+                "status": "completed",
+                "conclusion": "success",
+                "html_url": "https://example.test/check/1",
+            }
+        ]
+        self.reviews = []
+        self.threads = []
+        self.unavailable = None
+
+    def read(self, path):
+        if path == self.unavailable:
+            raise coordination.GitHubAPIError("read unavailable", 503)
+        if path == "":
+            return {"id": coordination.REPOSITORY_ID, "full_name": coordination.REPOSITORY}
+        if path == "branches/main":
+            return copy.deepcopy(self.branch)
+        if path.startswith("pulls?state=open"):
+            return [copy.deepcopy(self.pull)]
+        if path.startswith(("pulls?state=closed", "issues?")):
+            return []
+        if path.startswith("contents/"):
+            return {"type": "file", "sha": "f" * 40}
+        if path == "pulls/2":
+            return copy.deepcopy(self.pull)
+        if path.startswith("pulls/2/files?"):
+            page = int(path.rsplit("page=", 1)[1])
+            return copy.deepcopy(self.files[(page - 1) * 100 : page * 100])
+        if path.startswith("pulls/2/reviews?"):
+            return copy.deepcopy(self.reviews)
+        if path.startswith(f"commits/{SHA}/check-runs?"):
+            return {"total_count": len(self.runs), "check_runs": copy.deepcopy(self.runs)}
+        if path.startswith(f"commits/{SHA}/statuses?"):
+            return []
+        raise AssertionError(f"unexpected read: {path}")
+
+    def read_threads(self, number):
+        assert number == 2
+        return copy.deepcopy(self.threads)
+
+    def snapshot(self):
+        self.pull["changed_files"] = len(self.files)
+        return engineering_state.collect_snapshot(self.read, self.read_threads, now=NOW)
+
+
+class MemoryStateStore:
+    """Explicit local CAS adapter; production uses GitHubStateStore's Git CAS."""
+
+    def __init__(self, snapshot):
+        self.state = coordination.new_state(snapshot, now=NOW)
+        self.revision = 0
+        self.writes = []
+        self.fail_read = False
+        self.conflict = False
+
+    def read(self):
+        if self.fail_read:
+            raise coordination.GitHubAPIError("state unavailable", 503)
+        coordination.validate_state(self.state)
+        return self.revision, copy.deepcopy(self.state)
+
+    def write(self, revision, state):
+        if self.conflict or revision != self.revision:
+            raise coordination.CompareAndSwapConflict("state compare-and-swap lost")
+        coordination.validate_state(state)
+        self.state = copy.deepcopy(state)
+        self.revision += 1
+        self.writes.append(copy.deepcopy(state))
+        return self.revision
+
+
+@pytest.fixture
+def lease_environment():
+    facts = LeaseFacts()
+    store = MemoryStateStore(facts.snapshot())
+    clock = [NOW]
+    acquire = partial(
+        integration.integration_lease,
+        store=store,
+        read=facts.read,
+        read_threads=facts.read_threads,
+        clock=lambda: clock[0],
+    )
+    return facts, store, clock, acquire
+
+
+def test_real_lease_binds_main_head_and_releases(lease_environment):
+    _, store, _, acquire = lease_environment
+    assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
+    with acquire(2, SHA, dry_run=False):
+        lease = store.state["claims"]["main-integration"]
+        assert (lease["main_sha"], lease["source_head"], lease["source_pr"]) == (MAIN, SHA, 2)
+        assert lease["scopes"] == ["FHD"]
+        assert integration.check_integration_lease(2, SHA) == (True, "ok")
+        assert integration.check_integration_lease(3, SHA) == (
+            False,
+            "integration_lease_target_changed",
+        )
+    assert len(store.writes) == 2
+    assert store.state["claims"]["main-integration"]["status"] == "RELEASED"
+    assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
+
+
+def test_directory_claim_covers_all_files_and_renamed_source():
+    facts = LeaseFacts()
+    facts.files = [{"filename": f"FHD/app/file_{i}.py"} for i in range(300)]
+    facts.files[0]["previous_filename"] = "docs/old.py"
+    store = MemoryStateStore(facts.snapshot())
+    with integration.integration_lease(
+        2,
+        SHA,
+        dry_run=False,
+        store=store,
+        read=facts.read,
+        read_threads=facts.read_threads,
+        clock=lambda: NOW,
+    ):
+        assert store.state["claims"]["main-integration"]["scopes"] == ["FHD", "docs"]
+        assert integration.check_integration_lease(2, SHA) == (True, "ok")
+
+
+def test_dry_run_reads_facts_without_claim_or_write(lease_environment):
+    facts, store, _, acquire = lease_environment
+    with acquire(2, SHA, dry_run=True):
+        assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
+    assert not store.writes
+    assert not store.state["claims"]
+    facts.branch["commit"]["sha"] = "c" * 40
+    with pytest.raises(engineering_state.SnapshotBlocked, match="main"):
+        with acquire(2, SHA, dry_run=True):
+            pytest.fail("dry run accepted stale facts")
+
+
+@pytest.mark.parametrize("changed", ["stale", "main", "head", "checks", "reviews", "read", "claim"])
+def test_queue_blocks_before_handler_on_changed_evidence(monkeypatch, lease_environment, changed):
+    facts, store, clock, acquire = lease_environment
+    if changed == "stale":
+        clock[0] += timedelta(seconds=301)
+    elif changed == "main":
+        facts.branch["commit"]["sha"] = "c" * 40
+    elif changed == "head":
+        facts.pull["head"]["sha"] = "d" * 40
+    elif changed == "checks":
+        facts.runs[0]["conclusion"] = "failure"
+    elif changed == "reviews":
+        facts.threads = [{"id": "thread-1", "isResolved": False}]
+    elif changed == "read":
+        store.fail_read = True
+    else:
+        store.conflict = True
+    monkeypatch.setattr(integration, "integration_window_open", lambda: True)
+    monkeypatch.setattr(integration, "integration_lease", acquire)
+    get_pr, handler = MagicMock(return_value=_pull(2)), MagicMock(return_value="auto_merged")
+    assert not integration.process_integration_queue(
+        {2: SHA, 3: SHA}, get_pr, handler, dry_run=False
+    )
+    get_pr.assert_called_once_with(2)
+    handler.assert_not_called()
+    assert not store.writes
+    assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
+
+
+@pytest.mark.parametrize("not_ready", ["failed_ci", "review_veto", "thread", "held", "draft"])
+def test_collected_but_unready_facts_do_not_authorize_claim(not_ready):
+    facts = LeaseFacts()
+    if not_ready == "failed_ci":
+        facts.runs[0]["conclusion"] = "failure"
+    elif not_ready == "review_veto":
+        facts.reviews = [{"id": 1, "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED"}]
+    elif not_ready == "thread":
+        facts.threads = [{"id": "thread-1", "isResolved": False}]
+    elif not_ready == "held":
+        facts.pull["labels"] = [{"name": "hold-merge"}]
+    else:
+        facts.pull["draft"] = True
+    store = MemoryStateStore(facts.snapshot())
+    with pytest.raises(coordination.CoordinationBlocked):
+        with integration.integration_lease(
+            2,
+            SHA,
+            dry_run=False,
+            store=store,
+            read=facts.read,
+            read_threads=facts.read_threads,
+            clock=lambda: NOW,
+        ):
+            pytest.fail("unready evidence allowed a claim")
+    assert not store.writes
+
+
+@pytest.mark.parametrize("same_task", [True, False])
+def test_existing_task_or_scope_owner_blocks_claim(lease_environment, same_task):
+    _, store, _, acquire = lease_environment
+    store.state = coordination.claim(
+        store.state,
+        task_id="main-integration" if same_task else "other-agent",
+        owner="other",
+        session="other",
+        token="e" * 32,
+        scopes=["docs"] if same_task else ["FHD/app"],
+        source_head=SHA,
+        source_pr=2,
+        snapshot_id=store.state["snapshot"]["snapshot_id"],
+        now=NOW,
+    )
+    with pytest.raises(coordination.LeaseConflict):
+        with acquire(2, SHA, dry_run=False):
+            pytest.fail("concurrent writer acquired a conflicting claim")
+    assert not store.writes
+
+
+@pytest.mark.parametrize("changed", ["main", "head", "ci", "review", "api"])
+def test_active_lease_rechecks_live_facts_before_merge(lease_environment, monkeypatch, changed):
+    facts, _, _, acquire = lease_environment
+    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    http = MagicMock()
+    monkeypatch.setattr(client, "client", http)
+    monkeypatch.setattr(client, "verify_managed_repository", lambda: (True, "ok"))
+    monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+    with acquire(2, SHA, dry_run=False):
+        if changed == "main":
+            facts.branch["commit"]["sha"] = "c" * 40
+        elif changed == "head":
+            facts.pull["head"]["sha"] = "d" * 40
+        elif changed == "ci":
+            facts.runs[0]["conclusion"] = "failure"
+        elif changed == "review":
+            facts.threads = [{"id": "thread-1", "isResolved": False}]
+        else:
+            facts.unavailable = "branches/main"
+        merged, reason, merge_sha = client.merge_pr(2, expected_head_sha=SHA)
+        assert not merged and reason.startswith("integration_state_blocked:") and not merge_sha
+        http.put.assert_not_called()
+
+
+@pytest.mark.parametrize("lost", ["expired", "token", "refresh", "read"])
+def test_lost_lease_blocks_and_never_overwrites_a_new_owner(lease_environment, lost):
+    facts, store, clock, acquire = lease_environment
+    with pytest.raises((coordination.CoordinationBlocked, coordination.GitHubAPIError)):
+        with acquire(2, SHA, dry_run=False):
+            if lost == "expired":
+                clock[0] += timedelta(seconds=300)
+            elif lost == "token":
+                store.state["claims"]["main-integration"]["token"] = "e" * 32
+            elif lost == "refresh":
+                snapshot = facts.snapshot()
+                snapshot["observed_at"] = (NOW + timedelta(seconds=1)).isoformat()
+                snapshot["snapshot_id"] = coordination.snapshot_digest(snapshot)
+                clock[0] += timedelta(seconds=1)
+                store.state = coordination.refresh_snapshot(store.state, snapshot, now=clock[0])
+            else:
+                store.fail_read = True
+            valid, reason = integration.check_integration_lease(2, SHA)
+            assert not valid and reason.startswith("integration_state_blocked:")
+    assert len(store.writes) == 1
+    assert store.state["claims"]["main-integration"]["status"] == "ACTIVE"
+    assert integration.check_integration_lease(2, SHA) == (False, "integration_lease_required")
+
+
+def test_managed_direct_merge_requires_a_live_queue_lease(monkeypatch):
+    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    http = MagicMock()
+    monkeypatch.setattr(client, "client", http)
+    monkeypatch.setattr(client, "verify_managed_repository", lambda: (True, "ok"))
+    monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+    assert client.merge_pr(2, expected_head_sha=SHA) == (False, "integration_lease_required", "")
+    http.put.assert_not_called()
+
+
+def test_valid_lease_preserves_exact_head_merge_request(lease_environment, monkeypatch):
+    _, _, _, acquire = lease_environment
+    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    http = MagicMock()
+    http.put.return_value.status_code = 200
+    http.put.return_value.json.return_value = {"merged": True, "sha": "d" * 40}
+    monkeypatch.setattr(client, "client", http)
+    monkeypatch.setattr(client, "verify_managed_repository", lambda: (True, "ok"))
+    monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+    with acquire(2, SHA, dry_run=False):
+        assert client.merge_pr(2, expected_head_sha="f" * 40) == (
+            False,
+            "integration_lease_target_changed",
+            "",
+        )
+        http.put.assert_not_called()
+        assert client.merge_pr(2, expected_head_sha=SHA) == (True, "ok", "d" * 40)
+    http.put.assert_called_once_with(
+        f"{sla.GITHUB_API}/repos/{integration.REPOSITORY}/pulls/2/merge",
+        json={"merge_method": "squash", "sha": SHA},
+    )
+
+
+@pytest.mark.parametrize("repo", [integration.REPOSITORY, "someone/another-project"])
+def test_snapshot_guard_requires_lease_only_for_managed_repository(monkeypatch, repo):
+    client = sla.GitHubClient(repo, "fake")
+    raw = _pull(2)
+    monkeypatch.setattr(client, "get_pr", lambda _: raw)
+    expected = (
+        (False, "integration_lease_required") if repo == integration.REPOSITORY else (True, "ok")
+    )
+    assert client.check_merge_snapshot(client._pr_info(raw, "regular")) == expected
+
+
+def test_delivery_preparation_requires_refresh_then_is_idempotent(lease_environment, monkeypatch):
+    """Real preparation and fencing, using a local HTTP transport and CAS adapter."""
+    facts, store, clock, acquire = lease_environment
+    comments, mutations = [], []
+
+    def http(request):
+        path = request.url.path
+        if request.method == "GET":
+            if path.endswith("/issues/2/comments"):
+                return httpx.Response(200, json=copy.deepcopy(comments))
+            if path.endswith("/labels/" + sla.DELIVERY_LABEL):
+                return httpx.Response(200, json={"name": sla.DELIVERY_LABEL})
+            if path.endswith("/pulls/2"):
+                return httpx.Response(200, json=copy.deepcopy(facts.pull))
+            if path.endswith("/repos/" + integration.REPOSITORY):
+                return httpx.Response(200, json=facts.read(""))
+        body = json.loads(request.content)
+        mutations.append((request.method, path, body))
+        if request.method == "POST" and path.endswith("/issues/2/labels"):
+            assert body == {"labels": [sla.DELIVERY_LABEL]}
+            facts.pull["labels"] = [{"name": sla.DELIVERY_LABEL}]
+            facts.pull["updated_at"] = (NOW + timedelta(seconds=1)).isoformat()
+            return httpx.Response(200, json=facts.pull["labels"])
+        if request.method == "POST" and path.endswith("/issues/2/comments"):
+            comments.append({"id": 1, "user": {"login": "github-actions[bot]"}, **body})
+            facts.pull["updated_at"] = (NOW + timedelta(seconds=2)).isoformat()
+            return httpx.Response(201, json=comments[-1])
+        if request.method == "PUT" and path.endswith("/pulls/2/merge"):
+            assert body == {"merge_method": "squash", "sha": SHA}
+            facts.branch["commit"]["sha"] = "d" * 40
+            return httpx.Response(200, json={"merged": True, "sha": "d" * 40})
+        raise AssertionError((request.method, path, body))
+
+    client = sla.GitHubClient(integration.REPOSITORY, "fake")
+    client.client.close()
+    monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+    with httpx.Client(transport=httpx.MockTransport(http)) as transport:
+        client.client = transport
+        with acquire(2, SHA, dry_run=False):
+            pr = client._pr_info(copy.deepcopy(facts.pull), "regular")
+            assert client.check_merge_snapshot(pr) == (True, "ok")
+            client.prepare_delivery(pr)
+            ok, reason = client.check_merge_snapshot(pr)
+            assert not ok and "open PR inventory changed" in reason
+            assert not client.merge_pr(2, expected_head_sha=SHA)[0]
+        assert len(mutations) == 2
+        assert len(comments) == 1
+
+        # The next workflow refresh publishes new shared evidence. The consumer
+        # does not weaken identity checks or refresh its own failed snapshot.
+        clock[0] = NOW + timedelta(seconds=3)
+        snapshot = engineering_state.collect_snapshot(facts.read, facts.read_threads, now=clock[0])
+        revision, current = store.read()
+        store.write(revision, coordination.refresh_snapshot(current, snapshot, now=clock[0]))
+        with acquire(2, SHA, dry_run=False):
+            pr = client._pr_info(copy.deepcopy(facts.pull), "regular")
+            client.prepare_delivery(pr)
+            assert len(mutations) == 2  # Existing label and receipt are read, not rewritten.
+            assert client.check_merge_snapshot(pr) == (True, "ok")
+            assert client.merge_pr(2, expected_head_sha=SHA) == (True, "ok", "d" * 40)
+        assert [method for method, _, _ in mutations] == ["POST", "POST", "PUT"]

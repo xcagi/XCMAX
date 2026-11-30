@@ -232,6 +232,7 @@ def _mock_client(
     """Mock GitHubClient，仅暴露 check_regular_pr_gates 调用到的方法。"""
     client = MagicMock(spec=sla.GitHubClient)
     client.repo = "test/repo"
+    client.verify_managed_repository.return_value = (True, "ok")
     client.get_workflow_run_conclusion.return_value = (ai_review_ok, ai_review_reason)
     client.get_pr_check_runs.return_value = (ci_ok, ci_reason)
     client.get_pr_head_sha.return_value = "d" * 40
@@ -568,6 +569,115 @@ class TestProcessAiGeneratedPr:
         client.get_pr_check_runs.assert_not_called()
         client.merge_pr.assert_not_called()
 
+    @pytest.mark.parametrize("risk", ["r2", "r3"])
+    @pytest.mark.parametrize("age_days", [8, 31])
+    def test_aging_work_stays_open_without_integration_evidence(
+        self, monkeypatch, risk, age_days
+    ) -> None:
+        pr = _make_pr(labels=[f"risk:{risk}"])
+        pr.kind = "ai_generated"
+        pr.created_at = time.time() - age_days * 86400
+        client = _mock_client()
+        client.comment.return_value = True
+        client.close_pr.return_value = False
+        audit = MagicMock()
+        monkeypatch.setattr(sla, "_append_stale", audit)
+
+        action = sla.process_pr(
+            client,
+            pr,
+            r0_hours=12,
+            r1_hours=48,
+            r2_stale_days=7,
+            r2_close_days=14,
+            r3_stale_days=7,
+            r3_close_days=30,
+        )
+
+        assert action == "stale_warned"
+        client.close_pr.assert_not_called()
+        client.merge_pr.assert_not_called()
+        assert audit.call_args.args[0]["head_sha"] == pr.head_sha
+        assert audit.call_args.args[0]["action"] == "stale_warned_7d"
+        assert "自动关闭" not in client.comment.call_args.args[1]
+
+    @pytest.mark.parametrize("response", [False, None])
+    def test_failed_or_unknown_backlog_notice_is_not_reported_as_success(
+        self, monkeypatch, response
+    ) -> None:
+        pr = _make_pr(labels=["risk:r2"])
+        pr.created_at = time.time() - 31 * 86400
+        client = _mock_client()
+        client.comment.return_value = response
+        audit = MagicMock()
+        monkeypatch.setattr(sla, "_append_stale", audit)
+
+        action = sla.process_pr(
+            client,
+            pr,
+            r0_hours=12,
+            r1_hours=48,
+            r2_stale_days=7,
+            r2_close_days=14,
+            r3_stale_days=7,
+            r3_close_days=30,
+        )
+
+        assert action == "stale_warning_failed"
+        client.close_pr.assert_not_called()
+        assert audit.call_args.args[0]["action"] == "stale_warning_failed"
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_legacy_close_threshold_cannot_authorize_closure(self, monkeypatch, dry_run) -> None:
+        pr = _make_pr(labels=["risk:r3"])
+        pr.created_at = time.time() - 86400
+        client = _mock_client()
+        audit = MagicMock()
+        monkeypatch.setattr(sla, "_append_stale", audit)
+
+        assert (
+            sla.process_pr(
+                client,
+                pr,
+                r0_hours=12,
+                r1_hours=48,
+                r2_stale_days=7,
+                r2_close_days=0,
+                r3_stale_days=7,
+                r3_close_days=0,
+                dry_run=dry_run,
+            )
+            == "skipped"
+        )
+        client.close_pr.assert_not_called()
+        client.comment.assert_not_called()
+        audit.assert_not_called()
+
+    def test_dry_run_does_not_claim_to_have_sent_backlog_notice(self, monkeypatch) -> None:
+        pr = _make_pr(labels=["risk:r2"])
+        pr.created_at = time.time() - 31 * 86400
+        client = _mock_client()
+        audit = MagicMock()
+        monkeypatch.setattr(sla, "_append_stale", audit)
+
+        assert (
+            sla.process_pr(
+                client,
+                pr,
+                r0_hours=12,
+                r1_hours=48,
+                r2_stale_days=7,
+                r2_close_days=14,
+                r3_stale_days=7,
+                r3_close_days=30,
+                dry_run=True,
+            )
+            == "stale_warning_dry"
+        )
+        client.comment.assert_not_called()
+        client.close_pr.assert_not_called()
+        audit.assert_not_called()
+
 
 class TestMergeFailureHelpers:
     def test_merge_failure_comment_distinguishes_conflict_vs_permission(self) -> None:
@@ -797,6 +907,150 @@ class TestGetWorkflowRunConclusion:
 
 
 class TestMergeAndDispatchApi:
+    @pytest.mark.parametrize("repo", ["xcagi/XCMAX", "42433422/XCMAX", "test/repo"])
+    def test_retired_close_api_cannot_write_or_claim_success(self, capsys, repo) -> None:
+        client = _make_real_client()
+        client.repo = repo
+        client.client = MagicMock()
+        client.client.patch.return_value.status_code = 200
+
+        assert client.close_pr(42) is False
+        assert client.client.mock_calls == []
+        assert "BLOCKED PR #42" in capsys.readouterr().err
+
+    def test_current_organization_cannot_merge_outside_ordered_window(self, monkeypatch) -> None:
+        client = _make_real_client()
+        client.repo = "xcagi/XCMAX"
+        client.client = MagicMock()
+        monkeypatch.setattr(sla, "integration_window_open", lambda: False)
+
+        assert client.merge_pr(42, expected_head_sha="d" * 40) == (
+            False,
+            sla.WINDOW_CLOSED,
+            "",
+        )
+        client.client.put.assert_not_called()
+
+    @pytest.mark.parametrize("repo", ["xcagi/XCMAX", "42433422/XCMAX"])
+    def test_repository_alias_requires_same_github_id(self, repo) -> None:
+        client = _make_real_client()
+        client.repo = repo
+        client.client = MagicMock()
+        response = client.client.get.return_value
+        response.status_code = 200
+        response.json.return_value = {"id": 1262665373, "full_name": "xcagi/XCMAX"}
+
+        assert client.verify_managed_repository() == (True, "ok")
+        assert client.repo == "xcagi/XCMAX"
+        client.client.get.assert_called_once_with(f"https://api.github.com/repos/{repo}")
+
+    @pytest.mark.parametrize("repo", ["xcagi/XCMAX", "42433422/XCMAX"])
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            {},
+            [],
+            {"id": True, "full_name": "xcagi/XCMAX"},
+            {"id": 99, "full_name": "xcagi/XCMAX"},
+            {"id": 1262665373, "full_name": "other/XCMAX"},
+        ],
+    )
+    def test_reused_or_unproven_repository_name_cannot_authorize_merge(
+        self, monkeypatch, repo, metadata
+    ) -> None:
+        client = _make_real_client()
+        client.repo = repo
+        client.client = MagicMock()
+        response = client.client.get.return_value
+        response.status_code = 200
+        response.json.return_value = metadata
+        monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+
+        assert client.merge_pr(42, expected_head_sha="d" * 40) == (
+            False,
+            "repository_identity_mismatch",
+            "",
+        )
+        client.client.put.assert_not_called()
+
+    @pytest.mark.parametrize("status", [403, 429, 503])
+    def test_repository_lookup_failure_cannot_authorize_merge(self, monkeypatch, status) -> None:
+        client = _make_real_client()
+        client.repo = "42433422/XCMAX"
+        client.client = MagicMock()
+        client.client.get.return_value.status_code = status
+        monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+
+        assert client.merge_pr(42, expected_head_sha="d" * 40) == (
+            False,
+            f"repository_identity_unavailable:http_{status}",
+            "",
+        )
+        client.client.put.assert_not_called()
+
+    def test_lost_repository_lookup_response_never_falls_back_to_generic_merge(
+        self, monkeypatch
+    ) -> None:
+        client = _make_real_client()
+        client.repo = "42433422/XCMAX"
+        client.client = MagicMock()
+        client.client.get.side_effect = sla.httpx.ReadTimeout("metadata response lost")
+        monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+
+        assert client.merge_pr(42, expected_head_sha="d" * 40) == (
+            False,
+            "repository_identity_unavailable:ReadTimeout",
+            "",
+        )
+        client.client.put.assert_not_called()
+
+    def test_merge_rechecks_identity_after_previous_success(self, monkeypatch) -> None:
+        client = _make_real_client()
+        client.repo = "42433422/XCMAX"
+        client.client = MagicMock()
+        response = client.client.get.return_value
+        response.status_code = 200
+        response.json.side_effect = [
+            {"id": 1262665373, "full_name": "xcagi/XCMAX"},
+            {"id": 99, "full_name": "xcagi/XCMAX"},
+        ]
+        monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+
+        assert client.verify_managed_repository() == (True, "ok")
+        assert client.merge_pr(42, expected_head_sha="d" * 40) == (
+            False,
+            "repository_identity_mismatch",
+            "",
+        )
+        assert client.client.get.call_count == 2
+        client.client.put.assert_not_called()
+
+    def test_merge_uses_verified_canonical_endpoint(self, monkeypatch) -> None:
+        from scripts.ci import para_pr_integration
+
+        client = _make_real_client()
+        client.repo = "42433422/XCMAX"
+        client.client = MagicMock()
+        client.client.get.return_value.status_code = 200
+        client.client.get.return_value.json.return_value = {
+            "id": 1262665373,
+            "full_name": "xcagi/XCMAX",
+        }
+        client.client.put.return_value.status_code = 200
+        client.client.put.return_value.json.return_value = {"merged": True, "sha": "c" * 40}
+        monkeypatch.setattr(sla, "integration_window_open", lambda: True)
+        # This test isolates canonical routing; real lease negatives live in
+        # test_para_pr_integration.py and remain mandatory for managed writes.
+        lease_check = MagicMock(return_value=(True, "ok"))
+        monkeypatch.setattr(para_pr_integration, "check_integration_lease", lease_check)
+
+        assert client.merge_pr(42, expected_head_sha="d" * 40) == (True, "ok", "c" * 40)
+        lease_check.assert_called_once_with(42, "d" * 40)
+        client.client.put.assert_called_once_with(
+            "https://api.github.com/repos/xcagi/XCMAX/pulls/42/merge",
+            json={"merge_method": "squash", "sha": "d" * 40},
+        )
+
     def test_workflow_requires_independent_post_merge_dispatch_token(self) -> None:
         workflow = (FHD_ROOT / ".github" / "workflows" / "ai-self-heal-auto-merge.yml").read_text(
             encoding="utf-8"
@@ -994,6 +1248,44 @@ class TestMergeAndDispatchApi:
 
 
 class TestMainScanRegularPrs:
+    def test_current_organization_never_falls_back_to_unordered_merge(self, monkeypatch) -> None:
+        monkeypatch.setenv("GITHUB_TOKEN", "fake")
+        monkeypatch.setenv("GITHUB_REPOSITORY", "xcagi/XCMAX")
+        monkeypatch.setenv(sla.QUEUE_VARIABLE, "[]")
+        monkeypatch.setattr(sla, "load_trusted_authors", lambda _: ["octocat"])
+        monkeypatch.setattr(sla, "_append_stale", MagicMock())
+        client = _mock_client()
+        client.repo = "xcagi/XCMAX"
+        client.list_self_heal_prs.return_value = []
+        client.list_pending_deliveries.return_value = []
+        client.list_regular_prs.return_value = [_make_pr()]
+        ordered = MagicMock(return_value=True)
+        monkeypatch.setattr(sla, "process_integration_queue", ordered)
+        monkeypatch.setattr(sla, "GitHubClient", lambda *_: client)
+
+        assert sla.main(["--scan-regular-prs"]) == 0
+        ordered.assert_called_once()
+        assert ordered.call_args.args[0] == {}
+        client.list_regular_prs.assert_not_called()
+        client.merge_pr.assert_not_called()
+
+    @pytest.mark.parametrize("repo", ["xcagi/XCMAX", "42433422/XCMAX"])
+    def test_unverified_repository_blocks_before_any_recovery_or_dispatch(
+        self, monkeypatch, repo
+    ) -> None:
+        monkeypatch.setenv("GITHUB_TOKEN", "fake")
+        monkeypatch.setenv("GITHUB_REPOSITORY", repo)
+        client = _mock_client()
+        client.repo = repo
+        client.verify_managed_repository.return_value = (False, "repository_identity_mismatch")
+        monkeypatch.setattr(sla, "GitHubClient", lambda *_: client)
+
+        assert sla.main(["--scan-regular-prs"]) == 1
+        client.list_pending_deliveries.assert_not_called()
+        client.list_regular_prs.assert_not_called()
+        client.list_self_heal_prs.assert_not_called()
+        client.merge_pr.assert_not_called()
+
     def test_scan_regular_prs_disabled_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # 不传 --scan-regular-prs 时，不调用 list_regular_prs
         monkeypatch.setenv("GITHUB_TOKEN", "fake")
