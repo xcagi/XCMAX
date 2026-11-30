@@ -1,6 +1,18 @@
-import { expect, type Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+
+/** Preserve exact text assertions on both baseline textarea and native editor. */
+export function readChatComposerText(input: Locator): Promise<string> {
+  return input.evaluate(element => {
+    if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) return element.value
+    const lines = Array.from(element.childNodes)
+    const text = lines.length && lines.every(line => line instanceof HTMLElement && line.matches('p.chat-grid-wrap'))
+      ? lines.map(line => line.textContent ?? '').join('\n')
+      : (element as HTMLElement).innerText
+    return text.replace(/[\uFEFF\u200B]/g, '')
+  })
+}
 
 export async function capture(page: Page, name: string, scale: 'css' | 'device' = 'css') {
   const dir = process.env.VISUAL_CAPTURE_DIR
