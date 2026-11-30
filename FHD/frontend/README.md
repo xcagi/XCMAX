@@ -15,3 +15,5 @@ npm run test:e2e
 开发服务器、API 代理和构建模式以 [vite.config.js](vite.config.js) 为准；使用 `VITE_API_BASE` 配置 API 地址。构建命令 `npm run build` 使用 generic 模式，`npm run build:full` 构建完整模式，严格类型检查后构建可使用 `npm run build:strict`。
 
 覆盖率门槛和测量入口见 [覆盖率与棘轮](../docs/reports/COVERAGE_RAMP.md)。桌面交付、认证和 Mod 权限以 [文档索引](../docs/SSOT_INDEX.md) 指向的维护文档及对应代码为准。
+
+聊天输入复用 [Element Plus X](https://github.com/element-plus-x/Element-Plus-X/tree/v2.0.3) 的 `vue-element-plus-x@2.0.3` `XSender`（MIT），底层为 [x-sender](https://github.com/WengJianFei/x-sender) `1.4.6`（MIT）。宿主仅负责原会话草稿、纯文本同步、输入法保护、无障碍属性和原样式；依赖精确版本与完整性由锁文件记录。

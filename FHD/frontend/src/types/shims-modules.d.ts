@@ -61,6 +61,3 @@ declare module 'xlsx' {
   }
 }
 
-declare module 'vue-element-plus-x/es/Sender/index.js' {
-  export { Sender as default } from 'vue-element-plus-x'
-}
