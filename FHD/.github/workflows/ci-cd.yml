@@ -1841,7 +1841,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # Import the real desktop package without installing unrelated audio/ML services.
-          $nativePackages = 'aiohappyeyeballs,aiohttp,aiosignal,attrs,frozenlist,multidict,propcache,yarl,pytest,pytest-asyncio,pygments,sqlalchemy,annotated-doc,annotated-types,anyio,click,cryptography,fastapi,httpx,idna,orjson,pydantic,pydantic-core,python-dotenv,python-multipart,redis,setuptools,sniffio,starlette,typing-inspection,typing-extensions,zstandard'
+          $nativePackages = 'aiohappyeyeballs,aiohttp,aiosignal,attrs,filelock,frozenlist,multidict,propcache,yarl,pytest,pytest-asyncio,pygments,sqlalchemy,annotated-doc,annotated-types,anyio,click,cryptography,fastapi,httpx,idna,orjson,pydantic,pydantic-core,python-dotenv,python-multipart,redis,setuptools,sniffio,starlette,typing-inspection,typing-extensions,zstandard'
           $nativeRequirements = python -c "import sys,tomllib; p=tomllib.load(open('uv.lock','rb')); names=sys.argv[1].split(','); v={n:[x['version'] for x in p['package'] if x['name'].lower().replace('_','-')==n] for n in names}; assert all(len(x)==1 for x in v.values()); print(' '.join(n+'=='+v[n][0] for n in names))" $nativePackages
           if ($LASTEXITCODE -ne 0) { throw 'Locked native test dependencies unavailable' }
           python -m pip install --disable-pip-version-check ($nativeRequirements -split ' ')

@@ -61,8 +61,8 @@ class ProjectionService:
         if session_factory is None:
             from app.db import HostSessionLocal
 
-            # Derived state belongs to the host; customer Mod stores are read-only
-            # authorities and never need these projection or cursor tables.
+            # Derived state belongs to the host and owns its own transaction,
+            # even when the enterprise authority shares the same database.
             session_factory = HostSessionLocal
         self.session_factory = session_factory
         self.reader = reader or AuthorityReader()
@@ -333,18 +333,46 @@ class ProjectionService:
             return False
         scope = SourceScope(tenant_id, "0", mod_id)
         with self.session_factory() as db:
-            cursor = self._cursor(db, scope, entity_type, entity_id)
+            cursors = []
+            if entity_type not in {"employee", "task"}:
+                # Business facts share one enterprise authority. A committed
+                # change expires each existing Mod view of that same row;
+                # task and employee owner bindings remain separately scoped.
+                cursors = list(
+                    db.scalars(
+                        select(EnterpriseEventCursor)
+                        .where(
+                            EnterpriseEventCursor.tenant_id == tenant_id,
+                            EnterpriseEventCursor.entity_type == entity_type,
+                            EnterpriseEventCursor.entity_id == entity_id,
+                        )
+                        .order_by(EnterpriseEventCursor.mod_id)
+                        .with_for_update()
+                    )
+                )
+            cursor = next((item for item in cursors if item.mod_id == mod_id), None)
+            if cursor is None:
+                cursor = self._cursor(db, scope, entity_type, entity_id)
+                cursors.append(cursor)
             if cursor.event_id == event_id or cursor.event_at > event_at:
                 return False
-            cursor.generation += 1
-            cursor.event_id = event_id
-            cursor.event_at = event_at
-            cursor.source = source[:160]
-            db.execute(
-                update(EnterpriseStateProjection)
-                .where(*_conditions(EnterpriseStateProjection, scope, entity_type, entity_id))
-                .values(expires_at=0)
-            )
+            for affected in cursors:
+                if affected.event_id == event_id or affected.event_at > event_at:
+                    continue
+                affected.generation += 1
+                affected.event_id = event_id
+                affected.event_at = event_at
+                affected.source = source[:160]
+                affected_scope = SourceScope(tenant_id, "0", affected.mod_id)
+                db.execute(
+                    update(EnterpriseStateProjection)
+                    .where(
+                        *_conditions(
+                            EnterpriseStateProjection, affected_scope, entity_type, entity_id
+                        )
+                    )
+                    .values(expires_at=0)
+                )
             db.commit()
             return True
 
