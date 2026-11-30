@@ -218,7 +218,10 @@ def build_evolution_graph(ports: EvolutionPorts, checkpointer: Any):
     graph.add_conditional_edges(
         "delivery",
         lambda s: {
-            "delivered": "impact" if s.get("has_customer_feedback") else "remember",
+            "delivered": "impact"
+            if s.get("has_customer_feedback")
+            or (s.get("optimization") or {}).get("surface") == "replanning_strategy"
+            else "remember",
             "waiting_delivery": "delivery",
         }.get(s["status"], END),
     )

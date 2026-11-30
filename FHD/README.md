@@ -107,6 +107,7 @@ Retort 复用 Git 原生归档与 [GitHub Compare REST 2022-11-28](https://docs.
 | SSE 解析 | [eventsource-parser 4.1.3](https://github.com/rexxars/eventsource-parser)，MIT | 从现有传递依赖提升为直接锁定依赖，代替手写 SSE 分隔解析，支持碎片、CRLF、多行 data。 |
 | 文件下载完整性 | [@noble/hashes 2.4.0](https://github.com/paulmillr/noble-hashes)，MIT，精确版本固定于前端 package 和 lockfile | 复用 SHA-256 核对原文件回执与实际下载字节；HTTPS、桌面和局域网 HTTP 使用同一校验，不依赖安全上下文专属 WebCrypto。 |
 | 员工办公室 | [Pixel Agents v1.6.0](https://github.com/pixel-agents-hq/pixel-agents/tree/4dd14d612fd37d89ffbbc977959f572395c4eec8)，MIT | 固定提交 `4dd14d612fd37d89ffbbc977959f572395c4eec8` 的 Canvas 2D 渲染、工位、精灵与动画核心；仅加 Vue/部门/任务胶水，异步加载，无新增运行时依赖。角色来源为 MetroCity CC0，原许可、源文件校验和可复现导入脚本见 [third_party/pixel-agents](third_party/pixel-agents/README.md)。 |
+| 执行打转检测 | [openhands-sdk 1.64.1](https://pypi.org/project/openhands-sdk/1.64.1/)，MIT | 复用上游 `StuckDetector` 的“动作/观测重复、动作/错误重复、动作/观测交替”判定与默认阈值（4/3/6，20 事件窗口），迁移到 `app/infrastructure/xiaox/stuck_detection.py`；仅把 OpenHands 事件模型替换为本宿主可观测的工具调用/业务观测/工具错误，产品层保留停止原因与回执边界。上游文件校验和、迁移范围与未覆盖项见 [third_party/openhands-stuck](third_party/openhands-stuck/README.md)。 |
 | 员工任务与图谱 | [Vue Flow 1.48.2](https://github.com/bcakmakoglu/vue-flow) / [Element Plus 2.14.8](https://github.com/element-plus/element-plus/tree/2.14.8) / [Element-Plus-X Sender 1.3.98](https://github.com/element-plus-x/Element-Plus-X/tree/ac84d0820afe2ccbc2ce515750bca0a61bb82fb9/packages/core/src/components/Sender) / [noUiSlider 15.8.1](https://github.com/leongersen/noUiSlider/tree/15.8.1)，MIT | Dialog 展示工位详情，ElSelect 选择企业模型，Sender 接入对话，noUiSlider 提供跟手拖动、档位吸附及键盘操作。 |
 | 执行链观测 | [OpenTelemetry Python v1.45.2](https://github.com/open-telemetry/opentelemetry-python/tree/v1.45.2)，Apache-2.0；SDK/API 1.45.2、OTLP exporter 1.45.1 由现有 `uv.lock` 固定 | W3C 身份、工具/NeuroBus span、批处理队列和关闭复用 SDK；排队属性由原生 `BoundedAttributes` 递归冻结，不增加容量或截断策略。既有 GenAI JSONL 只保留属性适配与文件 sink，共用同一 provider 生命周期。 |
 | 审批队列 | [Reka UI 2.11.0](https://github.com/unovue/reka-ui)，MIT，版本由现有前端 lockfile 固定 | Tabs 处理键盘导航与可访问性，审批 Mod 绑定队列、数据和分页。 |
@@ -371,7 +372,7 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 
 | 模型等待与隔离配置 | 默认及范围 |
 | --- | --- |
-| `XCAGI_MODEL_REQUEST_TIMEOUT_SEC` | 单请求绝对预算 180 秒，范围 30–600 秒，受原任务截止时间限制；重试不重置。 |
+| `XCAGI_MODEL_REQUEST_TIMEOUT_SEC` | 单请求绝对预算 300 秒，范围 30–600 秒，受原任务截止时间限制；重试不重置。 |
 | `XCAGI_MODEL_CONNECT_TIMEOUT_SEC` / `POOL_TIMEOUT_SEC` / `WRITE_TIMEOUT_SEC`（均以 `XCAGI_MODEL_` 开头） | 各 15 秒；每项不超过请求剩余预算。 |
 | `XCAGI_MODEL_RESPONSE_TIMEOUT_SEC` | 等待响应头的上限，默认沿用单请求预算。 |
 | `XCAGI_MODEL_INFERENCE_TIMEOUT_SEC` / `READ_TIMEOUT_SEC`（均以 `XCAGI_MODEL_` 开头） | 返回体/推理阶段总时限及读取空闲时限，默认沿用单请求预算；持续吐字节不能延长总时限。 |
@@ -525,6 +526,8 @@ MODstore `VIBE_AGENT_V2` 保持默认关闭。脚本循环沿用原 AgentLoop �
 
 任务图的依赖、条件分支和默认后继共用 [CPython graphlib](https://github.com/python/cpython/blob/v3.11.5/Lib/graphlib.py)（PSF-2.0，随项目既有 Python 3.11.5+ 运行时）校验和排序，保留同层声明顺序；LangGraph 与原 SQL 回执继续负责执行和恢复。Xiaox 宿主仅在原 SQL CAS 绑定增加产品控制约束：全部 MCP 操作每任务最多 1024 次；最多 32 条语义摘要识别连续 8 次、周期 1–4 的重复调用与相同结果。新的业务结果或原异步回执进展打断循环，重复轮询不算进展也不被误判为循环。触发后停止新规划、保留在途/审批等待/未知结果和原完成回执；重新授权不重置次数或已触发的停止原因。费用预算的各来源及别名取最小值，普通批准、澄清和恢复不能扩额，非法显式额度拒绝执行。以上是依附 Codex、LangGraph 和任务账本的产品约束，没有新增规划器或运行时；本地受控回归不能替代真实模型、生产并发和长周期验收。
 
+层级分解由同一 Codex SDK/App Server `0.171.0`（Apache-2.0）自行决定是否拆分、如何细化和何时停止；原工具目录自动暴露 `task_plan_read`、`task_plan_revise`，不增加启用开关。严格协议继续使用 Pydantic `2.13.5`（MIT），依赖校验使用上述 graphlib 和现有 PlanGraph，执行继续使用 LangGraph、AgentToolExecutor 与 SQLAlchemy 原账本。新增代码只绑定本产品不可变原目标、父子身份、局部版本 CAS、适用权限和原业务回执：通用工作流组件不能替代这些业务约束，因此保留这一层适配，没有新增运行时、调度器或任务数据库。计划状态不等于业务完成；所有必要叶节点的原回执通过后，原 `goal_verifier` 仍独立验收完整目标。48 项实现、模型估计与真实验收边界见[流程 SSOT §11](docs/architecture/PROCESS_FLOW_SSOT.md#11-002-层级任务自主分解与统一内核衔接)。
+
 会话连续性复用 [LangChain 1.3.14 SummarizationMiddleware](https://github.com/langchain-ai/langchain/tree/01d8481ae3d457ec3751cbb0331ea3a4b720fa90/libs/langchain_v1)（MIT）及上述 Core 1.5.3，宿主压缩入口覆盖普通及流式模型调用，预留输出和工具 schema，保存完整原文的已覆盖游标；摘要失败不伪造覆盖。跨进程文件互斥使用 [filelock 4.2.4](https://github.com/tox-dev/filelock/tree/4.2.4)（MIT，统一跨进程锁依赖版本）。SQLAlchemy 事务管理会话 revision、删除标记和整轮回执，JSON 只作为可重建投影；历史通过授权游标分页读取，保存失败仅重试原回执。
 
 正式业务工作流使用 [LangGraph 原生检查点](https://docs.langchain.com/oss/python/langgraph/checkpointers)（核心 1.2.10、checkpoint 4.3.0、SQLite 3.1.2、Postgres 3.1.1+xcagi.1，MIT，源码与许可见 `packages/xcagi_langgraph_*`），在原 run 内恢复参数澄清、审批和安全步骤。通用自然语言任务恢复原 Codex thread，保存的原始目标与补答不变；新动作和已冻结工作流各自沿原权限与审批执行。运行快照 CAS 不代替执行租约，队列继续使用现有条件更新、租约及未决效果核对。DatasetRag 保留答案来源与查询范围；批量导入先读取已执行文件回执，只处理原授权范围中的未完成项。未知写入保留待核对。
@@ -554,6 +557,8 @@ SQL 状态事实源的候选实现沿用 `uv.lock` 锁定的 SQLAlchemy 2.0.51�
 持续学习沿用 NeuroBus、OnlineLearner 和仓库内 Retort Engine `0.4.0` 的现有职责；本候选把 JSONL 写入与旧独立学习守护循环收敛到原 SQL 账本和 dispatcher 恢复 tick。学习分区、原决策归因、原任务隔离和证据约束是通用学习库无法替产品决定的薄适配。候选模型不会覆盖活动模型；缺少原行为概率、独立结果或 Codex 与三类处理器策略之间的实际归因时不推广。Retort 原发布链保持，端到端学习接缝、真实张量训练及长周期效果不以单元测试替代。完整 48 项实现与未闭合边界见 [流程 SSOT §2.5](docs/architecture/PROCESS_FLOW_SSOT.md#25-005-观察与反馈稳定性原账本接线与验收边界)。
 
 010 分解质量继续复用上述固定 Codex 0.171.0、LangGraph 1.2.10、SQLAlchemy 2.0.51、OpenTelemetry 1.45.2 与既有 NeuroBus、OnlineLearner、Retort 0.4.0；版本和许可沿原依赖记录，没有新增依赖。11维评价只是原任务账本的证据投影，计划语义、业务权限、独立签名与样本归属属于产品侧薄适配。原独立验收脚本使用 Python 标准库 math/Decimal（PSF-2.0）的精确配对计算，原 capability-trainer 继续使用已锁定 promptfoo 0.126.0；本轮未引入另一学习或评价服务。逐项实现与尚未完成的模型优化、发布授权和真实长稳验收见[流程 SSOT §2.7](docs/architecture/PROCESS_FLOW_SSOT.md#27-010-分解质量与持续进化同源证据和候选边界2026-11-30)。
+
+RP10 动态重新规划复用原 PyTorch/OnlineLearner 和 Retort Engine 0.4.0（仓库内原组件）及 GEPA 0.1.4（MIT）构建有界候选。真实 CPU 验证固定使用 PyTorch 2.13.0+cpu，满足已有 `torch>=2.13.0` 依赖，不引入另一训练服务；PyTorch 本体为 BSD-3-Clause，CPU 分发中的第三方许可沿 wheel 的 SPDX/NOTICE 保留。原三路路由与五类重规划 critic 用明确 purpose、特征和动作协议隔离；critic 只估计已观察局部结果，真实局部标签缺失则不训练。原 SQL 决策前快照、撤销血缘、根任务 pin 和业务授权是通用学习库不能替本产品决定的薄适配。Retort 只优化实际宿主的单一策略常量，审批、CI、发布及独立生产验收继续原流程。48项工程落点和未闭合条件见[流程 SSOT §2.8](docs/architecture/PROCESS_FLOW_SSOT.md#28-rp10-动态重新规划的学习与持续进化2026-11-30)。
 
 企业认知继续复用上述 SQLAlchemy 2.0.51（MIT）的事务、提交事件、唯一键和条件更新，Pydantic 2.13.5（MIT）的共享接口契约，以及 LangGraph 1.2.10（MIT）的原任务审批执行；版本以既有锁文件为准，没有新增通用状态机、消息总线或记忆数据库。NeuroBus、strategic plan、持久目标与执行后核验、Business Harness 与 MemoryV2 都从现有入口接入。产品适配仅处理原业务 ID/权威来源、tenant/actor/Mod 权限、投影过期、目标与动作绑定和证据引用；通用组件无法决定这些本产品业务语义，因此保留这些适配。接口、实体清单与验收边界见[流程 SSOT §2.3](docs/architecture/PROCESS_FLOW_SSOT.md#23-企业认知权威状态--经营目标--原任务执行--指标证据)。
 普通 Conversation API 与 Codex 入口共享授权 SQL 历史，当前输入按 `turn_id` 排除，不重复混入内存副本；缓存读取、每批摘要与最终模型调用前重核会话 revision，拒绝已撤回的旧快照。澄清保留原任务中的完整已接受问答，将其作为必须完整保留的原任务输入；窗口不足则停止本轮并保留原等待任务，不截掉早期范围，也不删除业务工具。行为对照 [Codex `1145028` 的 retained answers](https://github.com/openai/codex/blob/1145028ae47e8119955323d38ce34122d418f951/codex-rs/core/src/tools/handlers/request_user_input.rs)（Apache-2.0，其 Guardian 功能启用时独立持久化答案）；未移植 Rust 运行时。规划目录只省略与完整 JSON Schema `required` 完全相同的重复说明，保留本地引用、条件、嵌套约束及全部动作。

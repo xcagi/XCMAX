@@ -5,7 +5,7 @@
 - task_outcome：任务成败
 - sla_hit：软 SLA 命中
 
-统一 reward 写入宿主 SQL，供 OnlineLearner / Evolution 消费。
+用户陈述写入宿主 SQL；独立业务结果由原回执读取器另行核验。
 意图标签变更仍走离线蒸馏 + canary。
 """
 
@@ -37,7 +37,7 @@ class FeedbackEvent:
     features: list[float] | None = None
 
     def reward(self) -> float:
-        """合成 reward：禁止裸文本直接改权重。"""
+        """Legacy preference score only; never an independently verified reward."""
         if self.kind == "user_correction":
             # 纠错：失败样本给低 reward，纠正成功给高 reward
             base = 0.9 if self.success else 0.1
@@ -54,8 +54,7 @@ class FeedbackEvent:
 def record_learning_feedback(event: FeedbackEvent) -> dict[str, Any]:
     """Persist the observation; user assertions alone are not verified labels."""
     tid = event.trace_id or uuid.uuid4().hex[:16]
-    reward = event.reward()
-    sla = bool(event.sla_hit) if event.sla_hit is not None else bool(event.success)
+    reported_preference = event.reward()
     try:
         result = append_routing_decision(
             trace_id=tid,
@@ -63,23 +62,33 @@ def record_learning_feedback(event: FeedbackEvent) -> dict[str, Any]:
             action=str(event.processor or "conscious"),
             latency_ms=float(event.latency_ms or 0.0),
             outcome=f"feedback:{event.kind}",
-            reward=reward,
-            sla_hit=sla,
-            success=bool(event.success),
+            reward=None,
+            sla_hit=None,
+            success=None,
             extra={
                 "source": "learning_feedback",
                 "kind": event.kind,
                 "confidence": float(event.confidence or 0.0),
+                "evidence_level": "ASSERTION",
+                "reported_success": event.success,
+                "reported_sla_hit": event.sla_hit,
+                "reported_preference_score": reported_preference,
+                "reward_status": "independent_result_unavailable",
                 "text_hash": event.text_hash[:64],
                 "note": (event.note or "")[:200],
                 "ts_unix": time.time(),
                 "online_label_update": False,  # 明确：不在线改分类器标签
             },
         )
-        return {**result, "trace_id": tid, "reward": reward}
+        return {
+            **result,
+            "trace_id": tid,
+            "reward": None,
+            "reported_preference_score": reported_preference,
+        }
     except RECOVERABLE_ERRORS:
         logger.debug("record_learning_feedback failed", exc_info=True)
-        return {"ok": False, "trace_id": tid, "reward": reward}
+        return {"ok": False, "trace_id": tid, "reward": None}
 
 
 def record_user_correction(

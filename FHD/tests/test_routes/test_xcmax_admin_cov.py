@@ -84,6 +84,11 @@ def client(app_with_router: FastAPI) -> TestClient:
     return TestClient(app_with_router, raise_server_exceptions=False)
 
 
+@pytest.fixture
+def cron_actor(trusted_actor):
+    return trusted_actor(user_id=7, tenant_id=11, role="admin")
+
+
 def _admin_session_patches():
     """Context managers that make the session look like a valid admin."""
     return (
@@ -1083,28 +1088,24 @@ class TestLocalEndpoints:
 
     def test_local_employee_cron_jobs_no_session(self, client: TestClient):
         """Lines 1120-1123: no session → 401."""
-        with patch(
-            "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-            return_value=None,
-        ):
+        with patch("app.application.employee_runtime.scheduler.get_employee_cron_jobs") as jobs:
             resp = client.get("/api/xcmax/local/employee-cron/jobs")
         assert resp.status_code == 401
+        jobs.assert_not_called()
 
-    def test_local_employee_cron_jobs_success(self, client: TestClient):
-        """Line 1125: session present → returns jobs."""
-        with (
-            patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sid",
-            ),
-            patch(
-                "app.application.employee_runtime.scheduler.get_employee_cron_jobs",
-                return_value=[{"id": "job1"}],
-            ),
-        ):
-            resp = client.get("/api/xcmax/local/employee-cron/jobs")
+    def test_local_employee_cron_jobs_success(self, client: TestClient, cron_actor):
+        from app.infrastructure.auth.agent_mod_scope import validate_actor_context
+
+        with patch(
+            "app.application.employee_runtime.scheduler.get_employee_cron_jobs",
+            return_value=[{"id": "job1"}],
+        ) as jobs:
+            resp = client.get("/api/xcmax/local/employee-cron/jobs", headers=cron_actor.headers)
         assert resp.status_code == 200
         assert resp.json()["success"] is True
+        context = jobs.call_args.kwargs["runtime_context"]
+        assert validate_actor_context(context) is None
+        assert context["_actor_authorization"]["session_row_id"] == cron_actor.session_row_id
 
     def test_local_employee_status_with_session(self, client: TestClient):
         with (
@@ -1485,87 +1486,72 @@ class TestGetDigestIdentity:
 
 
 class TestLocalEmployeeCronJobRun:
-    @pytest.fixture(autouse=True)
-    def trusted_cron_principal(self, monkeypatch):
-        from types import SimpleNamespace
-
-        from app.application import desktop_admin_gate, session_account_meta
-        from app.infrastructure.auth import dependencies
-
-        monkeypatch.setattr(
-            dependencies,
-            "resolve_session_user",
-            lambda request: SimpleNamespace(id=7, account_kind="admin"),
-        )
-        monkeypatch.setattr(
-            session_account_meta,
-            "enrich_session_meta_with_tenant",
-            lambda sid, user: {"tenant_id": 11, "account_kind": "admin"},
-        )
-        monkeypatch.setattr(desktop_admin_gate, "is_desktop_runtime", lambda: False)
-
     def test_no_session_401(self, client: TestClient):
-        with patch(
-            "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-            return_value=None,
-        ):
-            resp = client.post("/api/xcmax/local/employee-cron/jobs/job1/run", json={})
+        with patch("app.application.employee_runtime.scheduler.run_employee_cron_job") as run:
+            resp = client.post(
+                "/api/xcmax/local/employee-cron/jobs/job1/run",
+                json={"user_id": 7, "tenant_id": 11},
+            )
         assert resp.status_code == 401
+        run.assert_not_called()
 
-    def test_unknown_job_404(self, client: TestClient):
+    def test_unknown_job_404(self, client: TestClient, cron_actor):
         """Lines 1159-1160: result has 'unknown employee cron job' error → 404."""
-        with (
-            patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sid",
-            ),
-            patch(
-                "app.application.employee_runtime.scheduler.run_employee_cron_job",
-                return_value={
-                    "success": False,
-                    "error": "unknown employee cron job: bad-job",
-                },
-            ),
+        with patch(
+            "app.application.employee_runtime.scheduler.run_employee_cron_job",
+            return_value={
+                "success": False,
+                "error": "unknown employee cron job: bad-job",
+            },
         ):
-            resp = client.post("/api/xcmax/local/employee-cron/jobs/bad-job/run", json={})
+            resp = client.post(
+                "/api/xcmax/local/employee-cron/jobs/bad-job/run",
+                json={},
+                headers=cron_actor.headers,
+            )
         assert resp.status_code == 404
 
-    def test_known_job_success(self, client: TestClient):
-        with (
-            patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sid",
-            ),
-            patch(
-                "app.application.employee_runtime.scheduler.run_employee_cron_job",
-                return_value={"success": True, "output": "ok"},
-            ),
+    def test_known_job_success(self, client: TestClient, cron_actor):
+        with patch(
+            "app.application.employee_runtime.scheduler.run_employee_cron_job",
+            return_value={"success": True, "output": "ok"},
         ):
-            resp = client.post("/api/xcmax/local/employee-cron/jobs/job1/run", json={})
+            resp = client.post(
+                "/api/xcmax/local/employee-cron/jobs/job1/run",
+                json={},
+                headers=cron_actor.headers,
+            )
         assert resp.status_code == 200
         assert resp.json()["success"] is True
 
-    def test_bad_body_user_id_cannot_override_session(self, client: TestClient):
+    def test_bad_body_user_id_cannot_override_session(self, client: TestClient, cron_actor):
         """Caller identity hints cannot replace the verified session user."""
+        from app.infrastructure.auth.agent_mod_scope import validate_actor_context
+
         call_kwargs: list[Any] = []
 
         def fake_run(job_id: str, **kw: Any) -> dict:
             call_kwargs.append(kw)
             return {"success": True}
 
-        with (
-            patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sid",
-            ),
-            patch(
-                "app.application.employee_runtime.scheduler.run_employee_cron_job",
-                side_effect=fake_run,
-            ),
+        with patch(
+            "app.application.employee_runtime.scheduler.run_employee_cron_job",
+            side_effect=fake_run,
         ):
             resp = client.post(
                 "/api/xcmax/local/employee-cron/jobs/job1/run",
-                json={"user_id": "not-an-int"},
+                json={
+                    "user_id": "not-an-int",
+                    "tenant_id": 999,
+                    "input_data": {"user_id": 999, "tenant_id": 999},
+                },
+                headers=cron_actor.headers,
             )
         assert resp.status_code == 200
-        assert call_kwargs[0]["user_id"] == 7
+        invocation = call_kwargs[0]
+        assert invocation["user_id"] == invocation["input_data"]["user_id"] == cron_actor.user_id
+        assert invocation["input_data"]["tenant_id"] == cron_actor.tenant_id
+        assert invocation["session_id"] == cron_actor.session_id
+        context = invocation["runtime_context"]
+        assert validate_actor_context(context) is None
+        assert context["_actor_authorization"]["session_row_id"] == cron_actor.session_row_id

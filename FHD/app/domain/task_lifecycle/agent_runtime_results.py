@@ -234,7 +234,72 @@ def classification_metadata(run: Any) -> dict[str, Any]:
         "goal_contract": run.metadata.get("runtime_goal_contract"),
         "goal_verification": run.metadata.get("runtime_goal_verification"),
         "goal_answers": goal_answers(run),
+        **(
+            {"runtime_hierarchy": copy.deepcopy(run.metadata["runtime_hierarchy"])}
+            if "runtime_hierarchy" in run.metadata
+            else {}
+        ),
     }
+
+
+def hierarchy_review_state(metadata: dict[str, Any], rows: list[dict[str, Any]]) -> dict | None:
+    """Derive optional tree proof from the same original call receipts, never model status."""
+    if "runtime_hierarchy" not in metadata:
+        return None
+    from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot
+
+    try:
+        return hierarchy_snapshot(
+            metadata["runtime_hierarchy"], {str(row.get("call_id") or ""): row for row in rows}
+        )
+    except (KeyError, TypeError, ValueError):
+        return {
+            "hierarchy_digest": canonical_digest(metadata["runtime_hierarchy"]),
+            "all_business_verified": False,
+            "error_code": "hierarchy_invalid",
+        }
+
+
+def hierarchy_report_verified(
+    metadata: dict[str, Any], rows: list[dict[str, Any]], report: dict[str, Any] | None
+) -> bool:
+    hierarchy = hierarchy_review_state(metadata, rows)
+    return hierarchy is None or (
+        hierarchy.get("all_business_verified") is True
+        and (report or {}).get("hierarchy_digest") == hierarchy.get("hierarchy_digest")
+    )
+
+
+def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
+    """Describe the current failure; recovered attempts remain in their own ledger."""
+    stage = kind = reason = ""
+    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
+        report = run.metadata.get("runtime_goal_verification") or {}
+        stage = "goal_verification"
+        kind = str(
+            result["exit_status"]
+            if result["exit_status"] == "goal_verification_invalid_gap"
+            else report.get("error_code") or "goal_verification_required"
+        )
+        reason = str(report.get("feedback") or result.get("error") or "")
+    elif result.get("execution_state") == "unknown":
+        model_unknown = any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
+        stage = "model" if model_unknown else "business"
+        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
+        reason = str(result.get("error") or "")
+    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
+        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
+        kind = str(
+            run.metadata.get("runtime_failure_kind")
+            or result.get("error_code")
+            or result.get("exit_status")
+            or "runtime_failed"
+        )
+        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
 def classify_runtime_result(
@@ -340,6 +405,8 @@ def classify_runtime_result(
         metadata.get("goal_answers"),
         report,
     )
+    if not hierarchy_report_verified(metadata, rows, report):
+        coverage = {**coverage, "completed": False}
     result["goal_coverage"] = coverage
     unavailable_plan = result.pop("plan_unavailable", "")
     # Historic failures only cease to block when their *own* receipt proves
@@ -438,3 +505,43 @@ def classify_runtime_result(
         runtime_completed=runtime_status == "completed",
     )
     return "completed"
+
+
+def hierarchy_incomplete_update(hierarchy: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "error_code": hierarchy.get("error_code") or "hierarchy_incomplete",
+        "feedback": "层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
+        "pending_goal_node_ids": [
+            key
+            for key, node in hierarchy.get("nodes", {}).items()
+            if not node.get("child_node_ids") and node.get("state") != "verified"
+        ],
+    }
+
+
+def hierarchy_review_payload(
+    hierarchy: dict[str, Any], rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str]:
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    task_hierarchy = {
+        **{
+            key: hierarchy[key]
+            for key in ("version", "hierarchy_digest", "root_node_id", "all_business_verified")
+        },
+        "dependency_digest": canonical_digest(hierarchy["execution_dependencies"]),
+        "nodes": {
+            key: {
+                **{field: node[field] for field in ("parent_node_id", "kind", "state")},
+                "evidence_ids": sorted(
+                    {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
+                ),
+            }
+            for key, node in hierarchy["nodes"].items()
+        },
+    }
+    rule = (
+        "任务树是执行者提交的目标组织方式，不定义验收范围。逐层对照独立业务回执核验，"
+        "再独立检查全部原始请求与约束；已核验子节点不能替代原始目标完整性判断。"
+    )
+    return task_hierarchy, rule

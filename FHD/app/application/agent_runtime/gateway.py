@@ -180,6 +180,11 @@ def _trusted_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "runtime_frozen_plan",
         "runtime_goal_digest",
         "runtime_goal_contract",
+        "runtime_hierarchy",
+        "goal_node_id",
+        "hierarchy_parent_node_id",
+        "hierarchy_plan_version",
+        "narrowed_allowed_actions",
         "runtime_goal_verification",
         "runtime_task_id",
         "deadline_at",
@@ -459,6 +464,23 @@ async def run_runtime_task_async(
             if ancestor is None:
                 raise XiaoxBindingError("parent_missing", "员工父任务不存在")
             _same_owner(ancestor, context, owner, ancestor=True)
+        from app.infrastructure.xiaox.hierarchy_tools import (
+            narrow_hierarchy_actions,
+            scoped_hierarchy_data,
+        )
+
+        authority_context = (
+            (parent.metadata.get("runtime_context") or {}) if run_id and parent else context
+        )
+        if run_id and parent is not None and actions is None:
+            actions = copy.deepcopy(parent.metadata.get("runtime_allowed_actions"))
+        actions, gate, context_keys = narrow_hierarchy_actions(
+            authority_context, actions, gate, repository=repository
+        )
+        context = scoped_hierarchy_data(context, context_keys) or {}
+        input_data = scoped_hierarchy_data(input_data, context_keys)
+        if context_keys is not None and "history" not in context_keys:
+            history = None
         queued_payload = {
             "task": task,
             "input_data": input_data,

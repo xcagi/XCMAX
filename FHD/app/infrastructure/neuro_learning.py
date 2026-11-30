@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from typing import cast as type_cast
 
@@ -31,6 +32,8 @@ EVENT_TYPE = "learning.routing_feedback.v1"
 MODULE = "neuro.learning.v1"
 SOURCE_MODULE = "neuro.learning.source.v1"
 STATE_MODULE = "neuro.learning.consumer.v1"
+REVOCATION_MODULE = "neuro.learning.revocation.v1"
+ASSIGNMENT_MODULE = "neuro.learning.assignment.v1"
 ROUTING_ACTIONS = ("reflex", "subconscious", "conscious")
 
 
@@ -83,6 +86,20 @@ def scope_for(extra: dict[str, Any]) -> str:
     return digest(identity) if identity[1] else "unscoped"
 
 
+def _revocation_keys(row: dict[str, Any]) -> list[str]:
+    extra = row.get("extra") or {}
+    event_id = row.get("event_id")
+    keys = [event_id] if isinstance(event_id, str) and event_id else []
+    decision = extra.get("decision_event_id")
+    if isinstance(decision, str) and decision:
+        keys.extend((decision, "decision:" + decision))
+    if row.get("decision_bound") and isinstance(event_id, str) and event_id:
+        keys.append("decision:" + event_id)
+    if isinstance(extra.get("run_id"), str) and extra["run_id"]:
+        keys.append("run:" + extra["run_id"])
+    return keys
+
+
 def insert_once(session: Session, model: Any, values: dict[str, Any]) -> bool:
     dialect = session.get_bind().dialect.name
     statement: Insert
@@ -124,6 +141,7 @@ class LearningStore:
         blocked_reason: str = "",
         decision_bound: bool = False,
         decomposition_attested: bool = False,
+        replanning_attested: bool = False,
     ) -> dict[str, Any]:
         if session is None:
             with self.transaction() as db:
@@ -135,16 +153,34 @@ class LearningStore:
         row["scope"] = scope
         row["decision_bound"] = decision_bound
         row["eligible"] = bool(
-            attested and scope != "unscoped" and valid_features(row.get("features"))
+            attested
+            and row.get("purpose") != "replanning"
+            and scope != "unscoped"
+            and valid_features(row.get("features"))
         )
         row["decomposition_experience_eligible"] = bool(
             decomposition_attested and scope != "unscoped"
         )
+        if row.get("purpose") == "replanning":
+            row["replanning_experience_eligible"] = bool(
+                replanning_attested and scope != "unscoped"
+            )
         # Caller assertions never confer eligibility. IDs exclude wall time so
         # re-reading the same committed source after a crash is idempotent.
         event_id = digest(
             {key: value for key, value in row.items() if key not in {"ts", "event_id"}}
         )
+        if any(
+            session.get(TaskLifecycleRecord, (REVOCATION_MODULE, scope, key))
+            for key in _revocation_keys({**row, "event_id": event_id})
+        ):
+            row.update(eligible=False, decomposition_experience_eligible=False, withdrawn=True)
+            if row.get("purpose") == "replanning":
+                row["replanning_experience_eligible"] = False
+            blocked_reason = "source_revoked"
+            event_id = digest(
+                {key: value for key, value in row.items() if key not in {"ts", "event_id"}}
+            )
         row["event_id"] = event_id
         row.setdefault("ts", time.time())
         inserted = insert_once(
@@ -167,13 +203,21 @@ class LearningStore:
                     source=scope,
                     correlation_id=event_id,
                     payload=canonical(row),
-                    side_effect="learning_routing_decision"
+                    side_effect="learning_replanning_decision"
+                    if decision_bound and row.get("purpose") == "replanning"
+                    else "learning_routing_decision"
                     if decision_bound
+                    else "learning_replanning_experience"
+                    if row.get("replanning_experience_eligible")
                     else "learning_sample"
                     if row["eligible"]
                     else "learning_" + blocked_reason
                     if blocked_reason
-                    in {"missing_routing_decision", "independent_result_unavailable"}
+                    in {
+                        "missing_routing_decision",
+                        "independent_result_unavailable",
+                        "source_revoked",
+                    }
                     else "learning_observation",
                 )
             )
@@ -183,8 +227,203 @@ class LearningStore:
             "scope": scope,
             "eligible": row["eligible"],
             "decomposition_experience_eligible": row["decomposition_experience_eligible"],
+            "replanning_experience_eligible": row.get("replanning_experience_eligible", False),
             "inserted": inserted,
         }
+
+    def revoke(self, scope: str, event_id: str, *, reason: str) -> bool:
+        """Tombstone an original observation without deleting its audit receipt."""
+        with self.transaction() as db:
+            record = db.scalar(
+                select(NeuroEventLog).where(
+                    NeuroEventLog.event_type == EVENT_TYPE,
+                    NeuroEventLog.source == scope,
+                    NeuroEventLog.correlation_id == event_id,
+                )
+            )
+            if record is None or scope == "unscoped":
+                return False
+            row = json.loads(record.payload)
+            extra = row.get("extra") or {}
+            decision = extra.get("decision_event_id") or (
+                event_id if row.get("decision_bound") else ""
+            )
+            keys = [event_id]
+            if isinstance(decision, str) and decision:
+                keys.append("decision:" + decision)
+            elif isinstance(extra.get("run_id"), str) and extra["run_id"]:
+                keys.append("run:" + extra["run_id"])
+            inserted = False
+            for key in keys:
+                inserted = (
+                    insert_once(
+                        db,
+                        TaskLifecycleRecord,
+                        {
+                            "module": REVOCATION_MODULE,
+                            "tenant_id": scope,
+                            "task_id": key,
+                            "body_json": canonical(
+                                {
+                                    "event_id": event_id,
+                                    "reason_sha256": digest(reason),
+                                    "revoked_at": time.time(),
+                                }
+                            ),
+                        },
+                    )
+                    or inserted
+                )
+            return inserted
+
+    def _validated_records(self, db: Session, records: list[Any]) -> list[dict[str, Any]]:
+        """Re-read current source versions; a persisted window is never an attestation."""
+        from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+        from app.db.models.agent import AgentRunRecord
+
+        rows = []
+        for record in records:
+            try:
+                row = json.loads(record.payload)
+                if not isinstance(row, dict) or not isinstance(row.get("extra"), dict):
+                    raise ValueError("invalid learning observation")
+                fingerprint = digest(
+                    {key: value for key, value in row.items() if key not in {"ts", "event_id"}}
+                )
+                if (
+                    fingerprint != record.correlation_id
+                    or row.get("event_id") != record.correlation_id
+                    or scope_for(row["extra"]) != record.source
+                ):
+                    raise ValueError("learning observation binding changed")
+                row = dict(row, sequence=record.id)
+            except (ValueError, UnicodeDecodeError, UnicodeEncodeError):
+                row = {
+                    "event_id": record.correlation_id,
+                    "scope": record.source,
+                    "sequence": record.id,
+                    "eligible": False,
+                    "extra": {},
+                    "source_validation": {"status": "INVALID", "reason": "invalid_observation"},
+                }
+            rows.append(row)
+        source_ids = {
+            row["extra"].get("run_id")
+            for row in rows
+            if row["extra"].get("source") == "agent_run_sql_readback"
+            and isinstance(row["extra"].get("run_id"), str)
+        } - {None, ""}
+        sources, revoked = {}, set()
+        for start in range(0, len(rows), 500):
+            batch = rows[start : start + 500]
+            revoked.update(
+                db.execute(
+                    select(TaskLifecycleRecord.tenant_id, TaskLifecycleRecord.task_id).where(
+                        TaskLifecycleRecord.module == REVOCATION_MODULE,
+                        TaskLifecycleRecord.task_id.in_(
+                            [value for row in batch for value in _revocation_keys(row)]
+                        ),
+                    )
+                ).all()
+            )
+        ordered_sources = sorted(source_ids)
+        for start in range(0, len(ordered_sources), 500):
+            sources.update(
+                (source.run_id, source)
+                for source in db.scalars(
+                    select(AgentRunRecord).where(
+                        AgentRunRecord.run_id.in_(ordered_sources[start : start + 500])
+                    )
+                )
+            )
+        for row in rows:
+            if row.get("source_validation", {}).get("status") == "INVALID":
+                continue
+            extra, reason = row["extra"], ""
+            if row.get("withdrawn") is True or any(
+                (row.get("scope"), key) in revoked for key in _revocation_keys(row)
+            ):
+                reason = "source_revoked"
+            elif extra.get("source") == "agent_run_sql_readback":
+                source = (
+                    sources.get(extra.get("run_id"))
+                    if isinstance(extra.get("run_id"), str)
+                    else None
+                )
+                try:
+                    payload = json.loads(source.payload_json) if source is not None else {}
+                    if not isinstance(payload, dict) or not isinstance(
+                        payload.get("metadata", {}), dict
+                    ):
+                        raise ValueError("invalid original source metadata")
+                    metadata = payload.get("metadata", {})
+                    context = metadata.get("runtime_context") or {}
+                    if not isinstance(context, dict) or not isinstance(
+                        context.get("_mod_authorization") or {}, dict
+                    ):
+                        raise ValueError("invalid original source scope")
+                    view = type_cast(Any, SimpleNamespace(metadata=metadata))
+                    unchanged = bool(
+                        source is not None
+                        and source.user_id == extra.get("user_id")
+                        and (payload.get("run_id"), payload.get("user_id"), payload.get("status"))
+                        == (source.run_id, source.user_id, source.status)
+                        and (tenant_id_of_run(view), mod_id_of_run(view))
+                        == (extra.get("tenant_id"), extra.get("mod_id"))
+                        and digest(payload) == extra.get("source_payload_sha256")
+                    )
+                except (ValueError, UnicodeDecodeError, UnicodeEncodeError):
+                    unchanged = False
+                if not unchanged:
+                    reason = "source_changed_or_missing"
+            if reason:
+                row.update(eligible=False, decomposition_experience_eligible=False)
+                if row.get("purpose") == "replanning":
+                    row["replanning_experience_eligible"] = False
+            row["source_validation"] = {
+                "status": "INVALID"
+                if reason
+                else "VALID"
+                if extra.get("source") == "agent_run_sql_readback"
+                else "UNBOUND",
+                "reason": reason,
+            }
+        return rows
+
+    def refresh_samples(self, scope: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Resolve checkpoint and candidate references back to the original SQL ledger."""
+        event_ids = list(dict.fromkeys(row.get("event_id") for row in rows if row.get("event_id")))
+        found = []
+        with self.transaction() as db:
+            for start in range(0, len(event_ids), 500):
+                records = list(
+                    db.scalars(
+                        select(NeuroEventLog).where(
+                            NeuroEventLog.event_type == EVENT_TYPE,
+                            NeuroEventLog.source == scope,
+                            NeuroEventLog.correlation_id.in_(event_ids[start : start + 500]),
+                        )
+                    )
+                )
+                found.extend(self._validated_records(db, records))
+        return sorted(found, key=lambda row: row["sequence"])
+
+    def replanning_samples(self, scope: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self.transaction() as db:
+            records = list(
+                db.scalars(
+                    select(NeuroEventLog)
+                    .where(
+                        NeuroEventLog.event_type == EVENT_TYPE,
+                        NeuroEventLog.source == scope,
+                        NeuroEventLog.side_effect == "learning_replanning_experience",
+                        NeuroEventLog.created_at >= datetime.now(UTC) - timedelta(days=90),
+                    )
+                    .order_by(NeuroEventLog.id.desc())
+                    .limit(max(1, min(limit, 500)))
+                )
+            )
+            return self._validated_records(db, records)
 
     def decomposition_experiences(
         self,
@@ -217,6 +456,8 @@ class LearningStore:
                 .limit(500)
             )
             for record in records:
+                if db.get(TaskLifecycleRecord, (REVOCATION_MODULE, scope, record.correlation_id)):
+                    continue
                 try:
                     row = json.loads(record.payload)
                 except (json.JSONDecodeError, UnicodeDecodeError):
@@ -224,6 +465,11 @@ class LearningStore:
                 if not isinstance(row, dict) or not isinstance(row.get("extra"), dict):
                     continue
                 extra = row["extra"]
+                if any(
+                    db.get(TaskLifecycleRecord, (REVOCATION_MODULE, scope, key))
+                    for key in _revocation_keys(row)
+                ):
+                    continue
                 if any(
                     not isinstance(extra.get(key), str)
                     for key in ("run_id", "user_id", "tenant_id", "mod_id")
@@ -333,6 +579,10 @@ class LearningStore:
                     counts.get("learning_independent_result_unavailable", 0)
                 ),
                 "unverified_observations": int(counts.get("learning_observation", 0)),
+                "replanning_experiences": int(counts.get("learning_replanning_experience", 0)),
+                "replanning_decisions": int(counts.get("learning_replanning_decision", 0)),
+                "unknown_outcomes": int(counts.get("learning_independent_result_unavailable", 0)),
+                "withdrawn_observations": int(counts.get("learning_source_revoked", 0)),
             }
 
     def scopes(self, *, limit: int = 5) -> list[str]:
@@ -371,7 +621,13 @@ class LearningStore:
                     .where(
                         NeuroEventLog.event_type == EVENT_TYPE,
                         NeuroEventLog.source != "unscoped",
-                        NeuroEventLog.side_effect == "learning_sample",
+                        NeuroEventLog.side_effect.in_(
+                            (
+                                "learning_sample",
+                                "learning_replanning_experience",
+                                "learning_replanning_decision",
+                            )
+                        ),
                         func.coalesce(lease_until, 0) <= time.time(),
                     )
                     .group_by(NeuroEventLog.source, body)
@@ -465,7 +721,7 @@ class LearningStore:
                 .order_by(NeuroEventLog.id)
                 .limit(limit)
             )
-            return [dict(json.loads(row.payload), sequence=row.id) for row in records]
+            return self._validated_records(db, list(records))
 
     def backlog(self, scope: str, offset: int) -> int:
         with self.transaction() as db:

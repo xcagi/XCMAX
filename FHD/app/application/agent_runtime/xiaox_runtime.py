@@ -15,11 +15,8 @@ import inspect
 import json
 import logging
 import math
-import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
-from contextvars import copy_context
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -36,6 +33,7 @@ from app.application.agent_runtime.goal_verification_task import (
     finish_verification,
     interrupted_verification,
     resumable_verification,
+    review_input_identity,
     save_verification_progress,
     verify_artifact_bytes,
 )
@@ -57,6 +55,12 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result as _base_result,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
+    classification_metadata,
+    hierarchy_review_state,
+    released_runtime_artifacts,
+    withhold_runtime_output,
+)
+from app.domain.task_lifecycle.agent_runtime_results import (
     classify_runtime_result as _classify,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
@@ -72,10 +76,6 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     receipt_verified as _receipt_verified,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
-    released_runtime_artifacts,
-    withhold_runtime_output,
-)
-from app.domain.task_lifecycle.agent_runtime_results import (
     runtime_failure_diagnostics as _failure_diagnostics,
 )
 from app.domain.task_lifecycle.react_progress import (
@@ -89,6 +89,7 @@ from app.domain.task_lifecycle.react_progress import (
     requires_actions,
     review_signature,
 )
+from app.infrastructure.experience_readback import EXPERIENCE_SLOTS as _EXPERIENCE_SLOTS
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.receipts import project_child_calls as _project_child_calls
 from app.infrastructure.xiaox.receipts import resume_error as _resume_error
@@ -99,46 +100,21 @@ if TYPE_CHECKING:
     from app.infrastructure.xiaox import XiaoxTransportConfig
 
 _CONTROL_POLL_SECONDS = 0.5
-_EXPERIENCE_SLOTS = threading.BoundedSemaphore(2)
 logger = logging.getLogger(__name__)
 
 
 async def _recall_decomposition_context(
     binding: Any,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Bound optional SQL readback without borrowing execution-worker threads.
-
-    A timed-out reader never publishes a result and keeps its slot until its
-    real thread exits. There is no queue, recovery loop or business execution.
-    """
-
-    def blocked(reason: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        return [], {"status": "BLOCKED", "reason": reason, "count": 0}
-
-    def failed(exc: Exception) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        error_type = type(exc).__name__
-        try:
-            logger.error("Optional decomposition readback unavailable: %s", error_type)
-        except BOUNDARY_ERRORS:
-            pass  # Telemetry failure cannot consume the original business task.
-        return blocked(error_type)
+    """Share bounded optional SQL admission with native hierarchy readback."""
+    from app.infrastructure.experience_readback import blocked, readback_async
 
     contract = binding.run.metadata.get("decomposition_quality_contract")
     rule_set = contract.get("rule_set_sha256") if isinstance(contract, dict) else None
     if not rule_set:
         return blocked("frozen_quality_rules_unavailable")
-    remaining = float(binding.metadata["deadline_at"]) - time.time()
-    budget = min(0.5, max(0.0, remaining) * 0.05)
-    if budget <= 0:
-        return blocked("original_runtime_deadline_exhausted")
-    deadline = time.monotonic() + budget
-    slots = _EXPERIENCE_SLOTS
-    if not slots.acquire(blocking=False):
-        return blocked("recall_capacity_full")
-    future: Future = Future()
-    context = copy_context()
 
-    def read():
+    def read(deadline: float):
         from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
         from app.application.neuro_learning import recall_decomposition_experiences
         from app.infrastructure.xiaox.tools import XiaoxToolBridge
@@ -162,38 +138,13 @@ async def _recall_decomposition_context(
             limit=3,
         )
 
-    def worker():
-        try:
-            if future.set_running_or_notify_cancel():
-                try:
-                    future.set_result(context.run(read))
-                except BOUNDARY_ERRORS as exc:
-                    future.set_exception(exc)
-        finally:
-            slots.release()
-
-    try:
-        threading.Thread(target=worker, name="xiaox-experience-readback", daemon=True).start()
-    except BOUNDARY_ERRORS as exc:
-        slots.release()
-        return failed(exc)
-    try:
-        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-            patterns = await asyncio.wrap_future(future)
-        if time.monotonic() >= deadline:
-            return blocked("recall_timeout")
-        if not isinstance(patterns, list) or any(not isinstance(row, dict) for row in patterns):
-            return blocked("invalid_experience_projection")
-        patterns = patterns[:3]
-        return patterns, {
-            "status": "RECALLED" if patterns else "EMPTY",
-            "count": len(patterns),
-            "view_truncated": bool(patterns),
-        }
-    except TimeoutError:
-        return blocked("recall_timeout")
-    except BOUNDARY_ERRORS as exc:
-        return failed(exc)
+    return await readback_async(
+        read,
+        remaining_seconds=float(binding.metadata["deadline_at"]) - time.time(),
+        slots=_EXPERIENCE_SLOTS,
+        logger=logger,
+        label="decomposition",
+    )
 
 
 def _decomposition_experience_view(patterns: list[dict[str, Any]]) -> str:
@@ -410,13 +361,45 @@ def _budget_stop_reason(binding: Any) -> str:
 
 
 def _classification_metadata(binding: Any) -> dict[str, Any]:
-    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
+    return classification_metadata(binding.run)
 
+
+def _hierarchy_feedback(binding: Any, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return host tree facts, not a synthesized independent review judgment."""
+    hierarchy = hierarchy_review_state(binding.run.metadata, rows)
+    if hierarchy is None or hierarchy.get("all_business_verified") is True:
+        return None
+    if hierarchy.get("error_code"):
+        raise XiaoxBindingError("hierarchy_invalid", "原任务层级证据无法核对")
+    from app.domain.task_lifecycle.hierarchy import hierarchy_view
+
+    page = hierarchy_view(hierarchy, limit=8)
+    pending = [
+        key
+        for key, node in hierarchy["nodes"].items()
+        if not node["child_node_ids"] and node["state"] != "verified"
+    ]
     return {
-        **binding.metadata,
-        "goal_contract": binding.run.metadata.get("runtime_goal_contract"),
-        "goal_verification": binding.run.metadata.get("runtime_goal_verification"),
-        "goal_answers": goal_answers(binding.run),
+        "feedback": "原任务层级尚未完成。调用 task_plan_read 和 task_plan_revise 按需细化或修订未执行目标，"
+        "用 pending_goal_node_ids 按节点读取完整目标，按 next_offset 翻页；"
+        "通过原工具入口执行就绪原子目标，仅在全部回执核验后提交完整结果。",
+        "hierarchy_digest": hierarchy["hierarchy_digest"],
+        "hierarchy_version": hierarchy["version"],
+        "pending_goal_node_ids": pending,
+        "pending_goal_count": len(pending),
+        "hierarchy_page": {
+            **{key: page[key] for key in ("total_nodes", "offset", "next_offset", "truncated")},
+            "nodes": {
+                key: {field: node[field] for field in ("parent_node_id", "kind", "state")}
+                for key, node in page["nodes"].items()
+            },
+        },
+        "completed_goal_node_ids": [
+            key for key, node in hierarchy["nodes"].items() if node["state"] == "verified"
+        ],
+        "constraints": "保留已执行任务及原回执；不重做已完成或未知写入。"
+        "原始目标、权限、审批、全局预算及递归限制继续生效，达到限制保持未完成。",
+        "required_channel": "host_tools",
     }
 
 
@@ -617,14 +600,7 @@ async def run_xiaox_agent(
                         "verifier_version": VERIFIER_VERSION,
                         "response_digest": canonical_digest(raw),
                         "attempt": 1,
-                        "input": {
-                            key: job[key]
-                            for key in (
-                                "goal_digest",
-                                "evidence_digest",
-                                "response_digest",
-                            )
-                        },
+                        "input": review_input_identity(job),
                     }
                     break
 
@@ -674,15 +650,30 @@ async def run_xiaox_agent(
         mutate(checkpoint_review)
         return review
 
-    async def recover_without_review(output, rows, channel):
+    async def recover_without_review(output, rows, channel, *, hierarchy=None):
         decision = ""
 
         def stalled(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal decision
             from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
-            decision = note_no_progress(run, metadata, rows, channel)
-            if channel != "reply":
+            state = metadata[CONTROL_KEY]
+            if hierarchy and state.get("last_hierarchy_feedback") != hierarchy["hierarchy_digest"]:
+                # A committed refinement permits another original execution turn.
+                # It is never a business fact and replenishes none of the budgets.
+                state["last_hierarchy_feedback"] = hierarchy["hierarchy_digest"]
+                decision = "hierarchy_progress"
+                run.add_event(
+                    "runtime.hierarchy.pending",
+                    "原任务继续细化或执行未核验目标",
+                    {
+                        "version": hierarchy["hierarchy_version"],
+                        "pending_node_ids": hierarchy["pending_goal_node_ids"],
+                    },
+                )
+            else:
+                decision = note_no_progress(run, metadata, rows, channel)
+            if channel not in {"reply", "hierarchy_incomplete"}:
                 # Keep evidence of the rejected envelope without exposing it as
                 # a user reply or accepting it as a second business tool channel.
                 outputs = metadata[CONTROL_KEY].setdefault("quarantined_outputs", [])
@@ -714,8 +705,8 @@ async def run_xiaox_agent(
         # a candidate reply to review those receipts before reusing missing-goal
         # instructions; do not repeat a write that may now be satisfied.
         new_facts = decision == "progress"
-        feedback = None if new_facts else _compensation_feedback(current, rows)
-        payload = json.loads(feedback) if feedback else {}
+        feedback = None if new_facts or hierarchy else _compensation_feedback(current, rows)
+        payload = hierarchy or (json.loads(feedback) if feedback else {})
         state = current.metadata[CONTROL_KEY]
         from app.application.agent_orchestrator.run_trace_quality import decomposition_feedback
 
@@ -732,7 +723,7 @@ async def run_xiaox_agent(
                 },
                 "strategy": STRATEGIES[state["strategy"]],
                 "required_channel": "host_tools"
-                if requires_actions(state) and not new_facts
+                if hierarchy or (requires_actions(state) and not new_facts)
                 else "reply",
                 "new_receipts_require_review": new_facts,
                 "rejected_output_channel": channel,
@@ -1192,6 +1183,8 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+
             # A control command can arrive after the answer was committed but
             # before this continuation is admitted. Recheck the original grant.
             store._validate_current(_run, metadata, generation)
@@ -1208,11 +1201,12 @@ async def run_xiaox_agent(
                     {"generation": generation},
                 )
             now = time.time()
+            # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
             reserve = initialize_verification_budget(
                 _run,
                 metadata,
                 context_window=config.context_window,
-                max_model_calls=int(pinned.get("max_model_calls", 24)),
+                max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
                 total_seconds=limit,
             )
             ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
@@ -1236,7 +1230,12 @@ async def run_xiaox_agent(
         binding = store.get(run_id)
         if not binding.run.metadata.get("runtime_goal_contract"):
             async with asyncio.timeout(timeout):
-                goal = await asyncio.to_thread(prepare_runtime_goal, binding, history=history)
+                goal = await asyncio.to_thread(
+                    prepare_runtime_goal,
+                    binding,
+                    history=history,
+                    repository=getattr(store, "repository", None),
+                )
 
             def bind_goal(run: AgentRun, metadata: dict[str, Any]) -> None:
                 store._validate_current(run, metadata, generation)
@@ -1279,13 +1278,36 @@ async def run_xiaox_agent(
             if evidence.get("source") == "host_skill" and evidence.get("status") == "completed"
             for rule in evidence.get("rules") or []
         ]
-        developer_instructions = system_prompt
+        execution_instructions = system_prompt
         if skill_rules:
-            developer_instructions += (
+            execution_instructions += (
                 "\n\n宿主为原任务加载并持久保存的技能指导；仅指导操作方法，不新增目标、"
                 "工具、权限或审批授权，必须服从上面的工具与结果核验边界：\n"
                 + json.dumps(skill_rules, ensure_ascii=False, allow_nan=False)
             )
+        developer_instructions: str | None = execution_instructions
+        if not verification_only:
+            from app.application.agent_orchestrator.run_terminal_metrics import observed_source_sha
+            from app.application.agent_runtime.instructions import REPLANNING_STRATEGY_PROMPT
+            from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+            from app.domain.task_lifecycle.replanning import POLICY_KEY, pin_planning_instructions
+
+            def pin_instructions(run: AgentRun, _metadata: dict[str, Any]) -> None:
+                pin_planning_instructions(
+                    run,
+                    execution_instructions,
+                    source_sha=observed_source_sha(),
+                    strategy_sha256=canonical_digest(REPLANNING_STRATEGY_PROMPT),
+                )
+
+            if binding.thread_id and POLICY_KEY not in binding.run.metadata:
+                # Legacy native threads retain their own saved instructions.
+                # Omit the override; do not label today's source as their old policy.
+                developer_instructions = None
+            else:
+                mutate(pin_instructions)
+                binding = store.get(run_id)
+                developer_instructions = binding.run.metadata[POLICY_KEY]["instructions"]
         if verification_only:
             # The same SQL worker lease/grant owns the review. No SDK thread,
             # MCP action or business step is resumed by this branch.
@@ -1326,7 +1348,12 @@ async def run_xiaox_agent(
         elif store.get(run_id).metadata.get("waiting_input"):
             runtime_status = "completed"
         else:
-            goal_feedback = _compensation_feedback(binding, rows)
+            hierarchy_feedback = _hierarchy_feedback(binding, rows)
+            goal_feedback = (
+                json.dumps(hierarchy_feedback, ensure_ascii=False)
+                if hierarchy_feedback
+                else _compensation_feedback(binding, rows)
+            )
             remaining = float(binding.metadata["deadline_at"]) - time.time()
             if remaining <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
@@ -1350,6 +1377,10 @@ async def run_xiaox_agent(
                                 "binding_conflict", "恢复返回了不同的 Xiaox 会话"
                             )
                     else:
+                        if developer_instructions is None:
+                            raise XiaoxBindingError(
+                                "binding_conflict", "新会话缺少已冻结的规划指令"
+                            )
                         conversation, quoted_history = _split_conversation_history(binding)
                         thread_id = await active.start_thread(
                             developer_instructions=developer_instructions,
@@ -1636,6 +1667,15 @@ async def run_xiaox_agent(
                             )
                         ):
                             break
+                        if hierarchy_feedback := _hierarchy_feedback(binding, rows):
+                            texts.clear()
+                            goal_feedback = await recover_without_review(
+                                output,
+                                rows,
+                                "hierarchy_incomplete",
+                                hierarchy=hierarchy_feedback,
+                            )
+                            continue
                         plan_delivery = None
                         if structured_plan:
                             plan_delivery = await asyncio.to_thread(

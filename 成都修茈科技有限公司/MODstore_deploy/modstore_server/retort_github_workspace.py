@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ast
 import hashlib
 import json
 import os
@@ -73,10 +74,85 @@ def public_task_body(effects):
     body = effects["plan"]["public_body"]
     proposal = effects.get("optimization", {})
     if proposal.get("status") == "proposed":
-        body += "\n\n经独立试验选出的辅助方案：\n" + str(
-            proposal.get("candidate", {}).get("plan", "")
-        )
+        if proposal.get("surface") == "replanning_strategy":
+            body += "\n\n以下为隔离重放选出的重新规划策略候选，尚未证明线上业务提升。"
+            body += "只替换指定源码常量，保留宿主权限、目标核验、预算和执行实现；仍须原独立验收与发布审批。\n"
+            body += json_dumps(proposal["source_patch"])
+        else:
+            body += "\n\n经独立试验选出的辅助方案：\n" + str(
+                proposal.get("candidate", {}).get("plan", "")
+            )
     return body
+
+
+def _verify_replanning_patch(protocol, proposal, target_sha):
+    """Independent source readback limits an optimizer to one host text constant."""
+    from urllib.parse import quote
+
+    path = "FHD/app/application/agent_runtime/instructions.py"
+    symbol = "REPLANNING_STRATEGY_PROMPT"
+    patch = proposal.get("source_patch") or {}
+    if (
+        patch.get("path") != path
+        or patch.get("symbol") != symbol
+        or patch.get("source_sha") != protocol["source_sha"]
+        or not isinstance(patch.get("replacement"), str)
+        or not 1 <= len(patch["replacement"]) <= 16000
+    ):
+        raise ValueError("replanning candidate changed its approved source boundary")
+    repo = protocol["repository"]
+    comparison = github(
+        "GET", f"/repos/{repo}/compare/{protocol['source_sha']}...{target_sha}"
+    )
+    files = comparison.get("files")
+    if (
+        not isinstance(files, list)
+        or len(files) != 1
+        or files[0].get("filename") != path
+        or files[0].get("status") != "modified"
+    ):
+        raise ValueError(
+            "replanning candidate modified files outside the strategy prompt"
+        )
+    trees, values, hashes = [], [], []
+    for sha in (protocol["source_sha"], target_sha):
+        response = github(
+            "GET", f"/repos/{repo}/contents/{quote(path, safe='/')}?ref={sha}"
+        )
+        if response.get("encoding") != "base64":
+            raise ValueError("replanning source readback is unavailable")
+        raw = base64.b64decode("".join(response["content"].split()), validate=True)
+        if len(raw) > 262144:
+            raise ValueError("replanning source readback exceeds the bounded size")
+        tree = ast.parse(raw)
+        assignments = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == symbol
+                for target in node.targets
+            )
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ]
+        if len(assignments) != 1:
+            raise ValueError("replanning prompt constant changed shape")
+        trees.append(tree)
+        values.append(assignments[0])
+        hashes.append(hashlib.sha256(raw).hexdigest())
+    if (
+        hashlib.sha256(values[0].value.value.encode()).hexdigest()
+        != patch.get("expected_sha256")
+        or values[1].value.value != patch["replacement"]
+    ):
+        raise ValueError("replanning source prompt differs from the approved proposal")
+    values[1].value = values[0].value
+    if ast.dump(trees[0], include_attributes=False) != ast.dump(
+        trees[1], include_attributes=False
+    ):
+        raise ValueError("replanning optimizer changed protected host behavior")
+    return {"before_source_sha256": hashes[0], "after_source_sha256": hashes[1]}
 
 
 def _ensure_issue(request_id, protocol, effects):
@@ -87,9 +163,13 @@ def _ensure_issue(request_id, protocol, effects):
     if effects.get("issue_intent"):
         matches = []
         for page in range(1, 4):
-            rows = github("GET", f"/repos/{repo}/issues?state=all&per_page=100&page={page}")
+            rows = github(
+                "GET", f"/repos/{repo}/issues?state=all&per_page=100&page={page}"
+            )
             matches.extend(
-                r for r in rows if marker in str(r.get("body") or "") and not r.get("pull_request")
+                r
+                for r in rows
+                if marker in str(r.get("body") or "") and not r.get("pull_request")
             )
             if len(rows) < 100:
                 break
@@ -115,7 +195,9 @@ def _ensure_runner(request_id, protocol, effects):
 
     budgeted = strategic.attached(request_id)
     if not effects.get("run_id"):
-        if (feedback_execution_kind(effects) or budgeted) and not strategic.ready(request_id):
+        if (feedback_execution_kind(effects) or budgeted) and not strategic.ready(
+            request_id
+        ):
             return {
                 **effects,
                 "model_allocation": {
@@ -132,9 +214,15 @@ def _ensure_runner(request_id, protocol, effects):
                 if not feedback_executor_configured() or not allocation:
                     return {
                         **effects,
-                        "model_allocation": {"status": "waiting", "reason": CREDENTIAL_BLOCK},
+                        "model_allocation": {
+                            "status": "waiting",
+                            "reason": CREDENTIAL_BLOCK,
+                        },
                     }
-                allocation = {**allocation, "execution_isolation": HEADER_ONLY_PLATFORM_PROFILE}
+                allocation = {
+                    **allocation,
+                    "execution_isolation": HEADER_ONLY_PLATFORM_PROFILE,
+                }
             if allocation and allocation["status"] != "admitted":
                 return {**effects, "model_allocation": allocation}
             if budgeted:
@@ -157,7 +245,9 @@ def _ensure_runner(request_id, protocol, effects):
                 f"/repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=100&page={page}",
             ).get("workflow_runs", [])
             matches.extend(
-                r for r in rows if r.get("display_title") == f"para-workspace-{request_id}"
+                r
+                for r in rows
+                if r.get("display_title") == f"para-workspace-{request_id}"
             )
             if len(rows) < 100:
                 break
@@ -215,7 +305,11 @@ def collect_execution(request_id):
                     result["failed_verification_sha256"] = report["evidence_digest"]
             return result
         state = worker_status(request_id)
-        if not state["finished"] or state["conclusion"] != "success" or not state.get("target_sha"):
+        if (
+            not state["finished"]
+            or state["conclusion"] != "success"
+            or not state.get("target_sha")
+        ):
             return {"status": "failed", "reason": "employee_receipt_incomplete"}
         pulls = github(
             "GET",
@@ -228,7 +322,8 @@ def collect_execution(request_id):
             for p in pulls
             if p.get("head", {}).get("sha") == state["target_sha"]
             and p.get("base", {}).get("ref") == "main"
-            and p.get("base", {}).get("repo", {}).get("full_name") == protocol["repository"]
+            and p.get("base", {}).get("repo", {}).get("full_name")
+            == protocol["repository"]
             and (
                 re.search(rf"(?<!\w)#{issue_number}\b", str(p.get("body") or ""))
                 or issue_url in str(p.get("body") or "")
@@ -254,9 +349,9 @@ def collect_execution(request_id):
     if customer_feedback:
         from modstore_server.strategic_workspace_bridge import ready
 
-        if not feedback_allocation_isolated(effects.get("model_allocation")) or not ready(
-            request_id
-        ):
+        if not feedback_allocation_isolated(
+            effects.get("model_allocation")
+        ) or not ready(request_id):
             return blocked
     workspace = {
         "request_id": request_id,
@@ -273,7 +368,8 @@ def collect_execution(request_id):
         response = client.get(api_base() + "/api/devices", headers=auth_headers())
         response.raise_for_status()
         if not any(
-            device_matches(device, workspace) for device in response.json().get("devices", [])
+            device_matches(device, workspace)
+            for device in response.json().get("devices", [])
         ):
             return {"status": "waiting", "reason": "waiting_cloud_device"}
     with get_session_factory()() as db:
@@ -346,12 +442,15 @@ def worker_status(request_id):
     with get_session_factory()() as db:
         row = db.get(RetortEvolutionRun, request_id)
         event = db.get(IncidentEvent, row.event_id) if row.event_id else None
-        claim = json_loads(event.payload_json, {}).get("_team_claim", {}) if event else {}
+        claim = (
+            json_loads(event.payload_json, {}).get("_team_claim", {}) if event else {}
+        )
         cancelled = row.status == "cancelled"
         candidate = publication_candidate(db, event)
     team = claim.get("team", [])
     failed = any(
-        r.get("status") in {"failed", "cancelled", "manual_review", "rejected"} for r in team
+        r.get("status") in {"failed", "cancelled", "manual_review", "rejected"}
+        for r in team
     )
     commits = {
         out["commit_sha"]
@@ -366,7 +465,11 @@ def worker_status(request_id):
     from modstore_server.strategic_workspace_bridge import descriptor
 
     return {
-        **({"kind": feedback_execution_kind(effects)} if feedback_execution_kind(effects) else {}),
+        **(
+            {"kind": feedback_execution_kind(effects)}
+            if feedback_execution_kind(effects)
+            else {}
+        ),
         "strategic_budget": descriptor(request_id),
         "request_id": request_id,
         "run_id": effects.get("run_id"),
@@ -376,7 +479,9 @@ def worker_status(request_id):
         "conclusion": (
             "success"
             if claim.get("ok") and not cancelled and not failed
-            else "failure" if failed or cancelled else "unknown"
+            else "failure"
+            if failed or cancelled
+            else "unknown"
         ),
         "target_sha": target,
         "benchmark_protocol": protocol,
@@ -389,9 +494,9 @@ def slot_finished(request_id):
     protocol, effects = _load(request_id)
     return bool(
         effects.get("run_id")
-        and github("GET", f"/repos/{protocol['repository']}/actions/runs/{effects['run_id']}").get(
-            "status"
-        )
+        and github(
+            "GET", f"/repos/{protocol['repository']}/actions/runs/{effects['run_id']}"
+        ).get("status")
         == "completed"
     )
 
@@ -425,13 +530,14 @@ def archive_failed_verification(request_id, protocol, effects, run):
         ):
             return None
         repo = protocol["repository"]
-        artifacts = github("GET", f"/repos/{repo}/actions/runs/{run['id']}/artifacts").get(
-            "artifacts", []
-        )
+        artifacts = github(
+            "GET", f"/repos/{repo}/actions/runs/{run['id']}/artifacts"
+        ).get("artifacts", [])
         matches = [
             a
             for a in artifacts
-            if a.get("name") == f"retort-verification-{request_id}" and not a.get("expired")
+            if a.get("name") == f"retort-verification-{request_id}"
+            and not a.get("expired")
         ]
         if len(matches) != 1:
             return None
@@ -444,7 +550,9 @@ def archive_failed_verification(request_id, protocol, effects, run):
             report = contract.inspect_bundle(
                 protocol, bundle, root, run_id=str(run["id"]), target_sha=target
             )
-            report["evidence_archive"] = _retain_artifact(request_id, artifact["digest"], root)
+            report["evidence_archive"] = _retain_artifact(
+                request_id, artifact["digest"], root
+            )
         # A failed workflow never becomes an accepted verification, even if
         # all recorded checks returned zero. Keep the report on a separate key.
         report.update(
@@ -474,7 +582,9 @@ def verify_execution(request_id, state):
         or run.get("run_attempt") != 1
     ):
         raise ValueError("独立验证工作流尚未成功结束")
-    artifacts = github("GET", f"/repos/{repo}/actions/runs/{run_id}/artifacts").get("artifacts", [])
+    artifacts = github("GET", f"/repos/{repo}/actions/runs/{run_id}/artifacts").get(
+        "artifacts", []
+    )
     matches = [
         a
         for a in artifacts
@@ -494,6 +604,14 @@ def verify_execution(request_id, state):
                 run_id=str(run_id),
                 target_sha=execution["target_sha"],
             )
+            proposal = state.get("optimization") or {}
+            if (
+                proposal.get("surface") == "replanning_strategy"
+                and proposal.get("status") == "proposed"
+            ):
+                result["replanning_source_patch"] = _verify_replanning_patch(
+                    protocol, proposal, execution["target_sha"]
+                )
         except ValueError as exc:
             return {
                 "status": "failed",
@@ -501,7 +619,9 @@ def verify_execution(request_id, state):
                 "score": None,
                 "domain_status": "UNRATED",
             }
-        result["evidence_archive"] = _retain_artifact(request_id, matches[0]["digest"], root)
+        result["evidence_archive"] = _retain_artifact(
+            request_id, matches[0]["digest"], root
+        )
     result.update(
         artifact_id=matches[0]["id"],
         artifact_digest=matches[0].get("digest"),
@@ -529,7 +649,9 @@ def _retain_artifact(request_id, artifact_digest, root):
     payload = {
         "artifact_digest": artifact_digest,
         "files": {
-            path.relative_to(root).as_posix(): base64.b64encode(path.read_bytes()).decode()
+            path.relative_to(root).as_posix(): base64.b64encode(
+                path.read_bytes()
+            ).decode()
             for path in root.rglob("*")
             if path.is_file()
         },
@@ -571,7 +693,9 @@ def _download_artifact(
         with client.stream(
             "GET",
             f"https://api.github.com/repos/{repo}/actions/artifacts/{int(artifact_id)}/zip",
-            headers={"Authorization": "Bearer " + os.environ.get("MODSTORE_GITHUB_TOKEN", "")},
+            headers={
+                "Authorization": "Bearer " + os.environ.get("MODSTORE_GITHUB_TOKEN", "")
+            },
         ) as response:
             if response.status_code == 302:
                 from urllib.parse import urlparse
@@ -596,7 +720,8 @@ def _download_artifact(
         with zipfile.ZipFile(data) as archive:
             if (
                 len(archive.infolist()) > max_members
-                or sum(item.file_size for item in archive.infolist()) > max_unpacked_bytes
+                or sum(item.file_size for item in archive.infolist())
+                > max_unpacked_bytes
             ):
                 raise ValueError("证据包展开超出大小限制")
             seen = set()
@@ -613,7 +738,9 @@ def _download_artifact(
                 ):
                     raise ValueError("证据包包含无效路径")
                 seen.add(path.resolve())
-            with tempfile.TemporaryDirectory(prefix=".artifact-", dir=root) as temporary:
+            with tempfile.TemporaryDirectory(
+                prefix=".artifact-", dir=root
+            ) as temporary:
                 stage = Path(temporary)
                 for item in archive.infolist():
                     if item.is_dir():

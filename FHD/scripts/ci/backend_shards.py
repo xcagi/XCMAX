@@ -144,6 +144,7 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
         if not selected or not set(selected) <= set(files):
             raise ValueError("PR scope contains missing or undiscoverable backend tests")
         configuration["pr_scope_sha256"] = fingerprint(scope)
+        configuration["scope_measurement"] = scope["measurement"]
         configuration["required_backend_nodes"] = scope["required_backend_nodes"]
         files = {name: files[name] for name in selected}
     return configuration, dict(sorted(files.items()))
@@ -426,7 +427,7 @@ def verify(
         "ramp_sha256": object_digest(sorted(ramp_nodes)),
         "collection_sha256": object_digest(sorted(selected)),
         "outcomes_sha256": object_digest(node_outcomes),
-        "measurement": "pr-scope" if "pr_scope_sha256" in configuration else "full",
+        "measurement": configuration.get("scope_measurement", "full"),
         "scope_sha256": configuration.get("pr_scope_sha256"),
     }
 
@@ -459,7 +460,7 @@ def main() -> None:
         return
     if args.command == "plan":
         result = plan(args.total)
-        outputs = {"total": str(args.total), "matrix": json.dumps(result["matrix"])}
+        outputs = {"total": str(result["total"]), "matrix": json.dumps(result["matrix"])}
     else:
         summaries = [
             verify(args.directory, configured_total(), mode, identity(), args.artifact_prefix)

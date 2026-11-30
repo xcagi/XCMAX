@@ -57,7 +57,8 @@
         "FHD/app/fastapi_routes/platform_shell_routes.py",
         "FHD/app/fastapi_routes/workspace_prefs_routes.py",
         "FHD/app/fastapi_routes/xcmax_admin.py",
-        "FHD/app/infrastructure/auth/dependencies.py"
+        "FHD/app/infrastructure/auth/dependencies.py",
+        "FHD/app/infrastructure/experience_readback.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -116,7 +117,33 @@
         "FHD/tests/test_routes/test_auth_component_boundaries.py",
         "FHD/tests/test_application/test_loop_observation.py",
         "FHD/tests/test_application/test_observation_*.py",
-        "FHD/tests/test_application/test_native_task_recovery*.py"
+        "FHD/tests/test_application/test_native_task_recovery*.py",
+        "FHD/tests/test_application/test_plan_revision*.py",
+        "FHD/tests/test_application/test_redecomposition_decisions.py",
+        "FHD/tests/domain/test_hierarchical_plan.py",
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_application/test_replanning_learning_integration.py",
+        "FHD/tests/test_neuro_bus/test_experience_readback.py"
+      ]
+    },
+    {
+      "name": "plan-graph-failure-continuity",
+      "reason": "PlanGraph admission, LangGraph failure isolation, routing and checkpoints share authoritative tool policies and settled results; verify schema admission, preserved progress and suspended or unknown outcomes.",
+      "paths": [
+        "FHD/app/infrastructure/workflow/langgraph_construction.py",
+        "FHD/app/infrastructure/workflow/langgraph_execution.py",
+        "FHD/app/application/workflow/planning_graph_policy.py"
+      ],
+      "backend": [
+        "FHD/tests/application/test_plan_graph_execution_contract.py",
+        "FHD/tests/test_application/test_workflow_checkpoint.py",
+        "FHD/tests/test_application/test_workflow_checkpoint_db.py",
+        "FHD/tests/langgraph_absorption/test_langgraph_runtime_contract.py",
+        "FHD/tests/test_workflow_langgraph_dependency.py",
+        "FHD/tests/test_application/test_planner_component_boundaries.py",
+        "FHD/tests/test_application/test_tool_schema_execution_contract.py",
+        "FHD/tests/test_application/test_goal_review_boundaries.py",
+        "FHD/tests/test_application/test_clarification_schema_inputs.py"
       ]
     },
     {
@@ -324,7 +351,11 @@
         "FHD/mods/_employees/*-full-read-employee/*",
         "FHD/mods/_employees/excel-generate-employee/*",
         "FHD/mods/_employees/excel-qc-employee/*",
-        "FHD/mods/_employees/excel-template-write-employee/*"
+        "FHD/mods/_employees/excel-template-write-employee/*",
+        "FHD/app/application/shipment_excel_elt_app_service.py",
+        "FHD/app/application/shipment_excel_elt_fingerprint_store.py",
+        "FHD/app/fastapi_routes/domains/excel/excel_extract_shipment.py",
+        "FHD/app/infrastructure/auth/shipment_elt_access_gate.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_elt*.py",
@@ -365,7 +396,10 @@
         "FHD/tests/test_mods/test_excel_qc_preservation.py",
         "FHD/tests/test_mods/test_office_reader_model_egress.py",
         "FHD/tests/test_routes/test_employee_application_boundary.py",
-        "FHD/tests/test_routes/test_mobile_employee_authority.py"
+        "FHD/tests/test_routes/test_mobile_employee_authority.py",
+        "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
+        "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
+        "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py"
       ]
     },
     {
@@ -407,7 +441,11 @@
         "FHD/app/neuro_bus/*",
         "FHD/config/neuro_bus_events.yaml",
         "FHD/.github/workflows/capability-trainer.yml",
-        ".github/workflows/fhd-capability-trainer.yml"
+        ".github/workflows/fhd-capability-trainer.yml",
+        "FHD/app/application/replanning_experience.py",
+        "FHD/app/application/replanning_evolution.py",
+        "FHD/assets/contracts/openapi.json",
+        "FHD/scripts/dev/neuro_bus_events_ssot.py"
       ],
       "backend": [
         "FHD/tests/neuro/test_*.py",
@@ -421,7 +459,9 @@
         "FHD/tests/langgraph_absorption/test_neuro_bus_bridge.py",
         "FHD/tests/test_neuro/test_end_to_end_orchestration.py",
         "FHD/tests/test_services/test_neuro_event_publisher_mixin.py",
-        "FHD/tests/test_ci/test_workflow_gate_contracts.py"
+        "FHD/tests/test_ci/test_workflow_gate_contracts.py",
+        "FHD/tests/test_application/test_replanning_evolution.py",
+        "FHD/tests/test_application/test_replanning_learning_integration.py"
       ]
     },
     {
@@ -598,6 +638,29 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_register_workflow_employee_catalog.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
+      ]
+    },
+    {
+      "name": "replanning-retort-candidates",
+      "reason": "The original host learning tick, Retort source-patch optimizer and MODstore publication share current SQL evidence, a frozen evaluation protocol, durable attempt identity and independent business acceptance. Scope additions require trusted base review before they can authorize CI selection.",
+      "paths": [
+        "FHD/app/application/replanning_evolution.py",
+        "FHD/scripts/dev/autonomy_operating_gate.py",
+        "FHD/scripts/dev/autonomy_evolution_evidence.py",
+        "packages/retort_engine/retort_engine/evolution_evidence.py",
+        "packages/retort_engine/retort_engine/evolution_optimizer.py",
+        "packages/retort_engine/retort_engine/evolution_workflow.py",
+        "packages/retort_engine/tests/test_persistent_evolution.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_evolution.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_github_workspace.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_replanning_evolution.py",
+        "FHD/tests/test_neuro_bus/test_replanning_experience.py",
+        "FHD/tests/test_scripts/test_autonomy_operating_gate.py"
+      ],
+      "modstore": [
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_evolution.py"
       ]
     }
   ]

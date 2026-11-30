@@ -27,6 +27,8 @@ def _eligible_sample(row: dict[str, Any]) -> bool:
     extra = row.get("extra") or {}
     return bool(
         row.get("eligible") is True
+        and row.get("purpose") != "replanning"
+        and row.get("source_validation", {}).get("status") != "INVALID"
         and type(row.get("success")) is bool
         and row.get("action") in PROCESSORS
         and valid_features(row.get("features"))
@@ -77,7 +79,10 @@ def _metric(policy: Any, rows: list[dict[str, Any]]) -> list[float] | None:
     device = next(policy.parameters()).device
     features = torch.tensor([r["features"] for r in rows], dtype=torch.float32, device=device)
     with torch.no_grad():
-        selected = policy(features).argmax(dim=1).tolist()
+        logits = policy(features)
+        if logits.shape != (len(rows), len(PROCESSORS)) or not torch.isfinite(logits).all():
+            return None
+        selected = logits.argmax(dim=1).tolist()
     # Inverse propensity evaluation uses ONLY the reward of the actually taken
     # action. A failed action never proves that another action would succeed.
     return [
@@ -85,6 +90,63 @@ def _metric(policy: Any, rows: list[dict[str, Any]]) -> list[float] | None:
         if choice == PROCESSORS[row["action"]]
         else 0.0
         for choice, row in zip(selected, rows, strict=True)
+    ]
+
+
+def _ips_diagnostics(policy: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    from app.neuro_bus.routing.policy_nn import torch
+
+    if torch is None or not callable(policy) or not rows:
+        return {"available": False}
+    features = torch.tensor(
+        [row["features"] for row in rows],
+        dtype=torch.float32,
+        device=next(policy.parameters()).device,
+    )
+    with torch.no_grad():
+        logits = policy(features)
+        if logits.shape != (len(rows), len(PROCESSORS)) or not torch.isfinite(logits).all():
+            return {"available": False, "reason": "invalid_policy_predictions"}
+        choices = logits.argmax(dim=1).tolist()
+    weights = [
+        1.0 / logged_propensity(row) if choice == PROCESSORS[row["action"]] else 0.0
+        for choice, row in zip(choices, rows, strict=True)
+    ]
+    total, squares = sum(weights), sum(weight * weight for weight in weights)
+    return {
+        "available": True,
+        "matched": sum(weight > 0 for weight in weights),
+        "effective_sample_size": total * total / squares if squares else 0.0,
+        "max_weight": max(weights, default=0.0),
+        "weight_sum": total,
+    }
+
+
+def _source_manifest(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "event_id": row["event_id"],
+            **{
+                key: row.get("extra", {}).get(key)
+                for key in (
+                    "run_id",
+                    "root_run_id",
+                    "task_id",
+                    "user_id",
+                    "tenant_id",
+                    "mod_id",
+                    "source_payload_sha256",
+                    "decision_event_id",
+                    "policy_version",
+                    "evidence_sha256",
+                    "model_versions",
+                    "tool_versions",
+                    "trace_quality_sha256",
+                    "original_goal_coverage_status",
+                )
+            },
+        }
+        for row in rows
     ]
 
 
@@ -100,6 +162,22 @@ def _evaluate(
     )
     candidate_rewards, baseline_rewards = _metric(model, rows), _metric(baseline, rows)
     supported = candidate_rewards is not None and baseline_rewards is not None
+    diagnostics = (
+        {
+            "candidate": _ips_diagnostics(model, rows),
+            "baseline": _ips_diagnostics(baseline, rows),
+        }
+        if supported
+        else {}
+    )
+    insufficient = any(
+        item.get("available") and item.get("effective_sample_size", 0) < MIN_EVALUATION
+        for item in diagnostics.values()
+    )
+    missing_diagnostics = not diagnostics or any(
+        item.get("available") is not True for item in diagnostics.values()
+    )
+    supported = supported and not insufficient and not missing_diagnostics
     improvement_lower_bound = None
     if candidate_rewards is not None and baseline_rewards is not None:
         differences = [a - b for a, b in zip(candidate_rewards, baseline_rewards, strict=True)]
@@ -114,11 +192,18 @@ def _evaluate(
         "candidate": sum(candidate_rewards) / len(rows) if candidate_rewards is not None else None,
         "baseline": sum(baseline_rewards) / len(rows) if baseline_rewards is not None else None,
         "supported": supported,
+        "support_reason": "insufficient_effective_sample_size"
+        if insufficient
+        else "supported"
+        if supported
+        else "missing_logged_action_support_or_predictions",
+        "importance_weights": diagnostics,
         "method": "ips_observed_business_reward" if supported else "missing_logged_action_support",
         "improvement_lower_bound": improvement_lower_bound,
         "evidence_sha256": digest([r["event_id"] for r in rows]),
         "task_ids": sorted({_task_identity(row) for row in rows}),
         "baseline_sha256": frozen.get("sha256") if isinstance(frozen, dict) else None,
+        "source_manifest": _source_manifest(rows),
     }
 
 
@@ -154,6 +239,10 @@ def _advance_candidate(scope: str, state: dict[str, Any], rows: list[dict[str, A
             return
         evaluation = _evaluate(scope, candidate, list(shadow.values()))
         candidate["shadow"] = evaluation
+        candidate["evaluation_source_manifest"] = [
+            *candidate.get("holdout", {}).get("source_manifest", []),
+            *evaluation.get("source_manifest", []),
+        ]
         if (
             evaluation.get("supported") is not True
             or candidate["holdout"].get("supported") is not True
@@ -232,6 +321,115 @@ def _advance_active_policy(scope: str, state: dict[str, Any], rows: list[dict[st
         )
 
 
+def _refresh_state_sources(store, scope: str, state: dict[str, Any]) -> None:
+    """Invalidate stale labels and derived policies before consuming another sample."""
+    window_names = (
+        "window",
+        "holdout",
+        "shadow_window",
+        "monitor_window",
+        "replanning_window",
+        "outcome_window",
+    )
+    references = [row for name in window_names for row in state.get(name, [])]
+    artifacts = [
+        state.get(key)
+        for key in ("candidate", "active_policy", "previous_policy", "replanning_evolution")
+    ]
+    for artifact in artifacts:
+        if isinstance(artifact, dict):
+            references.extend(artifact.get("source_manifest", []))
+            references.extend(artifact.get("evaluation_source_manifest", []))
+    current = {row["event_id"]: row for row in store.refresh_samples(scope, references)}
+    removed = 0
+    for name in window_names:
+        keep = []
+        for previous in state.get(name, []):
+            row = current.get(previous.get("event_id"))
+            accepted = row is not None and (
+                name == "outcome_window"
+                or (
+                    row.get("source_validation", {}).get("status") != "INVALID"
+                    and (
+                        row.get("purpose") == "replanning"
+                        if name == "replanning_window"
+                        else _eligible_sample(row)
+                    )
+                )
+            )
+            if accepted:
+                keep.append(row)
+            else:
+                removed += 1
+        state[name] = keep
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        lineage = [
+            *artifact.get("source_manifest", []),
+            *artifact.get("evaluation_source_manifest", []),
+        ]
+        invalid = [
+            ref.get("event_id")
+            for ref in lineage
+            if ref.get("event_id") not in current
+            or current[ref["event_id"]].get("source_validation", {}).get("status") == "INVALID"
+        ]
+        if invalid:
+            artifact.update(
+                stage="invalidated",
+                acceptance="BLOCKED",
+                lineage_status="INVALID",
+                acceptance_reason="source_evidence_revoked_or_changed",
+                invalid_source_ids=invalid,
+            )
+    active = state.get("active_policy")
+    if isinstance(active, dict) and active.get("lineage_status") == "INVALID":
+        previous = state.get("previous_policy")
+        if previous and previous.get("lineage_status") == "INVALID":
+            previous = None
+        state.update(
+            active_policy=previous,
+            previous_policy=None,
+            mode="full" if previous else "shadow",
+            canary_ratio=1.0 if previous else 0.0,
+            monitor_window=[],
+            release_epoch=digest(
+                ["source_invalidated", state.get("offset"), state.get("release_epoch")]
+            ),
+            last_rollback={
+                "version": active.get("version"),
+                "reason": "source_evidence_revoked_or_changed",
+            },
+        )
+    state["invalidated_samples"] = removed
+
+
+def _outcome_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {
+        "window_tasks": len(rows),
+        "verified_success": 0,
+        "verified_failure": 0,
+        "unknown": 0,
+        "withdrawn_evidence": 0,
+    }
+    for row in rows:
+        validation = row.get("source_validation", {})
+        if validation.get("status") == "INVALID":
+            counts["unknown"] += 1
+            counts["withdrawn_evidence"] += validation.get("reason") == "source_revoked"
+        else:
+            key = (
+                "verified_success"
+                if row.get("success") is True
+                else "verified_failure"
+                if row.get("success") is False
+                else "unknown"
+            )
+            counts[key] += 1
+    return counts
+
+
 def _consume_scope(
     scope: str, *, window_size: int, update_threshold: int, epsilon: float, lr: float
 ) -> dict[str, Any]:
@@ -242,21 +440,57 @@ def _consume_scope(
     token, state = claimed
     result: dict[str, Any] = {"scope": scope, "updated": False, "version": None}
     try:
+        _refresh_state_sources(store, scope, state)
         offset = int(state.get("offset") or 0)
         rows = store.samples(scope, offset)
-        eligible = [row for row in rows if _eligible_sample(row)]
         window = {
             _task_identity(row): row for row in state.get("window", []) if _eligible_sample(row)
         }
         holdout = {
             _task_identity(row): row for row in state.get("holdout", []) if _eligible_sample(row)
         }
-        for row in eligible:
-            (holdout if _holdout(row) else window)[_task_identity(row)] = row
+        replanning = {
+            row["extra"]["decision_event_id"]: row for row in state.get("replanning_window", [])
+        }
+        outcomes = {_task_identity(row): row for row in state.get("outcome_window", [])}
+        for row in rows:
+            if row.get("source_validation", {}).get("status") == "INVALID":
+                if row.get("outcome") == "feedback:task_outcome" and row.get("extra", {}).get(
+                    "task_id"
+                ):
+                    key = _task_identity(row)
+                    outcomes[key] = row
+                    window.pop(key, None)
+                    holdout.pop(key, None)
+                continue
+            if (
+                row.get("purpose") == "replanning"
+                and row.get("outcome") == "feedback:replanning_outcome"
+            ):
+                replanning[row["extra"]["decision_event_id"]] = row
+                continue
+            if row.get("outcome") != "feedback:task_outcome" or not row.get("extra", {}).get(
+                "task_id"
+            ):
+                continue
+            key = _task_identity(row)
+            # Late unknown/revoked feedback replaces the old positive label as
+            # surely as a verified outcome replaces a previously unknown one.
+            window.pop(key, None)
+            holdout.pop(key, None)
+            for name in ("shadow_window", "monitor_window"):
+                state[name] = [old for old in state.get(name, []) if _task_identity(old) != key]
+            outcomes[key] = row
+            if _eligible_sample(row):
+                (holdout if _holdout(row) else window)[key] = row
+        outcome_window = list(outcomes.values())[-window_size:]
         state.update(
             offset=rows[-1]["sequence"] if rows else offset,
             window=list(window.values())[-window_size:],
             holdout=list(holdout.values())[-max(MIN_EVALUATION, window_size // 5) :],
+            replanning_window=list(replanning.values())[-window_size:],
+            outcome_window=outcome_window,
+            outcome_counts=_outcome_counts(outcome_window),
             last_observed=time.time(),
             last_error="",
             blocked_samples=sum(
@@ -323,23 +557,14 @@ def _consume_scope(
                     created_sequence=state["offset"],
                     training_task_ids=[_task_identity(r) for r in state["window"]],
                     training_sample_ids=[r["event_id"] for r in state["window"]],
-                    source_manifest=[
-                        {
-                            "event_id": row["event_id"],
-                            **{
-                                key: row["extra"].get(key)
-                                for key in (
-                                    "policy_version",
-                                    "evidence_sha256",
-                                    "model_versions",
-                                    "tool_versions",
-                                    "trace_quality_sha256",
-                                    "original_goal_coverage_status",
-                                )
-                            },
-                        }
-                        for row in state["window"]
-                    ],
+                    source_manifest=_source_manifest(state["window"]),
+                    evaluation_source_manifest=_source_manifest(state["holdout"]),
+                    lineage_status="VALID"
+                    if all(
+                        row.get("source_validation", {}).get("status") == "VALID"
+                        for row in [*state["window"], *state["holdout"]]
+                    )
+                    else "UNKNOWN",
                     baseline_success_rate=sum(r["success"] is True for r in state["holdout"])
                     / len(state["holdout"]),
                 )
@@ -361,6 +586,17 @@ def _consume_scope(
             canary_ratio=state.get("canary_ratio", 0.0),
             last_success=state.get("last_success"),
             last_error=state.get("last_error", ""),
+            invalidated_samples=state.get("invalidated_samples", 0),
+            outcome_counts=state.get("outcome_counts", {}),
+            replanning_window_size=len(state.get("replanning_window", [])),
+            replanning_training={
+                "status": "BLOCKED" if state.get("replanning_window") else "EMPTY",
+                "reason": "independent_local_action_attribution_unavailable"
+                if state.get("replanning_window")
+                else "no_original_replanning_decisions",
+                "observed_decisions": len(state.get("replanning_window", [])),
+                "trainable_local_labels": 0,
+            },
         )
         return result
     except RECOVERABLE_ERRORS as exc:
@@ -397,5 +633,15 @@ def consume_learning_feedback(
         "reason": "no_verified_samples" if not results else "consumed",
         "backlog": sum(row.get("backlog", 0) for row in results),
         "window_size": sum(row.get("window_size", 0) for row in results),
+        "replanning_training": {
+            "status": "BLOCKED"
+            if any(row.get("replanning_window_size") for row in results)
+            else "EMPTY",
+            "reason": "independent_local_action_attribution_unavailable"
+            if any(row.get("replanning_window_size") for row in results)
+            else "no_original_replanning_decisions",
+            "observed_decisions": sum(row.get("replanning_window_size", 0) for row in results),
+            "trainable_local_labels": 0,
+        },
         "scopes": results,
     }

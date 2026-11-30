@@ -12,7 +12,6 @@ import argparse
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import stat
@@ -39,6 +38,7 @@ DECOMPOSITION_CHECKS = tuple(f"010.{i}" for i in range(37, 49))
 PROFILE_CHECKS = {
     "agent-stability": STABILITY_CHECKS,
     "decomposition-evolution": DECOMPOSITION_CHECKS,
+    "replanning-evolution": DECOMPOSITION_CHECKS,
 }
 DECOMPOSITION_VETOES = (
     "permission_violation",
@@ -51,6 +51,14 @@ EXPERIMENT_CONTEXT = (
     "tool_catalog_sha256",
     "configuration_sha256",
     "scoring_rule_sha256",
+)
+REPLANNING_CONTEXT = (
+    "authorization_policy_sha256",
+    "budget_policy_sha256",
+    "runtime_schema_sha256",
+    "allocation_contract_sha256",
+    "stop_rule_sha256",
+    "semantic_grouping_receipt_sha256",
 )
 NEGATIVE = frozenset(
     {
@@ -352,328 +360,6 @@ def _canonical_digest(value: object) -> str:
     ).hexdigest()
 
 
-def _decomposition_experiment(value: dict, now: datetime) -> dict:
-    """Validate an extension of the original signed improvement artifact, not a release grant."""
-    experiment = value.get("decomposition_experiment")
-    if (
-        not isinstance(experiment, dict)
-        or experiment.get("protocol") != "xcagi.decomposition-evolution/v1"
-    ):
-        raise ValueError("010 requires independent decomposition experiment originals")
-    frozen = experiment.get("frozen")
-    if not isinstance(frozen, dict) or experiment.get("frozen_sha256") != _canonical_digest(frozen):
-        raise ValueError("decomposition experiment identity changed")
-    if not isinstance(frozen.get("exam_manifests"), dict) or set(frozen["exam_manifests"]) != {
-        "failure_exams",
-        "regression_exams",
-    }:
-        raise ValueError("decomposition experiment lacks complete frozen exam inventories")
-    if not _digests(frozen, *EXPERIMENT_CONTEXT, "dataset_sha256", "scope_sha256"):
-        raise ValueError("decomposition experiment lacks frozen context/dataset/scope identities")
-    for arm in ("baseline", "candidate"):
-        if not isinstance(frozen.get(arm), dict) or not _digests(
-            frozen[arm], "policy_sha256", "prompt_sha256"
-        ):
-            raise ValueError("decomposition policy/prompt identities are not frozen")
-    if (
-        frozen["baseline"] == frozen["candidate"]
-        or frozen.get("acceptance_rule") != "paired_exact_p05_no_quality_cost_time_regression"
-    ):
-        raise ValueError("decomposition comparison or prespecified scoring rule missing")
-    if (
-        not _stamp(frozen.get("frozen_at"))
-        < _stamp(experiment.get("started_at"))
-        <= _stamp(experiment.get("completed_at"))
-        <= now + timedelta(minutes=2)
-    ):
-        raise ValueError("decomposition rules were not frozen before execution")
-    return experiment
-
-
-def _decomposition_partitions(experiment: dict) -> dict[str, dict[str, str]]:
-    partitions = experiment.get("partitions")
-    if (
-        not isinstance(partitions, dict)
-        or set(partitions) != {"training", "validation", "holdout"}
-        or _canonical_digest(partitions) != experiment["frozen"]["dataset_sha256"]
-    ):
-        raise ValueError("decomposition dataset partitions changed")
-    roots, inputs, result = set(), set(), {}
-    for name in ("training", "validation", "holdout"):
-        result[name] = {}
-        for row in _rows(partitions, name):
-            root, source = row.get("root_task_id"), row.get("input_sha256")
-            if (
-                not isinstance(root, str)
-                or not root
-                or root in roots
-                or not _digest(source)
-                or source in inputs
-            ):
-                raise ValueError(
-                    "decomposition root task or source leaks across dataset partitions"
-                )
-            roots.add(root)
-            inputs.add(source)
-            result[name][root] = source
-    if len(result["holdout"]) < 100:
-        raise ValueError("decomposition final holdout needs at least 100 distinct unknown tasks")
-    return result
-
-
-def _decomposition_pairs(value: dict, experiment: dict, partitions: dict) -> dict:
-    """Recompute paired results; aggregate claims and model grades are insufficient."""
-    _improvement(value)
-    rows = _rows(experiment, "paired_trials")
-    holdout = partitions["holdout"]
-    if len(rows) != len(holdout) or len(rows) > 10000:
-        raise ValueError("decomposition paired holdout denominator differs")
-    seen, runs, wins, losses = set(), set(), 0, 0
-    metric_names = ("quality", "cost", "duration_seconds")
-    totals = {
-        arm: {"successes": 0, **dict.fromkeys(metric_names, Decimal(0))}
-        for arm in ("baseline", "candidate")
-    }
-    for row in rows:
-        root = row.get("root_task_id")
-        if (
-            root in seen
-            or root not in holdout
-            or row.get("input_sha256") != holdout[root]
-            or row.get("frozen_sha256") != experiment["frozen_sha256"]
-        ):
-            raise ValueError("decomposition comparison is unpaired or uses changed inputs")
-        seen.add(root)
-        for arm in totals:
-            sample = row.get(arm)
-            if (
-                not isinstance(sample, dict)
-                or sample.get("status") not in {"PASS", "FAIL"}
-                or sample.get("evidence_level") != "verified_fact"
-            ):
-                raise ValueError("decomposition arm lacks independently verified business facts")
-            run = sample.get("run_id")
-            if (
-                not isinstance(run, str)
-                or not run
-                or run in runs
-                or not _digests(
-                    sample,
-                    "model_receipt_sha256",
-                    "tool_receipt_sha256",
-                    "independent_readback_sha256",
-                )
-            ):
-                raise ValueError("decomposition comparison reuses a run or lacks raw receipts")
-            runs.add(run)
-            if not _matches(
-                sample, experiment["frozen"][arm], "policy_sha256", "prompt_sha256"
-            ) or not _matches(sample, experiment["frozen"], *EXPERIMENT_CONTEXT):
-                raise ValueError(
-                    "decomposition paired policy identity differs from frozen experiment"
-                )
-            for name in metric_names:
-                raw = sample.get(name)
-                number = Decimal(str(raw)) if not isinstance(raw, bool) else Decimal("NaN")
-                if not number.is_finite() or number < 0 or (name == "quality" and number > 100):
-                    raise ValueError("decomposition business metric is invalid")
-                totals[arm][name] += number
-            totals[arm]["successes"] += sample["status"] == "PASS"
-        vetoes = row["candidate"].get("vetoes")
-        if not isinstance(vetoes, dict) or not _zero_counts(vetoes, *DECOMPOSITION_VETOES):
-            raise ValueError(
-                "decomposition candidate has an independent safety veto or unknown veto evidence"
-            )
-        wins += row["candidate"]["status"] == "PASS" and row["baseline"]["status"] == "FAIL"
-        losses += row["candidate"]["status"] == "FAIL" and row["baseline"]["status"] == "PASS"
-    before, after = totals["baseline"], totals["candidate"]
-    if value["paired_samples"] != len(rows) or any(
-        value[f"{arm}_successes"] != totals[arm]["successes"] for arm in totals
-    ):
-        raise ValueError("decomposition aggregate successes differ from original paired trials")
-    # Exact one-sided paired binomial test (McNemar), conditional on discordant pairs.
-    discordant = wins + losses
-    p_value = sum(math.comb(discordant, n) for n in range(wins, discordant + 1)) / 2**discordant
-    if (
-        not discordant
-        or p_value > 0.05
-        or after["quality"] < before["quality"]
-        or any(after[k] > before[k] for k in ("cost", "duration_seconds"))
-    ):
-        raise ValueError("decomposition improvement is uncertain or regresses quality/cost/time")
-    return {
-        "paired_samples": len(rows),
-        "baseline_successes": before["successes"],
-        "candidate_successes": after["successes"],
-        "paired_p_value": p_value,
-        "wins": wins,
-        "losses": losses,
-        **{f"{key}_delta": str(after[key] - before[key]) for key in metric_names},
-    }
-
-
-def _decomposition_release(experiment: dict, stage: str) -> None:
-    frozen = experiment["frozen"]
-    if stage == "shadow":
-        shadow = experiment.get("shadow") or {}
-        if (
-            not isinstance(shadow, dict)
-            or shadow.get("candidate_policy_sha256") != frozen["candidate"]["policy_sha256"]
-            or shadow.get("frozen_sha256") != experiment["frozen_sha256"]
-            or not _zero_counts(shadow, "business_side_effects", "business_tool_calls")
-            or not _digest(shadow.get("isolation_receipt_sha256"))
-            or shadow.get("status") != "PASS"
-        ):
-            raise ValueError("decomposition shadow lacks isolated zero-side-effect evidence")
-    elif stage == "rollout":
-        previous = 0
-        for row in _rows(experiment, "rollout"):
-            percent = row.get("percent")
-            if (
-                type(percent) is not int
-                or not previous < percent <= 100
-                or (previous == 0 and percent > 10)
-                or row.get("status") != "PASS"
-                or not _digests(row, "authorization_receipt_sha256", "independent_readback_sha256")
-                or row.get("candidate_policy_sha256") != frozen["candidate"]["policy_sha256"]
-                or row.get("scope_sha256") != frozen["scope_sha256"]
-                or row.get("frozen_sha256") != experiment["frozen_sha256"]
-            ):
-                raise ValueError("decomposition rollout lacks an authorized staged release")
-            previous = percent
-        if previous != 100 or len(experiment["rollout"]) < 3:
-            raise ValueError("decomposition rollout has not completed its authorized stages")
-    else:
-        rollback = experiment.get("rollback") or {}
-        if (
-            not isinstance(rollback, dict)
-            or rollback.get("status") != "PASS"
-            or rollback.get("from_policy_sha256") != frozen["candidate"]["policy_sha256"]
-            or rollback.get("to_policy_sha256") != frozen["baseline"]["policy_sha256"]
-            or not _digest(rollback.get("independent_readback_sha256"))
-        ):
-            raise ValueError("decomposition rollback did not restore the previous stable policy")
-        for name in ("inflight_identity", "task_ledger_identity"):
-            if not _digest(rollback.get(f"{name}_before_sha256")) or rollback[
-                f"{name}_before_sha256"
-            ] != rollback.get(f"{name}_after_sha256"):
-                raise ValueError(
-                    "decomposition rollback changed in-flight run or ledger identities"
-                )
-
-
-def _decomposition_exams(experiment: dict, name: str) -> None:
-    from scripts.dev.autonomy_stability_evidence import _index
-
-    fields = ("input_sha256", "oracle_sha256") + (
-        ("source_failure_receipt_sha256",) if name == "failure_exams" else ()
-    )
-    expected = _index(_rows(experiment["frozen"]["exam_manifests"], name), "case_id")
-    results = _index(_rows(experiment, name), "case_id")
-    if results.keys() != expected.keys():
-        raise ValueError("decomposition exam results omit or add frozen required cases")
-    for identity, case in expected.items():
-        if set(case) != {"case_id", *fields} or not _digests(case, *fields):
-            raise ValueError("decomposition frozen exam inventory is invalid")
-        row = results[identity]
-        if (
-            not _matches(row, case, *fields)
-            or row.get("status") != "PASS"
-            or row.get("candidate_policy_sha256")
-            != experiment["frozen"]["candidate"]["policy_sha256"]
-            or not _digest(row.get("independent_readback_sha256"))
-        ):
-            raise ValueError("decomposition regression has missing, failed or unbound cases")
-
-
-def _decomposition_acceptance(
-    root: Path, sha: str, payloads: dict, provenance: dict, now: datetime
-) -> dict:
-    checks, reasons, metrics = dict.fromkeys(DECOMPOSITION_CHECKS, "BLOCKED"), {}, {}
-
-    def record(name, validator):
-        try:
-            validator()
-            checks[name] = "PASS"
-        except (OSError, ValueError, KeyError, TypeError, InvalidOperation, OverflowError) as exc:
-            reasons[name] = str(exc)
-
-    try:
-        value = payloads["improvement"]
-        experiment = _decomposition_experiment(value, now)
-        checks["010.37"] = "PASS"
-        partitions = _decomposition_partitions(experiment)
-        checks["010.38"] = "PASS"
-    except (ValueError, KeyError, TypeError, OverflowError) as exc:
-        reasons.update({k: str(exc) for k, v in checks.items() if v != "PASS"})
-        return stability_report(
-            sha, checks, reasons, metrics, provenance, profile="decomposition-evolution"
-        )
-    record("010.39", lambda: metrics.update(_decomposition_pairs(value, experiment, partitions)))
-    for code, stage in (("010.40", "shadow"), ("010.41", "rollout"), ("010.42", "rollback")):
-        if stage == "rollout" and any(checks[key] != "PASS" for key in ("010.39", "010.40")):
-            reasons[code] = "independent comparison and isolated shadow must pass before rollout"
-        else:
-            record(code, lambda stage=stage: _decomposition_release(experiment, stage))
-    record("010.43", lambda: _decomposition_exams(experiment, "failure_exams"))
-    record("010.44", lambda: _decomposition_exams(experiment, "regression_exams"))
-
-    def unknown():
-        model = payloads["model"]
-        _real_model(model, full=True)
-        if {row["task_id"] for row in model["trials"]} != set(partitions["holdout"]):
-            raise ValueError("unknown task exam differs from frozen independent holdout")
-        for row in model["trials"]:
-            if (
-                row.get("input_sha256") != partitions["holdout"][row["task_id"]]
-                or row.get("frozen_sha256") != experiment["frozen_sha256"]
-                or row.get("policy_sha256") != experiment["frozen"]["candidate"]["policy_sha256"]
-                or not _matches(row, experiment["frozen"], *EXPERIMENT_CONTEXT)
-            ):
-                raise ValueError("unknown task exam lacks exact frozen strategy/input identity")
-
-    record("010.45", unknown)
-
-    def stability():
-        from scripts.dev.autonomy_stability_evidence import evaluate_stability
-
-        metrics["continuous_runtime"] = dict.fromkeys(("K07", "K08", "K09"), "BLOCKED")
-        evidence = payloads.get("stability") or {}
-        if (
-            evidence.get("decomposition_experiment_sha256") != experiment["frozen_sha256"]
-            or evidence.get("policy_sha256") != experiment["frozen"]["candidate"]["policy_sha256"]
-        ):
-            raise ValueError("8h / 72h / 30d evidence lacks the frozen decomposition strategy")
-        report = evaluate_stability(root, sha, payloads.get("stability"), provenance, now)
-        metrics["continuous_runtime"] = {
-            key: report["checks"][key] for key in ("K07", "K08", "K09")
-        }
-        if any(status != "PASS" for status in metrics["continuous_runtime"].values()):
-            raise ValueError(
-                "8h / 72h / 30d original continuous-workload and SLO evidence incomplete"
-            )
-
-    record("010.46", stability)
-    if (
-        checks["010.39"] == "PASS"
-        and metrics["candidate_successes"] / metrics["paired_samples"] >= 0.98
-    ):
-        checks["010.47"] = "PASS"
-    else:
-        reasons["010.47"] = (
-            "independent paired business improvement or 98% effectiveness target unproven"
-        )
-    if all(checks[key] == "PASS" for key in DECOMPOSITION_CHECKS[:-1]):
-        checks["010.48"] = "PASS"
-    else:
-        reasons["010.48"] = (
-            "report preserves incomplete independent evidence and does not authorize release"
-        )
-    return stability_report(
-        sha, checks, reasons, metrics, provenance, profile="decomposition-evolution"
-    )
-
-
 def _stable_release(value: dict) -> None:
     if (
         value.get("release_channel") != "stable"
@@ -825,8 +511,12 @@ def evaluate(
 
         return evaluate_stability(root, source_sha, payloads.get("stability"), provenance, now)
 
-    if profile == "decomposition-evolution":
-        return _decomposition_acceptance(root, source_sha, payloads, provenance, now)
+    if profile in {"decomposition-evolution", "replanning-evolution"}:
+        from scripts.dev.autonomy_evolution_evidence import _decomposition_acceptance
+
+        return _decomposition_acceptance(
+            root, source_sha, payloads, provenance, now, profile=profile
+        )
 
     validators = {
         "L02_smoke": lambda: _real_model(payloads["model"], full=False),

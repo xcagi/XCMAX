@@ -67,7 +67,10 @@ def _xiaox_execution_evidence(
         goal_report_coverage,
         validate_runtime_goal,
     )
-    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
+    from app.domain.task_lifecycle.agent_runtime_results import (
+        hierarchy_report_verified,
+        model_unsettled,
+    )
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
@@ -109,7 +112,13 @@ def _xiaox_execution_evidence(
         goal_answers(run),
         run.metadata.get("runtime_goal_verification"),
     )
-    if not coverage["completed"] or coverage["mode"] != "business":
+    if (
+        not coverage["completed"]
+        or coverage["mode"] != "business"
+        or not hierarchy_report_verified(
+            run.metadata, rows, run.metadata.get("runtime_goal_verification")
+        )
+    ):
         raise OutcomeEvidenceError("execution_not_verified")
     original = (run.metadata.get("runtime_context") or {}).get("enterprise_cognition") or {}
     seen: set[str] = set()

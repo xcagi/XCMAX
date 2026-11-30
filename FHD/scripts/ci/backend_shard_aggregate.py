@@ -47,7 +47,7 @@ def aggregate(
     started = time.monotonic()
     report = {"schema": 1, **expected, "total": total, "status": "running", "stages": []}
     if scope is not None:
-        report.update(measurement="pr-scope", global_coverage=False)
+        report.update(measurement=scope["measurement"], global_coverage=False)
 
     def stage(name, action):
         started = time.monotonic()

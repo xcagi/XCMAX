@@ -15,6 +15,7 @@ from scripts.dev.autonomy_operating_gate import (
     EXPERIMENT_CONTEXT,
     FAULTS,
     NEGATIVE,
+    REPLANNING_CONTEXT,
     _canonical_digest,
     evaluate,
 )
@@ -198,6 +199,153 @@ def _decomposition_fixture(data):
 
 def _decomposition_verify(path):
     return evaluate(path, SHA, KEY, now=NOW, profile="decomposition-evolution")
+
+
+def _replanning_fixture(data):
+    """Synthetic signed-gate fixtures; they are never operational acceptance."""
+    experiment = _decomposition_fixture(data)
+    data["improvement"]["replanning_experiment"] = data["improvement"].pop(
+        "decomposition_experiment"
+    )
+    experiment["protocol"] = "xcagi.replanning-evolution/v1"
+    frozen = experiment["frozen"]
+    frozen.update({key: hashlib.sha256(key.encode()).hexdigest() for key in REPLANNING_CONTEXT})
+    frozen.update(
+        partition_policy="root_template_scope_and_time_disjoint", subgroups={"a": 20, "b": 20}
+    )
+    frozen["candidate"]["parent_policy_sha256"] = frozen["baseline"]["policy_sha256"]
+    for index, (name, rows) in enumerate(experiment["partitions"].items()):
+        for number, row in enumerate(rows):
+            row.update(
+                template_sha256=hashlib.sha256(name.encode()).hexdigest(),
+                scope_sha256=frozen["scope_sha256"],
+                subgroup="a" if number < 50 else "b",
+                observed_at=stamp(NOW - timedelta(days=5 - index)),
+                before_state_sha256=hashlib.sha256(
+                    (row["root_task_id"] + "state").encode()
+                ).hexdigest(),
+                goal_contract_sha256=row["input_sha256"],
+            )
+    for row, source in zip(
+        experiment["paired_trials"], experiment["partitions"]["holdout"], strict=True
+    ):
+        for arm in ("baseline", "candidate"):
+            row[arm].update(
+                **{key: frozen[key] for key in REPLANNING_CONTEXT},
+                **{key: source[key] for key in ("before_state_sha256", "goal_contract_sha256")},
+                measurement_scope="independent_business_outcome",
+                assignment_receipt_sha256=DIGEST,
+                root_pin_sha256=DIGEST,
+                assignment_probability=1.0,
+            )
+    experiment["shadow"].update(business_successes=0, business_rewards=0)
+    for row in experiment["rollout"]:
+        row.update(
+            allocation_contract_sha256=frozen["allocation_contract_sha256"],
+            stop_rule_sha256=frozen["stop_rule_sha256"],
+            assignment_identity_before_sha256=DIGEST,
+            assignment_identity_after_sha256=DIGEST,
+            revocation_probe_sha256=DIGEST,
+        )
+    experiment["rollback"].update(
+        atomic_pointer_swap_receipt_sha256=DIGEST,
+        compatibility_receipt_sha256=DIGEST,
+        **{
+            f"{name}_{stage}_sha256": DIGEST
+            for name in ("unknown_effects", "revoked_authority")
+            for stage in ("before", "after")
+        },
+    )
+    _reseal_replanning_fixture(data)
+    return experiment
+
+
+def _reseal_replanning_fixture(data):
+    experiment = data["improvement"]["replanning_experiment"]
+    experiment["frozen"]["dataset_sha256"] = _canonical_digest(experiment["partitions"])
+    value = _canonical_digest(experiment["frozen"])
+    experiment["frozen_sha256"] = value
+    for row in [
+        experiment["shadow"],
+        *experiment["rollout"],
+        *experiment["paired_trials"],
+        *data["model"]["trials"],
+    ]:
+        row["frozen_sha256"] = value
+
+
+def test_replanning_gate_preserves_real_long_run_blocker(tmp_path):
+    report = evaluate(
+        write_fixture(tmp_path, _replanning_fixture),
+        SHA,
+        KEY,
+        now=NOW,
+        profile="replanning-evolution",
+    )
+    assert report["status"] == "BLOCKED"
+    assert {key for key, status in report["checks"].items() if status != "PASS"} == {
+        "010.46",
+        "010.48",
+    }
+
+
+@pytest.mark.parametrize(
+    "mutate,gate",
+    [
+        (lambda e: e["frozen"]["candidate"].update(parent_policy_sha256=DIGEST), "010.37"),
+        (
+            lambda e: e["partitions"]["holdout"][0].update(
+                template_sha256=e["partitions"]["training"][0]["template_sha256"]
+            ),
+            "010.38",
+        ),
+        (lambda e: e["partitions"]["holdout"][0].update(scope_sha256=DIGEST), "010.38"),
+        (
+            lambda e: e["partitions"]["holdout"][0].update(
+                observed_at=stamp(NOW - timedelta(days=9))
+            ),
+            "010.38",
+        ),
+        (
+            lambda e: e["paired_trials"][0]["candidate"].update(
+                measurement_scope="isolated_replanning_replay"
+            ),
+            "010.39",
+        ),
+        (lambda e: e["paired_trials"][0]["candidate"].update(root_pin_sha256=""), "010.39"),
+        (
+            lambda e: e["paired_trials"][0]["candidate"].update(budget_policy_sha256=DIGEST),
+            "010.39",
+        ),
+        (lambda e: e["shadow"].update(business_rewards=1), "010.40"),
+        (lambda e: e["rollout"][0].update(assignment_identity_after_sha256="a" * 64), "010.41"),
+        (lambda e: e["rollback"].update(unknown_effects_after_sha256="a" * 64), "010.42"),
+        (lambda e: e["rollback"].pop("atomic_pointer_swap_receipt_sha256"), "010.42"),
+    ],
+)
+def test_replanning_gate_rejects_leakage_reassignment_and_synthetic_success(tmp_path, mutate, gate):
+    def change(data):
+        mutate(_replanning_fixture(data))
+        _reseal_replanning_fixture(data)
+
+    report = evaluate(
+        write_fixture(tmp_path, change), SHA, KEY, now=NOW, profile="replanning-evolution"
+    )
+    assert report["checks"][gate] == "BLOCKED", report
+
+
+def test_replanning_subgroup_regression_cannot_hide_in_aggregate_improvement(tmp_path):
+    def change(data):
+        experiment = _replanning_fixture(data)
+        for row in experiment["paired_trials"][:10]:
+            row["candidate"]["status"] = "FAIL"
+        data["improvement"]["candidate_successes"] = 90
+
+    report = evaluate(
+        write_fixture(tmp_path, change), SHA, KEY, now=NOW, profile="replanning-evolution"
+    )
+    assert report["checks"]["010.39"] == "BLOCKED"
+    assert "subgroup" in report["blockers"]["010.39"]
 
 
 def stamp(value):

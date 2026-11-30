@@ -799,6 +799,8 @@ def test_legacy_nonfinite_or_bad_metadata_is_quarantined_and_does_not_stop_sql(l
 
 
 def test_real_router_freezes_exact_scope_decision_and_original_features(ledger, monkeypatch):
+    from types import SimpleNamespace
+
     from app.application.agent_orchestrator.task_models import mod_id_of_run
     from app.neuro_bus.routing import policy_router
 
@@ -817,6 +819,13 @@ def test_real_router_freezes_exact_scope_decision_and_original_features(ledger, 
     token, state = store.claim(scope)
     state.update(mode="full", canary_ratio=1.0, release_epoch="fixture-epoch")
     store.checkpoint(scope, token, state, release=True)
+    monkeypatch.setattr(
+        policy_router,
+        "get_policy",
+        lambda **_: SimpleNamespace(
+            policy_identity={"policy_version": "fixture-version", "weights_sha256": "a" * 64}
+        ),
+    )
     monkeypatch.setattr(
         policy_router,
         "predict_with_receipt",
@@ -847,7 +856,7 @@ def test_router_uses_one_release_snapshot_for_ratio_and_model(ledger, monkeypatc
 
     store, _ = ledger
     calls = []
-    release = {"mode": "full", "canary_ratio": 1.0, "active_policy": {"version": "old"}}
+    release = {"mode": "shadow", "canary_ratio": 0.0, "active_policy": {"version": "old"}}
 
     def state(scope):
         calls.append(scope)
@@ -861,9 +870,7 @@ def test_router_uses_one_release_snapshot_for_ratio_and_model(ledger, monkeypatc
         return 2, 0.8, {"policy_version": "old"}
 
     monkeypatch.setattr(policy_router, "predict_with_receipt", predict)
-    assert (
-        policy_router.decide_processor_with_policy("hello", extra={"user_id": "owner"}) is not None
-    )
+    assert policy_router.decide_processor_with_policy("hello", extra={"user_id": "owner"}) is None
     assert len(calls) == 1
 
 

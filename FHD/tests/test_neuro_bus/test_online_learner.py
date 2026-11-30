@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from collections import OrderedDict
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -46,6 +47,8 @@ def test_should_explore_returns_bool():
         {"reward": True},
         {"action": True},
         {"success": 1},
+        {"success": None},
+        {"success": False},
         {"reward": None, "success": None},
     ],
 )
@@ -90,7 +93,7 @@ def test_should_update_threshold():
 
 
 def test_reward_calculation():
-    """reward = success*0.9 + sla_hit*0.1。"""
+    """SLA is a secondary reward only after verified business success."""
     learner = OnlineLearner()
     # sla_hit=True, success=True → reward=1.0
     learner.record_decision(
@@ -99,12 +102,12 @@ def test_reward_calculation():
     sample = list(learner._window)[-1]
     assert sample[2] == 1.0  # reward
 
-    # sla_hit=True, success=False → reward=0.1
+    # sla_hit=True, success=False → reward=0.0
     learner.record_decision(
         features=[0.2] * 16, action=1, sla_hit=True, success=False, propensity=1.0
     )
     sample = list(learner._window)[-1]
-    assert sample[2] == 0.1
+    assert sample[2] == 0.0
 
     # sla_hit=False, success=True → reward=0.9
     learner.record_decision(
@@ -154,12 +157,12 @@ def test_get_stats():
     )  # reward=0.9
     learner.record_decision(
         [0.3] * 16, action=2, sla_hit=True, success=False, propensity=1.0
-    )  # reward=0.1
+    )  # reward=0.0
 
     stats = learner.get_stats()
     assert stats["window_size"] == 3
     assert stats["max_window_size"] == 100
-    assert stats["avg_reward"] == (1.0 + 0.9 + 0.1) / 3
+    assert stats["avg_reward"] == (1.0 + 0.9) / 3
     assert stats["sla_hit_count"] == 2
     assert stats["success_count"] == 2
     assert stats["epsilon"] == 0.2
@@ -177,6 +180,33 @@ def policy_files(tmp_path, monkeypatch):
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"active_version": "4", "policies": [{"version": "4"}]}))
     return manifest
+
+
+@pytest.fixture
+def tensor_policy(policy_files, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch.nn", reason="Real PyTorch tensors are required")
+    model = policy_nn.RoutingMLP()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    model.eval()
+    path = policy_files.parent / "policy_v4.pt"
+    policy_nn.save_policy_state_dict(path, model)
+    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    model.policy_identity = {"policy_version": "4", "weights_sha256": sha256}
+    policy_files.write_text(
+        json.dumps(
+            {
+                "active_version": "4",
+                "policies": [{"version": "4", "acceptance": "PASS", "sha256": sha256}],
+            }
+        )
+    )
+    monkeypatch.setattr(policy_nn, "_policy", None)
+    monkeypatch.setattr(policy_nn, "_learned_policies", OrderedDict())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    return torch, model
 
 
 def test_candidate_artifacts_preserve_manifest_and_recover_orphans(policy_files, monkeypatch):
@@ -234,6 +264,20 @@ def test_accepted_manifest_hash_mismatch_never_reaches_loader(policy_files, monk
         pytest.param({"status": "active", "acceptance": "PASS"}, id="active-unbound-pass"),
         pytest.param({"acceptance": "PASS", "sha256": "g" * 64}, id="invalid-sha256"),
         pytest.param({"acceptance": "PASS", "sha256": False}, id="nonstring-sha256"),
+        pytest.param({"status": "revoked", "acceptance": "PASS", "sha256": "bound"}, id="revoked"),
+        pytest.param(
+            {"status": "rejected", "acceptance": "PASS", "sha256": "bound"}, id="rejected"
+        ),
+        pytest.param(
+            {"stage": "rolled_back", "acceptance": "PASS", "sha256": "bound"}, id="rolled-back"
+        ),
+        pytest.param(
+            {"stage": "invalidated", "acceptance": "PASS", "sha256": "bound"}, id="invalidated"
+        ),
+        pytest.param(
+            {"lineage_status": "INVALID", "acceptance": "PASS", "sha256": "bound"},
+            id="lineage-invalid",
+        ),
     ],
 )
 def test_incomplete_release_cannot_load_or_reuse_cached_policy(
@@ -265,33 +309,24 @@ def test_incomplete_release_cannot_load_or_reuse_cached_policy(
     assert policy_nn._policy is None
 
 
-def test_candidate_training_never_mutates_live_singleton_on_failure(policy_files, monkeypatch):
-    class ActivePolicy:
-        training = False
-        policy_identity = {"policy_version": "fixture-v1", "weights_sha256": "a" * 64}
+def test_candidate_training_never_mutates_live_singleton_on_failure(
+    policy_files, monkeypatch, tensor_policy
+):
+    torch, active = tensor_policy
+    before = {key: value.clone() for key, value in active.state_dict().items()}
 
-        def cpu(self):
-            return self
-
-        def train(self):
-            self.training = True
-
-        def __call__(self, _features):
+    def fail_training(module, _features):
+        if module.training:
             raise ValueError("controlled failure after entering train mode")
 
-    active = ActivePolicy()
+    active.register_forward_pre_hook(fail_training)
     monkeypatch.setattr(online_learner, "get_policy", lambda **_: active)
-    monkeypatch.setattr(
-        online_learner,
-        "torch",
-        SimpleNamespace(tensor=lambda data, **_: data, float32=None, long=None),
-    )
-    monkeypatch.setattr(online_learner, "nn", object())
-    monkeypatch.setattr(online_learner, "_save_candidate", lambda *_: "d" * 64)
     learner = OnlineLearner()
-    learner.record_decision([0.1] * 16, action=2, reward=0.4, propensity=1.0)
+    learner.record_decision([0.1] * 16, action=2, reward=0.4, success=True, propensity=1.0)
     assert learner.update_policy(scope="b" * 64, version="c" * 64) is None
     assert active.training is False
+    assert all(torch.equal(before[key], value) for key, value in active.state_dict().items())
+    assert learner.last_candidate is None and learner.get_stats()["window_size"] == 1
     assert json.loads(policy_files.read_text())["active_version"] == "4"
 
 
@@ -345,48 +380,233 @@ def test_sql_candidate_snapshot_is_not_a_release_authorization(monkeypatch):
 
 @pytest.mark.parametrize("override", ["", "4"])
 def test_explicitly_accepted_manifest_and_authorized_override_still_load(
-    policy_files, monkeypatch, override
+    policy_files, monkeypatch, override, tensor_policy
 ):
-    class Model:
-        def load_state_dict(self, state):
-            assert state == {"weights": "fixture"}
-
-        def eval(self):
-            pass
-
-        def to(self, device):
-            assert device == "cpu"
-
-    artifact = b"accepted-fixture"
-    (policy_files.parent / "policy_v4.pt").write_bytes(artifact)
-    policy_files.write_text(
-        json.dumps(
-            {
-                "active_version": "4",
-                "policies": [
-                    {
-                        "version": "4",
-                        "acceptance": "PASS",
-                        "sha256": hashlib.sha256(artifact).hexdigest(),
-                    }
-                ],
-            }
-        )
-    )
+    torch, baseline = tensor_policy
     monkeypatch.setenv("XCAGI_ROUTING_POLICY_VERSION", override)
-    monkeypatch.setattr(policy_nn, "_policy", None)
-    monkeypatch.setattr(policy_nn, "_policy_device", "cpu")
-    monkeypatch.setattr(
-        policy_nn,
-        "torch",
-        SimpleNamespace(
-            load=lambda *_args, **_kwargs: {"weights": "fixture"},
-            cuda=SimpleNamespace(is_available=lambda: False),
-        ),
+    loaded = policy_nn.load_active_policy()
+    assert isinstance(loaded, policy_nn.RoutingMLP)
+    assert loaded.policy_identity == baseline.policy_identity
+    assert all(
+        torch.equal(baseline.state_dict()[key], value) for key, value in loaded.state_dict().items()
     )
-    monkeypatch.setattr(policy_nn, "nn", object())
-    monkeypatch.setattr(policy_nn, "RoutingMLP", Model)
-    assert isinstance(policy_nn.load_active_policy(), Model)
+
+
+@pytest.mark.parametrize("reward", [0.0, 1.0])
+def test_real_tensor_training_has_failure_direction_and_roundtrips(
+    policy_files, tensor_policy, reward
+):
+    torch, active = tensor_policy
+    before = {key: value.clone() for key, value in active.state_dict().items()}
+    manifest_before = policy_files.read_bytes()
+    features = torch.tensor([[0.1] * 16])
+    with torch.no_grad():
+        original = active(features).softmax(dim=1)[0, 1].item()
+    learner = OnlineLearner(update_threshold=1)
+    learner.record_decision([0.1] * 16, 1, reward=reward, success=bool(reward), propensity=0.5)
+    version = learner.update_policy(scope="a" * 64, version="b" * 64, base_policy=active)
+    candidate = learner.last_candidate
+    assert version and candidate["acceptance"] == "BLOCKED"
+    loaded = policy_nn.load_learned_policy("a" * 64, candidate)
+    with torch.no_grad():
+        updated = loaded(features).softmax(dim=1)[0, 1].item()
+    assert updated > original if reward else updated < original
+    assert policy_files.read_bytes() == manifest_before
+    assert all(torch.equal(before[key], value) for key, value in active.state_dict().items())
+    assert not active.training and not loaded.training
+    assert candidate["numerical_health"]["status"] == "PASS"
+    assert candidate["experiment"]["configuration"]["torch_version"] == str(torch.__version__)
+    assert learner.update_policy(scope="a" * 64, version="b" * 64, base_policy=active) == version
+    assert (
+        learner.last_candidate == candidate
+    )  # Stable checkpoint identity and exact bytes on retry.
+    assert len(list((policy_files.parent / "learned" / ("a" * 64)).glob("*.pt"))) == 2
+    assert not list(policy_files.parent.rglob("*.pending"))
+
+
+def test_tiny_logged_propensity_stays_logged_while_update_is_bounded(tensor_policy):
+    torch, active = tensor_policy
+    learner = OnlineLearner(update_threshold=1)
+    learner.record_decision([0.1] * 16, 1, success=True, propensity=1e-300)
+    assert learner.update_policy(scope="a" * 64, base_policy=active)
+    candidate = learner.last_candidate
+    assert abs(candidate["loss"]) <= 10.0
+    assert candidate["numerical_health"]["minimum_logged_propensity"] == 1e-300
+    assert candidate["numerical_health"]["clipped_propensity_count"] == 1
+    assert candidate["numerical_health"]["gradient_norm"] > 1.0
+    loaded = policy_nn.load_learned_policy("a" * 64, candidate)
+    delta = torch.cat(
+        [
+            (parameter.detach() - old.detach()).flatten()
+            for parameter, old in zip(loaded.parameters(), active.parameters(), strict=True)
+        ]
+    )
+    assert torch.linalg.vector_norm(delta).item() <= learner.lr * 1.00001
+
+
+@pytest.mark.parametrize("failure", ["feature_overflow", "gradient_nan", "updated_parameters_inf"])
+def test_real_tensor_numeric_failures_keep_window_and_active_unchanged(
+    tensor_policy, monkeypatch, failure
+):
+    torch, active = tensor_policy
+    before = {key: value.clone() for key, value in active.state_dict().items()}
+    if failure == "gradient_nan":
+        clone = copy.deepcopy
+
+        def poisoned_gradient(model):
+            detached = clone(model)
+            detached.net[-1].bias.register_hook(
+                lambda gradient: torch.full_like(gradient, float("nan"))
+            )
+            return detached
+
+        monkeypatch.setattr(online_learner.copy, "deepcopy", poisoned_gradient)
+    elif failure == "updated_parameters_inf":
+        step = torch.optim.SGD.step
+
+        def poison_after_step(optimizer, *args, **kwargs):
+            result = step(optimizer, *args, **kwargs)
+            with torch.no_grad():
+                optimizer.param_groups[0]["params"][0].fill_(float("inf"))
+            return result
+
+        monkeypatch.setattr(torch.optim.SGD, "step", poison_after_step)
+    learner = OnlineLearner(update_threshold=1)
+    learner.record_decision(
+        [1e100 if failure == "feature_overflow" else 0.1] * 16,
+        1,
+        reward=1.0,
+        success=True,
+        propensity=1.0,
+    )
+    assert learner.update_policy(scope="a" * 64, base_policy=active) is None
+    assert learner.last_error == "ValueError" and learner.last_candidate is None
+    assert learner.get_stats()["window_size"] == 1
+    assert all(torch.equal(before[key], value) for key, value in active.state_dict().items())
+
+
+def test_cached_candidate_rechecks_live_source_revocation(tensor_policy, monkeypatch):
+    _, active = tensor_policy
+    learner = OnlineLearner(update_threshold=1)
+    learner.record_decision([0.1] * 16, 1, reward=1.0, success=True, propensity=1.0)
+    assert learner.update_policy(scope="a" * 64, base_policy=active)
+    candidate = learner.last_candidate
+    candidate["source_manifest"] = [{"event_id": "e" * 64}]
+    candidate["training_sample_ids"] = ["e" * 64]
+    candidate["evaluation_source_manifest"] = [{"event_id": "f" * 64}]
+    refreshed = [
+        {"event_id": "e" * 64, "source_validation": {"status": "VALID"}},
+        {"event_id": "f" * 64, "source_validation": {"status": "VALID"}},
+    ]
+    monkeypatch.setattr(
+        storage,
+        "get_learning_store",
+        lambda: SimpleNamespace(refresh_samples=lambda _scope, _manifest: refreshed),
+    )
+    assert policy_nn.load_learned_policy("a" * 64, candidate) is not None
+    refreshed[1]["source_validation"]["status"] = "INVALID"
+    assert policy_nn.load_learned_policy("a" * 64, candidate) is None
+    refreshed[1]["source_validation"]["status"] = "VALID"
+    refreshed[0]["source_validation"]["status"] = "INVALID"
+    assert policy_nn.load_learned_policy("a" * 64, candidate) is None
+    refreshed[0]["source_validation"]["status"] = "UNBOUND"
+    assert policy_nn.load_learned_policy("a" * 64, candidate) is None
+    refreshed.clear()
+    assert policy_nn.load_learned_policy("a" * 64, candidate) is None
+
+
+@pytest.mark.parametrize("stage", ["rejected", "revoked", "invalidated", "rolled_back"])
+def test_cached_candidate_cannot_load_after_withdrawal(tensor_policy, stage):
+    _, active = tensor_policy
+    learner = OnlineLearner(update_threshold=1)
+    learner.record_decision([0.1] * 16, 1, reward=1.0, success=True, propensity=1.0)
+    assert learner.update_policy(scope="a" * 64, base_policy=active)
+    candidate = learner.last_candidate
+    assert policy_nn.load_learned_policy("a" * 64, candidate) is not None
+    assert policy_nn.load_learned_policy("a" * 64, {**candidate, "stage": stage}) is None
+
+
+def _local_outcome(success=True):
+    return {
+        "status": "verified",
+        "independent": True,
+        "success": success,
+        "evidence_sha256": "e" * 64,
+        "decision_id": "d" * 64,
+        "action": "parallel",
+    }
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"status": "unknown"},
+        {"independent": False},
+        {"success": None},
+        {"action": "serial"},
+        {"evidence_sha256": ""},
+        {"decision_id": ""},
+    ],
+)
+def test_native_root_outcome_cannot_manufacture_local_training_credit(override):
+    learner = OnlineLearner(purpose="replanning")
+    with pytest.raises(ValueError, match="local action attribution"):
+        learner.record_decision(
+            [0.1] * 16,
+            2,
+            reward=1.0,
+            success=True,
+            local_outcome={**_local_outcome(), **override},
+        )
+    with pytest.raises(ValueError, match="local action attribution"):
+        learner.record_decision([0.1] * 16, 2, reward=1.0, success=True)
+    assert learner.get_stats()["window_size"] == 0
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_native_critic_uses_real_bce_without_invented_propensity(
+    tensor_policy, policy_files, success
+):
+    from app.domain.task_lifecycle.replanning import FEATURE_SCHEMA, STRATEGIES
+
+    torch, routing = tensor_policy
+    active = policy_nn.RoutingMLP(purpose="replanning")
+    with torch.no_grad():
+        for parameter in active.parameters():
+            parameter.zero_()
+    active.eval()
+    baseline_file = policy_files.parent / "critic.pt"
+    policy_nn.save_policy_state_dict(baseline_file, active)
+    active.policy_identity = {
+        "policy_version": "critic-baseline",
+        "weights_sha256": hashlib.sha256(baseline_file.read_bytes()).hexdigest(),
+    }
+    learner = OnlineLearner(purpose="replanning", action_space=STRATEGIES, update_threshold=1)
+    learner.record_decision([0.1] * 16, 2, success=success, local_outcome=_local_outcome(success))
+    assert learner.update_policy(scope="a" * 64, base_policy=routing) is None
+    assert learner.update_policy(scope="a" * 64, base_policy=active)
+    candidate = learner.last_candidate
+    loaded = policy_nn.load_learned_policy("a" * 64, candidate, purpose="replanning")
+    with torch.no_grad():
+        probabilities = loaded(torch.tensor([[0.1] * 16])).sigmoid()[0]
+    assert float(probabilities[2]) > 0.5 if success else float(probabilities[2]) < 0.5
+    assert all(float(probabilities[index]) == 0.5 for index in (0, 1, 3, 4))
+    assert all(
+        bool(torch.equal(value, torch.zeros_like(value))) for value in active.state_dict().values()
+    )
+    assert candidate["model_spec"]["feature_schema"] == FEATURE_SCHEMA
+    assert candidate["acceptance"] == "BLOCKED"
+    assert candidate["experiment"]["configuration"]["objective"] == "observed_action_bce_v1"
+    assert candidate["numerical_health"]["minimum_logged_propensity"] is None
+    with pytest.raises(ValueError, match="purpose"):
+        policy_nn.load_learned_policy("a" * 64, candidate)
+    altered = copy.deepcopy(candidate)
+    altered["model_spec"]["action_space"].reverse()
+    with pytest.raises(ValueError, match="schema"):
+        policy_nn.load_learned_policy("a" * 64, altered, purpose="replanning")
+    route_learner = OnlineLearner(update_threshold=1)
+    route_learner.record_decision([0.1] * 16, 0, success=True, propensity=1.0)
+    assert route_learner.update_policy(scope="a" * 64, base_policy=active) is None
 
 
 def test_conditional_projection_contract_does_not_grant_coverage_authority(ledger, monkeypatch):

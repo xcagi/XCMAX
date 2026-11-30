@@ -23,6 +23,7 @@ from app.application.agent_runtime.goal_verification_task import (
 )
 from app.application.agent_runtime.goal_verification_task import (
     restore_review_repair,
+    review_input_identity,
     review_repair_checkpoint,
 )
 from app.application.agent_runtime.instructions import GOAL_REVIEW_RULES as _RULES
@@ -42,12 +43,21 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_goal_review,
     validate_runtime_goal,
 )
-from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_state
+from app.domain.task_lifecycle.agent_runtime_results import (
+    hierarchy_incomplete_update,
+    hierarchy_review_payload,
+    hierarchy_review_state,
+    model_unsettled,
+    receipt_state,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     preserves_source_bindings as _preserves_source_bindings,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    review_evidence_view as _review_evidence_view,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     review_judgments as _review_judgments,
@@ -106,70 +116,6 @@ def language_continuity_feedback(request: dict[str, Any], response: str) -> str:
 
 def _finish_report(report: dict[str, Any]) -> dict[str, Any]:
     return {**report, "report_digest": canonical_digest(report)}
-
-
-def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Send outcome facts once; keep full receipts for host-side verification."""
-    view = []
-    for row in rows:
-        receipt = row["receipt"]
-        verification = receipt.get("verification") or {}
-        calls = []
-        for call in receipt.get("tool_calls") or []:
-            item = {
-                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
-            }
-            if call.get("params") != row.get("params"):
-                item["params"] = call.get("params")
-            calls.append(item)
-        view.append(
-            {
-                "evidence_id": row["evidence_id"],
-                "tool_id": row["tool_id"],
-                "action": row["action"],
-                "params": row["params"],
-                "read_only": row["read_only"],
-                "state": row["state"],
-                "receipt": {
-                    key: receipt.get(key)
-                    for key in (
-                        "success",
-                        "verified",
-                        "status",
-                        "message",
-                        "pending_approval",
-                        "needs_user_input",
-                        "reconciliation_required",
-                    )
-                }
-                | {
-                    "verification": {
-                        "status": verification.get("status"),
-                        "accepted": verification.get("accepted"),
-                        "steps": [
-                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
-                            for step in verification.get("steps") or []
-                        ],
-                    },
-                    "tool_calls": calls,
-                    "artifacts": [
-                        {
-                            key: artifact.get(key)
-                            for key in (
-                                "artifact_id",
-                                "artifact_type",
-                                "name",
-                                "uri",
-                                "mime_type",
-                            )
-                        }
-                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
-                        for artifact in receipt.get("artifacts") or []
-                    ],
-                },
-            }
-        )
-    return view
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -344,6 +290,7 @@ def verify_runtime_goal(
     if contract["scope"].get("plan_delivery_version") == 1:
         output = plan_delivery.output if plan_delivery else ""
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
+    hierarchy = hierarchy_review_state(binding.run.metadata, rows)
     report: dict[str, Any] = {
         "protocol": GOAL_PROTOCOL,
         "verifier_version": VERIFIER_VERSION,
@@ -358,9 +305,9 @@ def verify_runtime_goal(
         "error_code": "goal_verification_unavailable",
         "attempts": [],
     }
-    input_identity = {
-        key: report[key] for key in ("goal_digest", "evidence_digest", "response_digest")
-    }
+    if hierarchy is not None:
+        report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
+    input_identity = review_input_identity(report)
     if replay_response is not None and (
         replay_response.get("state") != "response_received"
         or replay_response.get("verifier_version") != VERIFIER_VERSION
@@ -412,6 +359,9 @@ def verify_runtime_goal(
             error_code="goal_evidence_conflict", feedback="原任务的执行回执身份冲突，不能核验完成。"
         )
         return _finish_report(report)
+    if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
+        report.update(hierarchy_incomplete_update(hierarchy))
+        return _finish_report(report)
     if repair_context and replay_response is None:
         return _finish_report(report)
     if contract["scope"].get("plan_delivery_version") == 1:
@@ -448,6 +398,7 @@ def verify_runtime_goal(
         isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
         and previous.get("status") in {"verified", "needs_work"}
+        and previous.get("hierarchy_digest") == report.get("hierarchy_digest")
     ):
         coverage = goal_report_coverage(contract, rows, output, answers, previous)
         # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
@@ -579,6 +530,10 @@ def verify_runtime_goal(
         "response": output,
         "output_schema": schema,
     }
+    if hierarchy is not None:
+        task_hierarchy, hierarchy_rule = hierarchy_review_payload(hierarchy, rows)
+        payload["task_hierarchy"] = task_hierarchy
+        payload["rules"].append(hierarchy_rule)
     if repair_context:
         payload["review_repair"] = repair_context["wire"]
     if file_evidence is not None:
@@ -626,7 +581,14 @@ def verify_runtime_goal(
                 break
             if attempt and (consume_format_retry is None or not consume_format_retry()):
                 break
-            if attempt and not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if attempt and not _current_review_inputs(
+                binding,
+                contract,
+                snapshot,
+                rows,
+                output,
+                hierarchy_digest=report.get("hierarchy_digest"),
+            ):
                 report.update(
                     error_code="goal_verification_evidence_changed",
                     feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
@@ -715,7 +677,14 @@ def verify_runtime_goal(
                     }
                 )
             diagnostic.update(response_id=raw.get("id"), response_status=raw.get("status"))
-            if not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if not _current_review_inputs(
+                binding,
+                contract,
+                snapshot,
+                rows,
+                output,
+                hierarchy_digest=report.get("hierarchy_digest"),
+            ):
                 diagnostic["state"] = "evidence_changed"
                 report.update(
                     error_code="goal_verification_evidence_changed",

@@ -100,16 +100,24 @@ def catalog_bootstrap(changed: list[str], head: str) -> dict | None:
     base_files = set(git("ls-tree", "-rz", "--name-only", base).split("\0")) - {""}
     if SCOPE_CATALOG in base_files:
         return None  # This one-time route cannot authorize catalog updates.
-    actual = set(git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")) - {""}
+    actual = set(
+        git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
+    ) - {""}
     if SCOPE_CATALOG not in actual or not actual <= CATALOG_BOOTSTRAP_PATHS:
-        raise ValueError("catalog bootstrap must be isolated from product and dependency changes")
+        raise ValueError(
+            "catalog bootstrap must be isolated from product and dependency changes"
+        )
     entries = {}
     for line in git("ls-tree", "-r", "HEAD").splitlines():
         mode, _, blob, path = line.split(maxsplit=3)
         entries[path] = (mode, blob)
     if any(path not in entries or entries[path][0] != "100644" for path in actual):
-        raise ValueError("catalog bootstrap cannot delete, redirect or make executable its inputs")
-    raw = subprocess.check_output(["git", "-C", str(REPO_ROOT), "show", f"HEAD:{SCOPE_CATALOG}"])
+        raise ValueError(
+            "catalog bootstrap cannot delete, redirect or make executable its inputs"
+        )
+    raw = subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), "show", f"HEAD:{SCOPE_CATALOG}"]
+    )
     catalog = json.loads(raw)
     groups = catalog.get("groups")
     if (
@@ -160,7 +168,9 @@ def catalog_bootstrap(changed: list[str], head: str) -> dict | None:
                     if any(fnmatch.fnmatchcase(path, p) for p in patterns)
                 )
     floor = json.loads(git("show", f"{base}:FHD/config/business_contract_floor.json"))
-    required = {"FHD/" + node.split("::", 1)[0] for node in floor["required_tests"].values()}
+    required = {
+        "FHD/" + node.split("::", 1)[0] for node in floor["required_tests"].values()
+    }
     if not required <= base_files or not required <= entries.keys():
         raise ValueError("missing original required business contract")
     if not mapped:
@@ -443,23 +453,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument("--category", choices=sorted(CATEGORY_MODE))
-    scope.add_argument("--all", action="store_true", help="一次读取 diff 并输出全部分类")
+    scope.add_argument(
+        "--all", action="store_true", help="一次读取 diff 并输出全部分类"
+    )
     parser.add_argument("--base", default="", help="base SHA/ref（PR 用 base.sha）")
     parser.add_argument("--head", default="", help="head SHA/ref（PR 用 head.sha）")
     parser.add_argument("--json", action="store_true", help="打印机器可读结果")
     parser.add_argument("--source-sha", default="", help="核对实际 checkout 的源码 SHA")
     parser.add_argument("--report", type=Path, help="保存分类及源码身份 JSON")
-    parser.add_argument("--scope-report", type=Path, help="PR 合并树的可复验测试范围")
+    parser.add_argument(
+        "--scope-report", type=Path, help="真实 PR 合并树或 push 事件的可复验测试范围"
+    )
     args = parser.parse_args(argv)
     if args.source_sha and not args.all:
         parser.error("--source-sha requires --all")
     if args.scope_report is not None and not args.all:
         parser.error("--scope-report requires --all")
+    if (
+        os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and args.scope_report is not None
+        and (args.base or args.head)
+    ):
+        parser.error(
+            "push scope uses the original event, not caller-provided base/head"
+        )
 
     changed = _changed_files(args.base, args.head) if args.base and args.head else []
     bootstrap = (
         catalog_bootstrap(changed, args.head)
-        if args.base and args.head and (args.all or args.category in CATALOG_PRODUCT_CATEGORIES)
+        if args.base
+        and args.head
+        and (args.all or args.category in CATALOG_PRODUCT_CATEGORIES)
         else None
     )
     if args.all:
@@ -472,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.source_sha and source != args.source_sha:
             parser.error("classification source SHA differs from the tested checkout")
         scope = None
-        if args.scope_report is not None:
+        if args.scope_report is not None and not bootstrap:
             import sys
 
             sys.path.insert(0, str(REPO_ROOT / "FHD"))
@@ -482,11 +506,11 @@ def main(argv: list[str] | None = None) -> int:
             args.scope_report.write_text(json.dumps(scope, sort_keys=True) + "\n")
             changed = list(scope["paths"])
         decisions = {category: decide(category, changed) for category in CATEGORY_MODE}
+        if bootstrap:
+            decisions.update(dict.fromkeys(CATALOG_PRODUCT_CATEGORIES, False))
         if scope is not None:
             for lane in ("backend", "frontend"):
                 decisions[lane] = bool(scope["lanes"][lane]["tests"])
-        if bootstrap:
-            decisions.update({category: False for category in CATALOG_PRODUCT_CATEGORIES})
         report = {
             "schema": 1,
             "source_sha": source,
@@ -496,7 +520,9 @@ def main(argv: list[str] | None = None) -> int:
             "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
             "changed_count": len(changed),
             "decisions": decisions,
-            "reason": ("changed_paths" if changed else "empty_or_unavailable_diff_run_all"),
+            "reason": (
+                "changed_paths" if changed else "empty_or_unavailable_diff_run_all"
+            ),
         }
         if bootstrap:
             report.update(
@@ -506,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
         outputs = {"valid": "true", "source_sha": source}
         if scope is not None:
             report["pr_scope_sha256"] = fingerprint(scope)
+            report["measurement"] = scope["measurement"]
+            if "push" in scope:
+                report["push"] = scope["push"]
         for category, run in decisions.items():
             outputs[category] = str(run).lower()
             outputs[f"{category}_skip"] = str(not run).lower()

@@ -157,6 +157,7 @@ def grade_trace(run: Any) -> dict:
     """
     from app.application.agent_orchestrator.result_verification import summarize_verification
     from app.application.agent_orchestrator.trace_observation import inspect_observation
+    from app.domain.task_lifecycle.replanning import replanning_summary
 
     runtime = _dict(run.metadata.get("xiaox_runtime"))
     rows = [
@@ -237,6 +238,7 @@ def grade_trace(run: Any) -> dict:
         "scope": "local_sql_trace_projection",
         "rules_sha256": contract.get("sha256"),
         "run_ref": canonical_digest(run.run_id),
+        "replanning": replanning_summary(run),
         "status": status,
         "process_score": round(
             100 * sum(value == "PASS" for value in checks.values()) / len(checks), 2

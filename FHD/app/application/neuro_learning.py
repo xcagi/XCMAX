@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -12,11 +13,13 @@ from typing import Any
 
 from sqlalchemy import JSON, Float, cast, exists, func, select, update
 
+from app.application.replanning_experience import _record_replanning_outcomes, _replanning_decisions
 from app.db.models.agent import AgentRunRecord
 from app.db.models.neuro_event_log import NeuroEventLog
 from app.db.models.task_lifecycle import TaskLifecycleIdempotency, TaskLifecycleRecord
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.infrastructure.neuro_learning import (
+    ASSIGNMENT_MODULE,
     SOURCE_MODULE,
     LearningStore,
     canonical,
@@ -87,6 +90,110 @@ def _native_business_verified(quality: dict[str, Any]) -> bool:
     )
 
 
+def pin_routing_release(
+    *, identity: dict[str, Any], release: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Freeze one cohort and release for the authoritative SQL task root.
+
+    A pin preserves an in-flight decision; it never grants release authority.
+    The router must still recheck current artifact permissions on every use.
+    """
+    from app.application.agent_orchestrator.run_record_mapping import _record_to_run
+    from app.application.agent_orchestrator.task_context import task_context_of
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+
+    if not identity.get("run_id") or not identity.get("user_id"):
+        return None
+    scope = scope_for(identity)
+    store = get_learning_store()
+    with store.transaction() as db:
+        record = db.scalar(
+            select(AgentRunRecord).where(
+                AgentRunRecord.run_id == identity["run_id"],
+                AgentRunRecord.user_id == identity["user_id"],
+            )
+        )
+        run = _record_to_run(record) if record is not None else None
+        if (
+            run is None
+            or run.status not in {"queued", "running"}
+            or (tenant_id_of_run(run), mod_id_of_run(run))
+            != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))
+        ):
+            return None
+        root = str(task_context_of(run)["root_run_id"])
+        key = (ASSIGNMENT_MODULE, scope, root)
+        pinned = db.get(TaskLifecycleRecord, key)
+        if pinned is not None:
+            return json.loads(pinned.body_json)
+        policy = release.get("pinned_policy")
+        if (
+            not isinstance(policy, dict)
+            or not isinstance(policy.get("policy_version"), str)
+            or not policy["policy_version"]
+            or not isinstance(policy.get("weights_sha256"), str)
+            or len(policy["weights_sha256"]) != 64
+            or any(char not in "0123456789abcdef" for char in policy["weights_sha256"])
+        ):
+            return None
+        ratio = release.get("canary_ratio", 0.0)
+        if (
+            isinstance(ratio, bool)
+            or not isinstance(ratio, (int, float))
+            or not math.isfinite(ratio)
+            or not 0 <= ratio <= 1
+        ):
+            return None
+        assignment_id = digest([scope, root])
+        cohort = int(assignment_id[:13], 16) / 16**13
+        frozen = {
+            key: release.get(key)
+            for key in (
+                "mode",
+                "canary_ratio",
+                "release_epoch",
+                "active_policy",
+                "previous_policy",
+                "pinned_policy",
+            )
+        }
+        body = {
+            "root_run_id": root,
+            "assignment_id": assignment_id,
+            "cohort_value": cohort,
+            "release": frozen,
+            "assignment_probability": float(ratio),
+            "assigned_to_policy": release.get("mode") != "shadow" and cohort < ratio,
+        }
+        insert_once(
+            db,
+            TaskLifecycleRecord,
+            {
+                "module": ASSIGNMENT_MODULE,
+                "tenant_id": scope,
+                "task_id": root,
+                "body_json": canonical(body),
+            },
+        )
+        pinned = db.get(TaskLifecycleRecord, key)
+        return json.loads(pinned.body_json) if pinned is not None else None
+
+
+def revoke_learning_evidence(
+    *, identity: dict[str, Any], event_id: str, reason: str
+) -> dict[str, Any]:
+    """Withdraw an owner's exact learning receipt and its derived use, with audit lineage."""
+    if not identity.get("user_id") or not event_id or not reason.strip():
+        return {"ok": False, "reason": "revocation_identity_or_reason_missing"}
+    store = get_learning_store()
+    scope = scope_for(identity)
+    receipts = store.refresh_samples(scope, [{"event_id": event_id}])
+    if not receipts or receipts[0].get("extra", {}).get("user_id") != str(identity["user_id"]):
+        return {"ok": False, "reason": "source_not_found"}
+    inserted = store.revoke(scope, event_id, reason=reason)
+    return {"ok": True, "event_id": event_id, "revoked": True, "inserted": inserted}
+
+
 def record_routing_decision_for_run(
     *,
     identity: dict[str, Any],
@@ -101,6 +208,7 @@ def record_routing_decision_for_run(
     Completed task outcomes cannot retroactively manufacture their decisions.
     """
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
+    from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
     if (
@@ -138,6 +246,7 @@ def record_routing_decision_for_run(
                 "extra": {
                     "source": "cognitive_router_decision",
                     "run_id": run.run_id,
+                    "root_run_id": task_context_of(run)["root_run_id"],
                     "user_id": run.user_id,
                     "tenant_id": tenant_id_of_run(run),
                     "mod_id": mod_id_of_run(run),
@@ -146,6 +255,8 @@ def record_routing_decision_for_run(
                     "weights_sha256": policy.get("weights_sha256"),
                     "behavior_probabilities": policy.get("behavior_probabilities"),
                     "assignment_probability": policy.get("assignment_probability", 1.0),
+                    "assignment_id": policy.get("assignment_id"),
+                    "cohort_value": policy.get("cohort_value"),
                     "release_epoch": policy.get("release_epoch", ""),
                 },
             },
@@ -154,13 +265,73 @@ def record_routing_decision_for_run(
         )
 
 
-def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> dict[str, Any]:
+def _independent_run_outcome(run) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
+    from app.application.agent_orchestrator.run_trace_quality import (
+        grade_decomposition,
+        grade_trace,
+    )
+    from app.domain.task_lifecycle.results import execution_result_error
+    from app.infrastructure.xiaox.receipts import _failed_execution_receipt
+
+    for call in run.tool_calls:
+        _object(call.metadata.get("verification_contract"))
+        _object(call.metadata.get("verification"))
+    report = summarize_verification(run)
+    quality = grade_trace(run) if run.intent == "xiaox.runtime" else None
+    independent = (
+        _native_business_verified(quality)
+        if quality is not None
+        else report.get("accepted") is True and report.get("independently_verified_steps", 0) > 0
+    )
+    verified = (
+        run.status in SUCCEEDED_STATES
+        and independent
+        and not execution_result_error(run.final_output)
+    )
+    failed = bool(
+        run.status == "failed"
+        and len(run.steps) == len(run.tool_calls) == 1
+        and _failed_execution_receipt(run, run.steps[0], run.tool_calls[0]) is not None
+    )
+    decomposition = (
+        quality["decomposition_quality"] if quality is not None else grade_decomposition(run)
+    )
+    evidence = {
+        "status": run.status,
+        "verification": report,
+        "output_sha256": digest(run.final_output),
+        "calls": [
+            {
+                "call_id": call.call_id,
+                "status": call.status,
+                "error": call.error,
+                "output_sha256": digest(call.output),
+                "contract_sha256": (call.metadata.get("verification_contract") or {}).get(
+                    "contract_sha256"
+                ),
+                "report_sha256": (call.metadata.get("verification") or {}).get("report_sha256"),
+            }
+            for call in run.tool_calls
+        ],
+        "decomposition_quality": decomposition,
+    }
+    if quality is not None:
+        evidence["trace_quality"] = quality
+    return {
+        "report": report,
+        "quality": quality,
+        "decomposition": decomposition,
+        "verified": verified,
+        "failed": failed,
+        "evidence_sha256": digest(evidence),
+    }
+
+
+def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> dict[str, Any]:
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
-    from app.application.agent_orchestrator.run_trace_quality import grade_decomposition
     from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
-    from app.domain.task_lifecycle.results import execution_result_error
     from app.neuro_bus.routing.features import build_routing_features
 
     run = _record_to_run(record)
@@ -174,31 +345,12 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         return {"ok": False, "reason": "source_not_terminal"}
     runtime = _object(run.metadata.get("runtime_context"))
     routing = _object(run.metadata.get("routing_decision"))
-    for call in run.tool_calls:
-        _object(call.metadata.get("verification_contract"))
-        _object(call.metadata.get("verification"))
-    report = summarize_verification(run)
-    completed = run.status in SUCCEEDED_STATES
-    quality = None
-    if run.intent == "xiaox.runtime":
-        from app.application.agent_orchestrator.run_trace_quality import grade_trace
-
-        # Recompute 009's frozen goal/trace contract on this same original SQL
-        # snapshot. A cached PASS, producer reward or inferred action is no proof.
-        quality = grade_trace(run)
-    independent = (
-        _native_business_verified(quality)
-        if quality is not None
-        else report.get("accepted") is True and report.get("independently_verified_steps", 0) > 0
+    _replanning_decisions(run)
+    outcome = _independent_run_outcome(run)
+    report, quality, decomposition = (
+        outcome[key] for key in ("report", "quality", "decomposition")
     )
-    verified = completed and independent and not execution_result_error(run.final_output)
-    # A confirmed tool failure is a negative outcome. Unknown execution, model
-    # assertions, and an unverified completion cannot become training labels.
-    failed = False
-    if run.status == "failed" and len(run.steps) == len(run.tool_calls) == 1:
-        from app.infrastructure.xiaox.receipts import _failed_execution_receipt
-
-        failed = _failed_execution_receipt(run, run.steps[0], run.tool_calls[0]) is not None
+    verified, failed = outcome["verified"], outcome["failed"]
     task = task_context_of(run)
     processor = str(routing.get("processor") or "")
     decision_id = str(routing.get("event_id") or "")
@@ -232,32 +384,6 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         and original.get("input_sha256") == digest(run.message)
         and original.get("policy_version") == routing.get("policy_version")
     )
-    evidence = {
-        "status": run.status,
-        "verification": report,
-        "output_sha256": digest(run.final_output),
-        "calls": [
-            {
-                "call_id": c.call_id,
-                "status": c.status,
-                "error": c.error,
-                "output_sha256": digest(c.output),
-                "contract_sha256": (c.metadata.get("verification_contract") or {}).get(
-                    "contract_sha256"
-                ),
-                "report_sha256": (c.metadata.get("verification") or {}).get("report_sha256"),
-            }
-            for c in run.tool_calls
-        ],
-    }
-    if quality is not None:
-        evidence["trace_quality"] = quality
-    decomposition = (
-        quality["decomposition_quality"]
-        if quality is not None and isinstance(quality.get("decomposition_quality"), dict)
-        else grade_decomposition(run)
-    )
-    evidence["decomposition_quality"] = decomposition
     pattern_kind = _decomposition_kind(decomposition, verified=verified, failed=failed)
     extra = {
         "source": "agent_run_sql_readback",
@@ -268,7 +394,7 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         "user_id": run.user_id,
         "tenant_id": tenant_id_of_run(run),
         "mod_id": mod_id_of_run(run),
-        "evidence_sha256": digest(evidence),
+        "evidence_sha256": outcome["evidence_sha256"],
         "source_payload_sha256": digest(json.loads(record.payload_json)),
         "verification_status": report["status"],
         "model_versions": [{"model": c.model, "provider": c.provider} for c in run.llm_calls],
@@ -277,6 +403,10 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
             for c in run.tool_calls
         ],
         "policy_version": str(original.get("policy_version") or "") if attributable else "",
+        "weights_sha256": original.get("weights_sha256") if attributable else None,
+        "assignment_id": original.get("assignment_id") if attributable else None,
+        "assignment_probability": original.get("assignment_probability") if attributable else None,
+        "cohort_value": original.get("cohort_value") if attributable else None,
         "decision_event_id": decision_id if attributable else "",
         "release_epoch": original.get("release_epoch", "") if attributable else "",
         "behavior_probabilities": original.get("behavior_probabilities") if attributable else None,
@@ -319,6 +449,9 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         if not (verified or failed)
         else "",
     )
+    replanning = _record_replanning_outcomes(
+        store, db, run, extra, verified=verified, failed=failed
+    )
     insert_once(
         db,
         TaskLifecycleIdempotency,
@@ -342,6 +475,8 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
     )
     return {
         **result,
+        "replanning_experiences": len(replanning),
+        "replanning_inserted": sum(row["inserted"] for row in replanning),
         "reason": "sample_recorded"
         if result["eligible"]
         else "missing_routing_decision"
@@ -527,6 +662,31 @@ def recall_decomposition_experiences(
         rule_set_sha256=rule_set_sha256,
         limit=limit,
         verify_source=verify_source,
+    )
+
+
+def verify_replanning_sources(*, scope: str, event_ids: list[str]) -> list[dict[str, Any]]:
+    from app.application.replanning_experience import verify_replanning_sources as verify
+
+    return verify(scope=scope, event_ids=event_ids)
+
+
+def recall_replanning_experiences(
+    *,
+    user_id: str,
+    tenant_id: str,
+    mod_id: str,
+    allowed_actions: set[str] | set[tuple[str, str]] | list[str] | None,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    from app.application.replanning_experience import recall_replanning_experiences as recall
+
+    return recall(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        mod_id=mod_id,
+        allowed_actions=allowed_actions,
+        limit=limit,
     )
 
 
@@ -735,6 +895,7 @@ def run_learning_tick(
     lr: float = 0.001,
     log_path: Path | None = None,
 ) -> dict[str, Any]:
+    from app.application.replanning_evolution import run_replanning_candidate_tick
     from app.neuro_bus.routing.learning_consumer import consume_learning_feedback
     from app.neuro_bus.routing.policy_paths import resolve_policy_file
 
@@ -745,6 +906,9 @@ def run_learning_tick(
         legacy = {"status": "blocked", "error": type(exc).__name__}
     result = consume_learning_feedback(
         window_size=window_size, update_threshold=update_threshold, epsilon=epsilon, lr=lr
+    )
+    optimization = run_replanning_candidate_tick(
+        store=get_learning_store(), max_seconds=5, max_candidates=1
     )
     statistics = get_learning_store().statistics()
     if legacy.get("status") == "blocked":
@@ -757,4 +921,10 @@ def run_learning_tick(
         statistics["verified_samples"] == 0 and statistics["blocked_independent_result_unavailable"]
     ):
         result.update(status="blocked", reason="independent_result_unavailable")
-    return {**result, **statistics, "source_recovery": recovery, "legacy_import": legacy}
+    return {
+        **result,
+        **statistics,
+        "source_recovery": recovery,
+        "legacy_import": legacy,
+        "replanning_optimization": optimization,
+    }

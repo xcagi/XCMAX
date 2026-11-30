@@ -27,6 +27,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_runtime_goal,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
+    hierarchy_report_verified,
+    hierarchy_review_state,
     model_unsettled,
     receipt_settled_failure,
     receipt_state,
@@ -51,13 +53,31 @@ def current_review_inputs(
     snapshot: dict[str, Any],
     rows: list[dict[str, Any]],
     output: str,
+    *,
+    hierarchy_digest: str | None = None,
 ) -> bool:
     try:
-        return validate_runtime_goal(binding.run) == contract["digest"] and snapshot == (
-            goal_evidence_snapshot(contract, rows, output, goal_answers(binding.run))
+        hierarchy = hierarchy_review_state(binding.run.metadata, rows)
+        return (
+            (hierarchy.get("hierarchy_digest") if hierarchy is not None else None)
+            == hierarchy_digest
+            and validate_runtime_goal(binding.run) == contract["digest"]
+            and snapshot
+            == goal_evidence_snapshot(contract, rows, output, goal_answers(binding.run))
         )
     except AgentRuntimeContractError:
         return False
+
+
+def review_input_identity(source: dict[str, Any]) -> dict[str, Any]:
+    """Keep legacy no-tree checkpoints stable; a tree adds its exact version/bindings."""
+    keys = ("goal_digest", "evidence_digest", "response_digest")
+    return {
+        **{key: source.get(key) for key in keys},
+        **(
+            {"hierarchy_digest": source["hierarchy_digest"]} if "hierarchy_digest" in source else {}
+        ),
+    }
 
 
 def review_repair_checkpoint(
@@ -129,8 +149,7 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
     if (
         progress.get("state") == "response_received"
         and progress.get("verifier_version") == VERIFIER_VERSION
-        and progress.get("input")
-        == {key: job.get(key) for key in ("goal_digest", "evidence_digest", "response_digest")}
+        and progress.get("input") == review_input_identity(job)
         and isinstance(progress.get("response"), dict)
         and progress.get("response_digest") == canonical_digest(progress["response"])
     ):
@@ -182,6 +201,9 @@ def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
             (run.metadata.get("xiaox_runtime") or {}).get("runtime_config") or {}
         ),
     }
+    hierarchy = hierarchy_review_state(run.metadata, rows)
+    if hierarchy is not None:
+        identity["hierarchy_digest"] = hierarchy["hierarchy_digest"]
     digest = canonical_digest(identity)
     return {**identity, "input_digest": digest, "job_id": "verify_" + digest}
 
@@ -289,10 +311,9 @@ def compensable_verification(run: Any, rows: list[dict]) -> bool:
             == canonical_digest(
                 {key: value for key, value in report.items() if key != "report_digest"}
             )
-            and all(
-                report.get(key) == job.get(key) == identity[key]
-                for key in ("goal_digest", "evidence_digest", "response_digest")
-            )
+            and review_input_identity(report)
+            == review_input_identity(job)
+            == review_input_identity(identity)
             and valid_compensation_review(
                 report["review"],
                 run.metadata["runtime_goal_contract"],
@@ -431,9 +452,12 @@ def finish_verification(
             or review.get("accepted") is not (review.get("status") == "verified")
         ):
             raise XiaoxBindingError("goal_verification_report_invalid", "核验报告摘要或状态无效")
-        for key in ("goal_digest", "evidence_digest", "response_digest"):
-            if review.get(key) != job.get(key):
-                raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
+        if review_input_identity(review) != review_input_identity(job):
+            raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
+        if review.get("accepted") and not hierarchy_report_verified(
+            run.metadata, _current_rows(metadata), review
+        ):
+            raise XiaoxBindingError("goal_verification_changed", "层级任务尚未全部核验或计划已变化")
         if (
             review.get("accepted")
             and not goal_report_coverage(
