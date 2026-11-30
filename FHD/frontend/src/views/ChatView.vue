@@ -648,7 +648,7 @@ function bindSenderLifecycle(component: InstanceType<typeof XSender>) {
   const destroy = sender.destroy.bind(sender)
   let pendingFrames = 0
   let retiring = false
-  sender.nextTick = async (...args) => {
+  sender.nextTick = async (...args: Parameters<typeof nextFrame>) => {
     pendingFrames += 1
     try { await nextFrame(...args) } finally { pendingFrames -= 1 }
   }
@@ -684,7 +684,7 @@ watch([chatSender, messageInput], async ([component, text]) => {
   // XSender inserts with setText; reset replaces the entire scoped draft atomically.
   await sender.reset({
     clearHistory: true,
-    chatNode: text.replace(/\r\n?/g, '\n').split('\n').map(line => [{ type: 'Write', text: line }]),
+    chatNode: text.replace(/\r\n?/g, '\n').split('\n').map((line: string) => [{ type: 'Write', text: line }]),
   })
 }, { flush: 'post' })
 // Compose text is scoped to the same account, Mod, and original conversation.
