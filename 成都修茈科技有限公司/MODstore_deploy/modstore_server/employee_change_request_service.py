@@ -677,7 +677,7 @@ def reject_employee_change_request(
                 approved_at=datetime.now(UTC),
             )
         )
-        if changed.rowcount != 1:
+        if cast(CursorResult[Any], changed).rowcount != 1:
             return {"ok": False, "error": "request is no longer pending"}
         session.commit()
     _publish_cr_result(int(change_request_id), src, False, rejected_reason or "rejected")

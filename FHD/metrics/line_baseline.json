@@ -1,5 +1,5 @@
 {
-  "lines": 2873198,
-  "updated": "2026-11-30",
-  "note": "PR #3867 restores SQLAlchemy DML result typing and the current platform-only merge-review contract with focused regression coverage."
+  "lines": 2873221,
+  "updated": "2026-12-01",
+  "note": "合解作者最新 ef643cb 的 SQLAlchemy 更新结果与平台模型调用类型修复，保留其完整提交历史、并发审批 fence、全部原断言及 ROOT 三个模型拒绝负控；补保原拒绝路径 CursorResult 类型。完整非稀疏原 counter 为 2873221，较实际 main d6 的 2862445 增加 10776，较此前 ROOT 2873205 增加 16，均为原模块类型展开与同源负控，未放宽任何测试、覆盖、结构或审批门槛。原正式 CI 仍需在本次最终提交完整通过。"
 }

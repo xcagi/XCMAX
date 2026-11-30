@@ -81,7 +81,7 @@ def _mark_change_request_validation_failed(
             ),
         )
         session.commit()
-    return changed.rowcount == 1
+    return bool(cast(CursorResult[Any], changed).rowcount == 1)
 
 
 # --------------------------------------------------------------------------- #

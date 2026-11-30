@@ -201,6 +201,28 @@ def test_llm_candidate_receives_complete_versions(monkeypatch):
     assert seen[0][0]["content"].count("END_OF_VALID_WORK") == 3
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"ok": False, "content": "later proposal", "error": "upstream refused"},
+        {"ok": True, "content": {"text": "not plain file contents"}},
+        {"ok": True, "content": "   "},
+    ],
+)
+def test_llm_refusal_or_invalid_content_never_becomes_a_candidate(monkeypatch, reply):
+    from modstore_server.change_merge import llm_merge_contents
+
+    async def propose(*args, **kwargs):
+        return reply
+
+    monkeypatch.setattr(
+        "modstore_server.services.llm.resolve_platform_bench_llm", lambda: ("openai", "fixture")
+    )
+    monkeypatch.setattr("modstore_server.services.llm.chat_dispatch_via_platform_only", propose)
+    with pytest.raises((RuntimeError, ValueError)):
+        llm_merge_contents("original", "other work", "later proposal", "note.txt")
+
+
 def test_atomic_write_does_not_truncate_an_external_hardlink(changes, tmp_path):
     outside = tmp_path / "outside.txt"
     outside.write_text("external original")
