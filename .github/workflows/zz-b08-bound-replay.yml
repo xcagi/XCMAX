@@ -99,9 +99,16 @@ jobs:
           git add -- "${targets[@]}"
           git add -u -- .github/workflows/zz-b08-bound-replay.yml
           git commit -m 'chore(ci): remove isolated B08 replay workflow'
-          mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD | LC_ALL=C sort)
-          mapfile -t expected < <(printf '%s\n' "${targets[@]}" | LC_ALL=C sort)
-          test "${changed[*]}" = "${expected[*]}"
+          mapfile -d '' -t changed < <(
+            git diff --name-only -z "$BASE_SHA"...HEAD | LC_ALL=C sort -z
+          )
+          mapfile -d '' -t expected < <(
+            printf '%s\0' "${targets[@]}" | LC_ALL=C sort -z
+          )
+          test "${#changed[@]}" -eq "${#expected[@]}"
+          for index in "${!expected[@]}"; do
+            test "${changed[$index]}" = "${expected[$index]}"
+          done
           git diff --check "$BASE_SHA"...HEAD
           status="$(git status --porcelain=v1 --untracked-files=all)"
           if [[ -n "$status" ]]; then
