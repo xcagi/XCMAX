@@ -247,6 +247,9 @@ def preserve_run_evidence(
     allow_plan_revision: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
+    from app.application.agent_orchestrator.budget import preserve_time_budget
+
+    preserve_time_budget(run, previous)
     _validate_run_status(run.status)
     if previous is None:
         if allow_verified_xiaox_recovery or allow_checkpoint_recovery:

@@ -176,10 +176,17 @@ def _parent_reservation(
         raise XiaoxBindingError("waiting_user", "原任务当前不能修改执行计划")
     if model_unsettled(metadata):
         raise XiaoxBindingError("reconciliation_required", "原模型请求或费用尚待核对")
+    from app.application.agent_orchestrator.budget import runtime_time_remaining
+
     deadline = metadata.get("execution_deadline_at", metadata.get("deadline_at"))
-    if deadline is not None and time.time() >= float(deadline):
+    remaining = (
+        runtime_time_remaining(binding.run, metadata)
+        if metadata.get("active_budget")
+        else float(deadline) - time.time() if deadline is not None else None
+    )
+    if remaining is not None and remaining <= 0:
         raise XiaoxBindingError("runtime_budget_exhausted", "原任务执行时限已耗尽")
-    if deadline is not None and duration_ms > max(float(deadline) - time.time(), 0) * 1000:
+    if remaining is not None and duration_ms > max(remaining, 0) * 1000:
         raise XiaoxBindingError("runtime_budget_exhausted", "候选预计用时超过原任务剩余时限")
     calls = metadata.get("calls") or {}
     current = calls[call_id]
