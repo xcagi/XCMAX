@@ -200,7 +200,7 @@ describe('Mac settings runtime boundaries', () => {
       return { success: true }
     })
     await ui.saveSettings()
-    expect(ui.settingsSaveSummary.value).toContain('部署预设：已保存')
+    expect(ui.settingsSaveSummary.value).toContain('AI 部署模式：已保存')
     expect(ui.settingsSaveSummary.value).toContain('AI 模式：已保存')
     expect(ui.settingsSaveSummary.value).toContain('助手名称：保存失败')
     expect(ui.settingsSaveSummary.value).toContain('重启')

@@ -242,10 +242,9 @@ async def _try_grant_market_entitlements(
 
 
 @router.get("/prefs")
-def get_workspace_prefs_endpoint(request: Request, response: Response | None = None):
+def get_workspace_prefs_endpoint(request: Request, response: Response):
     """读取当前登录用户所属租户/会话的工作区偏好。"""
-    if response is not None:
-        response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Cache-Control"] = "private, no-store"
     try:
         user = resolve_session_user(request)
         if user is None:

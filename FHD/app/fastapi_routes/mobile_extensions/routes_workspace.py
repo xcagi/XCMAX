@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
@@ -122,13 +122,13 @@ class WorkspaceRoutes:
 
         @router.get("/workspace/prefs", response_model=None)
         async def workspace_prefs(
-            request: Request, user: MobilePrincipal | None = Depends(get_user)
+            request: Request, response: Response, user: MobilePrincipal | None = Depends(get_user)
         ):
             if user is None:
                 return ports.mobile_unauthorized_response()
             from app.fastapi_routes.workspace_prefs_routes import get_workspace_prefs_endpoint
 
-            result = await run_in_threadpool(get_workspace_prefs_endpoint, request)
+            result = await run_in_threadpool(get_workspace_prefs_endpoint, request, response)
             if not result.get("owner_id"):
                 return JSONResponse(
                     format_mobile_response(

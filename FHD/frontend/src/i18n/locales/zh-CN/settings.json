@@ -143,6 +143,7 @@
     "dbPath": "数据库路径",
     "aiMode": "AI 模式",
     "aiDeployMode": "部署预设",
+    "deploymentSaveLabel": "AI 部署模式",
     "aiModeOnline": "XCauto（平台 LLM）",
     "aiModeOffline": "离线（本地）",
     "language": "界面语言",

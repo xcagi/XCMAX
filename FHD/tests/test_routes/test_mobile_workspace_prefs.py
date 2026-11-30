@@ -2,9 +2,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 
 from app.fastapi_routes.mobile_extensions.routes_workspace import (
     MobileWorkspacePrefsPatch,
@@ -47,11 +49,12 @@ async def test_native_workspace_uses_desktop_owner_and_merge_logic(monkeypatch):
     monkeypatch.setattr(shared, "get_workspace_prefs_endpoint", read)
     monkeypatch.setattr(shared, "patch_workspace_prefs_endpoint", write)
     routes, req = endpoints(), request()
-    assert (await routes["GET"](req, user=object()))["owner_id"] == "account-one"
+    response = Response()
+    assert (await routes["GET"](req, response, user=object()))["owner_id"] == "account-one"
     body = MobileWorkspacePrefsPatch(workflow_ai_employees={"b": False})
     result = await routes["PATCH"](body, req, user=object())
     assert result["data"]["workflow_ai_employees"] == {"a": True, "b": False}
-    read.assert_called_once_with(req)
+    read.assert_called_once_with(req, response)
     passed, passed_request = write.call_args.args
     assert passed.model_dump(exclude_none=True) == {"workflow_ai_employees": {"b": False}}
     assert passed_request is req
@@ -64,12 +67,29 @@ async def test_native_workspace_denies_missing_user_or_unresolved_owner(monkeypa
     read = Mock(return_value={"success": True, "owner_id": None, "data": {}})
     monkeypatch.setattr(shared, "get_workspace_prefs_endpoint", read)
     routes, req = endpoints(), request()
-    assert (await routes["GET"](req, user=None)).status_code == 401
+    assert (await routes["GET"](req, Response(), user=None)).status_code == 401
     assert (
         await routes["PATCH"](MobileWorkspacePrefsPatch(workflow_ai_employees={}), req, user=None)
     ).status_code == 401
     read.assert_not_called()
-    assert (await routes["GET"](req, user=object())).status_code == 403
+    assert (await routes["GET"](req, Response(), user=object())).status_code == 403
+
+
+def test_native_workspace_preserves_private_preference_response_headers(monkeypatch):
+    from app.fastapi_routes import workspace_prefs_routes as shared
+
+    monkeypatch.setattr(shared, "resolve_session_user", lambda request: SimpleNamespace(id=9))
+    monkeypatch.setattr(shared, "resolve_workspace_owner_id", lambda request, user: "account-one")
+    monkeypatch.setattr(shared, "get_workspace_prefs", lambda owner, strict: {})
+    monkeypatch.setattr(shared, "workspace_life_identity", lambda user_id: {"tenant_id": 7})
+    ports = SimpleNamespace(mobile_unauthorized_response=lambda: JSONResponse({}, status_code=401))
+    app = FastAPI()
+    app.include_router(WorkspaceRoutes(ports, lambda: SimpleNamespace(id=9)).router)
+    with TestClient(app) as client:
+        response = client.get("/workspace/prefs")
+    assert response.status_code == 200
+    assert response.json()["owner_id"] == "account-one"
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 def test_mobile_workspace_cannot_change_ownership_or_industry():
