@@ -3,7 +3,7 @@
   "groups": [
     {
       "name": "agent-runtime",
-      "reason": "Shared admission, durable run/step/call receipts, approval/recovery, conversation routing and desktop relay authority; includes replacements for retired chat runtime tests.",
+      "reason": "Shared admission, host planning policy, durable run/step/call receipts, approval/recovery, conversation routing and desktop relay authority; includes replacements for retired chat runtime tests.",
       "paths": [
         "FHD/app/application/agent_orchestrator/*",
         "FHD/app/application/agent_runtime/*",
@@ -19,6 +19,7 @@
         "FHD/app/application/attachment_evidence.py",
         "FHD/app/application/capability_catalog.py",
         "FHD/app/domain/task_lifecycle/*",
+        "FHD/app/domain/neuro/cognition/plan_constraints.py",
         "FHD/app/domain/shared_services/conversation/*",
         "FHD/app/domain/shared_services/mobile_relay*",
         "FHD/app/domain/shared_services/tools_workflow_dispatch.py",
@@ -75,6 +76,7 @@
         "FHD/tests/test_application/test_enterprise_*.py",
         "FHD/tests/test_application/test_goal_verification*.py",
         "FHD/tests/test_application/test_plan_confirmation*.py",
+        "FHD/tests/test_application/test_plan_selection*.py",
         "FHD/tests/test_application/test_planner_*.py",
         "FHD/tests/test_application/test_queue_approval*.py",
         "FHD/tests/test_application/test_readonly_tool*.py",
@@ -107,6 +109,7 @@
         "FHD/tests/test_mobile*.py",
         "FHD/tests/test_attachment_evidence.py",
         "FHD/tests/test_infrastructure/test_llm_retry_policy.py",
+        "FHD/tests/test_neuro_bus/test_cognitive_full_stack.py",
         "FHD/tests/test_scripts/test_agent_fault_regression.py",
         "FHD/tests/application/test_employee*.py",
         "FHD/tests/test_routes/test_platform_shell*.py",
@@ -597,6 +600,7 @@
         "FHD/requirements-server-api.txt",
         "FHD/requirements.txt",
         "FHD/uv.lock",
+        "FHD/scripts/dev/regenerate_requirements_lock.py",
         "FHD/scripts/package/xcagi_backend.spec"
       ],
       "backend": [
