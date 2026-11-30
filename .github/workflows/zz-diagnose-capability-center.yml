@@ -19,11 +19,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
 
+      - name: Set up governed Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
       - name: Run capability builder with full evidence
         working-directory: FHD
         shell: bash
         run: |
           set +e
+          python --version
           builder="../成都修茈科技有限公司/scripts/build_capability_center.py"
           echo '=== initial --check ==='
           python "$builder" --check 2>&1 | tee "$RUNNER_TEMP/capability-initial.log"
