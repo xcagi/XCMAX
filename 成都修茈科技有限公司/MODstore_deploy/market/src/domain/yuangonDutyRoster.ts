@@ -1,7 +1,7 @@
-// CI SSOT: generated from FHD/config/duty_roster.json + mods/_employees/*/manifest.json — DO NOT EDIT BY HAND
+// CI SSOT: generated from FHD/config/duty_roster.json + FHD/{mods,mods_admin}/_employees/*/manifest.json — DO NOT EDIT BY HAND
 /**
  * 编制矩阵（CI SSOT 生成，禁止人手修改）。
- * 来源：FHD/config/duty_roster.json + mods/_employees 下各 manifest.json
+ * 来源：FHD/config/duty_roster.json + mods 与 mods_admin 的 _employees 下各 manifest.json
  * 生成命令：python scripts/dev/sync_duty_roster.py --generate --target frontend
  */
 
@@ -112,7 +112,7 @@ export const ALL_PLANNED_YUANGON_PKG_IDS: ReadonlySet<string> = new Set(
 )
 
 /**
- * 编制员工中文名（来源于 mods/_employees 下各 manifest.json 的 name 字段）。
+ * 编制员工中文名（来源于 mods 与 mods_admin 的 _employees 下各 manifest.json 的 name 字段）。
  */
 export const YUANGON_PKG_ROLE_LABELS: Record<string, string> = {
   'artifact-generator': '产物生成员工',
@@ -173,7 +173,7 @@ export const YUANGON_PKG_ROLE_LABELS: Record<string, string> = {
 }
 
 /**
- * 编制员工说明（来源于 mods/_employees 下各 manifest.json 的 description 字段）。
+ * 编制员工说明（来源于 mods 与 mods_admin 的 _employees 下各 manifest.json 的 description 字段）。
  */
 export const YUANGON_PKG_DESCRIPTIONS: Record<string, string> = {
   'artifact-generator': '根据规划蓝图生成员工包产物（manifest、Python 实现、资产文件）；支持 LLM 驱动和资产驱动两种模式',

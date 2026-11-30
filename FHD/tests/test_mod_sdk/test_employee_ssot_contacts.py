@@ -19,7 +19,7 @@ from app.mod_sdk import employee_ssot_contacts as esc
 @pytest.fixture(autouse=True)
 def _clear_manifest_cache():
     """每个用例前后清空 lru_cache，避免 manifest 元数据串测试。"""
-    orig = esc.load_employee_manifest_meta
+    orig = esc._load_employee_manifest_meta
     if hasattr(orig, "cache_clear"):
         orig.cache_clear()
     yield
@@ -131,6 +131,28 @@ class TestLoadEmployeeManifestMeta:
         (bad_dir / "manifest.json").write_text("{not valid json", encoding="utf-8")
         _patch_cfg_dir(monkeypatch, cfg)
         assert esc.load_employee_manifest_meta() == {"emp-a": {"name": "甲"}}
+
+
+def test_management_metadata_follows_current_plane_and_keeps_office(monkeypatch, tmp_path):
+    from app.mod_sdk import product_plane
+
+    cfg = _mk_config_root(tmp_path, {"office": {"id": "office", "name": "Office"}})
+    _patch_cfg_dir(monkeypatch, cfg)
+    admin = tmp_path / "mods_admin" / "_employees" / "top-architect"
+    admin.mkdir(parents=True)
+    (admin / "manifest.json").write_text(
+        json.dumps({"id": "top-architect", "name": "架构师"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: False)
+    assert esc.load_employee_manifest_meta() == {
+        "office": {"name": "Office"},
+        "top-architect": {"name": "架构师"},
+    }
+    # The old management cache must not leak into the enterprise projection.
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: True)
+    assert esc.load_employee_manifest_meta() == {"office": {"name": "Office"}}
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: False)
+    assert esc.employee_display_name("top-architect") == "架构师"
 
 
 # ── employee_display_name / employee_description ─────────────────────────

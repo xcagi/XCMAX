@@ -46,6 +46,7 @@ def _resolve_src(mod_id: str | None, src: Path | None) -> Path:
         raise SystemExit("必须提供 --mod-id 或 --src")
     candidates = [
         REPO_ROOT / "mods" / "_employees" / mod_id,
+        REPO_ROOT / "mods_admin" / "_employees" / mod_id,
         REPO_ROOT / "mods" / mod_id,
         *(REPO_ROOT / "mods" / layer / mod_id for layer in MOD_SOURCE_LAYERS),
     ]
@@ -193,7 +194,10 @@ def build_xcemp(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="通用 mod 打包脚本")
-    parser.add_argument("--mod-id", help="mod id（在 FHD/mods/ 或 FHD/mods/_employees/ 下查找）")
+    parser.add_argument(
+        "--mod-id",
+        help="mod id（在 FHD/mods/、FHD/mods/_employees/ 或 FHD/mods_admin/_employees/ 下查找）",
+    )
     parser.add_argument("--src", type=Path, help="mod 源目录（覆盖 --mod-id）")
     parser.add_argument(
         "--out",

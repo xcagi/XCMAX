@@ -41,6 +41,7 @@ def repository(tmp_path):
     git(tmp_path, "config", "user.email", "fixture@example.invalid")
     for source in (
         "FHD/mods/_employees/employee-one",
+        "FHD/mods_admin/_employees/admin-one",
         "FHD/mods/host-one",
         "FHD/XCAGI/mods/industry-one",
         "FHD/mods/bridge/xcagi-customer-service-bridge",
@@ -56,6 +57,8 @@ def repository(tmp_path):
     [
         ("FHD/mods/_employees/worker/backend/nested/task.py", "FHD/mods/_employees/worker"),
         ("FHD/mods/host-one/frontend/pages/index.vue", "FHD/mods/host-one"),
+        ("FHD/mods_admin/_employees/worker/backend/task.py", "FHD/mods_admin/_employees/worker"),
+        ("FHD/mods_admin/_employees/manifest.json", None),
         (
             "FHD/mods/bridge/xcagi-lan-license-bridge/backend/routes.py",
             "FHD/mods/bridge/xcagi-lan-license-bridge",
@@ -73,6 +76,7 @@ def test_changed_path_uses_package_root_not_parent_of_leaf(path, expected):
 def test_exact_main_ancestor_and_all_source_roots(repository):
     for source in (
         "FHD/mods/_employees/employee-one",
+        "FHD/mods_admin/_employees/admin-one",
         "FHD/mods/host-one",
         "FHD/XCAGI/mods/industry-one",
     ):
@@ -85,7 +89,7 @@ def test_exact_main_ancestor_and_all_source_roots(repository):
     git(repository, "checkout", "--detach", sha)
     rows = plan.discover(repository, sha)
     by_id = {row["id"]: row for row in rows}
-    expected_ids = "employee-one host-one industry-one xcagi-customer-service-bridge"
+    expected_ids = "employee-one admin-one host-one industry-one xcagi-customer-service-bridge"
     assert by_id.keys() == set(expected_ids.split())
     assert {row["version"] for row in rows} == {"1.0.1", "1.0.0.1"}
     bridge = by_id["xcagi-customer-service-bridge"]
@@ -145,7 +149,11 @@ def test_workflow_binds_main_source_and_does_not_cancel_other_mods(tmp_path):
     workflow = yaml.safe_load(text)
     event = workflow.get("on", workflow.get(True))
     assert event["pull_request"]["branches"] == ["main"]
-    assert set(event["pull_request"]["paths"]) == {"FHD/mods/**", "FHD/XCAGI/mods/**"}
+    assert set(event["pull_request"]["paths"]) == {
+        "FHD/mods/**",
+        "FHD/mods_admin/**",
+        "FHD/XCAGI/mods/**",
+    }
     assert event["workflow_dispatch"]["inputs"]["source_sha"]["required"]
     assert "cancel-in-progress: true" not in text
     for job in workflow["jobs"].values():
@@ -170,3 +178,28 @@ def test_workflow_binds_main_source_and_does_not_cancel_other_mods(tmp_path):
     assert list(tmp_path.iterdir()) == []
     assert '--sign --private-key "$key_path"' in text
     assert "build-runtime-mod-frontend.mjs" in text
+
+
+@pytest.mark.parametrize("kind", ["rename_only", "unversioned_edit", "versioned_edit"])
+def test_management_relocation_preserves_release_version_gate(repository, kind):
+    old = "FHD/mods/_employees/employee-one"
+    new = "FHD/mods_admin/_employees/employee-one"
+    (repository / new).parent.mkdir(parents=True, exist_ok=True)
+    git(repository, "mv", old, new)
+    if kind != "rename_only":
+        (repository / new / "backend/worker.py").write_text("actual repair\n")
+    if kind == "versioned_edit":
+        (repository / new / "manifest.json").write_text(
+            json.dumps({"id": "employee-one", "version": "1.0.1"})
+        )
+    sha = commit_main(repository, "relocate management source")
+    if kind == "unversioned_edit":
+        with pytest.raises(ValueError, match="strictly higher manifest.version"):
+            plan.discover(repository, sha)
+    elif kind == "rename_only":
+        assert plan.discover(repository, sha) == []
+        assert plan.discover(repository, sha, "employee-one") == []
+    else:
+        assert plan.discover(repository, sha) == [
+            {"id": "employee-one", "source": new, "version": "1.0.1"}
+        ]

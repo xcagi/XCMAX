@@ -3,21 +3,34 @@
 from __future__ import annotations
 
 import json
-import os
+from pathlib import Path
+
+from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
 
 from .employee_tool_ports import EmployeeFiles, Payload
 from .results import _err, _ok
 
 
+def _pack_roots(ports: EmployeeFiles) -> list[Path]:
+    roots = [ports.packs]
+    admin_root = admin_employee_pack_root(ports.packs.parent)
+    if admin_root is not None and admin_root not in roots:
+        roots.append(admin_root)
+    return roots
+
+
 async def list_employee_packs(ports: EmployeeFiles, params: Payload, ctx: Payload) -> Payload:
     """扫描本地 _employees/ 目录，列出已安装员工包。"""
     packs: list[Payload] = []
-    if not ports.packs.is_dir():
+    roots = _pack_roots(ports)
+    if not any(root.is_dir() for root in roots):
         return _ok("_employees 目录不存在", packs=packs)
-    for name in sorted(os.listdir(ports.packs)):
-        mf = ports.packs / name / "manifest.json"
-        if not mf.is_file():
+    seen: set[str] = set()
+    for mf in (path for root in roots for path in sorted(root.glob("*/manifest.json"))):
+        name = mf.parent.name
+        if name in seen:
             continue
+        seen.add(name)
         try:
             data = json.loads(mf.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -38,7 +51,10 @@ async def validate_employee_pack(ports: EmployeeFiles, params: Payload, ctx: Pay
     pack_id = str(params.get("pack_id") or "").strip()
     if not pack_id:
         return _err("缺少 pack_id 参数")
-    mf = ports.packs / pack_id / "manifest.json"
+    if Path(pack_id).name != pack_id or pack_id in {".", ".."}:
+        return _err("无效 pack_id 参数")
+    paths = [root / pack_id / "manifest.json" for root in _pack_roots(ports)]
+    mf = next((path for path in paths if path.is_file()), paths[0])
     if not mf.is_file():
         return _err(f"manifest 不存在: {mf}")
     try:

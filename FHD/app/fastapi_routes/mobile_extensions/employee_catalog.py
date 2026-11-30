@@ -207,9 +207,13 @@ class EmployeeCatalog:
             eid = str(employee_id or "").strip()
             if not eid:
                 return {}
-            manifest = (
-                Path(__file__).resolve().parents[3] / "mods" / "_employees" / eid / "manifest.json"
-            )
+            from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+            primary = Path(__file__).resolve().parents[3] / "mods"
+            manifest = primary / "_employees" / eid / "manifest.json"
+            admin_root = admin_employee_pack_root(primary)
+            if admin_root is not None and (admin_root / eid / "manifest.json").is_file():
+                manifest = admin_root / eid / "manifest.json"
             try:
                 raw = json.loads(manifest.read_text(encoding="utf-8"))
                 return raw if isinstance(raw, dict) else {}
