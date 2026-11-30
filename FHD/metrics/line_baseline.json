@@ -1,5 +1,5 @@
 {
-  "lines": 2849581,
+  "lines": 2865512,
   "updated": "2026-11-30",
-  "note": "修复 PR #3800 伪造权限字段应在循环停止前返回 identity_override (+2 行)"
+  "note": "同步 origin/main (#3800) 并更新 PR #3809 source-growth-review 精确 blob"
 }
