@@ -87,20 +87,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm .github/workflows/zz-b08-bound-replay.yml
-          git add -A
-          git commit -m 'chore(ci): remove isolated B08 replay workflow'
-          mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD | LC_ALL=C sort)
-          expected=(
+          targets=(
             '成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py'
             '成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py'
             '成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py'
             '成都修茈科技有限公司/MODstore_deploy/tests/test_change_merge.py'
           )
-          mapfile -t expected_sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
-          test "${changed[*]}" = "${expected_sorted[*]}"
+          find packages/retort_engine packages/xcagi_common \
+            -type d -name '*.egg-info' -prune -exec rm -rf {} +
+          rm .github/workflows/zz-b08-bound-replay.yml
+          git add -- "${targets[@]}"
+          git add -u -- .github/workflows/zz-b08-bound-replay.yml
+          git commit -m 'chore(ci): remove isolated B08 replay workflow'
+          mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD | LC_ALL=C sort)
+          mapfile -t expected < <(printf '%s\n' "${targets[@]}" | LC_ALL=C sort)
+          test "${changed[*]}" = "${expected[*]}"
           git diff --check "$BASE_SHA"...HEAD
-          test -z "$(git status --porcelain)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
 
       - name: Publish isolated verified tree under exact lease
         shell: bash
