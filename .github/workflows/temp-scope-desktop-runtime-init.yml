@@ -1,0 +1,67 @@
+name: Temporary desktop runtime scope registration
+
+on:
+  push:
+    branches:
+      - codex/scope-desktop-runtime-init-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: temp-scope-desktop-runtime-init
+  cancel-in-progress: false
+
+jobs:
+  register-and-remove-self:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: codex/scope-desktop-runtime-init-20261201
+          fetch-depth: 1
+      - name: Register trusted scope and remove temporary workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          catalog_path = Path("FHD/config/ci_test_scopes.json")
+          catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+          groups = [group for group in catalog["groups"] if group["name"] == "charter-database-preservation"]
+          if len(groups) != 1:
+              raise SystemExit(f"expected one charter-database-preservation group, found {len(groups)}")
+          group = groups[0]
+          target = "FHD/app/desktop_runtime/__init__.py"
+          if target not in group["paths"]:
+              anchor = group["paths"].index("FHD/app/desktop_runtime/deployment_modes.py") + 1
+              group["paths"].insert(anchor, target)
+          required_tests = {
+              "FHD/tests/test_desktop_runtime.py",
+              "FHD/tests/test_desktop_runtime_phase3.py",
+              "FHD/tests/test_desktop/test_desktop_runtime_cov.py",
+              "FHD/tests/test_security/test_desktop_deployment_authorization.py",
+          }
+          missing = sorted(required_tests - set(group["backend"]))
+          if missing:
+              raise SystemExit("trusted desktop runtime tests missing: " + ", ".join(missing))
+          all_paths = [path for item in catalog["groups"] for path in item.get("paths", [])]
+          if all_paths.count(target) != 1:
+              raise SystemExit(f"desktop runtime package path must be registered exactly once, got {all_paths.count(target)}")
+          catalog_path.write_text(
+              json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          Path(".github/workflows/temp-scope-desktop-runtime-init.yml").unlink()
+          PY
+          python3 -m json.tool FHD/config/ci_test_scopes.json >/dev/null
+          git diff --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add FHD/config/ci_test_scopes.json .github/workflows/temp-scope-desktop-runtime-init.yml
+          git commit -m 'fix(ci): register desktop runtime package scope'
+          git push origin HEAD:codex/scope-desktop-runtime-init-20261201
