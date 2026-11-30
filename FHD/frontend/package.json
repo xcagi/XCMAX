@@ -69,6 +69,7 @@
     "vue-i18n": "^11.4.23",
     "vue-router": "^5.5.0",
     "vuefinder": "4.8.0",
+    "x-sender": "file:./compat-x-sender.tgz",
     "xlsx": "npm:@e965/xlsx@^0.20.3"
   },
   "devDependencies": {
@@ -125,6 +126,7 @@
     "tinypool": "2.1.2",
     "@intlify/shared": "11.4.16",
     "@intlify/message-compiler": "11.4.16",
-    "minimatch@>=7.0.0 <11.0.1": "11.0.9"
+    "minimatch@>=7.0.0 <11.0.1": "11.0.9",
+    "x-sender": "$x-sender"
   }
 }

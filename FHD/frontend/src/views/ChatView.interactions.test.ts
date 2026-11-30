@@ -4,7 +4,8 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
-import Sender from 'vue-element-plus-x/es/Sender/index.js'
+import { XSender } from 'vue-element-plus-x'
+import { chatComposerText, fillChatComposer } from '@/test-stubs/chatComposer'
 import { setRuntimeTenantStorageScopeInput } from '@/utils/tenantStorageScopeRuntime'
 import { invalidateTenantStorageScopeCache } from '@/utils/tenantStorageScope'
 import { writeAiSessionIdToStorage } from '@/utils/chatStorageKeys'
@@ -586,7 +587,7 @@ describe('ChatView interactions', () => {
     await flushPromises()
     expect(mockChatViewApi.newConversation).toHaveBeenCalledTimes(1)
     expect(showAppToast).toHaveBeenCalledWith(expect.stringContaining('原授权与审批'), 'info')
-    await wrapper.get('#messageInput').setValue('尚未发送的任务目标')
+    await fillChatComposer(wrapper, '尚未发送的任务目标')
     window.dispatchEvent(new Event('xcagi:workspace-new-task'))
     await flushPromises()
     expect(mockChatViewApi.newConversation).toHaveBeenCalledTimes(1)
@@ -1097,9 +1098,10 @@ describe('ChatView interactions', () => {
     await flushPromises()
     expect((wrapper.vm as any).messageInput).toBe('查库存')
     expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
-    const textarea = document.getElementById('messageInput') as HTMLTextAreaElement
-    expect(document.activeElement).toBe(textarea)
-    expect(textarea.selectionStart).toBe('查库存'.length)
+    const input = document.getElementById('messageInput') as HTMLElement
+    expect(document.activeElement).toBe(input)
+    expect(document.getSelection()?.focusOffset).toBe('查库存'.length)
+    expect(input.contains(document.getSelection()?.focusNode ?? null)).toBe(true)
   })
 
   it('语音反馈文本覆盖编辑状态并标记错误', async () => {
@@ -1186,7 +1188,7 @@ describe('ChatView interactions', () => {
     await host.__VUE_CHAT_SEND__('通过宿主发送')
     expect(mockChatViewApi.sendMessage).toHaveBeenCalledWith('通过宿主发送')
     expect(host.__VUE_CHAT_FILL__('填充到输入框')).toBe(true)
-    expect((document.getElementById('messageInput') as HTMLTextAreaElement).value).toBe('填充到输入框')
+    expect(chatComposerText(document.getElementById('messageInput')!)).toBe('填充到输入框')
     expect(await host.__VUE_CHAT_SEND__('   ')).toBe(false)
   })
 
@@ -1200,7 +1202,7 @@ describe('ChatView interactions', () => {
   it('输入法确认与 Shift+Enter 不触发发送或阻止默认行为', async () => {
     const wrapper = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('正在输入中文')
+    await fillChatComposer(wrapper, '正在输入中文')
     for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) {
       const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })
       if ('keyCode' in init) Object.defineProperty(event, 'keyCode', { configurable: true, value: 229 })
@@ -1215,7 +1217,7 @@ describe('ChatView interactions', () => {
   it('输入法结束组合输入后紧随的回车仍不会误发送', async () => {
     const wrapper = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('候选词已确认')
+    await fillChatComposer(wrapper, '候选词已确认')
     input.element.dispatchEvent(new Event('compositionstart', { bubbles: true }))
     const candidate = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
     input.element.dispatchEvent(candidate)
@@ -1229,11 +1231,29 @@ describe('ChatView interactions', () => {
     expect((wrapper.vm as any).messageInput).toBe('候选词已确认')
   })
 
+  it('Shift+Enter 用原编辑器保留精确换行', async () => {
+    const wrapper = await mountChatView()
+    await fillChatComposer(wrapper, '第一行')
+    const input = wrapper.get('#messageInput')
+    const key = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    input.element.dispatchEvent(key)
+    expect(key.defaultPrevented).toBe(false)
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    const changed = new Promise<void>(resolve => sender.bus.on('line-break-test', wrapper.getComponent(XSender).vm.getPlugin().EventSet.EVENT_COMMON_CHANGE, resolve))
+    const before = new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true })
+    input.element.dispatchEvent(before)
+    await changed
+    expect(before.defaultPrevented).toBe(true)
+    expect(chatComposerText(input.element)).toBe('第一行\n')
+    expect((wrapper.vm as any).messageInput).toBe('第一行\n')
+    expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
+  })
+
   it('Sender 提交与输入内容联动', async () => {
     const wrapper = await mountChatView()
-    await wrapper.get('#messageInput').setValue('补发这批订单')
+    await fillChatComposer(wrapper, '补发这批订单')
     expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeUndefined()
-    wrapper.getComponent(Sender).vm.$emit('submit')
+    wrapper.getComponent(XSender).vm.$emit('submit')
     await flushPromises()
     expect(mockChatViewApi.sendMessage).toHaveBeenCalledWith('补发这批订单')
     expect((wrapper.vm as any).messageInput).toBe('')

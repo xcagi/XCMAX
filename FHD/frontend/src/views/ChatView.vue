@@ -236,6 +236,7 @@
         @compositionstart.capture="composerIme.compositionStart"
         @compositionend.capture="composerIme.compositionEnd"
         @keydown.capture="protectComposerEnter"
+        @beforeinput.capture="protectComposerLineBreak"
         @change="onComposerChange"
         @submit="sendMessage"
       >
@@ -1054,6 +1055,19 @@ function protectComposerEnter(event: KeyboardEvent) {
   }
 }
 
+function protectComposerLineBreak(event: InputEvent) {
+  if (event.target !== composerInput() || event.isComposing || composerIme.composing
+    || !['insertLineBreak', 'insertParagraph'].includes(event.inputType)) return
+  const sender = chatSender.value?.getSender()
+  const events = chatSender.value?.getPlugin().EventSet
+  if (!sender || !events) return
+  // Keep the original keydown/IME contract. Let the native editor own the
+  // paragraph operation instead of a browser <br> outside its text model.
+  event.preventDefault()
+  event.stopPropagation()
+  sender.bus.emit(events.EVENT_EDITOR_LINE_BREAK)
+}
+
 const { onAutoRefreshToolbarChange: _legacyWechatToolbarChange } = useChatViewHost({
   pageScopeKey: () => messageSessionKey.value,
   modsStore,
@@ -1142,6 +1156,13 @@ function emitSwitchView(view: string) {
   min-height: calc(1.55em + 14px);
   max-height: calc(9.3em + 14px);
   overflow-y: auto;
+}
+
+.chat-composer :deep(.chat-placeholder-wrap) {
+  padding: 7px 3px;
+  font-size: 16px;
+  line-height: 1.55;
+  font-weight: normal;
 }
 
 .chat-composer :deep(.chat-rich-text:focus-visible) {

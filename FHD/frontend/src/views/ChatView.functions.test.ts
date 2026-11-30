@@ -1,3 +1,4 @@
+import { chatComposerText, fillChatComposer, replaceChatComposer } from '@/test-stubs/chatComposer'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
@@ -410,14 +411,13 @@ describe('ChatView functions – sendMessage', () => {
     const { wrapper } = await mountChatView()
     const vm = wrapper.vm as any
     vm.messageInput = ''
-    // 模拟 DOM 中有内容
-    const textarea = document.createElement('textarea')
-    textarea.id = 'messageInput'
-    textarea.value = 'DOM消息'
-    document.body.appendChild(textarea)
+    // The native model/DOM is ready synchronously, before its change event.
+    const pending = replaceChatComposer(wrapper, 'DOM消息')
+    expect(vm.messageInput).toBe('')
+    expect(chatComposerText(wrapper.get('#messageInput').element)).toBe('DOM消息')
     await vm.sendMessage()
     expect(mockChatSendMessage).toHaveBeenCalledWith('DOM消息')
-    document.body.removeChild(textarea)
+    await pending
     wrapper.unmount()
   })
 })
@@ -468,7 +468,7 @@ describe('ChatView composer keyboard', () => {
   it('Enter 键触发发送', async () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('测试')
+    await fillChatComposer(wrapper, '测试')
     const event = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
@@ -481,7 +481,7 @@ describe('ChatView composer keyboard', () => {
   it('Shift+Enter 不触发发送', async () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('测试')
+    await fillChatComposer(wrapper, '测试')
     const event = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
@@ -494,7 +494,7 @@ describe('ChatView composer keyboard', () => {
   it('非 Enter 键不触发发送', async () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('测试')
+    await fillChatComposer(wrapper, '测试')
     const event = new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
