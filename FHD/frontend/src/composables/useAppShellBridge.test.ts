@@ -10,6 +10,19 @@ vi.mock('@/utils/sidebarNavigation', () => ({
   navigateFromSidebarKey: vi.fn(async () => true),
 }))
 
+
+const chatHost = window as Window & { __VUE_CHAT_FILL__?: (text: string) => boolean }
+beforeEach(() => {
+  chatHost.__VUE_CHAT_FILL__ = vi.fn((text: string) => {
+    const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
+    if (!input) return false
+    input.value = text
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  })
+})
+afterEach(() => { delete chatHost.__VUE_CHAT_FILL__ })
+
 function makeRouter() {
   return { push: vi.fn() } as unknown as import('vue-router').Router
 }
@@ -79,6 +92,20 @@ describe('navigateByDeepLink', () => {
     navigateByDeepLink(router, { raw: 'xcagi://chat?q=hi', host: 'chat', params: { q: 'hi' } })
     expect(navigateFromSidebarKey).toHaveBeenCalledWith(router, 'chat')
     expect(input.value).toBe('hi')
+  })
+
+  it('contenteditable 深链复用原宿主填入并保留 500 字符限制与焦点', () => {
+    const input = document.createElement('div')
+    input.contentEditable = 'true'
+    input.id = 'messageInput'
+    input.tabIndex = 0
+    document.body.appendChild(input)
+    chatHost.__VUE_CHAT_FILL__ = vi.fn(text => { input.textContent = text; return true })
+    navigateByDeepLink(router, { raw: 'xcagi://chat', host: 'chat', params: { q: '字'.repeat(600) } })
+    expect(chatHost.__VUE_CHAT_FILL__).toHaveBeenCalledWith('字'.repeat(500))
+    expect(input.textContent).toBe('字'.repeat(500))
+    expect(document.activeElement).toBe(input)
+    expect('value' in input).toBe(false)
   })
 
   it('未知 host 回退对话页', async () => {
