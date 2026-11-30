@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: b08-trusted-scope-prerequisite
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   verify-and-publish:
@@ -27,12 +27,13 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: 3
 
       - name: Restore exact main and add independent mapping
         shell: bash
         run: |
           set -euo pipefail
+          git fetch --no-tags --unshallow origin main || git fetch --no-tags origin main
           git merge-base --is-ancestor "$SOURCE_MAIN" HEAD
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -80,14 +81,18 @@ jobs:
         run: |
           set -euo pipefail
           trusted_base="$(git rev-parse HEAD)"
+          git switch --detach "$SOURCE_MAIN"
           printf '\n# trusted-scope probe only\n' >> "$B08_SOURCE"
           git add "$B08_SOURCE"
           git commit -m 'test(ci): probe B08 source selection'
-          probe_head="$(git rev-parse HEAD)"
+          product_head="$(git rev-parse HEAD)"
+          git switch --detach "$trusted_base"
+          git merge --no-ff "$product_head" -m 'test(ci): synthesize B08 PR merge'
+          merge_source="$(git rev-parse HEAD)"
           env -u GITHUB_EVENT_NAME -u GITHUB_EVENT_PATH -u GITHUB_SHA \
             -u GITHUB_REF -u GITHUB_HEAD_REF -u GITHUB_BASE_REF -u GITHUB_OUTPUT \
             python3 scripts/dev/change_classifier.py --all \
-              --base "$trusted_base" --head "$probe_head" --source-sha "$probe_head" \
+              --base "$trusted_base" --head "$product_head" --source-sha "$merge_source" \
               --report "$RUNNER_TEMP/classification.json" \
               --scope-report "$RUNNER_TEMP/pr-test-scope.json"
           python - <<'PY'
@@ -122,8 +127,9 @@ jobs:
             git diff --cached --check
             git commit -m 'chore(ci): record B08 prerequisite maintenance growth'
           fi
+          governance_head="$(git rev-parse HEAD)"
           mapfile -d '' -t changed < <(
-            git diff --name-only -z "$SOURCE_MAIN"...HEAD | LC_ALL=C sort -z
+            git diff --name-only -z "$SOURCE_MAIN"..."$governance_head" | LC_ALL=C sort -z
           )
           test "${#changed[@]}" -ge 2
           for path in "${changed[@]}"; do
@@ -136,13 +142,16 @@ jobs:
                 ;;
             esac
           done
-          head="$(git rev-parse HEAD)"
+          git switch --detach "$SOURCE_MAIN"
+          git merge --no-ff "$governance_head" -m 'test(ci): synthesize governance PR merge'
+          merge_source="$(git rev-parse HEAD)"
           env -u GITHUB_EVENT_NAME -u GITHUB_EVENT_PATH -u GITHUB_SHA \
             -u GITHUB_REF -u GITHUB_HEAD_REF -u GITHUB_BASE_REF -u GITHUB_OUTPUT \
             python3 scripts/dev/change_classifier.py --all \
-              --base "$SOURCE_MAIN" --head "$head" --source-sha "$head" \
+              --base "$SOURCE_MAIN" --head "$governance_head" --source-sha "$merge_source" \
               --report "$RUNNER_TEMP/final-classification.json" \
               --scope-report "$RUNNER_TEMP/final-pr-test-scope.json"
+          git reset --hard "$governance_head"
           cd FHD
           python scripts/dev/push_preflight.py --fix --base "$SOURCE_MAIN"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
