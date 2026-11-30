@@ -375,6 +375,18 @@ class LangGraphExecutionMixin:
             "attempts": result.attempts,
         }
 
+    @staticmethod
+    def _settled_node_success(success: bool, output: dict[str, Any]) -> bool:
+        """A transport success or approval pause is not a completed node."""
+        return (
+            success is True
+            and not execution_result_pending_state(output)
+            and not execution_result_requires_reconciliation(output)
+            and not output.get("requires_confirmation")
+            and not output.get("requires_approval")
+            and not output.get("requires_user_decision")
+        )
+
     def _to_run_result(self, plan: PlanGraph, state: dict[str, Any]) -> WorkflowRunResult:
         node_results = [NodeExecutionResult(**dict(r)) for r in (state.get("results") or [])]
         failure = state.get("failure")
@@ -383,10 +395,7 @@ class LangGraphExecutionMixin:
             completed = sorted(
                 node_id
                 for node_id, result in latest.items()
-                if result.success
-                and not execution_result_pending_state(result.output)
-                and not result.output.get("requires_confirmation")
-                and not result.output.get("requires_approval")
+                if self._settled_node_success(result.success, result.output)
             )
             state["workflow_status"] = {
                 "state": "failed",
@@ -399,6 +408,12 @@ class LangGraphExecutionMixin:
                     node_id for node_id, result in latest.items() if not result.success
                 ),
                 "remaining_nodes": sorted({node.node_id for node in plan.nodes} - set(completed)),
+                "blocked_nodes": sorted(set(state.get("blocked") or [])),
+                "reconciliation_required_nodes": sorted(
+                    node_id
+                    for node_id, result in latest.items()
+                    if execution_result_requires_reconciliation(result.output)
+                ),
             }
             return WorkflowRunResult(
                 plan_id=plan.plan_id,
@@ -581,7 +596,11 @@ class LangGraphExecutionMixin:
                     successful = [
                         dict(result)
                         for result in (chunk.get("results") or [])
-                        if isinstance(result, dict) and result.get("success") is True
+                        if isinstance(result, dict)
+                        and isinstance(result.get("output"), dict)
+                        and self._settled_node_success(
+                            result.get("success") is True, result["output"]
+                        )
                     ]
                     successful_ids = {str(result.get("node_id") or "") for result in successful}
                     newly_completed = successful_ids - checkpointed_nodes
