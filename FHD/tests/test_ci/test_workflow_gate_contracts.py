@@ -82,6 +82,11 @@ def test_transaction_suite_paths_exist_in_the_tested_tree(path):
     )
     paths = set(re.findall(r"(?<![\w/])(tests/[A-Za-z0-9_./-]+\.py)", commands))
     assert paths
+    assert {
+        "tests/test_application/test_agent_state_snapshot.py",
+        "tests/test_application/test_xiaox_lifecycle.py",
+        "tests/test_application/test_xiaox_hierarchy_binding.py",
+    } <= paths, "the original SQL recovery and hierarchy contracts must execute on PostgreSQL"
     assert not [name for name in sorted(paths) if not (ROOT / "FHD" / name).is_file()]
 
 
