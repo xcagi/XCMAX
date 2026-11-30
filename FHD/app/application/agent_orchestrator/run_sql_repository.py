@@ -691,7 +691,7 @@ class SQLAlchemyAgentRunRepository:
                 run,
                 previous,
                 allow_safe_retry=allow_safe_retry,
-                **({"skip_unchanged": True} if skip_unchanged else {}),
+                skip_unchanged=skip_unchanged,
             )
 
     def commit_plan_revision(
