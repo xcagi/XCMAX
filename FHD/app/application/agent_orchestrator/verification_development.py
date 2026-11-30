@@ -471,7 +471,11 @@ def development_preflight(step: Any, context: dict) -> tuple[dict, dict | None]:
 def specialized_development_context(employee: str, payload: dict, context: dict) -> dict:
     """Preserve legacy local tool ports; signed/SQL calls must rebind their real scope."""
     params = {"employee_id": employee, "input": payload}
-    if not development_action(params)[1] or not any(
+    if not development_action(params)[1]:
+        if "_development_contract" in context:
+            raise PermissionError("a host development contract cannot authorize another capability")
+        return context
+    if not any(
         key in context for key in ("_actor_authorization", "_development_contract", "run_id")
     ):
         return context
@@ -704,7 +708,10 @@ def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
 
     relevant = [
         row for row in rows
-        if development_action(row.get("params") or {})[1]
+        if (
+            (row.get("tool_id"), row.get("action")) == ("employee", "execute")
+            and development_action(row.get("params") or {})[1]
+        )
         or any(
             isinstance(call, dict)
             and (call.get("tool_id"), call.get("action")) == ("employee", "execute")
