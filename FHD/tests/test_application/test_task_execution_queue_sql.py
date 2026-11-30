@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import sqlite3
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from app.application.agent_orchestrator.task_execution_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
 from app.db.models.agent import AgentTaskExecutionRecord
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.result_verification import _adapter, _runtime
 
 
@@ -193,3 +195,150 @@ def test_lost_queue_cas_does_not_publish_receipt_settlement(waiting_effect, monk
     assert case.queue.get(case.run.run_id).to_dict() == row
     assert case.queue.lifecycle(case.run.run_id) == before
     _one_business_write(case)
+
+
+@pytest.fixture
+def timed_child_ownership_drift(trusted_actor, monkeypatch, tmp_path):
+    from app.application.agent_orchestrator.budget import (
+        finish_child_time,
+        start_child_time,
+        time_budget_write,
+    )
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+    from app.db.models.agent import AgentRunRecord
+    from tests.test_application.test_task_dispatcher import (
+        _admit_deferred_timed_child,
+        _queued_run,
+    )
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    def prepare(*, interval="open", effect=True):
+        clock = _controlled_runtime_clock(monkeypatch)
+        setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+        repository = setup.store.repository
+        child = _admit_deferred_timed_child(setup, monkeypatch)
+        parent = repository.get(setup.run.run_id)
+        queue = SQLAlchemyTaskExecutionRepository(session_factory=setup.actor.factory)
+        queue.enqueue(parent, requested_by=parent.user_id, priority=0)
+        claim = queue.claim("original-parent-worker", lease_seconds=6, run_id=parent.run_id)
+        assert claim is not None
+        previous = copy.deepcopy(child)
+        child.status = "running"
+        child.metadata.setdefault("execution", {}).update(state="active", started_at=utc_now_iso())
+        with worker_claim_scope(repository, claim, claim.lease_owner):
+            with time_budget_write(child.run_id):
+                assert start_child_time(repository, child) == clock[0] + 30.0
+                assert repository.save_if_unchanged(child, previous)
+            if interval == "closed":
+                clock[0] += 1.0
+                child = repository.get(child.run_id)
+                with time_budget_write(child.run_id):
+                    finish_child_time(child)
+                    repository.save(child)
+        if effect:
+            assert queue.mark_open_effect(
+                parent.run_id,
+                f"child:{child.run_id}:{child.steps[0].step_id}",
+                owner_id=claim.lease_owner,
+                execution_count=claim.execution_count,
+            )
+        unrelated = _queued_run(setup.actor, "unrelated-after-ownership-drift")
+        repository.save(unrelated)
+        queue.enqueue(unrelated, priority=10)
+        child = repository.get(child.run_id)
+        child.metadata["runtime_context"]["parent_run_id"] = "damaged-parent-identity"
+        if interval == "other_lease":
+            child.metadata["execution"]["active_time"]["segments"][0]["lease_owner"] = (
+                "another-lease-owner"
+            )
+        # Only the persisted corruption is injected. The original admission,
+        # worker lease and activity segment above use their real SQL APIs.
+        with setup.actor.factory.begin() as db:
+            db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(child.to_dict())
+
+        def read_raw_child():
+            with setup.actor.factory() as db:
+                return db.get(AgentRunRecord, child.run_id).payload_json
+
+        def forbid_replay(*_args, **_kwargs):
+            pytest.fail("queue observation must not replay the original child")
+
+        monkeypatch.setattr(AgentToolExecutor, "execute", forbid_replay)
+        monkeypatch.setattr(setup.bridge.orchestrator, "execute_dispatched_run", forbid_replay)
+        return SimpleNamespace(
+            queue=queue,
+            repository=repository,
+            parent_id=parent.run_id,
+            child_id=child.run_id,
+            unrelated_id=unrelated.run_id,
+            claim=claim,
+            clock=clock,
+            parent_before=repository.get(parent.run_id).to_dict(),
+            child_before=repository.get(child.run_id).to_dict(),
+            raw_child_before=read_raw_child(),
+            read_raw_child=read_raw_child,
+            lifecycle_before=copy.deepcopy(queue.lifecycle(parent.run_id)),
+            queue_before=queue.get(parent.run_id).to_dict(),
+        )
+
+    return prepare
+
+
+@pytest.mark.parametrize("effect", [False, True])
+def test_expired_child_time_ownership_drift_does_not_starve_unrelated_queue(
+    timed_child_ownership_drift, effect
+):
+    case = timed_child_ownership_drift(effect=effect)
+    case.clock[0] += 10.0
+    claimed = case.queue.claim("unrelated-worker", lease_seconds=60)
+    assert claimed is not None and claimed.run_id == case.unrelated_id
+    original = case.queue.get(case.parent_id)
+    assert original.state == "unknown" and original.last_error_code == "needs_verification"
+    assert original.lease_owner == original.lease_expires_at == ""
+    assert original.execution_count == case.claim.execution_count
+    assert case.queue.lifecycle(case.parent_id)["effects"] == case.lifecycle_before["effects"]
+    assert case.repository.get(case.child_id).to_dict() == case.child_before
+    assert case.read_raw_child() == case.raw_child_before
+    assert case.repository.get(case.parent_id).to_dict() == case.parent_before
+    assert case.queue.claim("must-not-replay", lease_seconds=60, run_id=case.parent_id) is None
+
+
+@pytest.mark.parametrize("interval", ["closed", "other_lease"])
+def test_queue_time_ignores_closed_or_other_lease_child_ownership_drift(
+    timed_child_ownership_drift, interval
+):
+    case = timed_child_ownership_drift(interval=interval, effect=False)
+    case.clock[0] += 10.0
+    claimed = case.queue.claim("recovery-worker", lease_seconds=60, run_id=case.parent_id)
+    assert claimed is not None and claimed.run_id == case.parent_id
+    assert claimed.state == "running"
+    assert claimed.last_error_code != "needs_verification"
+    assert claimed.execution_count == case.claim.execution_count + 1
+    assert case.queue.lifecycle(case.parent_id)["effects"] == []
+    assert case.repository.get(case.child_id).to_dict() == case.child_before
+    assert case.read_raw_child() == case.raw_child_before
+    assert case.repository.get(case.parent_id).to_dict() == case.parent_before
+
+
+def test_live_finish_rolls_back_on_open_child_time_ownership_drift(
+    timed_child_ownership_drift,
+):
+    case = timed_child_ownership_drift()
+    case.clock[0] += 1.0
+    with pytest.raises(ValueError, match="queue activity child ownership changed"):
+        case.queue.finish(
+            case.parent_id,
+            case.claim.lease_owner,
+            "succeeded",
+            execution_count=case.claim.execution_count,
+        )
+    assert case.queue.get(case.parent_id).to_dict() == case.queue_before
+    assert case.queue.lifecycle(case.parent_id) == case.lifecycle_before
+    assert case.repository.get(case.child_id).to_dict() == case.child_before
+    assert case.read_raw_child() == case.raw_child_before
+    assert case.repository.get(case.parent_id).to_dict() == case.parent_before

@@ -600,7 +600,7 @@ def finish_child_time(run, *, now=None) -> None:
 
 
 def observe_queue_time(db, execution, *, now, finished=False) -> bool:
-    """Freeze the old lease and report ownership drift to the queue caller."""
+    """Freeze the old lease and report ownership drift in its open activity."""
     from sqlalchemy import inspect
 
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
@@ -615,12 +615,12 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
     queued = _record_to_run(record) if record is not None else None
     from app.application.agent_orchestrator.task_models import tenant_id_of_run
 
-    if queued is None:
-        return False
-    if queued.user_id != execution.user_id or tenant_id_of_run(queued) != str(
-        execution.tenant_id or ""
+    if (
+        queued is None
+        or queued.user_id != execution.user_id
+        or tenant_id_of_run(queued) != str(execution.tenant_id or "")
     ):
-        return True
+        return False
     ownership_mismatch = False
     child_ids = [queued.run_id]
     if queued.metadata.get("runtime_type") == "xiaox":
@@ -647,12 +647,6 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
         activity = (child.metadata.get("execution") or {}).get("active_time") if child else None
         if child is None or not activity:
             continue
-        if child_id != queued.run_id and not any(
-            _owned_time_child(queued, child, call)
-            for call in (queued.metadata.get("xiaox_runtime", {}).get("calls") or {}).values()
-        ):
-            ownership_mismatch = True
-            continue
         changed = False
         for segment in activity["segments"]:
             if segment.get("finished_at") is not None or (
@@ -660,6 +654,14 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
                 segment["lease_owner"],
                 segment["execution_count"],
             ) != (execution.run_id, execution.lease_owner, execution.execution_count):
+                continue
+            # Closed or unrelated intervals receive no lease observation. Keep
+            # their raw facts for the original unresolved-effect reconciliation.
+            if child_id != queued.run_id and not any(
+                _owned_time_child(queued, child, call)
+                for call in (queued.metadata.get("xiaox_runtime", {}).get("calls") or {}).values()
+            ):
+                ownership_mismatch = True
                 continue
             previous_segment = copy.deepcopy(segment)
             observed = max(segment["observed_at"], _stamp(execution.heartbeat_at))
@@ -679,8 +681,50 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
 
 def preserve_time_budget(run, previous) -> None:
     """Ordinary saves cannot erase measured time, release uncertainty, or reset identity."""
+    old_metadata = previous.metadata if previous else {}
+    if previous:
+        from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
+
+        if has_legacy_runtime_binding(previous):
+            # Quarantined aliases are original evidence, even when empty or unequal.
+            historical_keys = {"codex_runtime", "xiaox_runtime"} | {
+                key for key in old_metadata if key.startswith("_codex_")
+            }
+            if old_metadata.get("runtime_type") == "codex":
+                historical_keys.add("runtime_type")
+            if (
+                not has_legacy_runtime_binding(run)
+                or any(
+                    (key in old_metadata) != (key in run.metadata)
+                    or old_metadata.get(key) != run.metadata.get(key)
+                    for key in historical_keys
+                )
+                or (previous.intent == "codex.runtime" and run.intent != previous.intent)
+                or (
+                    "codex_result" in previous.final_output
+                    and (
+                        "codex_result" not in run.final_output
+                        or run.final_output["codex_result"] != previous.final_output["codex_result"]
+                    )
+                )
+            ):
+                raise ValueError(
+                    "historical runtime evidence must remain quarantined and unchanged"
+                )
+        elif has_legacy_runtime_binding(run) and "xiaox_runtime" in old_metadata:
+            # A move must retain the complete ledger. A mixed archive may add
+            # different historical evidence only while keeping the modern original.
+            retained = run.metadata.get("xiaox_runtime", run.metadata.get("codex_runtime"))
+            if retained != old_metadata["xiaox_runtime"]:
+                raise ValueError(
+                    "historical runtime archive must retain the complete original binding"
+                )
     new_runtime = run.metadata.get("xiaox_runtime") or {}
-    old_runtime = (previous.metadata.get("xiaox_runtime") or {}) if previous else {}
+    old_runtime = old_metadata.get("xiaox_runtime") or {}
+    if "xiaox_runtime" not in run.metadata and isinstance(run.metadata.get("codex_runtime"), dict):
+        new_runtime = run.metadata["codex_runtime"]
+    if "xiaox_runtime" not in old_metadata and isinstance(old_metadata.get("codex_runtime"), dict):
+        old_runtime = old_metadata["codex_runtime"]
     new_child = (run.metadata.get("execution") or {}).get("active_time")
     old_child = (previous.metadata.get("execution") or {}).get("active_time") if previous else None
     protected = (

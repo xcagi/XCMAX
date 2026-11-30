@@ -680,6 +680,7 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
     parent = state.repository.get(state.parent_id)
     call = next(iter(parent.metadata["xiaox_runtime"]["calls"].values()))
     assert call["receipt"]["verified"] is True
+    damaged_child = None
     if tamper in {"child_output", "child_parent"}:
         import json
 
@@ -696,6 +697,7 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
             db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(
                 child.to_dict(), ensure_ascii=False
             )
+        damaged_child = child.to_dict()
     elif tamper == "intent":
         call["params"]["unit_name"] = "a-different-business-intent"
         call["fingerprint"] = canonical_digest(
@@ -718,6 +720,8 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
         after = SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)["effects"]
     assert after == before
     assert state.queue.get(state.parent_id).state == "unknown"
+    if damaged_child is not None:
+        assert state.repository.get(call["child_run_id"]).to_dict() == damaged_child
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
 
 

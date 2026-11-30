@@ -686,12 +686,16 @@ class SQLAlchemyAgentRunRepository:
     ) -> bool:
         """CAS the complete snapshot, retaining the row lock through task persistence."""
         with self.transaction() as db:
+            if skip_unchanged:
+                return self.save_if_unchanged_in_session(
+                    db,
+                    run,
+                    previous,
+                    allow_safe_retry=allow_safe_retry,
+                    skip_unchanged=True,
+                )
             return self.save_if_unchanged_in_session(
-                db,
-                run,
-                previous,
-                allow_safe_retry=allow_safe_retry,
-                skip_unchanged=skip_unchanged,
+                db, run, previous, allow_safe_retry=allow_safe_retry
             )
 
     def commit_plan_revision(

@@ -140,6 +140,7 @@ class RunKnowledge:
             RedecompositionBlocked,
             recovery_learning_candidate,
         )
+        from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
 
         try:
             committed = self.repository.get(run.run_id)
@@ -147,7 +148,10 @@ class RunKnowledge:
                 raise RedecompositionBlocked(
                     "recovery_source_uncommitted", "恢复来源不属于原 SQL 任务"
                 )
-            observe_recovery_learning(self.repository, committed)
+            # A claimed worker may save only its own run. Cross-task advice is
+            # reconciled by the existing dispatcher after it settles this claim.
+            if not isinstance(self.repository, ClaimedRunRepository):
+                observe_recovery_learning(self.repository, committed)
             committed = self.repository.get(run.run_id)
             if committed is None:
                 return

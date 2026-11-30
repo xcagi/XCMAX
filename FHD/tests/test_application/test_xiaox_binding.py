@@ -836,3 +836,99 @@ def test_original_time_call_binding_allows_receipt_progress_and_next_admission(
     assert binding.metadata["calls"]["next-admission"]["child_run_id"] == later.run_id
     assert binding.metadata["active_seconds"] == 0.0
     assert binding.metadata["active_reserved_seconds"] == 0.0
+
+
+@pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
+@pytest.mark.parametrize("archive", ["move", "mixed", "foreign", "empty", "null", "marker"])
+def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
+    trusted_actor, save_kind, archive
+):
+    from app.application.agent_orchestrator.budget import time_budget_write
+
+    store, run, grant = _binding_with_observed_time(trusted_actor())
+    store.claim_call(
+        run.run_id,
+        "original",
+        tool_id="customers",
+        action="list",
+        params={},
+        read_only=True,
+        generation=grant.binding.metadata["generation"],
+    )
+    original = store.repository.get(run.run_id)
+
+    def persist(candidate, expected):
+        if save_kind == "save":
+            store.repository.save(candidate)
+        else:
+            assert store.repository.save_if_unchanged(candidate, expected)
+
+    # Namespace changes cannot discard the original call even before quarantine.
+    damaged = copy.deepcopy(original)
+    damaged.metadata["codex_runtime"] = damaged.metadata.pop("xiaox_runtime")
+    damaged.metadata["codex_runtime"]["calls"].clear()
+    with pytest.raises(ValueError):
+        persist(damaged, original)
+    assert store.repository.get(run.run_id).to_dict() == original.to_dict()
+
+    saved = copy.deepcopy(original)
+    if archive == "marker":
+        saved.intent = "codex.runtime"
+        saved.metadata.update(runtime_type="codex", _codex_history=[])
+        saved.final_output["codex_result"] = {"original": "receipt"}
+    else:
+        saved.metadata["codex_runtime"] = copy.deepcopy(saved.metadata["xiaox_runtime"])
+        if archive == "move":
+            saved.metadata.pop("xiaox_runtime")
+        elif archive == "foreign":
+            saved.metadata["codex_runtime"] = {"calls": {"old": {"state": "unknown"}}}
+        elif archive == "empty":
+            saved.metadata["codex_runtime"] = {}
+        elif archive == "null":
+            saved.metadata["codex_runtime"] = None
+    persist(saved, original)
+    saved = store.repository.get(run.run_id)
+    ledger_key = "xiaox_runtime" if "xiaox_runtime" in saved.metadata else "codex_runtime"
+    assert saved.metadata[ledger_key] == original.metadata["xiaox_runtime"]
+    assert saved.metadata[ledger_key]["active_seconds"] == 7.0
+
+    # Unrelated metadata may advance without altering either original ledger.
+    saved.metadata["archive_note"] = "awaiting reconciliation"
+    persist(saved, store.repository.get(run.run_id))
+    before = store.repository.get(run.run_id)
+    for damage in ("erase", "usage", "calls", "child", "alias", "activate"):
+        changed = copy.deepcopy(before)
+        if damage == "erase":
+            changed.metadata.pop(ledger_key)
+        elif damage == "usage":
+            changed.metadata[ledger_key]["active_seconds"] = 0.0
+        elif damage == "calls":
+            changed.metadata[ledger_key]["calls"].clear()
+        elif damage == "child":
+            changed.metadata[ledger_key]["calls"]["original"]["child_task_id"] = "another-task"
+        elif damage == "alias":
+            changed.metadata["codex_runtime"] = {"replacement": True}
+        else:
+            changed.metadata.pop("codex_runtime", None)
+            changed.metadata.pop("_codex_history", None)
+            changed.final_output.pop("codex_result", None)
+            changed.intent = "xiaox.runtime"
+            changed.metadata["runtime_type"] = "xiaox"
+            changed.metadata["xiaox_runtime"] = copy.deepcopy(original.metadata["xiaox_runtime"])
+        with pytest.raises(ValueError):
+            persist(changed, before)
+        assert store.repository.get(run.run_id).to_dict() == before.to_dict()
+    # A host time transaction also cannot authorize a protocol migration.
+    with time_budget_write(run.run_id), pytest.raises(ValueError):
+        persist(changed, before)
+    assert store.repository.get(run.run_id).to_dict() == before.to_dict()
+    for operation in (
+        lambda: store.get(run.run_id),
+        lambda: store.authenticate(grant.mcp_token),
+        lambda: store.create(run.run_id),
+        lambda: store.close(run.run_id),
+    ):
+        with pytest.raises(XiaoxBindingError) as error:
+            operation()
+        assert error.value.code == "runtime_migration_required"
+        assert store.repository.get(run.run_id).to_dict() == before.to_dict()

@@ -359,6 +359,7 @@ def _controlled_runtime_clock(monkeypatch):
         return datetime.fromtimestamp(clock[0], UTC).isoformat()
 
     monkeypatch.setattr("app.application.agent_orchestrator.run_models.utc_now_iso", iso)
+    monkeypatch.setattr("app.application.agent_orchestrator.run_sql_repository.utc_now_iso", iso)
     monkeypatch.setattr(
         "app.application.agent_orchestrator.task_execution_sql_repository.utc_now_iso", iso
     )
@@ -368,6 +369,8 @@ def _controlled_runtime_clock(monkeypatch):
 def test_original_time_budget_survives_revisions_restart_and_new_child(
     trusted_actor, monkeypatch, tmp_path
 ):
+    from datetime import datetime
+
     from app.application.agent_orchestrator.budget import (
         record_runtime_time,
         runtime_time_remaining,
@@ -437,6 +440,9 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
     revision["contracts"] = {"finish": revision["contracts"]["refine"]}
     next_args["schema_digests"] = {"finish": args["schema_digests"]["refine"]}
     setup.bridge.invoke(setup.grant.mcp_token, "revise_task_plan", next_args)
+    queued = queue.get(child.run_id)
+    assert queued is not None
+    assert datetime.fromisoformat(queued.available_at).timestamp() == clock[0]
     reopened = SQLAlchemyAgentRunRepository(session_factory=setup.actor.factory, auto_create=False)
     resumed = execute_claim(reopened)
     assert resumed.status == "completed", resumed.to_dict()

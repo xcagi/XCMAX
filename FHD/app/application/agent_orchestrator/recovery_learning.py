@@ -8,6 +8,7 @@ No model score, reflection stage or routing weight grants qualification here.
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from dataclasses import replace
 from typing import Any
@@ -33,6 +34,9 @@ from app.domain.task_lifecycle.results import (
     execution_result_proven_not_executed,
 )
 from app.neuro_bus.routing.recovery_evaluation import evaluate_recovery_strategy
+from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+logger = logging.getLogger(__name__)
 
 _REFERENCE = re.compile(r"\{\{\s*(?:(?:node_outputs|outputs|steps|nodes)\.)?([\w-]+)([^{}]*)\}\}")
 _SELECTORS = frozenset(
@@ -267,7 +271,49 @@ def _uncertain(run: AgentRun) -> bool:
     )
 
 
-def _sample(run: AgentRun) -> dict[str, Any] | None:
+def _stopped_unknown_result(repository: AgentRunRepository | None, run: AgentRun) -> bool:
+    """Use the original paired queue proof; expiry alone never proves an outcome."""
+    if repository is None:
+        return False
+    from sqlalchemy import inspect
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.verification_recovery import (
+        VerificationRecoveryError,
+        _stopped_queue_proof,
+    )
+    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.infrastructure.xiaox.receipts import _pending_step
+
+    if isinstance(repository, SQLAlchemyAgentRunRepository):
+        with repository._session_scope(read_only=True) as db:
+            # Synchronous original runs can predate queue initialization. Only
+            # confirmed table absence is optional, never a failed database read.
+            if not inspect(db.connection()).has_table(AgentTaskExecutionRecord.__tablename__):
+                return False
+    try:
+        proof = _stopped_queue_proof(repository, run, optional=True)
+    except VerificationRecoveryError:
+        # A live lease, foreign task or absent receipt cannot establish this proof.
+        return False
+    if proof is None:
+        return False
+    known = {
+        step.step_id
+        for step in run.steps
+        if (call := latest_step_call(run, step)) is not None
+        and (_pending_step(run, step, call) or _accepted_report_valid(run, step, call))
+    }
+    effects = proof[0].lifecycle(run.run_id).get("effects", [])
+    return (
+        any(call.status == "running" for call in run.tool_calls)
+        or not known
+        or not isinstance(effects, list)
+        or any(not isinstance(effect, str) or effect not in known for effect in effects)
+    )
+
+
+def _sample(run: AgentRun, repository: AgentRunRepository | None = None) -> dict[str, Any] | None:
     history = _history(run)
     baseline = _baseline(run)
     if not history or baseline is None:
@@ -288,7 +334,7 @@ def _sample(run: AgentRun) -> dict[str, Any] | None:
         candidate = recovery_learning_candidate(run)
     except RedecompositionBlocked:
         pass
-    uncertain = _uncertain(run)
+    uncertain = _uncertain(run) or _stopped_unknown_result(repository, run)
     independent_effect = False
     receipts = []
     for step in steps:
@@ -494,6 +540,7 @@ def _adverse(
     sample: dict[str, Any],
     rows: list[AgentRun],
     samples: dict[str, dict[str, Any]],
+    repository: AgentRunRepository | None = None,
 ) -> str:
     from app.infrastructure.xiaox.receipts import _pending_step
 
@@ -525,7 +572,11 @@ def _adverse(
                 # permission to pretend the adopted execution did not happen.
                 return run.run_id
             observed = samples.get(run.run_id)
-            if _uncertain(run) or _adopted_outcome_unverified(run, history):
+            if (
+                _uncertain(run)
+                or _stopped_unknown_result(repository, run)
+                or _adopted_outcome_unverified(run, history)
+            ):
                 return run.run_id
             if run.status in {
                 "completed",
@@ -570,6 +621,7 @@ def _qualified(
     run: AgentRun,
     rows: list[AgentRun],
     samples: dict[str, dict[str, Any]],
+    repository: AgentRunRepository | None = None,
 ) -> dict[str, Any]:
     sample = samples.get(run.run_id)
     state = _evaluation(run)
@@ -590,7 +642,7 @@ def _qualified(
         or promotion.get("policy_version") != state.get("policy_version")
         or promotion.get("strategy_digest") != sample["strategy_digest"]
         or promotion.get("basis_digest") != sample["basis_digest"]
-        or _adverse(run, sample, rows, samples)
+        or _adverse(run, sample, rows, samples, repository)
     ):
         return {}
     score = _score(sample, samples)
@@ -615,10 +667,14 @@ def _reconcile_source(
             return
         if attempt:
             rows = _rows(repository, source)
-            samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
+            samples = {
+                row.run_id: sample
+                for row in rows
+                if (sample := _sample(row, repository)) is not None
+            }
         else:
             rows = [source if row.run_id == source_id else row for row in rows]
-        sample = _sample(source)
+        sample = _sample(source, repository)
         previous = _evaluation(source)
         if previous.get("withdrawn") is True or previous.get("status") == "withdrawn":
             return
@@ -660,7 +716,7 @@ def _reconcile_source(
                 or promotion.get("basis_digest") != sample["basis_digest"]
             ):
                 reason = "source_lineage_changed"
-            elif promotion and _adverse(source, sample, rows, samples):
+            elif promotion and _adverse(source, sample, rows, samples, repository):
                 reason = "adopted_outcome_unverified"
             elif promotion and (not score["qualified"] or _invalidated(sample, rows)):
                 reason = "holdout_evidence_no_longer_qualifies"
@@ -699,7 +755,7 @@ def _reconcile_source(
                     advice
                     for row in rows
                     if row.run_id != source_id
-                    and (advice := _qualified(row, rows, samples))
+                    and (advice := _qualified(row, rows, samples, repository))
                     and advice.get("basis_digest") == sample["basis_digest"]
                 ],
                 key=lambda advice: (str(advice.get("promoted_at") or ""), advice["candidate_id"]),
@@ -765,7 +821,9 @@ def observe_recovery_learning(
     if current is None or _scope(current) != _scope(committed_run):
         return {}
     rows = _rows(repository, current)
-    samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
+    samples = {
+        row.run_id: sample for row in rows if (sample := _sample(row, repository)) is not None
+    }
     sources = sorted(
         (
             row
@@ -786,6 +844,56 @@ def observe_recovery_learning(
     return copy.deepcopy(_evaluation(saved)) if saved is not None else {}
 
 
+def reconcile_recovery_learning(*, repository, stopped=None, cursor=None, limit=10) -> int:
+    """Repair missed advice observations on the existing dispatcher's outcome worker."""
+    from sqlalchemy import and_, or_
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.db.models.agent import AgentRunRecord
+
+    if not isinstance(repository, SQLAlchemyAgentRunRepository) or (stopped and stopped()):
+        return 0
+    repository._ensure_schema()
+    with repository._session_scope(read_only=True) as db:
+        query = db.query(AgentRunRecord.updated_at, AgentRunRecord.run_id)
+        if cursor:
+            query = query.filter(
+                or_(
+                    AgentRunRecord.updated_at > cursor["updated_at"],
+                    and_(
+                        AgentRunRecord.updated_at == cursor["updated_at"],
+                        AgentRunRecord.run_id > cursor["run_id"],
+                    ),
+                )
+            )
+        rows = (
+            query.order_by(AgentRunRecord.updated_at, AgentRunRecord.run_id)
+            .limit(max(1, min(int(limit), 100)))
+            .all()
+        )
+    if not rows and cursor is not None:
+        cursor.clear()
+    attempted = 0
+    for updated_at, run_id in rows:
+        if stopped and stopped():
+            break
+        try:
+            run = repository.get(run_id)
+            if run is not None and (
+                _history(run)
+                or _evaluation(run)
+                or _promotion(run)
+                or any(event.event_type == "recovery.strategy_adopted" for event in run.events)
+            ):
+                observe_recovery_learning(repository, run)
+                attempted += 1
+        except RECOVERABLE_ERRORS:
+            logger.warning("original recovery advice observation remains pending", exc_info=True)
+        if cursor is not None:
+            cursor.update(updated_at=updated_at, run_id=run_id)
+    return attempted
+
+
 def effective_recovery_strategy(
     repository: AgentRunRepository, failed_child: AgentRun
 ) -> dict[str, Any]:
@@ -794,7 +902,9 @@ def effective_recovery_strategy(
     if current is None or _scope(current) != _scope(failed_child):
         return {}
     rows = _rows(repository, current)
-    samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
+    samples = {
+        row.run_id: sample for row in rows if (sample := _sample(row, repository)) is not None
+    }
     reconciled = False
     for source in rows:
         state = _evaluation(source)
@@ -802,7 +912,7 @@ def effective_recovery_strategy(
         if (
             promotion
             and not _withdrawal_recorded(source, str(promotion["candidate_id"]))
-            and not _qualified(source, rows, samples)
+            and not _qualified(source, rows, samples, repository)
         ):
             # Lookup never promotes a shadow candidate. It only fences an
             # already-published recommendation through the original bounded CAS,
@@ -814,7 +924,9 @@ def effective_recovery_strategy(
         if current is None:
             return {}
         rows = _rows(repository, current)
-        samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
+        samples = {
+            row.run_id: sample for row in rows if (sample := _sample(row, repository)) is not None
+        }
     if (
         current.status not in {"failed", "blocked", "timed_out"}
         or _uncertain(current)
@@ -824,7 +936,7 @@ def effective_recovery_strategy(
     advice = [
         qualified
         for row in rows
-        if (qualified := _qualified(row, rows, samples))
+        if (qualified := _qualified(row, rows, samples, repository))
         and qualified.get("basis_digest") == baseline["basis_digest"]
     ]
     return max(

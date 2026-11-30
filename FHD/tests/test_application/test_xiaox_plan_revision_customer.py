@@ -303,10 +303,11 @@ def _exercise_business_replacement(
         if fail_replacement:
             assert replacement_failure_mode in {"no_effect", "unknown", "qc_rejected"}
             from app.application.customer_creation_receipt import CUSTOMER_CREATE_RECEIPTS
+            from app.application.facades import tools_facade
             from app.domain.task_lifecycle.control import SessionBook
             from app.domain.task_lifecycle.results import execution_result_outcome_unknown
 
-            actual_dispatch = tool_executor.execute_registered_workflow_tool
+            actual_dispatch = tools_facade.execute_registered_workflow_tool
             actual_read = SessionBook.get
             written, unavailable_reads = [], []
 
@@ -349,7 +350,7 @@ def _exercise_business_replacement(
                         "these fault ports bind the original customer receipt"
                     )
                     injection.setattr(
-                        tool_executor,
+                        tools_facade,
                         "execute_registered_workflow_tool",
                         dispatch_then_lose_receipt,
                     )

@@ -646,7 +646,8 @@ class SQLAlchemyTaskExecutionRepository:
                 return None
             from app.application.agent_orchestrator.budget import observe_queue_time
 
-            observe_queue_time(db, existing, now=now, finished=require_claim)
+            if observe_queue_time(db, existing, now=now, finished=require_claim):
+                raise ValueError("queue activity child ownership changed")
             # The lifecycle and open-effect log belong to the winning transition.
             # A rejected/expired worker must not publish lifecycle history or
             # erase the replacement worker's unresolved business effects.
