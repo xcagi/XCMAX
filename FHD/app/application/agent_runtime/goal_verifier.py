@@ -50,6 +50,9 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     model_unsettled,
     receipt_state,
 )
+from app.domain.task_lifecycle.agent_runtime_results import (
+    review_evidence_view as _review_evidence_view,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
@@ -113,70 +116,6 @@ def language_continuity_feedback(request: dict[str, Any], response: str) -> str:
 
 def _finish_report(report: dict[str, Any]) -> dict[str, Any]:
     return {**report, "report_digest": canonical_digest(report)}
-
-
-def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Send outcome facts once; keep full receipts for host-side verification."""
-    view = []
-    for row in rows:
-        receipt = row["receipt"]
-        verification = receipt.get("verification") or {}
-        calls = []
-        for call in receipt.get("tool_calls") or []:
-            item = {
-                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
-            }
-            if call.get("params") != row.get("params"):
-                item["params"] = call.get("params")
-            calls.append(item)
-        view.append(
-            {
-                "evidence_id": row["evidence_id"],
-                "tool_id": row["tool_id"],
-                "action": row["action"],
-                "params": row["params"],
-                "read_only": row["read_only"],
-                "state": row["state"],
-                "receipt": {
-                    key: receipt.get(key)
-                    for key in (
-                        "success",
-                        "verified",
-                        "status",
-                        "message",
-                        "pending_approval",
-                        "needs_user_input",
-                        "reconciliation_required",
-                    )
-                }
-                | {
-                    "verification": {
-                        "status": verification.get("status"),
-                        "accepted": verification.get("accepted"),
-                        "steps": [
-                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
-                            for step in verification.get("steps") or []
-                        ],
-                    },
-                    "tool_calls": calls,
-                    "artifacts": [
-                        {
-                            key: artifact.get(key)
-                            for key in (
-                                "artifact_id",
-                                "artifact_type",
-                                "name",
-                                "uri",
-                                "mime_type",
-                            )
-                        }
-                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
-                        for artifact in receipt.get("artifacts") or []
-                    ],
-                },
-            }
-        )
-    return view
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
