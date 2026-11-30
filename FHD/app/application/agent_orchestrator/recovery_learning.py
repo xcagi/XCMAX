@@ -332,15 +332,23 @@ def _evaluation(run: AgentRun) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _promotion(run: AgentRun, candidate_id: str) -> dict[str, Any]:
+def _promotion(run: AgentRun, candidate_id: str = "") -> dict[str, Any]:
     return next(
         (
-            event.data
+            {**event.data, "promoted_at": event.created_at}
             for event in reversed(run.events)
             if event.event_type == "recovery.strategy_promoted"
-            and event.data.get("candidate_id") == candidate_id
+            and (not candidate_id or event.data.get("candidate_id") == candidate_id)
         ),
         {},
+    )
+
+
+def _withdrawal_recorded(run: AgentRun, candidate_id: str) -> bool:
+    return any(
+        event.event_type == "recovery.strategy_withdrawn"
+        and event.data.get("candidate_id") == candidate_id
+        for event in run.events
     )
 
 
@@ -486,6 +494,8 @@ def _qualified(
     if (
         not promotion
         or promotion.get("policy_version") != state.get("policy_version")
+        or promotion.get("strategy_digest") != sample["strategy_digest"]
+        or promotion.get("basis_digest") != sample["basis_digest"]
         or _adverse(run, sample, rows, samples)
     ):
         return {}
@@ -519,7 +529,22 @@ def _reconcile_source(
         if previous.get("withdrawn") is True or previous.get("status") == "withdrawn":
             return
         promotion = _promotion(source, str(previous.get("candidate_id") or ""))
-        reason = ""
+        if promotion and _withdrawal_recorded(source, str(promotion["candidate_id"])):
+            return
+        missing_qualification = not previous and bool(promotion)
+        if missing_qualification:
+            # Preserve the original promotion's identity when its current
+            # evidence can no longer be reconstructed. A generic reflection
+            # ledger has no such original run event and grants no authority.
+            previous = {
+                key: promotion.get(key)
+                for key in (
+                    "candidate_id", "policy_version", "source_run_id", "strategy_digest",
+                    "basis_digest", "evaluation_digest", "promoted_at",
+                )
+            }
+            previous.update(advisory_only=True, previous_candidate_id="")
+        reason = "source_qualification_missing" if missing_qualification else ""
         score: dict[str, Any] = {}
         if sample is None or sample["success"] is not True or not sample["candidate"]:
             if not promotion:
@@ -528,7 +553,13 @@ def _reconcile_source(
         else:
             samples = {**samples, source_id: sample}
             score = _score(sample, samples)
-            if promotion and previous.get("candidate_id") != sample["candidate"]["candidate_id"]:
+            if promotion and (
+                previous.get("candidate_id") != sample["candidate"]["candidate_id"]
+                or previous.get("policy_version") != promotion.get("policy_version")
+                or previous.get("strategy_digest") != sample["strategy_digest"]
+                or promotion.get("strategy_digest") != sample["strategy_digest"]
+                or promotion.get("basis_digest") != sample["basis_digest"]
+            ):
                 reason = "source_lineage_changed"
             elif promotion and _adverse(source, sample, rows, samples):
                 reason = "adopted_outcome_unverified"
@@ -627,6 +658,7 @@ def observe_recovery_learning(
                 and sample["success"] is True
             )
             or _evaluation(row).get("status") in {"active", "withdrawn"}
+            or _promotion(row)
         ),
         key=lambda row: (samples.get(row.run_id, {}).get("finished_at", ""), row.run_id),
     )
@@ -639,18 +671,38 @@ def observe_recovery_learning(
 def effective_recovery_strategy(
     repository: AgentRunRepository, failed_child: AgentRun
 ) -> dict[str, Any]:
-    """Read qualified advice; generic reflection stages and model flags are ignored."""
+    """Read qualified advice and durably withdraw invalid existing qualifications."""
     current = repository.get(failed_child.run_id)
+    if current is None or _scope(current) != _scope(failed_child):
+        return {}
+    rows = _rows(repository, current)
+    samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
+    reconciled = False
+    for source in rows:
+        state = _evaluation(source)
+        promotion = _promotion(source, str(state.get("candidate_id") or ""))
+        if (
+            promotion
+            and not _withdrawal_recorded(source, str(promotion["candidate_id"]))
+            and not _qualified(source, rows, samples)
+        ):
+            # Lookup never promotes a shadow candidate. It only fences an
+            # already-published recommendation through the original bounded CAS,
+            # so unknown evidence cannot disappear and silently revive advice.
+            _reconcile_source(repository, source.run_id, rows, samples)
+            reconciled = True
+    if reconciled:
+        current = repository.get(failed_child.run_id)
+        if current is None:
+            return {}
+        rows = _rows(repository, current)
+        samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
     if (
-        current is None
-        or _scope(current) != _scope(failed_child)
-        or current.status not in {"failed", "blocked", "timed_out"}
+        current.status not in {"failed", "blocked", "timed_out"}
         or _uncertain(current)
         or (baseline := _baseline(current)) is None
     ):
         return {}
-    rows = _rows(repository, current)
-    samples = {row.run_id: sample for row in rows if (sample := _sample(row)) is not None}
     advice = [
         qualified
         for row in rows
