@@ -1087,12 +1087,14 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
             if outcome == "foreign_parent":
                 child.metadata["runtime_context"]["parent_run_id"] = "unrelated"
             if outcome == "foreign_mod":
+                # This hint is not the sealed Mod identity frozen by the SQL guard.
+                # The independent child readback must still reject its mismatch.
                 child.metadata["runtime_context"]["mod_id"] = "unrelated"
             if outcome == "foreign_task":
                 child.metadata["runtime_context"]["parent_task_id"] = "unrelated"
             if outcome == "foreign_employee":
                 child.metadata["runtime_context"]["employee_id"] = "unrelated"
-            if outcome in {"foreign_parent", "foreign_mod", "foreign_task"}:
+            if outcome in {"foreign_parent", "foreign_task"}:
                 with pytest.raises(ValueError, match="resource delegation identity cannot change"):
                     entry.repository.save(child)
                 assert entry.repository.get(child.run_id).to_dict() == original_child

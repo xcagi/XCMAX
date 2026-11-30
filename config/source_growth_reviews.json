@@ -1273,6 +1273,18 @@
       "follow_up": "本记录是精确源码增长请求，不是批准；须独立人类架构审查及 Grok Bot / Dot 主序列处理，经唯一整合 PR #3809 合入后再核运行版本和 H06 原业务证据。",
       "review_owner": "@42433422"
     },
+    "FHD/app/fastapi_routes/admin_control/employee_run.py": {
+      "base_file": "FHD/app/fastapi_routes/admin_control/employee_run.py",
+      "base_blob": "f1061d0df612bef2ba80fbf7e6d5135de5a592bd",
+      "head_blob": "9215e41ea6b1bcbf44b4da00a24935240549acd0",
+      "before_lines": 687,
+      "after_lines": 807,
+      "reason": "G02/H 在原管理员员工入口建立冻结合同、原 SQL 资源准入和真实子调用身份，首次 ACK 保持原始，后续业务状态由独立读回投影。",
+      "boundary": "保留原 actor/tenant/permission/publication/idempotency/CAS/queue 门禁；unknown/manual 不被子成功清除，无第二执行器或虚构完成回执。",
+      "validation": "test_admin_employee_admission.py 原26场景、ACK不变、unknown前后时序与PostgreSQL同源用例；新候选正式 CI 与真实业务验收仍待完成。",
+      "follow_up": "本记录是精确源码增长请求，不是批准；须独立人类架构审查及 Grok Bot / Dot 主序列处理，经唯一整合 PR #3809 合入后再核运行版本和 H06 原业务证据。",
+      "review_owner": "@42433422"
+    },
     "FHD/app/infrastructure/workflow/langgraph_construction.py": {
       "base_file": "FHD/app/infrastructure/workflow/langgraph_construction.py",
       "base_blob": "dd3aab9cbf2760e6537bb43472bf6a75a8681628",

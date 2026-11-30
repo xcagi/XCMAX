@@ -319,9 +319,16 @@ def _record_execution_receipt(
             "requires_reconciliation": True,
         }
     state = execution_result_pending_state(raw) or _payload_status(raw)
-    acknowledged = known_child and not execution_result_outcome_unknown(raw, include_execution=True)
-    call.status = "completed" if acknowledged or state == "completed" else "failed"
-    call.finished_at = utc_now_iso()
+    uncertain = execution_result_outcome_unknown(raw, include_execution=True)
+    acknowledged = known_child and not uncertain
+    terminal = not uncertain and state in {"completed", "failed", "cancelled", "rejected"}
+    if acknowledged or terminal:
+        call.status = "completed" if acknowledged or state == "completed" else "failed"
+        call.finished_at = utc_now_iso()
+    else:
+        # An unfinished receipt without a bound child does not end the invocation.
+        call.status = "running"
+        call.finished_at = None
     bind_execution_receipt(call)
     _settle_receipt(run, result)
     run.add_event("employee.receipt", "原员工调用回执已返回", {"execution_state": state})
