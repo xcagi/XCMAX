@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from scripts.ci.backend_shards import seal
-from scripts.ci.pr_test_scope import build_scope
+from scripts.ci.pr_test_scope import build_scope, matches
 from scripts.ci.trusted_backend_controls import run_controls, verify_controls
 from tests.test_ci.test_pr_test_scope import (
     FHD,
@@ -41,6 +41,89 @@ def controls_repo(merge_repo):
     git(root, "add", "FHD/config", "FHD/tests")
     git(root, "commit", "-qm", "main adopts an original security control and fixture")
     return root
+
+
+def _reviewed_source_scope(root, source_path, consumer):
+    catalog_path = root / "FHD/config/ci_test_scopes.json"
+    catalog = json.loads(catalog_path.read_text())
+    reviewed = json.loads((FHD / "config/ci_test_scopes.json").read_text())
+    groups = [group for group in reviewed["groups"] if matches(source_path, group["paths"])]
+    assert len(groups) == 1
+    catalog["groups"].extend(groups)
+    catalog_path.write_text(json.dumps(catalog))
+    for name, text in {
+        source_path: "{}\n",
+        "FHD/" + consumer: "def test_original_consumer(): assert True\n",
+    }.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git(root, "add", "FHD")
+    git(root, "commit", "-qm", "main independently reviews source and original consumers")
+    return groups[0]["name"]
+
+
+@pytest.mark.parametrize(
+    "source_path,consumer",
+    [
+        (
+            "FHD/assets/contracts/openapi.json",
+            "tests/test_dev/test_neuro_bus_events_ssot.py",
+        ),
+        (
+            "FHD/tests/fixtures/goal_verification_task.py",
+            "tests/test_application/test_goal_verification_task.py",
+        ),
+        (
+            "FHD/tests/fixtures/xiaox_goal_review.py",
+            "tests/test_neuro_bus/test_online_learner.py",
+        ),
+    ],
+)
+def test_reviewed_goal_and_event_sources_select_unchanged_consumers(
+    controls_repo, source_path, consumer
+):
+    root = controls_repo
+    group = _reviewed_source_scope(root, source_path, consumer)
+    git(root, "checkout", "-qb", "source-only-change")
+    (root / source_path).write_text('{"revision": 1}\n')
+    root, head, source = merge_branch(root, "source-only-change")
+    scope = build_scope(root, source, head)
+    assert scope["paths"] == {source_path: [group]}
+    assert set(scope["lanes"]["backend"]["tests"]) == {consumer, "tests/test_core.py"}
+    assert scope["trusted_backend_controls"]["tests"] == ["tests/test_core.py"]
+    assert scope["trusted_backend_controls"]["reusable"] is (
+        not source_path.startswith("FHD/tests/")
+    )
+
+
+def test_reviewed_future_goal_consumer_is_selected_after_its_original_addition(controls_repo):
+    root = controls_repo
+    source_path = "FHD/tests/fixtures/xiaox_goal_review.py"
+    original = "tests/test_application/test_goal_verification_task.py"
+    future = "tests/test_application/test_goal_obligation_inventory.py"
+    group = _reviewed_source_scope(root, source_path, original)
+    assert not (root / "FHD" / future).exists()
+    git(root, "checkout", "-qb", "first-fixture-change")
+    (root / source_path).write_text('{"revision": 1}\n')
+    root, head, source = merge_branch(root, "first-fixture-change")
+    # An approved ordinary selector may precede its test; it grants no control exemption.
+    initial = build_scope(root, source, head)
+    assert set(initial["lanes"]["backend"]["tests"]) == {original, "tests/test_core.py"}
+    (root / "FHD" / future).write_text("def test_new_consumer(): assert True\n")
+    git(root, "add", "FHD/" + future)
+    git(root, "commit", "-qm", "main accepts the later original goal consumer")
+    git(root, "checkout", "-qb", "later-fixture-change")
+    (root / source_path).write_text('{"revision": 2}\n')
+    root, head, source = merge_branch(root, "later-fixture-change")
+    scope = build_scope(root, source, head)
+    assert scope["paths"] == {source_path: [group]}
+    assert set(scope["lanes"]["backend"]["tests"]) == {
+        original,
+        future,
+        "tests/test_core.py",
+    }
+    assert scope["trusted_backend_controls"]["tests"] == ["tests/test_core.py"]
 
 
 def candidate(root, fault):
@@ -315,3 +398,112 @@ def test_postgres_control_is_blocking_in_its_own_execution_environment(
         monkeypatch.delenv("PG_CONTROL_AVAILABLE", raising=False)
         with pytest.raises(ValueError, match="Every mandatory PostgreSQL control"):
             run_controls(root, root / "postgres-evidence", "postgresql")
+
+
+def _install_reviewed_catalog(root):
+    raw = (FHD / "config/ci_test_scopes.json").read_bytes()
+    (root / "FHD/config/ci_test_scopes.json").write_bytes(raw)
+    # Keep the actual original controls when the real catalog requires them.
+    for names in json.loads(raw).get("mandatory_controls", {}).values():
+        for name in names:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((FHD.parent / name).read_bytes())
+
+
+def test_reviewed_dependency_and_execution_graph_mappings_select_existing_consumers(merge_repo):
+    root, _, _ = merge_repo
+    changes = {
+        "app/application/workflow/dependency_contracts.py": "tests/application/test_plan_graph_execution_contract.py",
+        "app/application/workflow/ports/__init__.py": "tests/test_di/test_workflow_composition.py",
+        "app/application/workflow/ready_batch_optimizer.py": "tests/test_application/test_workflow_parallel.py",
+        "app/application/workflow/resource_policy.py": "tests/test_application/test_workflow_parallel.py",
+        "app/application/workflow/workflow_types.py": "tests/test_application/test_workflow_state_schema.py",
+        "app/infrastructure/workflow/langgraph_runtime.py": "tests/test_application/test_workflow_conditional_edges.py",
+        "frontend/src/components/employeeWorkspace/EmployeeWorkspaceLoopConsole.vue": "frontend/src/components/employeeWorkspace/EmployeeWorkspaceLoopConsole.test.ts",
+        "frontend/src/components/employeeWorkspace/TaskExecutionGraph.vue": "frontend/src/components/employeeWorkspace/TaskExecutionGraph.test.ts",
+        "frontend/src/components/employeeWorkspace/executionGraph.ts": "frontend/src/components/employeeWorkspace/executionGraph.test.ts",
+        "frontend/src/utils/agentRunTraceToMermaid.ts": "frontend/src/utils/agentRunTraceToMermaid.test.ts",
+    }
+    # The real catalog is approved on the first parent, before production changes.
+    for name in set(changes.values()):
+        assert (FHD / name).is_file(), "required consumers must exist on this governance branch"
+        target = root / "FHD" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            "// existing consumer\n" if name.endswith(".ts") else "# existing consumer\n"
+        )
+    for name in ("vitest.config.js", "package.json", "package-lock.json", "vitest.polyfill.cjs"):
+        (root / "FHD/frontend" / name).write_text("{}\n")
+    _install_reviewed_catalog(root)
+    git(root, "add", "FHD/config/ci_test_scopes.json", "FHD/tests", "FHD/frontend")
+    git(root, "commit", "-qm", "independently reviewed dependency scope")
+    git(root, "checkout", "-qb", "dependency-consumer-change")
+    for name in changes:
+        target = root / "FHD" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("changed production source\n")
+    root, head, source = merge_branch(root, "dependency-consumer-change")
+    scope = build_scope(root, source, head)
+    for name, consumer in changes.items():
+        frontend = name.startswith("frontend/")
+        group = "task-workspace" if frontend else "plan-graph-failure-continuity"
+        assert scope["paths"]["FHD/" + name] == [group]
+        lane = "frontend" if frontend else "backend"
+        assert consumer.removeprefix("frontend/") in scope["lanes"][lane]["tests"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "group"),
+    [
+        ("FHD/app/infrastructure/workflow/checkpoint_bridge.py", "plan-graph-failure-continuity"),
+        ("FHD/app/domain/task_lifecycle/execution_migration.py", "agent-runtime"),
+        ("FHD/app/infrastructure/xiaox/plan_migrations.py", "agent-runtime"),
+    ],
+)
+def test_reviewed_checkpoint_scope_preserves_recovery_and_migration_consumers(
+    merge_repo, changed, group
+):
+    root, _, _ = merge_repo
+    checkpoint = {
+        "tests/test_infrastructure/test_checkpoint_bridge.py",
+        "tests/test_application/test_workflow_checkpoint.py",
+        "tests/test_application/test_workflow_checkpoint_db.py",
+        "tests/test_application/test_native_task_recovery.py",
+        "tests/test_application/test_native_task_recovery_receipts.py",
+    }
+    assert all((FHD / name).is_file() for name in checkpoint)
+    checkpoint |= {
+        "tests/test_infrastructure/test_checkpoint_reference_validation.py",
+        "tests/test_application/test_xiaox_plan_migrations.py",
+        "tests/test_application/test_xiaox_migration_storage.py",
+    }
+    migrations = {
+        "tests/test_domain/test_execution_migration.py",
+        "tests/test_domain/test_hierarchy_forward_repair.py",
+        "tests/test_infrastructure/test_checkpoint_reference_validation.py",
+        "tests/test_infrastructure/test_xiaox_receipt_definite_failure.py",
+        "tests/test_application/test_xiaox_plan_migrations.py",
+        "tests/test_application/test_xiaox_migration_storage.py",
+        "tests/test_application/test_xiaox_migration_receipts.py",
+        "tests/test_application/test_xiaox_forward_repair.py",
+    }
+    # Model a later source-only change after reviewed mappings and tests land.
+    # These inert files prove selection, never claim execution of business tests.
+    for name in checkpoint | migrations:
+        target = root / "FHD" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# scope selection fixture\n")
+    _install_reviewed_catalog(root)
+    git(root, "add", "FHD/config/ci_test_scopes.json", "FHD/tests")
+    git(root, "commit", "-qm", "reviewed continuity scope and consumer inventory")
+    git(root, "checkout", "-qb", "continuity-source-change")
+    target = root / changed
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("# changed continuity source\n")
+    root, head, source = merge_branch(root, "continuity-source-change")
+    scope = build_scope(root, source, head)
+    expected = checkpoint if group == "plan-graph-failure-continuity" else migrations
+    assert scope["paths"] == {changed: [group]}
+    assert expected <= set(scope["lanes"]["backend"]["tests"])
+    assert "tests/test_core.py::test_core" in scope["required_backend_nodes"]
