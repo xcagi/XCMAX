@@ -22,7 +22,7 @@ jobs:
       SOURCE_TREE: 93b107c6c59bed4fc9e8871111b5a9574e0f01df
       EXPECTED_MAIN: dd83f485e74fd809fdf31ff0407486bd70839285
       EXPECTED_TARGET: 8c230e008c5cde990cb674fd0894f02d4419f193
-      TARGET_BRANCH: codex/c12ae5a093ef/root
+      TARGET_BRANCH: codex/engineering-state-lifecycle-20261130
     steps:
       - name: Checkout integration trigger
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
