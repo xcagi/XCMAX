@@ -231,11 +231,11 @@
         ref="chatSender"
         class="input-wrapper chat-composer"
         variant="updown"
-        :custom-style="{ minHeight: '1.55em', maxHeight: '9.3em' }"
+        :custom-style="{ minHeight: 'calc(1.55em + 14px)', maxHeight: 'calc(9.3em + 14px)', padding: '0' }"
         :placeholder="inputPlaceholder"
         @compositionstart.capture="composerIme.compositionStart"
         @compositionend.capture="composerIme.compositionEnd"
-        @keydown.capture="protectComposerEnter"
+        @keydown.capture="protectComposerKeyboard"
         @change="readComposerText"
         @submit="sendMessage"
       >
@@ -1071,9 +1071,15 @@ const sendQuick = (text: string) => {
   })
 }
 
-function protectComposerEnter(event: KeyboardEvent) {
+function protectComposerKeyboard(event: KeyboardEvent) {
   const input = chatSender.value?.getSender()?.chatElement.richText
-  if (event.key !== 'Enter' || !(event.target instanceof Node) || !input?.contains(event.target)) return
+  if (!(event.target instanceof Node) || !input?.contains(event.target)) return
+  // The editor's text-jump handler consumes Tab; preserve native focus navigation.
+  if (event.key === 'Tab') {
+    event.stopPropagation()
+    return
+  }
+  if (event.key !== 'Enter') return
   // XSender owns Shift+Enter line breaks; IME confirmation and modified Enter must not submit.
   if (composerIme.shouldSuppressEnter(event) || event.ctrlKey || event.altKey || event.metaKey) {
     event.stopPropagation()
@@ -1137,18 +1143,30 @@ function emitSwitchView(view: string) {
   position: relative;
 }
 
-.chat-composer {
+.chat-composer.elx-x-sender,
+.chat-composer.elx-x-sender:focus-within {
   border-radius: 14px;
   background: var(--xc-color-surface);
   box-shadow: var(--xc-shadow-sm);
   &::after { content: none; }
 }
 
-.chat-composer :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
-.chat-composer :deep(.elx-x-sender__updown-action-list) {
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content.elx-x-sender__content--variant-updown .elx-x-sender__updown-action-list) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__prefix),
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__action-list) { height: auto; padding-left: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room) { min-height: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat) {
+  font-size: 16px;
+  line-height: 1.55;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-placeholder-wrap) {
+  padding: 7px 3px;
+  font-weight: 400;
 }
 
 .composer-primary-actions {
@@ -1163,13 +1181,16 @@ function emitSwitchView(view: string) {
   padding: 7px 3px;
   font-size: 16px;
   line-height: 1.55;
+  color: var(--el-text-color-primary);
   caret-color: var(--xc-color-primary);
 }
 
-.chat-composer :deep(#messageInput:focus-visible) {
+/* Draw the original outline outside the editor's scrolling viewport as well. */
+.chat-composer :deep(#messageInput:focus-visible),
+.chat-composer :deep(.chat-rich-text:has(#messageInput:focus-visible)) {
   outline: var(--xc-token-focus-ring-width, 3px) solid var(--xc-color-primary);
   outline-offset: 2px;
-  box-shadow: var(--app-focus-ring);
+  box-shadow: none;
 }
 
 .composer-attachments {

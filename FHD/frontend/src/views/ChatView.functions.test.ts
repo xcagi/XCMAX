@@ -493,12 +493,28 @@ describe('ChatView composer keyboard', () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
     await wrapper.getComponent(XSender).vm.getSender()!.setText('测试')
+    // Dispatching a synthetic key does not place the browser caret in this editor.
+    wrapper.getComponent(XSender).vm.focus('last')
+    expect(input.element.contains(window.getSelection()?.focusNode ?? null)).toBe(true)
     const event = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
     await flushPromises()
     expect(event.preventDefault).toHaveBeenCalled()
     await vi.waitFor(() => expect(wrapper.getComponent(XSender).vm.getModelValue().text).toBe('测试\n'))
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('Tab 与 Shift+Tab 保留浏览器焦点导航（shift=%s）', async (shiftKey) => {
+    const { wrapper } = await mountChatView()
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    await sender.setText('保留原草稿')
+    const event = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey, bubbles: true, cancelable: true })
+    wrapper.get('#messageInput').element.dispatchEvent(event)
+    await flushPromises()
+    expect(event.defaultPrevented).toBe(false)
+    expect(sender.getText()).toBe('保留原草稿')
     expect(mockChatSendMessage).not.toHaveBeenCalled()
     wrapper.unmount()
   })
