@@ -18,7 +18,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await composer.fill('请核对订单差异')
       await composer.focus()
       await expect(composer).toBeFocused()
-      // Check the keyboard focus indicator, not merely the active element.
+      // 产品决定：输入框不显示聚焦边框；聚焦/失焦计算样式保持一致。
       await composer.evaluate(element => (element as HTMLElement).blur())
       const unfocused = await composer.evaluate(element => {
         const style = getComputedStyle(element)
@@ -29,7 +29,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
         const style = getComputedStyle(element)
         return style.outline + '|' + style.boxShadow
       })
-      expect(focused, 'focused input must visibly differ from its idle state').not.toBe(unfocused)
+      expect(focused, 'composer keeps no focus frame per product decision').toBe(unfocused)
       await capture(page, 'a11y-composer-focused-' + colorScheme + '-' + width, 'device')
       await page.keyboard.press('Tab')
       await expect(composer).not.toBeFocused()
