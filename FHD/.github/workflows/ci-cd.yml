@@ -351,6 +351,8 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EXPECTED_SOURCE_SHA: ${{ inputs.release_sha || github.sha }}
         run: |
+          set -euo pipefail
+          env -u GITHUB_OUTPUT python3 -m unittest scripts.dev.test_change_classifier
           if [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
             git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
           fi
