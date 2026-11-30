@@ -28,12 +28,19 @@ from app.domain.task_lifecycle.results import execution_result_proven_not_execut
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import (
+    complete_original_goal,
+    goal,
+    original_goal_runtime_config,
+    review,
+)
 from tests.test_application.test_tool_execution_deadline import isolated_circuit_state as isolated_circuit_state
 from tests.test_application.test_xiaox_plan_revision_workbook import _revision_arguments
 from tests.test_application.test_xiaox_tools import _bind_goal, _invoke
 
 _ORIGINAL = "def total(values):\n    return 0\n"
 _FIXED = "def total(values):\n    return sum(values)\n"
+_INTERMEDIATE = "def total(values):\n    return sum(values) + 1\n"
 _SOURCE = "FHD/app/total.py"
 _TEST = "FHD/tests/test_total.py"
 
@@ -79,7 +86,8 @@ def development_runtime(trusted_actor, monkeypatch, tmp_path, request, isolated_
     _bind_goal(parent)
     repository.save(parent)
     store = XiaoxBindingStore(repository)
-    grant = store.create(parent.run_id)
+    goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")
+    grant = store.create(parent.run_id, runtime_config=goal_runtime.runtime_config)
 
     def orchestrator(repo):
         return AgentOrchestrator(
@@ -136,6 +144,7 @@ def development_runtime(trusted_actor, monkeypatch, tmp_path, request, isolated_
         yield SimpleNamespace(
             root=root, actor=actor, repository=repository, queue=queue, parent=parent,
             store=store, grant=grant, bridge=bridge, operation=operation,
+            goal_runtime=goal_runtime,
             invoke=invoke, approve=approve, execute_claim=execute_claim, evidence=evidence,
         )
     finally:
@@ -148,18 +157,19 @@ def _assert_uneffected(state):
     assert not list(state.root.glob(".xcagi/development/*.xml"))
 
 
-def test_native_development_revision_uses_real_git_files_pytest_and_new_approvals(
-    development_runtime, monkeypatch
-):
+def _prepared_development_revision(state, monkeypatch):
     from app.application.agent_orchestrator import tool_executor
+    from app.application.agent_orchestrator.verification_development import development_approval_scope
 
-    state = development_runtime
     params = state.operation("write_file")
     original_guard = tool_executor._validate_local_mutation_input
 
     def reject_original(tool, action, payload):
         if (tool, action) == ("employee", "execute") and payload == params:
-            return {"success": False, "error_code": "tool_unavailable", "message": "Original method refused before effect"}
+            return {
+                "success": False, "error_code": "tool_unavailable",
+                "message": "Original method refused before effect",
+            }
         return original_guard(tool, action, payload)
 
     receipt = state.invoke("original-development", params)
@@ -172,42 +182,86 @@ def test_native_development_revision_uses_real_git_files_pytest_and_new_approval
     original_call = copy.deepcopy(failed.tool_calls[0].to_dict())
     original_identity = failed.steps[0].step_id
     _assert_uneffected(state)
+    intermediate = state.operation("write_file")
+    intermediate["input"]["params"]["content"] = _INTERMEDIATE
     arguments = _revision_arguments(
         state, failed, "original-development", [
             ("inspect", state.operation("read_file")),
+            ("write_previous", intermediate),
             ("write", state.operation("write_file")),
             ("test", state.operation("run_pytest")),
         ]
     )
-    arguments["revision"]["reason"] = "Read original source, repair it once, and run the approved native test files"
+    arguments["revision"]["reason"] = (
+        "Read original source, preserve both approved versions, and test the final repair"
+    )
     arguments["revision"]["output_sources"] = {failed.steps[0].node_id: "write"}
     revised = state.bridge.invoke(state.grant.mcp_token, "revise_task_plan", arguments)
     assert revised["revision_committed"] is True and revised["verified"] is False
     state.execute_claim()
-    waiting_write = state.evidence("original-development")
-    assert waiting_write["pending_approval"] is True
+    waiting_first = state.evidence("original-development")
+    assert waiting_first["pending_approval"] is True
     child = state.repository.get(receipt["run_id"])
     active = active_plan_steps(child)
-    assert [step.node_id for step in active] == ["inspect", "write", "test"]
+    assert [step.node_id for step in active] == ["inspect", "write_previous", "write", "test"]
     assert active[0].status == "completed" and active[1].status == "waiting_user"
-    assert child.metadata["plan_revision"]["business_operation_step_ids"][active[1].step_id] == original_identity
+    assert child.metadata["plan_revision"]["business_operation_step_ids"][active[2].step_id] == original_identity
     assert child.tool_calls[0].to_dict() == original_call
     _assert_uneffected(state)
 
-    state.approve(waiting_write)
+    state.approve(waiting_first)
+    assert (state.root / _SOURCE).read_text() == _INTERMEDIATE
+    waiting_final = state.evidence("original-development")
+    assert waiting_final["pending_approval"] is True
+    first = state.repository.get(receipt["run_id"])
+    first_write = next(call for call in first.tool_calls if call.node_id == "write_previous")
+    assert first_write.metadata["verification"]["accepted"] is True
+    first_write = copy.deepcopy(first_write.to_dict())
+    assert [step.status for step in active_plan_steps(first)] == [
+        "completed", "completed", "waiting_user", "pending",
+    ]
+    assert not list(state.root.glob(".xcagi/development/*.xml"))
+
+    state.approve(waiting_final)
     waiting_test = state.evidence("original-development")
     assert waiting_test["pending_approval"] is True
     assert (state.root / _SOURCE).read_text() == _FIXED
     child = state.repository.get(receipt["run_id"])
-    assert [step.status for step in active_plan_steps(child)] == ["completed", "completed", "waiting_user"]
+    active = active_plan_steps(child)
+    assert [step.status for step in active] == [
+        "completed", "completed", "completed", "waiting_user",
+    ]
     assert not list(state.root.glob(".xcagi/development/*.xml"))
+    assert next(call for call in child.tool_calls if call.node_id == "write_previous").to_dict() == first_write
+    latest_write = next(call for call in child.tool_calls if call.node_id == "write")
+    assert latest_write.metadata["verification"]["accepted"] is True
+    frozen = development_approval_scope(child, active[-1])
+    assert frozen["source_files"] == [{
+        "path": _SOURCE, "exists": True,
+        "sha256": hashlib.sha256(_FIXED.encode()).hexdigest(),
+        "size_bytes": len(_FIXED.encode()),
+    }]
+    assert [item["call_id"] for item in frozen["source_receipts"]] == [latest_write.call_id]
+    assert first_write["call_id"] != latest_write.call_id
+    return SimpleNamespace(
+        child=child, params=params, original_call=original_call,
+        first_write=first_write, waiting_test=waiting_test,
+    )
 
-    completed = state.approve(waiting_test)
+
+@pytest.mark.parametrize("final_state", ["complete", "source_changed", "junit_changed", "goal_unmet"])
+def test_native_development_revision_uses_real_git_files_pytest_and_new_approvals(
+    development_runtime, monkeypatch, final_state
+):
+    state = development_runtime
+    prepared = _prepared_development_revision(state, monkeypatch)
+    completed = state.approve(prepared.waiting_test)
     assert completed.status == "completed", completed.to_dict()
     evidence = state.evidence("original-development")
     assert evidence["verified"] is True, evidence
-    assert len(completed.tool_calls) == 4
-    assert completed.tool_calls[0].to_dict() == original_call
+    assert len(completed.tool_calls) == 5
+    assert completed.tool_calls[0].to_dict() == prepared.original_call
+    assert next(call for call in completed.tool_calls if call.node_id == "write_previous").to_dict() == prepared.first_write
     assert state.repository.get(state.parent.run_id).status == "running"
     pytest_call = completed.tool_calls[-1]
     actual = pytest_call.output["data"]["development_evidence"]
@@ -219,9 +273,9 @@ def test_native_development_revision_uses_real_git_files_pytest_and_new_approval
     assert report.is_file() and b'xcagi_development_cases' in report.read_bytes()
     assert actual["report"]["sha256"] == hashlib.sha256(report.read_bytes()).hexdigest()
     assert _git(state.root, "diff", "HEAD", "--", _SOURCE)
-    assert state.invoke("original-development", params)["verified"] is True
+    assert state.invoke("original-development", prepared.params)["verified"] is True
     replay = state.repository.get(completed.run_id)
-    assert len(replay.tool_calls) == 4 and (state.root / _SOURCE).read_text() == _FIXED
+    assert len(replay.tool_calls) == 5 and (state.root / _SOURCE).read_text() == _FIXED
 
     step = active_plan_steps(completed)[-1]
     context = {
@@ -230,11 +284,85 @@ def test_native_development_revision_uses_real_git_files_pytest_and_new_approval
         **task_execution_context(completed, step),
     }
     assert verify_step_result(run=completed, step=step, call=pytest_call, context=context)["accepted"]
-    (state.root / _SOURCE).write_text("def total(values):\n    return -1\n")
-    mismatch = verify_step_result(run=completed, step=step, call=pytest_call, context=context)
-    assert mismatch["status"] == "failed" and mismatch["code"] == "development_source_changed"
-    check = next(c for c in mismatch["checks"] if c["source"] == "development_readback")
-    assert check["evidence"]["expected"] != check["evidence"]["observed"]
+    if final_state == "source_changed":
+        (state.root / _SOURCE).write_text("def total(values):\n    return -1\n")
+        mismatch = verify_step_result(run=completed, step=step, call=pytest_call, context=context)
+        assert mismatch["status"] == "failed" and mismatch["code"] == "development_source_changed"
+        check = next(c for c in mismatch["checks"] if c["source"] == "development_readback")
+        assert check["evidence"]["expected"] != check["evidence"]["observed"]
+    elif final_state == "junit_changed":
+        report.write_bytes(report.read_bytes() + b"\n<!-- changed after child QC -->\n")
+
+    def review_original(prompt):
+        [observed] = prompt["evidence"]
+        assert observed["evidence_id"] == completed.run_id
+        assert observed["receipt"]["verified"] is True
+        final_call = observed["receipt"]["tool_calls"][-1]
+        assert final_call["output"]["data"]["development_evidence"] == actual
+        test_goal = goal(
+            "通过原有两项测试", goal_id="original-tests", kind="constraint",
+            status="unmet" if final_state == "goal_unmet" else "satisfied",
+            evidence_ids=[completed.run_id],
+        )
+        return review(
+            goal("修复原工程的总计函数", kind="write", evidence_ids=[completed.run_id]),
+            test_goal,
+            feedback="原测试验收条件仍未满足" if final_state == "goal_unmet" else "",
+        )
+
+    final = complete_original_goal(
+        state, monkeypatch,
+        output="总计函数已修复，原有两项测试的 Git、源码和 JUnit 已独立读回。",
+        reviewer=review_original,
+    )
+    if final_state == "complete":
+        assert final.parent.status == "completed", final.result
+        assert final.result["business_completed"] is True
+        assert final.result["goal_coverage"]["completed"] is True
+        assert final.result["goal_coverage"]["required"] == final.result["goal_coverage"]["verified"] == 2
+        assert final.parent.metadata["runtime_goal_verification"]["accepted"] is True
+        assert len(final.prompts) == 1
+    else:
+        assert final.parent.status != "completed", final.result
+        assert final.result["business_completed"] is False
+        assert not final.result.get("goal_coverage", {}).get("completed")
+        if final_state in {"source_changed", "junit_changed"}:
+            assert final.result["error_code"] == "goal_development_changed", final.result
+            assert final.prompts == []
+        else:
+            assert final.prompts
+            assert final.parent.metadata["runtime_goal_verification"]["accepted"] is False
+            assert any(
+                item["goal_id"] == "original-tests" and item["status"] == "unmet"
+                for item in final.parent.metadata["runtime_goal_verification"]["review"]["goals"]
+            )
+    assert len(state.repository.get(completed.run_id).tool_calls) == 5
+
+
+@pytest.mark.parametrize("fault", ["verification_missing", "unknown_output"])
+def test_development_cannot_skip_unsettled_latest_write(development_runtime, monkeypatch, fault):
+    from app.application.agent_orchestrator.verification_development import development_approval_scope
+
+    state = development_runtime
+    prepared = _prepared_development_revision(state, monkeypatch)
+    original = state.repository.get(prepared.child.run_id)
+    original_calls = [call.to_dict() for call in original.tool_calls]
+    damaged = copy.deepcopy(original)
+    latest = next(call for call in damaged.tool_calls if call.node_id == "write")
+    if fault == "verification_missing":
+        latest.metadata.pop("verification")
+    else:
+        latest.output = {
+            "success": False, "outcome_unknown": True,
+            "execution": {"outcome": "unknown"},
+        }
+    # Fault-inject only an unavailable/corrupted source snapshot; no success
+    # evidence is manufactured and the durable original calls remain unchanged.
+    with pytest.raises(ValueError):
+        development_approval_scope(damaged, active_plan_steps(damaged)[-1])
+    assert [call.to_dict() for call in state.repository.get(original.run_id).tool_calls] == original_calls
+    assert state.repository.get(original.run_id).status == "waiting_user"
+    assert not list(state.root.glob(".xcagi/development/*.xml"))
 
 
 @pytest.mark.parametrize("development_runtime", ["enterprise", "non_admin"], indirect=True)
@@ -332,3 +460,55 @@ def test_development_pytest_rejects_partial_native_collection(development_runtim
     output = json.dumps(failed.tool_calls[-1].output)
     assert "approved development collection was reduced or changed" in output, output
     assert (state.root / _SOURCE).read_text() == _ORIGINAL
+
+
+def test_development_approval_rejects_new_ancestor_configuration(development_runtime):
+    state = development_runtime
+    receipt = state.invoke("ancestor-configuration", state.operation("run_pytest"))
+    token = issue_approval_grant(
+        state.repository.get(receipt["run_id"]), principal_id=str(state.actor.user_id)
+    )["grant"]
+    (state.root.parent / "pytest.ini").write_text(
+        "[pytest]\npython_functions = test_total_identity\n"
+    )
+    with pytest.raises(ApprovalGrantError):
+        state.approve(receipt, token=token)
+    assert not (state.root / "imported-before-approval").exists()
+    _assert_uneffected(state)
+
+
+def test_development_contract_cannot_enable_an_unsupported_employee_tool(development_runtime):
+    import asyncio
+
+    from app.application.agent_orchestrator.verification_development import specialized_development_context
+    from app.mod_sdk.employee_tools.employee_tool_ports import WorkspacePorts
+    from app.mod_sdk.employee_tools.workspace import write_file
+
+    state = development_runtime
+    params = {"path": _SOURCE, "content": _FIXED}
+    payload = {"handler": "specialized", "tool": "write_file", "params": params}
+    forged = {
+        **state.actor.context,
+        "employee_id": "vibe-coding-maintainer",
+        "human_approved": True,
+        "approved_by": str(state.actor.user_id),
+        "_development_contract": {
+            "tool": "write_file", "workspace_root": str(state.root),
+            "files": [{
+                "path": _SOURCE, "exists": True,
+                "sha256": hashlib.sha256(_ORIGINAL.encode()).hexdigest(),
+                "size_bytes": len(_ORIGINAL.encode()),
+            }],
+            "expected_sha256": hashlib.sha256(_FIXED.encode()).hexdigest(),
+        },
+    }
+    with pytest.raises(PermissionError):
+        specialized_development_context("vibe-coding-maintainer", payload, forged)
+
+    async def no_process(*_args, **_kwargs):
+        raise AssertionError("unsupported development operation started a process")
+
+    result = asyncio.run(write_file(WorkspacePorts(state.root, no_process), params, forged))
+    assert result["ok"] is False
+    assert result["execution"] == {"outcome": "not_executed", "committed": False}
+    _assert_uneffected(state)

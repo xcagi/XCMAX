@@ -27,6 +27,12 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import (
+    complete_original_goal,
+    goal,
+    original_goal_runtime_config,
+    review,
+)
 from tests.test_application.test_tool_execution_deadline import (
     isolated_circuit_state as isolated_circuit_state,
 )
@@ -129,7 +135,8 @@ def _exercise_business_replacement(
     _bind_goal(parent)
     repository.save(parent)
     store = XiaoxBindingStore(repository)
-    grant = store.create(parent.run_id)
+    goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")
+    grant = store.create(parent.run_id, runtime_config=goal_runtime.runtime_config)
 
     def orchestrator(repo):
         return AgentOrchestrator(
@@ -337,9 +344,40 @@ def _exercise_business_replacement(
                 learning["blocked_reason"] == "independent_holdout_and_release_authority_required"
             )
             assert learning["automatically_applied"] is False
+        def review_original(prompt):
+            [observed] = prompt["evidence"]
+            assert observed["evidence_id"] == completed.run_id
+            assert observed["receipt"]["verified"] is True
+            assert observed["receipt"]["tool_calls"][-1]["action"] == write_action
+            return review(
+                goal(parent.message, kind="write", evidence_ids=[completed.run_id]),
+                goal(
+                    "确保仅一条流水" if inventory else "确保仅一条记录",
+                    goal_id="no-duplicate",
+                    kind="constraint",
+                    evidence_ids=[completed.run_id],
+                ),
+            )
+
+        final = complete_original_goal(
+            SimpleNamespace(
+                repository=repository, store=store, parent=parent, goal_runtime=goal_runtime
+            ),
+            monkeypatch,
+            output="原业务写入和唯一性已从当前租户数据库独立核对。",
+            reviewer=review_original,
+        )
+        assert final.result["business_completed"] is True, final.result
+        assert final.parent.status == "completed"
+        assert final.result["goal_coverage"]["completed"] is True
+        assert final.result["goal_coverage"]["required"] == final.result["goal_coverage"]["verified"]
+        assert final.parent.metadata["runtime_goal_verification"]["accepted"] is True
+        assert len(final.prompts) == 1
+        assert_business_count(1)
         return SimpleNamespace(
-            actor=actor, repository=repository, parent=parent, failed=failed,
+            actor=actor, repository=repository, parent=final.parent, failed=failed,
             completed=completed, published=published, recovery_context=recovery_context,
+            goal_result=final.result,
         )
     finally:
         set_agent_run_repository_for_tests(None)
