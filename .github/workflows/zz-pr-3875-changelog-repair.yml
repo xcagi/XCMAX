@@ -1,0 +1,50 @@
+name: PR 3875 changelog repair
+
+on:
+  push:
+    branches:
+      - codex/scope-desktop-runtime-init-20261201
+
+permissions:
+  contents: write
+
+jobs:
+  repair:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Add bounded changelog entry
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path('FHD/CHANGELOG.md')
+          text = path.read_text(encoding='utf-8')
+          entry = '- 补齐桌面运行时包入口的可信测试范围，使初始化变更继续执行原部署模式与数据库配置回归；仅更新选测目录，不改变运行时行为或验收门槛。\n'
+          if entry in text:
+              raise SystemExit('changelog entry already present')
+          marker = '## Unreleased\n'
+          if text.count(marker) != 1:
+              raise SystemExit('unexpected Unreleased section')
+          path.write_text(text.replace(marker, marker + entry, 1), encoding='utf-8')
+          PY
+          git diff --check
+
+      - name: Push changelog repair under exact lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin refs/heads/codex/scope-desktop-runtime-init-20261201 | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add FHD/CHANGELOG.md
+          git commit -m 'docs(changelog): record desktop runtime scope mapping'
+          git push origin HEAD:codex/scope-desktop-runtime-init-20261201
