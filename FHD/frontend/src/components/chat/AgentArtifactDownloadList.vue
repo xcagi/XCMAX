@@ -17,6 +17,7 @@
       >{{ downloadId === file.uri ? '下载中…' : '下载' }}</button>
     </div>
     <p v-if="downloadError" role="alert">{{ downloadError }}</p>
+    <p v-if="downloadMessage" class="agent-download-result" role="status" aria-live="polite">{{ downloadMessage }}</p>
     <div v-if="previewVisible" class="agent-preview-mask" role="dialog" aria-modal="true" @click.self="closePreview">
       <div class="agent-preview-dialog">
         <header class="agent-preview-head">
@@ -75,6 +76,7 @@ const props = defineProps<{ files: AgentArtifactDownload[]; scope: string }>()
 const busyId = ref('')
 const downloadId = ref('')
 const downloadError = ref('')
+const downloadMessage = ref('')
 const previewId = ref('')
 const previewVisible = ref(false)
 const previewName = ref('')
@@ -92,6 +94,7 @@ function retire(): void {
   busyId.value = ''
   downloadId.value = ''
   downloadError.value = ''
+  downloadMessage.value = ''
   previewId.value = ''
   previewVisible.value = false
   previewLoading.value = false
@@ -122,9 +125,13 @@ async function download(file: AgentArtifactDownload): Promise<void> {
   busyId.value = file.uri
   downloadId.value = file.uri
   downloadError.value = ''
+  downloadMessage.value = ''
   try {
     const blob = await fetchBlob(file)
-    if (isCurrent()) downloadBlob(blob, file.name)
+    if (isCurrent()) {
+      downloadBlob(blob, file.name)
+      downloadMessage.value = `已下载 ${file.name}，保存在系统「下载」目录。`
+    }
   } catch (error) {
     if (isCurrent()) downloadError.value = error instanceof ArtifactDownloadIntegrityError ? error.message : '下载失败，请重试。'
   } finally {
@@ -211,6 +218,11 @@ function closePreview(): void {
   border: 1px solid #e2e8f0;
   border-radius: 6px;
   background: #fff;
+}
+.agent-download-result {
+  margin: 0;
+  font-size: 11px;
+  color: #15803d;
 }
 .agent-artifact-name {
   flex: 1;

@@ -46,6 +46,7 @@ describe('verified artifact delivery', () => {
     await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
     expect(request).toHaveBeenCalledExactlyOnceWith(file.uri)
     expect(save.mock.calls[0]?.[1]).toBe(file.name)
+    expect(wrapper.get('.agent-download-result').text()).toContain('已下载')
   })
 
   it('uses a tool-provided custom download address', async () => {
