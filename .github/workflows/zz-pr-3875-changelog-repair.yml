@@ -30,10 +30,14 @@ jobs:
           entry = '- 补齐桌面运行时包入口的可信测试范围，使初始化变更继续执行原部署模式与数据库配置回归；仅更新选测目录，不改变运行时行为或验收门槛。\n'
           if entry in text:
               raise SystemExit('changelog entry already present')
-          marker = '## Unreleased\n'
-          if text.count(marker) != 1:
-              raise SystemExit('unexpected Unreleased section')
-          path.write_text(text.replace(marker, marker + entry, 1), encoding='utf-8')
+          marker = '## Unreleased'
+          start = text.find(marker)
+          if start < 0:
+              raise SystemExit('Unreleased section not found')
+          line_end = text.find('\n', start)
+          if line_end < 0:
+              raise SystemExit('Unreleased heading has no body')
+          path.write_text(text[:line_end + 1] + entry + text[line_end + 1:], encoding='utf-8')
           PY
           git diff --check
 
