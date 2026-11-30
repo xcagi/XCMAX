@@ -44,6 +44,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     validate_runtime_goal,
 )
 from app.domain.task_lifecycle.agent_runtime_results import (
+    hierarchy_incomplete_update,
+    hierarchy_review_payload,
     hierarchy_review_state,
     model_unsettled,
     receipt_state,
@@ -419,15 +421,7 @@ def verify_runtime_goal(
         )
         return _finish_report(report)
     if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
-        report.update(
-            error_code=hierarchy.get("error_code") or "hierarchy_incomplete",
-            feedback="层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
-            pending_goal_node_ids=[
-                key
-                for key, node in hierarchy.get("nodes", {}).items()
-                if not node.get("child_node_ids") and node.get("state") != "verified"
-            ],
-        )
+        report.update(hierarchy_incomplete_update(hierarchy))
         return _finish_report(report)
     if repair_context and replay_response is None:
         return _finish_report(report)
@@ -598,26 +592,9 @@ def verify_runtime_goal(
         "output_schema": schema,
     }
     if hierarchy is not None:
-        payload["task_hierarchy"] = {
-            **{
-                key: hierarchy[key]
-                for key in ("version", "hierarchy_digest", "root_node_id", "all_business_verified")
-            },
-            "dependency_digest": canonical_digest(hierarchy["execution_dependencies"]),
-            "nodes": {
-                key: {
-                    **{field: node[field] for field in ("parent_node_id", "kind", "state")},
-                    "evidence_ids": sorted(
-                        {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
-                    ),
-                }
-                for key, node in hierarchy["nodes"].items()
-            },
-        }
-        payload["rules"].append(
-            "任务树是执行者提交的目标组织方式，不定义验收范围。逐层对照独立业务回执核验，"
-            "再独立检查全部原始请求与约束；已核验子节点不能替代原始目标完整性判断。"
-        )
+        task_hierarchy, hierarchy_rule = hierarchy_review_payload(hierarchy, rows)
+        payload["task_hierarchy"] = task_hierarchy
+        payload["rules"].append(hierarchy_rule)
     if repair_context:
         payload["review_repair"] = repair_context["wire"]
     if file_evidence is not None:

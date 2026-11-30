@@ -288,7 +288,7 @@ class EmployeeAgent:
             )
 
             _, _, context_keys = narrow_hierarchy_actions(
-                _employee_runtime_context(employee_id, trusted_context, workspace_root), None, None
+                _employee_runtime_context(employee_id, runtime_context, workspace_root), None, None
             )
             trusted_context = scoped_hierarchy_data(trusted_context, context_keys) or {}
             payload = scoped_hierarchy_data(payload, context_keys) or {}

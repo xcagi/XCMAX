@@ -1094,15 +1094,16 @@ class XiaoxBindingStore:
             if node.get("budget_units") is not None:
                 remaining = dict(node["budget_scope_limits"])
                 original_calls = {row["child_task_id"]: row for row in calls.values()}
+                plan_nodes = (plan or {}).get("nodes") or {}
                 for row in original_calls.values():
                     prior_node_id = row.get("goal_node_id")
                     consumed = int(row.get("accounted_cost_units") or 0) + int(
                         row.get("reservation_units") or 0
                     )
-                    while prior_node_id and prior_node_id in plan["nodes"]:
+                    while prior_node_id and prior_node_id in plan_nodes:
                         if prior_node_id in remaining:
                             remaining[prior_node_id] -= consumed
-                        prior_node_id = plan["nodes"][prior_node_id]["parent_node_id"]
+                        prior_node_id = plan_nodes[prior_node_id]["parent_node_id"]
                 node_budget = max(0, min(remaining.values()))
                 if cost_units > node_budget:
                     raise XiaoxBindingError("budget_exceeded", "子目标预算不足，未创建业务任务")

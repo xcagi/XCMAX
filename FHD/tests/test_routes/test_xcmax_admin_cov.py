@@ -1092,10 +1092,21 @@ class TestLocalEndpoints:
 
     def test_local_employee_cron_jobs_success(self, client: TestClient):
         """Line 1125: session present → returns jobs."""
+        from types import SimpleNamespace
+
+        principal = SimpleNamespace(
+            sid="sid",
+            user=SimpleNamespace(id=7, account_kind="admin"),
+            metadata={"tenant_id": 11, "account_kind": "admin"},
+        )
         with (
             patch(
-                "app.fastapi_routes.domains.misc.helpers._session_id_from_request",
-                return_value="sid",
+                "app.fastapi_routes.admin_control.employee_backend.employee_identity",
+                return_value=principal,
+            ),
+            patch(
+                "app.fastapi_routes.admin_control.employee_execution._trusted_context",
+                return_value={"user_id": "7", "tenant_id": 11},
             ),
             patch(
                 "app.application.employee_runtime.scheduler.get_employee_cron_jobs",
@@ -1503,6 +1514,13 @@ class TestLocalEmployeeCronJobRun:
             lambda sid, user: {"tenant_id": 11, "account_kind": "admin"},
         )
         monkeypatch.setattr(desktop_admin_gate, "is_desktop_runtime", lambda: False)
+        from app.fastapi_routes.admin_control import employee_execution
+
+        monkeypatch.setattr(
+            employee_execution,
+            "_trusted_context",
+            lambda request, user_id, tenant_id: {"user_id": str(user_id), "tenant_id": tenant_id},
+        )
 
     def test_no_session_401(self, client: TestClient):
         with patch(

@@ -502,3 +502,44 @@ def classify_runtime_result(
         runtime_completed=runtime_status == "completed",
     )
     return "completed"
+
+
+def hierarchy_incomplete_update(hierarchy: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "error_code": hierarchy.get("error_code") or "hierarchy_incomplete",
+        "feedback": "层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
+        "pending_goal_node_ids": [
+            key
+            for key, node in hierarchy.get("nodes", {}).items()
+            if not node.get("child_node_ids") and node.get("state") != "verified"
+        ],
+    }
+
+
+def hierarchy_review_payload(
+    hierarchy: dict[str, Any], rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str]:
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    task_hierarchy = {
+        **{
+            key: hierarchy[key]
+            for key in ("version", "hierarchy_digest", "root_node_id", "all_business_verified")
+        },
+        "dependency_digest": canonical_digest(hierarchy["execution_dependencies"]),
+        "nodes": {
+            key: {
+                **{field: node[field] for field in ("parent_node_id", "kind", "state")},
+                "evidence_ids": sorted(
+                    {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
+                ),
+            }
+            for key, node in hierarchy["nodes"].items()
+        },
+    }
+    rule = (
+        "任务树是执行者提交的目标组织方式，不定义验收范围。逐层对照独立业务回执核验，"
+        "再独立检查全部原始请求与约束；已核验子节点不能替代原始目标完整性判断。"
+    )
+    return task_hierarchy, rule
+
