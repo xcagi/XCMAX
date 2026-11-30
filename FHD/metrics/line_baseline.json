@@ -1,5 +1,5 @@
 {
-  "lines": 2862447,
-  "updated": "2026-11-30",
-  "note": "Independent trusted B08 verification source mapping and future-main selector proof"
+  "lines": 2862560,
+  "updated": "2026-12-01",
+  "note": "按用户修复全部PR阻塞授权，在已合入的B08独立登记之上补齐真实消费者。实际main71c22c0原35组、所有数组顺序前缀与mandatory_controls保留，新增48个来源路径和58个原消费者条目；完整非稀疏原计数2862560，较实际main2862447净增113行。原56分类器合同通过；原选择器实际双父正控与同产品自加目录拒绝反证另行绑定当前精确目录。选测数量不等于执行数量，所有原门槛/选择器不变；正式CI与受保护合入待完成。"
 }
