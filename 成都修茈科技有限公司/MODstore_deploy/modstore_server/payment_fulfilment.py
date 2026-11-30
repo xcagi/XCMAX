@@ -282,6 +282,16 @@ class PlanFulfilStrategy(FulfilStrategy):
         if user is None:
             raise ValueError("payment owner no longer exists")
 
+        if ctx.order.get("membership_contract") is not None:
+            from modstore_server.membership_contract import activate_membership
+
+            activate_membership(
+                session, user_id=ctx.user_id, plan_id=ctx.plan_id,
+                order_no=ctx.out_trade_no, amount=ctx.order["total_amount"],
+                snapshot=ctx.order["membership_contract"], now=now,
+            )
+            return
+
         is_license = is_account_license_plan_id(plan.id)
         active_rows = (
             session.query(UserPlan)
@@ -482,6 +492,8 @@ def fulfill_order_atomic(
         ctx.plan_id,
         ctx.kind,
     ]
+    if "membership_contract" in order:
+        identity.append(json.dumps(order["membership_contract"], sort_keys=True, separators=(",", ":")))
     fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
     strategy = select_strategy(ctx)
     with factory() as session:
@@ -493,9 +505,14 @@ def fulfill_order_atomic(
                 return
             session.add(PaymentFulfilmentReceipt(order_no=order_no, payload_sha256=fingerprint))
             session.flush()  # Unique key arbitration precedes any financial effect.
-            owner = session.query(User).filter(User.id == ctx.user_id).with_for_update().first()
+            owner = session.query(User).filter(User.id == ctx.user_id).first()
             if owner is None:
                 raise ValueError("payment owner no longer exists")
+            from modstore_server.membership_contract import lock_account
+
+            # Serialize the owner before Wallet without a PostgreSQL key-changing
+            # lock that would block legacy wallet writers' user foreign keys.
+            lock_account(session, ctx.user_id)
             already = strategy.is_already_fulfilled(session, ctx)
             if order.get("fulfilled") and not already:
                 raise ValueError("legacy JSON success has no ledger proof; reconciliation required")

@@ -151,6 +151,9 @@ def api_account_bootstrap(user: User = Depends(_get_current_user)):
         lifecycle["allowance"] = allowance_status(session, db_user)
         membership_row = active_membership_plan(session, int(user.id))
         membership = _membership_meta(membership_row.plan_id if membership_row else None)
+        from modstore_server.membership_contract import membership_rights
+
+        membership.update(membership_rights(session, int(user.id), membership_row))
         level_profile: Dict[str, Any] = account_level_service.build_level_profile(
             int(getattr(db_user, "experience", 0) or 0)
         ).to_dict()

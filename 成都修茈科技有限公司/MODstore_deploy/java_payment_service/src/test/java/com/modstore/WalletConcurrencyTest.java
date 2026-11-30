@@ -5,13 +5,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.modstore.model.User;
 import com.modstore.model.Transaction;
 import com.modstore.model.WalletHold;
+import com.modstore.model.Wallet;
 import com.modstore.repository.UserRepository;
 import com.modstore.repository.TransactionRepository;
 import com.modstore.repository.WalletHoldRepository;
+import com.modstore.repository.WalletRepository;
 import com.modstore.service.AccountLevelService;
 import com.modstore.service.WalletService;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.LockModeType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -24,6 +27,8 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -66,6 +71,8 @@ class WalletConcurrencyTest {
     @Autowired WalletService wallet;
     @Autowired MockMvc http;
     @Autowired ObjectMapper json;
+    @Autowired PlatformTransactionManager transactionManager;
+    @MockitoSpyBean WalletRepository walletRows;
     @MockitoSpyBean WalletHoldRepository holds;
     @MockitoSpyBean TransactionRepository transactions;
     @MockitoBean AccountLevelService accountLevel;
@@ -114,6 +121,49 @@ class WalletConcurrencyTest {
             assertThat(balance.compareTo(new BigDecimal("98.00")) == 0
                     || balance.compareTo(new BigDecimal("100.00")) == 0).isTrue();
         } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void ownerFirstFulfilmentCannotDeadlockWithOriginalWalletDebitForeignKey() throws Exception {
+        User account = creditAccount(820008L);
+        credit(account, "100.00", "synthetic-owner-lock-initial");
+        CountDownLatch walletLocked = new CountDownLatch(1);
+        CountDownLatch ownerAttempt = new CountDownLatch(1);
+        CountDownLatch ownerLocked = new CountDownLatch(1);
+        AtomicInteger walletReads = new AtomicInteger();
+        doAnswer(invocation -> {
+            Optional<Wallet> result = entityManager.createQuery(
+                            "select w from Wallet w where w.user.id = :owner", Wallet.class)
+                    .setParameter("owner", account.getId()).setLockMode(LockModeType.PESSIMISTIC_WRITE)
+                    .getResultStream().findFirst();
+            if (walletReads.getAndIncrement() == 0) {
+                walletLocked.countDown();
+                assertThat(ownerAttempt.await(10, TimeUnit.SECONDS)).isTrue();
+                // Fixed order holds User already. A regressed Wallet-first writer
+                // lets the other transaction acquire User and creates the FK cycle.
+                ownerLocked.await(300, TimeUnit.MILLISECONDS);
+            }
+            return result;
+        }).when(walletRows).findByUserIdForUpdate(account.getId());
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> debit = pool.submit(() -> wallet.debit(account, new BigDecimal("10.00"),
+                    "ai_preauth", "synthetic", null, "synthetic-hold", null, "synthetic-owner-debit"));
+            assertThat(walletLocked.await(10, TimeUnit.SECONDS)).isTrue();
+            Future<?> ownerFirstCredit = pool.submit(() -> new TransactionTemplate(transactionManager)
+                    .executeWithoutResult(status -> {
+                        ownerAttempt.countDown();
+                        users.lockById(account.getId()).orElseThrow();
+                        ownerLocked.countDown();
+                        credit(account, "50.00", "synthetic-owner-credit");
+                    }));
+            debit.get(15, TimeUnit.SECONDS);
+            ownerFirstCredit.get(15, TimeUnit.SECONDS);
+            assertThat(wallet.getBalance(account)).isEqualByComparingTo("140.00");
+        } finally {
+            ownerAttempt.countDown();
             pool.shutdownNow();
         }
     }

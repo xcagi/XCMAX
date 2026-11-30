@@ -111,7 +111,7 @@ class TestEnsureSqlitePerModDatabaseCopies:
         ):
             ensure_sqlite_per_mod_database_copies(["mymod"])
 
-        assert os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
+        assert not os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
 
     def test_skips_empty_mod_id(self, tmp_dir, monkeypatch):
         from app.db.init_db import ensure_sqlite_per_mod_database_copies
@@ -141,7 +141,7 @@ class TestEnsureSqlitePerModDatabaseCopies:
         ):
             ensure_sqlite_per_mod_database_copies(["mymod", "mymod"])
         # Only one copy should be created
-        assert os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
+        assert not os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
 
     def test_skips_if_dest_already_exists(self, tmp_dir, monkeypatch):
         from app.db.init_db import ensure_sqlite_per_mod_database_copies
@@ -155,7 +155,8 @@ class TestEnsureSqlitePerModDatabaseCopies:
             "app.db.sqlite_mod_paths.sqlite_filename_with_mod_suffix",
             lambda name, mod_id: f"products__{mod_id}.db",
         ):
-            ensure_sqlite_per_mod_database_copies(["mymod"])
+            with pytest.raises(RuntimeError, match="人工核对"):
+                ensure_sqlite_per_mod_database_copies(["mymod"])
         with open(dest) as f:
             assert f.read() == "existing"
 
@@ -681,7 +682,7 @@ class TestGetDbPath:
             result = get_db_path("products.db")
         assert result == os.path.join(tmp_dir, "products.db")
 
-    def test_returns_mod_suffixed_path(self, monkeypatch, tmp_dir):
+    def test_mod_uses_shared_path(self, monkeypatch, tmp_dir):
         from app.db.init_db import get_db_path
 
         monkeypatch.setattr("app.db.init_db.get_app_data_dir", lambda: tmp_dir)
@@ -693,7 +694,7 @@ class TestGetDbPath:
             ),
         ):
             result = get_db_path("products.db")
-        assert "products__mymod.db" in result
+        assert result == os.path.join(tmp_dir, "products.db")
 
 
 # ---------------------------------------------------------------------------

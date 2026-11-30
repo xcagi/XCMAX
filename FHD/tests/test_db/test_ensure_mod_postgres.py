@@ -1,293 +1,116 @@
-"""测试 ensure_mod_postgres 模块的 Mod 分库创建。"""
+"""Retired Mod provisioning preserves data and never issues PostgreSQL DDL."""
 
 import os
-from unittest.mock import MagicMock, patch
+import runpy
+import sys
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from app.db.ensure_mod_postgres import (
-    _mod_isolated_enabled,
-    _skip_mod_db_create,
-    ensure_postgres_per_mod_databases,
+from app.db.ensure_mod_postgres import ensure_postgres_per_mod_databases
+
+
+@pytest.mark.parametrize(
+    "legacy",
+    [
+        {"XCAGI_MOD_ISOLATED_DATABASES": "1"},
+        {"XCAGI_MOD_ISOLATED_DATABASES": "true"},
+        {"XCAGI_MOD_ISOLATED_DATABASES": "yes"},
+        {"XCAGI_MOD_ISOLATED_DATABASES": "on"},
+        {"XCAGI_MOD_DATABASE_URLS": '{"sales":"postgresql://u:private@db/sales"}'},
+        {"XCAGI_MOD_DATABASE_URL_SALES": "postgresql://u:private@db/sales"},
+    ],
 )
-
-# ---------------------------------------------------------------------------
-# _mod_isolated_enabled
-# ---------------------------------------------------------------------------
-
-
-class TestModIsolatedEnabled:
-    def test_enabled_with_1(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": "1"}):
-            assert _mod_isolated_enabled() is True
-
-    def test_enabled_with_true(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": "true"}):
-            assert _mod_isolated_enabled() is True
-
-    def test_enabled_with_yes(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": "yes"}):
-            assert _mod_isolated_enabled() is True
-
-    def test_enabled_with_on(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": "on"}):
-            assert _mod_isolated_enabled() is True
-
-    def test_disabled_with_0(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": "0"}):
-            assert _mod_isolated_enabled() is False
-
-    def test_disabled_with_empty(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": ""}, clear=False):
-            os.environ.pop("XCAGI_MOD_ISOLATED_DATABASES", None)
-            assert _mod_isolated_enabled() is False
-
-    def test_disabled_with_random(self):
-        with patch.dict(os.environ, {"XCAGI_MOD_ISOLATED_DATABASES": "maybe"}):
-            assert _mod_isolated_enabled() is False
-
-
-# ---------------------------------------------------------------------------
-# _skip_mod_db_create
-# ---------------------------------------------------------------------------
-
-
-class TestSkipModDbCreate:
-    def test_skip_with_1(self):
-        with patch.dict(os.environ, {"FHD_SKIP_MOD_DB_CREATE": "1"}):
-            assert _skip_mod_db_create() is True
-
-    def test_skip_with_true(self):
-        with patch.dict(os.environ, {"FHD_SKIP_MOD_DB_CREATE": "true"}):
-            assert _skip_mod_db_create() is True
-
-    def test_no_skip(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            assert _skip_mod_db_create() is False
-
-
-# ---------------------------------------------------------------------------
-# ensure_postgres_per_mod_databases
-# ---------------------------------------------------------------------------
-
-
-class TestEnsurePostgresPerModDatabases:
-    def test_disabled_returns_empty(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("XCAGI_MOD_ISOLATED_DATABASES", None)
-            result = ensure_postgres_per_mod_databases()
-            assert result == []
-
-    def test_skip_returns_empty(self):
-        with patch.dict(
+@pytest.mark.parametrize("skip", ["0", "1"])
+def test_legacy_configuration_blocks_before_any_database_access(tmp_path, legacy, skip):
+    original = tmp_path / "existing-enterprise-data.db"
+    original.write_bytes(b"must remain byte-for-byte unchanged")
+    with (
+        patch.dict(
             os.environ,
             {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "FHD_SKIP_MOD_DB_CREATE": "1",
+                "DATABASE_URL": "postgresql://u:private@db/company",
+                "XCAGI_DATA_DIR": str(tmp_path),
+                "FHD_SKIP_MOD_DB_CREATE": skip,
+                **legacy,
             },
-        ):
-            result = ensure_postgres_per_mod_databases()
-            assert result == []
+            clear=True,
+        ),
+        patch(
+            "sqlalchemy.create_engine", side_effect=AssertionError("database access is forbidden")
+        ) as connect,
+        patch(
+            "subprocess.run", side_effect=AssertionError("migration subprocess is forbidden")
+        ) as migrate,
+    ):
+        with pytest.raises(RuntimeError, match="人工核对") as error:
+            ensure_postgres_per_mod_databases(mod_ids=["sales"], migrate_new=True)
+        assert "private" not in str(error.value)
+    connect.assert_not_called()
+    migrate.assert_not_called()
+    assert original.read_bytes() == b"must remain byte-for-byte unchanged"
+    assert list(tmp_path.iterdir()) == [original]
 
-    def test_non_postgres_returns_empty(self):
-        with patch.dict(
+
+def test_retired_provisioning_is_noop_for_shared_enterprise_database(tmp_path):
+    with (
+        patch.dict(
             os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "sqlite:///test.db",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-            assert result == []
+            {"DATABASE_URL": "postgresql://u:private@db/company", "XCAGI_DATA_DIR": str(tmp_path)},
+            clear=True,
+        ),
+        patch(
+            "sqlalchemy.create_engine", side_effect=AssertionError("CREATE/DROP cannot be issued")
+        ) as connect,
+        patch("subprocess.run", side_effect=AssertionError("no per-Mod migration")) as migrate,
+    ):
+        assert ensure_postgres_per_mod_databases(mod_ids=["sales", "erp"], migrate_new=True) == []
+    connect.assert_not_called()
+    migrate.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
 
-    @patch("app.db.ensure_mod_postgres._load_bootstrap_module")
-    def test_no_mod_ids_returns_empty(self, mock_load):
-        mock_boot = MagicMock()
-        mock_boot._discover_mod_ids.return_value = []
-        mock_load.return_value = mock_boot
 
-        with patch.dict(
-            os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "postgresql://user:pass@localhost/xcagi",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-            assert result == []
+def test_existing_legacy_file_is_not_cloned_or_deleted(tmp_path, monkeypatch):
+    legacy = tmp_path / "products__sales.db"
+    legacy.write_bytes(b"unreconciled customer rows")
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_MOD_ISOLATED_DATABASES", "0")
+    with pytest.raises(RuntimeError, match="人工核对"):
+        ensure_postgres_per_mod_databases(mod_ids=["sales"])
+    assert legacy.read_bytes() == b"unreconciled customer rows"
+    assert list(tmp_path.iterdir()) == [legacy]
 
-    @patch("app.db.ensure_mod_postgres._load_bootstrap_module")
-    def test_base_db_missing_returns_empty(self, mock_load):
-        mock_boot = MagicMock()
-        mock_boot._discover_mod_ids.return_value = ["mod1"]
-        mock_boot._normalize_mod_file_suffix.return_value = "mod1"
-        mock_boot._db_exists.return_value = False  # base DB missing
-        mock_engine = MagicMock()
-        mock_conn = MagicMock()
-        mock_engine.connect.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_engine.connect.return_value.__exit__ = MagicMock(return_value=False)
-        mock_boot._maintenance_engine.return_value = mock_engine
-        mock_load.return_value = mock_boot
 
-        with patch.dict(
-            os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "postgresql://user:pass@localhost/xcagi",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-            assert result == []
-
-    @patch("app.db.ensure_mod_postgres._load_bootstrap_module")
-    def test_existing_dbs_not_recreated(self, mock_load):
-        mock_boot = MagicMock()
-        mock_boot._discover_mod_ids.return_value = ["mod1"]
-        mock_boot._normalize_mod_file_suffix.return_value = "mod1"
-        # base DB exists, mod DB also exists
-        mock_boot._db_exists.side_effect = lambda conn, dbn: True
-        mock_engine = MagicMock()
-        mock_conn = MagicMock()
-        mock_engine.connect.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_engine.connect.return_value.__exit__ = MagicMock(return_value=False)
-        mock_engine.dispose = MagicMock()
-        mock_boot._maintenance_engine.return_value = mock_engine
-        mock_load.return_value = mock_boot
-
-        with patch.dict(
-            os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "postgresql://user:pass@localhost/xcagi",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-            assert result == []
-
-    @patch("app.db.ensure_mod_postgres._migrate_mod_databases")
-    @patch("app.db.ensure_mod_postgres._load_bootstrap_module")
-    def test_creates_new_db(self, mock_load, mock_migrate):
-        mock_boot = MagicMock()
-        mock_boot._discover_mod_ids.return_value = ["mod1"]
-        mock_boot._normalize_mod_file_suffix.return_value = "mod1"
-        mock_boot.DEFAULT_CLONE_FROM_BASE_MOD_IDS = ()
-
-        # base DB exists, mod DB does not
-        call_count = [0]
-
-        def db_exists_side_effect(conn, dbn):
-            call_count[0] += 1
-            return dbn == "xcagi"  # base exists, mod doesn't
-
-        mock_boot._db_exists.side_effect = db_exists_side_effect
-        mock_boot._create_db_empty = MagicMock()
-        mock_boot._url_for_database.return_value = "postgresql://user:pass@localhost/xcagi__mod1"
-        mock_boot._enable_pgvector = MagicMock()
-
-        mock_engine = MagicMock()
-        mock_conn = MagicMock()
-        mock_engine.connect.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_engine.connect.return_value.__exit__ = MagicMock(return_value=False)
-        mock_engine.dispose = MagicMock()
-        mock_boot._maintenance_engine.return_value = mock_engine
-        mock_load.return_value = mock_boot
-
-        with patch.dict(
-            os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "postgresql://user:pass@localhost/xcagi",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-            assert "xcagi__mod1" in result
-
-    @patch("app.db.ensure_mod_postgres._clone_db_has_schema")
-    @patch("app.db.ensure_mod_postgres._load_bootstrap_module")
-    def test_recreates_empty_clone_target_db(self, mock_load, mock_clone_schema):
-        """克隆目标库存在但缺基库业务表（空库/失败克隆）时，自基库重建。"""
-        mock_boot = MagicMock()
-        mock_boot._discover_mod_ids.return_value = ["mod1"]
-        mock_boot._normalize_mod_file_suffix.return_value = "mod1"
-        mock_boot.DEFAULT_CLONE_FROM_BASE_MOD_IDS = ("mod1",)
-        mock_boot._url_for_database.return_value = "postgresql://user:pass@localhost/xcagi__mod1"
-        mock_boot._enable_pgvector = MagicMock()
-
-        # base exists, mod DB exists but is empty (no business schema)
-        mock_boot._db_exists.side_effect = lambda conn, dbn: True
-        mock_clone_schema.return_value = False
-        mock_boot._drop_database = MagicMock()
-        mock_boot._create_db_from_template = MagicMock()
-
-        mock_engine = MagicMock()
-        mock_conn = MagicMock()
-        mock_engine.connect.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_engine.connect.return_value.__exit__ = MagicMock(return_value=False)
-        mock_engine.dispose = MagicMock()
-        mock_boot._maintenance_engine.return_value = mock_engine
-        mock_load.return_value = mock_boot
-
-        with patch.dict(
-            os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "postgresql://user:pass@localhost/xcagi",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-
-        mock_boot._drop_database.assert_called_once_with(mock_conn, "xcagi__mod1")
-        mock_boot._create_db_from_template.assert_called_once()
-        assert "xcagi__mod1" in result
-
-    @patch("app.db.ensure_mod_postgres._clone_db_has_schema")
-    @patch("app.db.ensure_mod_postgres._load_bootstrap_module")
-    def test_keeps_populated_clone_target_db(self, mock_load, mock_clone_schema):
-        """克隆目标库已含业务 schema 时不做任何操作（幂等）。"""
-        mock_boot = MagicMock()
-        mock_boot._discover_mod_ids.return_value = ["mod1"]
-        mock_boot._normalize_mod_file_suffix.return_value = "mod1"
-        mock_boot.DEFAULT_CLONE_FROM_BASE_MOD_IDS = ("mod1",)
-        mock_boot._url_for_database.return_value = "postgresql://user:pass@localhost/xcagi__mod1"
-        mock_boot._enable_pgvector = MagicMock()
-
-        mock_boot._db_exists.side_effect = lambda conn, dbn: True
-        mock_clone_schema.return_value = True
-        mock_boot._drop_database = MagicMock()
-        mock_boot._create_db_from_template = MagicMock()
-
-        mock_engine = MagicMock()
-        mock_conn = MagicMock()
-        mock_engine.connect.return_value.__enter__ = MagicMock(return_value=mock_conn)
-        mock_engine.connect.return_value.__exit__ = MagicMock(return_value=False)
-        mock_engine.dispose = MagicMock()
-        mock_boot._maintenance_engine.return_value = mock_engine
-        mock_load.return_value = mock_boot
-
-        with patch.dict(
-            os.environ,
-            {
-                "XCAGI_MOD_ISOLATED_DATABASES": "1",
-                "DATABASE_URL": "postgresql://user:pass@localhost/xcagi",
-            },
-            clear=False,
-        ):
-            os.environ.pop("FHD_SKIP_MOD_DB_CREATE", None)
-            result = ensure_postgres_per_mod_databases()
-
-        mock_boot._drop_database.assert_not_called()
-        mock_boot._create_db_from_template.assert_not_called()
-        assert result == []
+@pytest.mark.parametrize("script", ["bootstrap_mod_dbs.py", "migrate_mod_dbs.py"])
+def test_retired_cli_returns_nonzero_without_touching_data_or_config(
+    tmp_path, monkeypatch, capsys, script
+):
+    customer = tmp_path / "products__sales.db"
+    customer.write_bytes(b"existing customer data")
+    configuration = tmp_path / "database.json"
+    configuration.write_bytes(b'{"legacy": true}')
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:private@db/company")
+    monkeypatch.setenv("XCAGI_MOD_ISOLATED_DATABASES", "1")
+    monkeypatch.setattr(sys, "argv", [script, "--recreate", "sales"])
+    before = dict(os.environ)
+    with (
+        patch(
+            "sqlalchemy.create_engine", side_effect=AssertionError("no CREATE/DROP connection")
+        ) as connect,
+        patch("subprocess.run", side_effect=AssertionError("no migration subprocess")) as migrate,
+        pytest.raises(SystemExit) as exit_status,
+    ):
+        runpy.run_path(
+            str(Path(__file__).resolve().parents[2] / "scripts" / script), run_name="__main__"
+        )
+    assert exit_status.value.code == 2
+    message = capsys.readouterr().err
+    assert "已退役" in message and "人工核对" in message
+    assert "private" not in message
+    connect.assert_not_called()
+    migrate.assert_not_called()
+    assert dict(os.environ) == before
+    assert customer.read_bytes() == b"existing customer data"
+    assert configuration.read_bytes() == b'{"legacy": true}'
+    assert set(tmp_path.iterdir()) == {customer, configuration}

@@ -142,7 +142,7 @@
     "dataStorage": "数据存储",
     "dbPath": "数据库路径",
     "aiMode": "AI 模式",
-    "aiDeployMode": "AI 部署模式",
+    "aiDeployMode": "部署预设",
     "aiModeOnline": "XCauto（平台 LLM）",
     "aiModeOffline": "离线（本地）",
     "language": "界面语言",
@@ -150,34 +150,34 @@
     "localeEnUS": "English",
     "networkPerf": "网络与性能",
     "postgresConnection": "PostgreSQL 连接",
-    "performanceModeHint": "性能模式会写入 PG profile，并生成 SQLite 到 PostgreSQL 的同步计划，重启后生效。",
+    "performanceModeHint": "数据库与模型、网络、性能分别配置。已有数据切换前须完成备份、迁移与核对。",
     "switchingDeployMode": "正在切换部署模式…",
-    "deployTransitionPerf": "正在写入性能模式配置，生成 SQLite 到 PostgreSQL 同步计划…",
+    "deployTransitionPerf": "正在保存部署配置…",
     "deployTransitionDefault": "正在写入部署模式配置…",
     "storageLocalSqlite": "本地数据库（SQLite）",
     "storageRemotePg": "远程 PostgreSQL",
     "storageLocal": "本地数据库",
-    "performanceNeedsPg": "性能模式需要 PostgreSQL，并会在保存后生成 SQLite 到 PG 的同步计划。",
-    "performancePgRequired": "切换性能模式前请填写 PostgreSQL 连接地址。",
+    "performanceNeedsPg": "数据库存储独立选择。",
+    "performancePgRequired": "选择 PostgreSQL 存储前请填写连接地址。",
     "deploymentModes": {
       "absolute_safe": {
-        "label": "绝对安全模式",
-        "badge": "1级 | 内网 + SQLite",
-        "summary": "数据最安全，桌面端与移动端优先局域网直连，AI 不走外网。"
+        "label": "本地模型预设",
+        "badge": "局域网 · 本地模型",
+        "summary": "选择本地模型与局域网连接偏好，数据库可独立配置。"
       },
       "safe": {
-        "label": "安全模式",
-        "badge": "2级 | 外网 + SQLite",
-        "summary": "解放 AI 能力，业务数据仍保留在本机 SQLite。"
+        "label": "在线模型预设",
+        "badge": "公网 · 在线模型",
+        "summary": "选择在线模型与公网连接偏好，数据库可独立配置。"
       },
       "performance": {
-        "label": "性能模式",
-        "badge": "3级 | 外网 + PostgreSQL",
-        "summary": "全面释放 AI 性能、长期记忆能力与工具调用，适合真实 AI 员工协作。"
+        "label": "性能预设",
+        "badge": "公网 · 性能配置",
+        "summary": "选择在线模型与性能配置，数据库可独立配置。"
       }
     },
     "deploymentModeOption": "{label}（{badge}）",
-    "deploymentSavedPerf": "性能模式配置已写入；SQLite→PG 同步计划已生成，重启后完全生效。",
+    "deploymentSavedPerf": "部署配置已写入。",
     "deploymentSaved": "部署模式配置已写入。",
     "deploymentSaveFailed": "部署模式保存失败",
     "mobilePairing": "移动端连接",
@@ -275,6 +275,15 @@
     "aboutModCapability": "XCAGI 通用宿主 · 能力由 Mod 提供",
     "genericIndustry": "通用",
     "accountChecking": "正在确认登录状态",
-    "accountUnavailable": "登录状态暂时无法确认，请稍后重试"
+    "accountUnavailable": "登录状态暂时无法确认，请稍后重试",
+    "networkScope": "网络连接偏好",
+    "networkLan": "局域网",
+    "networkPublic": "公网",
+    "performanceProfile": "性能配置",
+    "performanceConservative": "保守",
+    "performanceBalanced": "均衡",
+    "performanceHigh": "性能",
+    "deploymentAxesHint": "模型、网络、性能与数据库分别保存。网络偏好不是零出网认证；已有数据切换数据库前须完成备份、迁移与核对。",
+    "databaseMigrationRequired": "数据库未切换：请先完成备份、受控迁移与独立数据核对。"
   }
 }

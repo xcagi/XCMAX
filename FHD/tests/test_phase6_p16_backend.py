@@ -199,7 +199,7 @@ class TestInitDbEnsureSqlitePerModCopies:
             lambda name, mod_id: f"products__{mod_id}.db",
         ):
             ensure_sqlite_per_mod_database_copies(["mymod"])
-        assert os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
+        assert not os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
 
     def test_skips_empty_mod_id(self, tmp_dir, monkeypatch):
         from app.db.init_db import ensure_sqlite_per_mod_database_copies
@@ -227,7 +227,7 @@ class TestInitDbEnsureSqlitePerModCopies:
             lambda name, mod_id: f"products__{mod_id}.db",
         ):
             ensure_sqlite_per_mod_database_copies(["mymod", "mymod"])
-        assert os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
+        assert not os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
 
     def test_skips_when_no_mother_db(self, tmp_dir, monkeypatch):
         from app.db.init_db import ensure_sqlite_per_mod_database_copies
@@ -241,7 +241,7 @@ class TestInitDbEnsureSqlitePerModCopies:
         # No mother db -> no copy
         assert not os.path.exists(os.path.join(tmp_dir, "products__mymod.db"))
 
-    def test_copy_failure_logged(self, tmp_dir, monkeypatch):
+    def test_retired_copy_never_calls_copy_file(self, tmp_dir, monkeypatch):
         from app.db.init_db import ensure_sqlite_per_mod_database_copies
 
         monkeypatch.setattr("app.db.init_db.get_app_data_dir", lambda: tmp_dir)
@@ -257,9 +257,9 @@ class TestInitDbEnsureSqlitePerModCopies:
             patch("app.db.init_db.shutil.copy2", side_effect=OSError("denied")) as mock_copy,
         ):
             ensure_sqlite_per_mod_database_copies(["mymod"])
-        # products.db is copied. A missing error_collection mother is created, then copied.
-        # Both copy2 calls raise and are swallowed, so the per-mod file stays absent.
-        assert mock_copy.call_count == 2
+        # Retired copying must not create files or call the copy implementation.
+        mock_copy.assert_not_called()
+        assert not os.path.exists(os.path.join(tmp_dir, "error_collection.db"))
         assert not os.path.exists(dest_path)
 
 
@@ -283,7 +283,7 @@ class TestInitDbGetDbPath:
 
         monkeypatch.setattr("app.request_active_mod_ctx.get_request_active_mod_id", fake_get_mod_id)
         path = get_db_path("products.db")
-        assert "products__taiyangniao_pro.db" in path
+        assert path == os.path.join(tmp_dir, "products.db")
 
     def test_get_distillation_db_path(self, tmp_dir, monkeypatch):
         from app.db.init_db import get_distillation_db_path

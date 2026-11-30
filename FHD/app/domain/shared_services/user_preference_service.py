@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
-from typing import cast
+from typing import Any, cast
 
 from sqlalchemy import text
 
@@ -84,11 +84,22 @@ class UserPreferenceService(NeuroEventPublisherMixin):
         return True
 
     def mutate_preference(
-        self, user_id: str, preference_key: str, transform: Callable[[str | None], str]
+        self,
+        user_id: str,
+        preference_key: str,
+        transform: Callable[[str | None], str],
+        *,
+        validate: Callable[[Any], None] | None = None,
     ) -> str:
         """Read, transform and persist under one database transaction."""
+        from app.domain.identity import LIFE_IDENTITY_RESERVED_PREFIX
+
+        if user_id.startswith(LIFE_IDENTITY_RESERVED_PREFIX):
+            raise ValueError("life_identity_is_not_a_user_preference")
         with get_db() as db:
             _lock_preference_write(db, user_id, preference_key)
+            if validate is not None:
+                validate(db)
             rows = (
                 db.query(UserPreference)
                 .filter(
@@ -143,6 +154,12 @@ class UserPreferenceService(NeuroEventPublisherMixin):
         Returns:
             是否删除成功
         """
+        from app.domain.identity import LIFE_IDENTITY_RESERVED_PREFIX
+
+        if user_id.startswith(LIFE_IDENTITY_RESERVED_PREFIX):
+            raise ValueError("life_identity_is_not_a_user_preference")
+        if preference_key == "workspace_prefs":
+            raise ValueError("workspace_preferences_require_authorized_mutation")
         with get_db() as db:
             _lock_preference_write(db, user_id, preference_key)
             result = (

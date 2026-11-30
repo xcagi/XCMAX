@@ -128,6 +128,40 @@ class EntitlementServiceTest {
     }
 
     @Test
+    void unversionedHistoricalOrderKeepsOriginalExpiryUntilExplicitMigration() {
+        PlanTemplate plan = new PlanTemplate(); plan.setId("plan_basic"); plan.setQuotasJson("{}");
+        UserPlan historical = new UserPlan(); historical.setUser(user); historical.setPlan(plan);
+        historical.setStartedAt(LocalDateTime.now().minusDays(90)); historical.setExpiresAt(null);
+        when(userPlanRepository.findByUserAndActiveTrue(user)).thenReturn(List.of(historical));
+
+        entitlementService.activatePlan(user, plan, "OT-HISTORICAL-UNVERSIONED");
+
+        assertThat(historical.getExpiresAt()).isNull();
+        verify(userPlanRepository).save(argThat(row -> "OT-HISTORICAL-UNVERSIONED".equals(row.getSourceOrderId())
+                && row.getExpiresAt() == null));
+    }
+
+    @Test
+    void approvedLockedOrderGetsThirtyDaysDespiteLaterCatalogChanges() {
+        PlanTemplate plan = new PlanTemplate(); plan.setId("test_l2"); plan.setPrice(new BigDecimal("999"));
+        String snapshot = "{\"version\":\"xcagi.membership.v1\",\"approved\":true,"
+                + "\"approval_ref\":\"synthetic-approval\",\"level\":2,\"monthly_price_cents\":1900,"
+                + "\"period_days\":30,\"allowance_multiplier\":2,\"user_id\":1,\"plan_id\":\"test_l2\","
+                + "\"action\":\"purchase\",\"charged_cents\":1900,\"previous_order_id\":\"\"}";
+        when(userRepository.lockById(user.getId())).thenReturn(Optional.of(user));
+        when(userPlanRepository.findByUserAndSourceOrderId(user, "OT-VERSIONED")).thenReturn(Optional.empty());
+        when(userPlanRepository.findByUserAndActiveTrue(user)).thenReturn(List.of());
+
+        entitlementService.activateContractedPlan(user, plan, "OT-VERSIONED", new BigDecimal("19"), snapshot);
+
+        verify(userPlanRepository).save(argThat(row -> "OT-VERSIONED".equals(row.getSourceOrderId())
+                && row.getExpiresAt().equals(row.getStartedAt().plusDays(30))
+                && MembershipContract.integer(MembershipContract.parse(row.getMembershipContractJson()), "monthly_price_cents") == 1900));
+        verify(entitlementRepository).save(argThat(row -> "OT-VERSIONED".equals(row.getSourceOrderId())
+                && row.getMetadataJson().contains("xcagi.membership.v1")));
+    }
+
+    @Test
     void catalogEvidenceRejectsEveryInvalidReferenceShape() {
         assertThat(entitlementService.catalogFulfillmentEvidence(null, 1L).get("reason"))
                 .isEqualTo("invalid_order_reference");

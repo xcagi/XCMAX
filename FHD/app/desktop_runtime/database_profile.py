@@ -18,6 +18,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
 }
 
 _REMOTE_SCHEMES = {"postgresql", "postgresql+psycopg", "postgres"}
+_INVALID_PROFILE = "现有数据库配置无效或无法读取；已停止选库，请先备份并人工核对，原数据未变更。"
 
 
 def _as_bool(value: Any) -> bool:
@@ -58,9 +59,11 @@ def load_or_create_profile(data_root: str | os.PathLike[str]) -> tuple[Path, dic
     if path.is_file():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = None
-        profile = _normalize_profile(raw if isinstance(raw, dict) else None)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(_INVALID_PROFILE) from exc
+        if not isinstance(raw, dict):
+            raise RuntimeError(_INVALID_PROFILE)
+        profile = _normalize_profile(raw)
         return path, profile
     profile = dict(DEFAULT_PROFILE)
     path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -91,52 +94,9 @@ def is_valid_remote_database_url(url: str) -> bool:
 
 
 def _require_reconciled_mod_databases(data_root: Path, local_sqlite_url: str) -> None:
-    """Never silently detach legacy Mod data when selecting the shared database."""
-    error = (
-        "检测到尚未核对的旧 Mod 分库配置或持久文件；请先备份并人工核对、受控迁移，"
-        "再停用旧分库配置并将已保全旧库归档。已阻止切换企业共享库，未删除或迁移任何数据。"
-    )
-    if _as_bool(os.environ.get("XCAGI_MOD_ISOLATED_DATABASES")) or any(
-        key.startswith("XCAGI_MOD_DATABASE_URL_") and value.strip()
-        for key, value in os.environ.items()
-    ):
-        raise RuntimeError(error)
-    raw_mapping = (os.environ.get("XCAGI_MOD_DATABASE_URLS") or "").strip()
-    if raw_mapping:
-        try:
-            mapping = json.loads(raw_mapping)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(error) from exc
-        if not isinstance(mapping, dict) or any(mapping.values()):
-            raise RuntimeError(error)
+    from app.infrastructure.db.mod_database_url import require_reconciled_mod_databases
 
-    from app.db.xcmax_sync import _DB_FILENAME as sync_database_filename
-
-    candidates: set[Path] = set()
-    for directory in (data_root, data_root / "data"):
-        for suffix in ("db", "sqlite", "sqlite3"):
-            candidates.update(directory.glob(f"*__*.{suffix}"))
-            candidates.update(
-                path
-                for path in (directory / "mod_dbs").glob(f"*.{suffix}")
-                if path.name != sync_database_filename
-            )
-    # An explicitly selected SQLite database may live outside userData.
-    from sqlalchemy.engine import make_url
-
-    for raw_url in (
-        local_sqlite_url,
-        os.environ.get("XCAGI_DESKTOP_DATABASE_URL", ""),
-        os.environ.get("DATABASE_URL", ""),
-    ):
-        if raw_url and is_sqlite_url(raw_url):
-            database = make_url(raw_url).database
-            if database and database != ":memory:":
-                path = Path(database).expanduser()
-                candidates.update(path.parent.glob(f"{path.stem}__*{path.suffix}"))
-    for path in candidates:
-        if any(item.is_file() and item.stat().st_size for item in (path, Path(f"{path}-wal"))):
-            raise RuntimeError(error)
+    require_reconciled_mod_databases(local_sqlite_url, data_root)
 
 
 def apply_database_profile_to_env(
@@ -147,13 +107,14 @@ def apply_database_profile_to_env(
     """Apply profile to process env. Default is local SQLite; remote only when explicitly enabled."""
     _require_reconciled_mod_databases(Path(data_root).expanduser().resolve(), local_sqlite_url)
     path, profile = load_or_create_profile(data_root)
-    os.environ["XCAGI_MOD_ISOLATED_DATABASES"] = "0"
-
     remote = profile.get("remote") if isinstance(profile.get("remote"), dict) else {}
     if not isinstance(remote, dict):
         remote = {}
     remote_url = str(remote.get("database_url") or "").strip()
-    use_remote = _as_bool(remote.get("enabled")) and is_valid_remote_database_url(remote_url)
+    use_remote = _as_bool(remote.get("enabled"))
+    if use_remote and not is_valid_remote_database_url(remote_url):
+        raise RuntimeError(_INVALID_PROFILE)
+    os.environ["XCAGI_MOD_ISOLATED_DATABASES"] = "0"
 
     if use_remote:
         os.environ["XCAGI_DESKTOP_KEEP_DATABASE_URL"] = "1"
@@ -178,8 +139,10 @@ def resolve_storage_mode(database_url: str | None, profile: dict[str, Any] | Non
     url = str(database_url or "").strip()
     if url and is_valid_remote_database_url(url):
         return "remote_postgresql"
-    mode = str((profile or {}).get("mode") or "").strip().lower()
-    if mode == "remote":
+    remote = (profile or {}).get("remote") or {}
+    if _as_bool(remote.get("enabled")) and is_valid_remote_database_url(
+        str(remote.get("database_url") or "")
+    ):
         return "remote_postgresql"
     return "local_sqlite"
 

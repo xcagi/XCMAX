@@ -142,7 +142,7 @@
     "dataStorage": "Data storage",
     "dbPath": "Database path",
     "aiMode": "AI mode",
-    "aiDeployMode": "AI deployment mode",
+    "aiDeployMode": "Deployment preset",
     "aiModeOnline": "XCauto (platform LLM)",
     "aiModeOffline": "Offline (local)",
     "language": "Language",
@@ -150,34 +150,34 @@
     "localeEnUS": "English",
     "networkPerf": "Network & performance",
     "postgresConnection": "PostgreSQL connection",
-    "performanceModeHint": "Performance mode writes a PG profile and generates a SQLite→PostgreSQL sync plan. Restart to apply.",
+    "performanceModeHint": "Database storage is independent of model, network and performance settings. Back up, migrate and reconcile existing data before changing databases.",
     "switchingDeployMode": "Switching deployment mode…",
-    "deployTransitionPerf": "Writing performance mode config and generating SQLite→PostgreSQL sync plan…",
+    "deployTransitionPerf": "Saving deployment settings…",
     "deployTransitionDefault": "Writing deployment mode config…",
     "storageLocalSqlite": "Local database (SQLite)",
     "storageRemotePg": "Remote PostgreSQL",
     "storageLocal": "Local database",
-    "performanceNeedsPg": "Performance mode requires PostgreSQL and will generate a SQLite→PG sync plan after save.",
-    "performancePgRequired": "Enter a PostgreSQL connection URL before switching to performance mode.",
+    "performanceNeedsPg": "Choose database storage independently.",
+    "performancePgRequired": "Enter a connection URL before selecting PostgreSQL storage.",
     "deploymentModes": {
       "absolute_safe": {
-        "label": "Absolute safe",
-        "badge": "Level 1 | LAN + SQLite",
-        "summary": "Maximum data safety; desktop and mobile prefer LAN; AI stays offline."
+        "label": "Local model preset",
+        "badge": "LAN · Local model",
+        "summary": "Model, network and performance preset; choose database storage independently."
       },
       "safe": {
-        "label": "Safe",
-        "badge": "Level 2 | Public + SQLite",
-        "summary": "Unlocks AI capabilities while keeping business data in local SQLite."
+        "label": "Online model preset",
+        "badge": "Public · Online model",
+        "summary": "Model, network and performance preset; choose database storage independently."
       },
       "performance": {
-        "label": "Performance",
-        "badge": "Level 3 | Public + PostgreSQL",
-        "summary": "Full AI performance, long-term memory, and tool use for real AI employee workflows."
+        "label": "Performance preset",
+        "badge": "Public · Performance",
+        "summary": "Model, network and performance preset; choose database storage independently."
       }
     },
     "deploymentModeOption": "{label} ({badge})",
-    "deploymentSavedPerf": "Performance mode saved; SQLite→PG sync plan generated. Restart to fully apply.",
+    "deploymentSavedPerf": "Deployment settings saved.",
     "deploymentSaved": "Deployment mode saved.",
     "deploymentSaveFailed": "Failed to save deployment mode",
     "mobilePairing": "Mobile pairing",
@@ -275,6 +275,15 @@
     "aboutModCapability": "XCAGI generic host · capabilities provided by mods",
     "genericIndustry": "General",
     "accountChecking": "Checking sign-in status",
-    "accountUnavailable": "Sign-in status unavailable. Please try again."
+    "accountUnavailable": "Sign-in status unavailable. Please try again.",
+    "networkScope": "Connection preference",
+    "networkLan": "Local network",
+    "networkPublic": "Public network",
+    "performanceProfile": "Performance profile",
+    "performanceConservative": "Conservative",
+    "performanceBalanced": "Balanced",
+    "performanceHigh": "Performance",
+    "deploymentAxesHint": "Model, network, performance and database settings are independent. Network preference is not a zero-egress certification. Existing data requires backup, migration and reconciliation before changing databases.",
+    "databaseMigrationRequired": "Database unchanged: complete backup, controlled migration and independent data reconciliation first."
   }
 }

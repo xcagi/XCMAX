@@ -16,13 +16,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.application.tenant_workspace_prefs import (
     ENTERPRISE_LEVEL_KEY,
     ENTERPRISE_MODEL_KEY,
+    WorkspacePrefsScopeConflict,
     WorkspacePrefsVersionConflict,
     bind_selected_industry_for_user,
+    enterprise_autonomy_facts,
     enterprise_intelligence_scope,
     get_workspace_prefs,
     patch_workspace_prefs,
     resolve_workspace_owner_id,
     workspace_intelligence_level,
+    workspace_life_identity,
+    workspace_membership_binding,
     workspace_model_choice,
     workspace_prefs_revision,
 )
@@ -79,36 +83,72 @@ def _enterprise_scope(request: Request) -> tuple[Any, str, bool]:
     return actor, *scope
 
 
-def _intelligence_snapshot(owner: str, editable: bool, prefs: dict[str, Any]) -> dict[str, Any]:
+def _intelligence_snapshot(
+    actor_id: int, owner: str, editable: bool, prefs: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "owner_id": owner,
         "editable": editable,
         "level": workspace_intelligence_level(prefs),
         "revision": workspace_prefs_revision(prefs),
+        "life_identity": workspace_life_identity(actor_id),
+        **enterprise_autonomy_facts(actor_id, prefs),
     }
 
 
+def _get_enterprise_intelligence(request: Request):
+    actor, owner, editable = _enterprise_scope(request)
+    return actor.id, _intelligence_snapshot(
+        actor.id, owner, editable, get_workspace_prefs(owner, strict=True)
+    )
+
+
+async def _with_subscription(actor_id: int, snapshot: dict[str, Any]) -> dict[str, Any]:
+    from app.fastapi_routes.market_account import fetch_market_subscription_level
+
+    try:
+        binding = await run_sync(workspace_membership_binding, actor_id, snapshot)
+        if binding is not None:
+            snapshot["subscription_level"] = await fetch_market_subscription_level(*binding)
+        if await run_sync(workspace_membership_binding, actor_id, snapshot) != binding:
+            raise WorkspacePrefsScopeConflict("workspace_membership_binding_changed")
+    except ValueError as exc:
+        raise HTTPException(409, "企业登录或会员归属已变化，请重新读取智能等级") from exc
+    return snapshot
+
+
 @router.get("/intelligence")
-def get_enterprise_intelligence(request: Request, response: Response):
-    _, owner, editable = _enterprise_scope(request)
+async def get_enterprise_intelligence(request: Request, response: Response):
     response.headers["Cache-Control"] = "private, no-store"
-    return _intelligence_snapshot(owner, editable, get_workspace_prefs(owner, strict=True))
+    return await _with_subscription(*(await run_sync(_get_enterprise_intelligence, request)))
 
 
-@router.put("/intelligence")
-def set_enterprise_intelligence(body: IntelligenceUpdate, request: Request):
-    _, owner, editable = _enterprise_scope(request)
+def _set_enterprise_intelligence(body: IntelligenceUpdate, request: Request):
+    actor, owner, editable = _enterprise_scope(request)
     if not editable:
         raise HTTPException(status_code=403, detail="仅本企业主账号可修改智能等级")
     if body.expected_owner_id != owner:
         raise HTTPException(status_code=409, detail="企业登录范围已变化，请重新读取智能等级")
+    levels = enterprise_autonomy_facts(actor.id, get_workspace_prefs(owner, strict=True))
+    if body.level > levels["entitled_autonomy_level"]:
+        raise HTTPException(status_code=403, detail="企业软件授权已失效，保留原身份及任务")
     try:
         prefs = patch_workspace_prefs(
-            owner, {ENTERPRISE_LEVEL_KEY: body.level}, expected_revision=body.expected_revision
+            owner,
+            {ENTERPRISE_LEVEL_KEY: body.level},
+            expected_revision=body.expected_revision,
+            enterprise_actor_id=actor.id,
         )
+    except WorkspacePrefsScopeConflict as exc:
+        raise HTTPException(409, "企业登录范围已变化，请重新读取智能等级") from exc
     except WorkspacePrefsVersionConflict as exc:
         raise HTTPException(status_code=409, detail="企业设置已变化，请重新读取智能等级") from exc
-    return _intelligence_snapshot(owner, editable, prefs)
+    return actor.id, _intelligence_snapshot(actor.id, owner, editable, prefs)
+
+
+@router.put("/intelligence")
+async def set_enterprise_intelligence(body: IntelligenceUpdate, request: Request):
+    return await _with_subscription(*(await run_sync(_set_enterprise_intelligence, body, request)))
 
 
 def _model_snapshot(owner: str, editable: bool, prefs: dict[str, Any]) -> dict[str, Any]:
@@ -166,9 +206,12 @@ def set_enterprise_model(body: ModelUpdate, request: Request):
             raise conflict
     try:
         prefs = patch_workspace_prefs(
-            owner, {ENTERPRISE_MODEL_KEY: choice}, expected_revision=body.expected_revision
+            owner,
+            {ENTERPRISE_MODEL_KEY: choice},
+            expected_revision=body.expected_revision,
+            enterprise_actor_id=actor.id,
         )
-    except WorkspacePrefsVersionConflict:
+    except (WorkspacePrefsVersionConflict, WorkspacePrefsScopeConflict):
         raise conflict from None
     return _model_snapshot(owner, True, prefs)
 
@@ -199,23 +242,33 @@ async def _try_grant_market_entitlements(
 
 
 @router.get("/prefs")
-def get_workspace_prefs_endpoint(request: Request):
+def get_workspace_prefs_endpoint(request: Request, response: Response):
     """读取当前登录用户所属租户/会话的工作区偏好。"""
+    response.headers["Cache-Control"] = "private, no-store"
     try:
         user = resolve_session_user(request)
         if user is None:
             return {"success": True, "data": {}, "owner_id": None, "revision": 0}
         owner_id = resolve_workspace_owner_id(request, user)
-        prefs = get_workspace_prefs(owner_id) if owner_id else {}
+        prefs = get_workspace_prefs(owner_id, strict=True) if owner_id else {}
+        try:
+            identity = workspace_life_identity(user.id)
+        except ValueError:
+            # Legacy incomplete ownership must not revoke ordinary preference
+            # reads. It supplies no identity or certification to new AI actions.
+            logger.warning("workspace life ownership is not yet verified", exc_info=True)
+            identity = None
         return {
             "success": True,
             "data": prefs,
             "owner_id": owner_id,
             "revision": workspace_prefs_revision(prefs),
+            "life_identity": identity,
+            "life_identity_status": "verified_binding" if identity is not None else "unverified",
         }
-    except RECOVERABLE_ERRORS:
+    except RECOVERABLE_ERRORS as exc:
         logger.exception("get_workspace_prefs_endpoint failed")
-        return {"success": True, "data": {}, "owner_id": None}
+        raise HTTPException(503, "当前工作区身份或状态无法核验，请稍后重试") from exc
 
 
 def _patch_local_prefs(body: WorkspacePrefsPatch, request: Request):

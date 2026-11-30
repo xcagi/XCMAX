@@ -5,7 +5,6 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
 
 
 def test_postgres_active_mod_database_url_suffix(monkeypatch):
@@ -20,13 +19,11 @@ def test_postgres_active_mod_database_url_suffix(monkeypatch):
 
     token = set_request_active_mod_id("leshan-kc-ai-suite-test")
     try:
-        url = db._get_database_url()
+        with pytest.raises(RuntimeError, match="人工核对") as exc:
+            db._get_database_url()
     finally:
         reset_request_active_mod_id(token)
-
-    parsed = make_url(url)
-    assert parsed.database == "xcagi__leshan_kc_ai_suite_test"
-    assert "secret" in parsed.render_as_string(hide_password=False)
+    assert "secret" not in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -55,15 +52,12 @@ def test_missing_mod_schema_never_falls_back_to_host_database(monkeypatch, tmp_p
         session.commit()
     token = set_request_active_mod_id("missing-business")
     try:
-        isolated_url = db._get_database_url()
-        assert isolated_url != db._resolve_host_database_url()
         # A real failed Mod SQL operation must never be replayed against the
         # host schema. Host-owned authentication/account sessions stay explicit.
-        with pytest.raises(OperationalError):
+        with pytest.raises(RuntimeError, match="人工核对"):
             with db.SessionLocal() as session:
                 session.execute(text(statement))
                 session.commit()
-        assert db._get_database_url() == isolated_url
         with db.HostSessionLocal() as session:
             assert session.execute(text("SELECT value FROM host_scope_probe")).scalars().all() == [
                 "host-only"
@@ -83,7 +77,7 @@ def test_session_factories_are_cached_per_resolved_database_url(monkeypatch, tmp
     db.dispose_and_recreate_engine()
     base_path = tmp_path / "xcagi.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{base_path}")
-    monkeypatch.setenv("XCAGI_MOD_ISOLATED_DATABASES", "1")
+    monkeypatch.setenv("XCAGI_MOD_ISOLATED_DATABASES", "0")
     monkeypatch.delenv("XCAGI_MOD_DATABASE_URLS", raising=False)
 
     base_factory = db._get_session_local()
@@ -98,8 +92,8 @@ def test_session_factories_are_cached_per_resolved_database_url(monkeypatch, tmp
     base_factory_again = db._get_session_local()
 
     assert base_factory_again is base_factory
-    assert mod_factory is not base_factory
-    assert Path(make_url(mod_url).database or "").name == "xcagi__taiyangniao_pro.db"
+    assert mod_factory is base_factory
+    assert Path(make_url(mod_url).database or "").name == "xcagi.db"
 
     db.dispose_and_recreate_engine()
 

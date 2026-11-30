@@ -1,4 +1,4 @@
-"""Desktop database locations and isolated, non-overwriting SQLite seed copies."""
+"""Desktop database locations and preservation of legacy SQLite seed files."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from app.db.bootstrap.contracts import SqliteConnection
-from app.db.sqlite_mod_paths import sqlite_filename_with_mod_suffix
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -56,6 +55,9 @@ def create_desktop_business_tables(
 
 
 def ensure_desktop_files(root: Path, ensure_tables: Callable[[Path], None]) -> None:
+    from app.infrastructure.db.mod_database_url import require_reconciled_mod_databases
+
+    require_reconciled_mod_databases("", root)
     data_root = root / "data"
     data_root.mkdir(parents=True, exist_ok=True)
     candidates = {
@@ -75,12 +77,15 @@ def select_environment(
 ) -> str:
     if not desktop:
         return environment.get("DATABASE_URL", "")
+    from app.desktop_runtime.db import configure_sqlite_defaults
+    from app.fastapi_app.sqlite_paths import is_sqlite_url
+
     data_root = root() / "data"
-    data_root.mkdir(parents=True, exist_ok=True)
-    url = f"sqlite:///{data_root / 'xcagi.db'}"
+    url = configure_sqlite_defaults(data_root.parent)
     environment["DATABASE_URL"] = url
     environment["DATABASE_PATH"] = str(data_root)
-    ensure_tables(str(data_root.parent))
+    if is_sqlite_url(url):
+        ensure_tables(str(data_root.parent))
     try:
         refresh_config()
     except RECOVERABLE_ERRORS:
@@ -104,7 +109,10 @@ class DatabaseFiles:
             connection.commit()
 
     def initialize(self, db_files: Iterable[str]) -> None:
+        from app.infrastructure.db.mod_database_url import require_reconciled_mod_databases
+
         work_dir = self.app_data_dir()
+        require_reconciled_mod_databases("", Path(work_dir))
         os.makedirs(work_dir, exist_ok=True)
         missing: list[str] = []
         for db_file in db_files:
@@ -138,54 +146,14 @@ class DatabaseFiles:
             self.logger.info("未随包提供种子数据库：%s（将由 ORM/运行时创建）", ", ".join(missing))
 
     def copy_for_mods(self, mod_ids: Sequence[str], db_files: Iterable[str]) -> None:
-        work_dir = self.app_data_dir()
-        os.makedirs(work_dir, exist_ok=True)
-        db_files = tuple(db_files)
-        # 先过滤有效 Mod，避免空 id 仍创建 error_collection 等母库副作用。
-        seen: set[str] = set()
-        valid_mods: list[str] = []
-        for raw_id in mod_ids:
-            mod_id = str(raw_id or "").strip()
-            if not mod_id or mod_id in seen:
-                continue
-            seen.add(mod_id)
-            valid_mods.append(mod_id)
-        if not valid_mods:
-            return
-        # 先按母库是否存在过滤，避免对每个 Mod 重复输出同一条缺失告警。
-        missing_mothers: list[str] = []
-        available: list[str] = []
-        for db_name in db_files:
-            source = os.path.join(work_dir, db_name)
-            if os.path.exists(source):
-                available.append(db_name)
-            elif os.path.basename(source) == "error_collection.db":
-                self._create_empty_sqlite(source)
-                available.append(db_name)
-            else:
-                missing_mothers.append(db_name)
-        for mod_id in valid_mods:
-            for db_name in available:
-                source = os.path.join(work_dir, db_name)
-                filename = sqlite_filename_with_mod_suffix(db_name, mod_id)
-                destination = os.path.join(work_dir, filename)
-                if filename == db_name or os.path.exists(destination):
-                    continue
-                try:
-                    self.copy_file(source, destination)
-                    self.logger.info("已为 Mod %s 从母库复制专用 SQLite：%s", mod_id, filename)
-                except RECOVERABLE_ERRORS as exc:
-                    self.logger.warning(
-                        "复制 Mod 专用库失败 mod=%s %s -> %s: %s", mod_id, source, destination, exc
-                    )
-        if missing_mothers:
-            self.logger.info(
-                "以下母库暂未创建，已跳过对应 Mod 专用库复制：%s", ", ".join(missing_mothers)
-            )
+        """Compatibility hook: retired Mod seed copies must never create another store."""
+        from app.infrastructure.db.mod_database_url import require_reconciled_mod_databases
+
+        require_reconciled_mod_databases("", Path(self.app_data_dir()))
 
 
 def build_mod_seed_plan(work_dir: str, mods: Sequence[object]) -> dict[str, Any]:
-    architecture_note_zh = "SQLite：先有母库（如 products.db，来自 resources/db_seed），每个扩展使用独立文件名（如 products__<mod>.db）；启动时若专用文件不存在，会从母库复制一份作为初始种子，之后各包数据互不影响。PostgreSQL 默认仍共用 DATABASE_URL 中的库；需要一包一库时请设置 XCAGI_MOD_ISOLATED_DATABASES=1 或为各包配置 XCAGI_MOD_DATABASE_URL_*。"
+    architecture_note_zh = "同一企业的 Mod 共用企业业务数据库；不再按 Mod 创建或选择数据库。检测到旧分库配置或文件时，须先备份、核对并受控迁移，禁止自动复制、合并或删除。扩展声明的种子文件仅供核对，不是另一套运行库。"
     result: list[dict[str, Any]] = []
     for mod in mods:
         mod_id = str(getattr(mod, "id", "") or "").strip()
@@ -217,13 +185,7 @@ def build_mod_seed_plan(work_dir: str, mods: Sequence[object]) -> dict[str, Any]
             except RECOVERABLE_ERRORS:
                 pass
         seeds = [
-            {"path": os.path.join(work_dir, "products.db"), "role": "sqlite_mother_products"},
-            {
-                "path": os.path.join(
-                    work_dir, sqlite_filename_with_mod_suffix("products.db", mod_id)
-                ),
-                "role": "sqlite_per_mod_products",
-            },
+            {"path": os.path.join(work_dir, "products.db"), "role": "legacy_shared_products"},
             *extra_seeds,
         ]
         result.append({"mod_id": mod_id, "database_notes": notes, "seeds": seeds})

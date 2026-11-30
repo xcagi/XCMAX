@@ -50,6 +50,9 @@ export function useSettingsBasics() {
   let deploymentEpoch = 0
   const loadingVersions = ref(false)
   const aiMode = ref('online')
+  const networkScope = ref('public')
+  const performanceProfile = ref('balanced')
+  const databaseMode = ref('local_sqlite')
   const deploymentModes = ref<DeploymentMode[]>([...DEPLOYMENT_MODES])
   const deploymentMode = ref<DeploymentModeId>(DEFAULT_DEPLOYMENT_MODE)
   const deploymentSaving = ref(false)
@@ -93,7 +96,7 @@ export function useSettingsBasics() {
   const performanceModeSelected = computed(() => deploymentMode.value === 'performance')
 
   const deploymentTransitionText = computed(() =>
-    performanceModeSelected.value ? t('settings.deployTransitionPerf') : t('settings.deployTransitionDefault'),
+    t('settings.deployTransitionDefault'),
   )
 
   function localizeDeploymentMode(mode: DeploymentMode): DeploymentMode {
@@ -127,7 +130,9 @@ export function useSettingsBasics() {
     if (selected?.aiMode === 'online' || selected?.aiMode === 'offline') {
       aiMode.value = selected.aiMode
     }
-    deploymentStatusMessage.value = performanceModeSelected.value ? t('settings.performanceNeedsPg') : ''
+    networkScope.value = selected.networkScope
+    performanceProfile.value = selected.performanceProfile
+    deploymentStatusMessage.value = ''
   }
 
   async function loadDesktopDatabaseStatus() {
@@ -141,10 +146,17 @@ export function useSettingsBasics() {
         }
         deploymentMode.value = normalizeDeploymentModeId(deployment.currentMode)
         onDeploymentModeChange()
+        const effective = deployment.effective
+        if (effective?.aiMode) aiMode.value = effective.aiMode
+        if (effective?.networkScope) networkScope.value = effective.networkScope
+        if (effective?.performanceProfile) performanceProfile.value = effective.performanceProfile
         const db = deployment.database || {}
         const mode = String(db.storageMode || '')
+        databaseMode.value = mode || 'local_sqlite'
         databaseStorageLabel.value = storageLabel(mode)
-        currentDbPath.value = String(db.sqlitePath || db.databaseUrlRedacted || '')
+        currentDbPath.value = String(mode === 'remote_postgresql'
+          ? db.postgresUrlRedacted || db.databaseUrlRedacted || ''
+          : db.sqlitePath || db.databaseUrlRedacted || '')
         postgresConfigured.value = Boolean(String(db.postgresUrlRedacted || '').trim())
         deploymentSyncCommand.value = String(deployment.syncPlan?.syncCommand || '')
         deploymentRestartRequired.value = Boolean(deployment.restartRequired)
@@ -169,6 +181,7 @@ export function useSettingsBasics() {
       }
       desktopDatabaseVisible.value = true
       const mode = String(data.storageMode || '')
+      databaseMode.value = mode || 'local_sqlite'
       databaseStorageLabel.value = storageLabel(mode)
       if (data.database) {
         currentDbPath.value = String(data.database)
@@ -276,20 +289,21 @@ export function useSettingsBasics() {
       if (!saved) settingsSaveHadFailures.value = true
     }
     try {
-      if (desktopDatabaseVisible.value && performanceModeSelected.value && !postgresUrlDraft.value.trim() && !postgresConfigured.value) {
+      if (desktopDatabaseVisible.value && databaseMode.value === 'remote_postgresql' && !postgresUrlDraft.value.trim() && !postgresConfigured.value) {
         await appAlert(t('settings.performancePgRequired'))
         return
       }
       if (desktopDatabaseVisible.value) {
-        const fingerprint = JSON.stringify([account, deploymentMode.value, postgresUrlDraft.value.trim()])
+        const fingerprint = JSON.stringify([account, deploymentMode.value, networkScope.value, aiMode.value, performanceProfile.value, databaseMode.value, postgresUrlDraft.value.trim()])
         try {
           if (confirmedWrites.get('deployment') !== fingerprint) await saveDeploymentSettings()
           if (!isCurrent()) return
           confirmedWrites.set('deployment', fingerprint)
           outcome(t('settings.aiDeployMode'), true)
-        } catch {
+        } catch (error) {
           if (!isCurrent()) return
           outcome(t('settings.aiDeployMode'), false)
+          lines.push(errorMessage(error, t('settings.deploymentSaveFailed')))
           lines.push(t('settings.preferencesNotSubmitted'))
           settingsSaveSummary.value = lines.join('\n')
           await appAlert(settingsSaveSummary.value)
@@ -338,23 +352,33 @@ export function useSettingsBasics() {
     deploymentStatusMessage.value = ''
     deploymentSyncCommand.value = ''
     try {
-      const payload: { mode: DeploymentModeId; postgresUrl?: string } = {
+      const payload: Record<string, string> = {
         mode: deploymentMode.value,
+        networkScope: networkScope.value,
+        aiMode: aiMode.value,
+        performanceProfile: performanceProfile.value,
+        databaseMode: databaseMode.value,
       }
       const pgUrl = postgresUrlDraft.value.trim()
-      if (pgUrl) payload.postgresUrl = pgUrl
+      if (pgUrl && databaseMode.value === 'remote_postgresql') payload.postgresUrl = pgUrl
       const result = await api.put<DesktopDeploymentUpdateResponse>('/api/desktop/deployment', payload)
       const data = (result?.data ?? result) as DesktopDeploymentUpdateResponse
       if (!data?.success) throw new Error(t('settings.deploymentSaveFailed'))
       if (account !== productReadAccountEpoch.value || request !== deploymentEpoch) return data
       const db = data.database || {}
       databaseStorageLabel.value = storageLabel(String(db.storageMode || ''))
-      currentDbPath.value = String(db.sqlitePath || db.databaseUrlRedacted || currentDbPath.value || '')
+      currentDbPath.value = String((databaseMode.value === 'remote_postgresql'
+        ? db.postgresUrlRedacted || db.databaseUrlRedacted
+        : db.sqlitePath || db.databaseUrlRedacted) || currentDbPath.value || '')
       postgresConfigured.value = postgresConfigured.value || Boolean(pgUrl || String(db.postgresUrlRedacted || '').trim())
       deploymentRestartRequired.value = Boolean(data.restartRequired)
       deploymentSyncCommand.value = String(data.syncPlan?.syncCommand || '')
-      deploymentStatusMessage.value = performanceModeSelected.value ? t('settings.deploymentSavedPerf') : t('settings.deploymentSaved')
+      deploymentStatusMessage.value = t('settings.deploymentSaved')
       return data
+    } catch (error) {
+      const detail = (error as { data?: { detail?: { code?: string } } })?.data?.detail
+      if (detail?.code === 'MIGRATION_REQUIRED') throw new Error(t('settings.databaseMigrationRequired'))
+      throw error
     } finally {
       if (request === deploymentEpoch) deploymentSaving.value = false
     }
@@ -465,6 +489,9 @@ export function useSettingsBasics() {
     settingsSaveHadFailures,
     loadingVersions,
     aiMode,
+    networkScope,
+    performanceProfile,
+    databaseMode,
     deploymentModes,
     deploymentMode,
     deploymentSaving,

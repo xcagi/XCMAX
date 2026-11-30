@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from modstore_server.eventing import new_event
 from modstore_server.eventing.global_bus import neuro_bus
-from modstore_server.models import Quota, Transaction, Wallet
+from modstore_server.models import Quota
 
 
 def _month_reset() -> datetime:
@@ -59,19 +59,19 @@ def _money(value: Decimal | float | int | str) -> Decimal:
 def require_llm_credit(session, user_id: int, amount: int = 1) -> str:
     """LLM 准入：钱包余额足够即可。
 
-    计次配额 ``llm_calls`` 已退役——LLM 一律按 token 计费、从钱包 ¥ 余额扣（会员购买随单
-    充值钱包，见 ``payment_fulfilment`` plan_membership_tokens）。``PAYMENT_BACKEND=java``
+    计次配额 ``llm_calls`` 已退役。按 token 计费优先使用有效会员周期赠额，再使用原钱包。
+    ``PAYMENT_BACKEND=java``
     时由 Java 钱包(HTTP 用户请求带登录态)结算，这里放行。
     """
     min_charge = _money(os.environ.get("COSER_DEFAULT_MIN_CHARGE", "0.02"))
     if (os.environ.get("PAYMENT_BACKEND") or "").strip().lower() == "java":
         return "java_wallet"
-    wallet = session.query(Wallet).filter(Wallet.user_id == user_id).first()
-    if wallet and _money(wallet.balance) >= min_charge:
+    from modstore_server.membership_wallet import preview_balances
+
+    available = preview_balances(session, user_id)["ai_available"]
+    if available >= min_charge:
         return "wallet"
-    raise HTTPException(
-        402, f"余额不足，需要 ¥{min_charge}，当前 ¥{wallet.balance if wallet else 0}"
-    )
+    raise HTTPException(402, f"余额不足，需要 ¥{min_charge}，当前 ¥{available}")
 
 
 def consume_llm_credit(
@@ -80,6 +80,7 @@ def consume_llm_credit(
     amount: int = 1,
     *,
     charge: Decimal | float | int | str | None = None,
+    request_id: str | None = None,
 ) -> str:
     """按 token 计算的 ¥ 金额从钱包扣费（计次配额已退役，统一钱包计费）。
 
@@ -92,24 +93,12 @@ def consume_llm_credit(
         amount_yuan = min_charge
     if (os.environ.get("PAYMENT_BACKEND") or "").strip().lower() == "java":
         return "java_wallet"
-    wallet = session.query(Wallet).filter(Wallet.user_id == user_id).with_for_update().first()
-    if not wallet or _money(wallet.balance) < amount_yuan:
-        raise HTTPException(
-            402,
-            f"余额不足，需要 ¥{amount_yuan}，当前 ¥{wallet.balance if wallet else 0}",
-        )
-    wallet.balance = float(_money(wallet.balance) - amount_yuan)
-    wallet.updated_at = datetime.now(UTC)
-    session.add(wallet)
-    session.add(
-        Transaction(
-            user_id=user_id,
-            amount=-float(amount_yuan),
-            txn_type="llm_wallet_charge",
-            status="completed",
-            description=f"AI 调用钱包扣费 (¥{amount_yuan})",
-        )
-    )
+    from modstore_server.membership_wallet import charge_ai
+
+    try:
+        charge_ai(session, user_id, amount_yuan, request_id=request_id)
+    except ValueError as exc:
+        raise HTTPException(402 if "insufficient" in str(exc) else 409, str(exc)) from exc
     session.commit()
     return "wallet"
 

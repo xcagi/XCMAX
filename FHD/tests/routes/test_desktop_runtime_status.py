@@ -603,7 +603,25 @@ class TestDesktopDeploymentModes:
         }
         assert data["effective"]["databaseMode"] == "local_sqlite"
 
-    def test_performance_mode_requires_postgres_url(
+    def test_mode_change_preserves_existing_postgres_profile(
+        self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.desktop_runtime.database_profile import save_profile
+
+        monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+        monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+        url = "postgresql+psycopg://u:private@db/company"
+        path, _ = save_profile(
+            tmp_path, {"mode": "remote", "remote": {"enabled": True, "database_url": url}}
+        )
+        original = path.read_bytes()
+        response = client.put("/api/desktop/deployment", json={"mode": "absolute_safe"})
+        assert response.status_code == 200
+        assert path.read_bytes() == original
+        assert response.json()["database"]["storageMode"] == "remote_postgresql"
+        assert "private" not in response.text
+
+    def test_performance_mode_keeps_local_database(
         self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
@@ -611,8 +629,9 @@ class TestDesktopDeploymentModes:
 
         r = client.put("/api/desktop/deployment", json={"mode": "performance"})
 
-        assert r.status_code == 400
-        assert "PostgreSQL" in r.text or "postgresql" in r.text
+        assert r.status_code == 200
+        assert r.json()["database"]["storageMode"] == "local_sqlite"
+        assert r.json()["effective"]["performanceProfile"] == "performance"
 
     def test_performance_mode_writes_profiles_and_sync_plan(
         self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -623,21 +642,29 @@ class TestDesktopDeploymentModes:
 
         r = client.put(
             "/api/desktop/deployment",
-            json={"mode": "performance", "postgresUrl": pg_url},
+            json={
+                "mode": "safe",
+                "databaseMode": "remote_postgresql",
+                "postgresUrl": pg_url,
+                "aiMode": "offline",
+                "performanceProfile": "balanced",
+            },
         )
 
         assert r.status_code == 200
         data = r.json()
         assert data["success"] is True
-        assert data["mode"] == "performance"
+        assert data["mode"] == "safe"
         assert data["database"]["storageMode"] == "remote_postgresql"
-        assert "migrate_sqlite_to_postgres.py" in data["syncPlan"]["syncCommand"]
+        assert data["syncPlan"] is None
+        assert data["effective"]["aiMode"] == "offline"
+        assert data["effective"]["performanceProfile"] == "balanced"
         db_profile = json.loads((tmp_path / "config" / "database.json").read_text())
         deployment_profile = json.loads((tmp_path / "config" / "deployment.json").read_text())
         assert db_profile["mode"] == "remote"
         assert db_profile["remote"]["enabled"] is True
         assert db_profile["remote"]["database_url"] == pg_url
-        assert deployment_profile["mode"] == "performance"
+        assert deployment_profile["mode"] == "safe"
 
     def test_absolute_safe_mode_returns_to_local_sqlite(
         self, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -654,3 +681,102 @@ class TestDesktopDeploymentModes:
         db_profile = json.loads((tmp_path / "config" / "database.json").read_text())
         assert db_profile["mode"] == "local"
         assert db_profile["remote"]["enabled"] is False
+
+
+@pytest.mark.parametrize("target", ["local_sqlite", "remote_postgresql"])
+def test_database_change_preserves_existing_remote_store(client, tmp_path, monkeypatch, target):
+    from app.desktop_runtime.database_profile import save_profile
+    from app.desktop_runtime.deployment_modes import save_deployment_profile
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    path, _ = save_profile(
+        tmp_path,
+        {
+            "mode": "remote",
+            "remote": {"enabled": True, "database_url": "postgresql://u:secret@old/company"},
+        },
+    )
+    deployment, _ = save_deployment_profile(tmp_path, "safe")
+    before = (path.read_bytes(), deployment.read_bytes())
+    payload = {"mode": "absolute_safe", "databaseMode": target}
+    if target == "remote_postgresql":
+        payload["postgresUrl"] = "postgresql://u:newsecret@new/company"
+    response = client.put("/api/desktop/deployment", json=payload)
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MIGRATION_REQUIRED"
+    assert (path.read_bytes(), deployment.read_bytes()) == before
+    assert "secret" not in response.text
+
+
+def test_sqlite_migration_gate_keeps_data_and_all_profiles(client, tmp_path, monkeypatch):
+    from app.desktop_runtime.database_profile import save_profile
+    from app.desktop_runtime.deployment_modes import save_deployment_profile
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    path, _ = save_profile(tmp_path, {"mode": "local"})
+    deployment, _ = save_deployment_profile(tmp_path, "safe")
+    (tmp_path / "data").mkdir()
+    database = tmp_path / "data" / "xcagi.db"
+    database.write_bytes(b"existing enterprise data")
+    before = (path.read_bytes(), deployment.read_bytes(), database.read_bytes())
+    response = client.put(
+        "/api/desktop/deployment",
+        json={
+            "mode": "performance",
+            "databaseMode": "remote_postgresql",
+            "postgresUrl": "postgresql://u:secret@db/company",
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MIGRATION_REQUIRED"
+    assert (path.read_bytes(), deployment.read_bytes(), database.read_bytes()) == before
+
+
+def test_axes_round_trip_does_not_reapply_legacy_preset(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    axes = {"networkScope": "lan", "aiMode": "online", "performanceProfile": "performance"}
+    response = client.put("/api/desktop/deployment", json={"mode": "absolute_safe", **axes})
+    assert response.status_code == 200
+    assert client.get("/api/desktop/deployment").json()["effective"].items() >= axes.items()
+    response = client.put("/api/desktop/deployment", json={"aiMode": "offline"})
+    assert response.status_code == 200
+    assert response.json()["effective"] == {
+        **axes,
+        "aiMode": "offline",
+        "databaseMode": "local_sqlite",
+    }
+
+
+def test_legacy_mode_profile_is_read_without_rewrite(client, tmp_path, monkeypatch):
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    path = tmp_path / "config" / "deployment.json"
+    path.parent.mkdir()
+    path.write_bytes(b'{"version": 1, "mode": "absolute_safe"}')
+    original = path.read_bytes()
+    result = client.get("/api/desktop/deployment")
+    assert result.status_code == 200
+    assert result.json()["effective"]["aiMode"] == "offline"
+    assert path.read_bytes() == original
+
+
+def test_external_sqlite_file_also_requires_reconciled_migration(client, tmp_path, monkeypatch):
+    root = tmp_path / "desktop"
+    existing = tmp_path / "elsewhere.db"
+    existing.write_bytes(b"existing external enterprise data")
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(root))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    monkeypatch.setenv("XCAGI_DESKTOP_DATABASE_URL", f"sqlite:///{existing}")
+    result = client.put(
+        "/api/desktop/deployment",
+        json={
+            "databaseMode": "remote_postgresql",
+            "postgresUrl": "postgresql://user:secret@db/company",
+        },
+    )
+    assert result.status_code == 409
+    assert result.json()["detail"]["code"] == "MIGRATION_REQUIRED"
+    assert existing.read_bytes() == b"existing external enterprise data"

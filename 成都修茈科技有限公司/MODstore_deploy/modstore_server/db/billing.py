@@ -40,6 +40,8 @@ class PlanTemplate(Base):
     price = Column(Numeric(12, 2), default=0.0)
     features_json = Column(Text, default="[]")
     quotas_json = Column(Text, default="{}")
+    # Empty means the historical contract. Never infer a new contract from a name.
+    membership_contract_json = Column(Text, default="")
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=lambda: datetime.now(UTC))
     updated_at = Column(
@@ -78,6 +80,8 @@ class UserPlan(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     plan_id = Column(String(64), ForeignKey("plan_templates.id"), nullable=False, index=True)
+    source_order_id = Column(String(64), default="", index=True)
+    membership_contract_json = Column(Text, default="")
     started_at = Column(DateTime, default=lambda: datetime.now(UTC))
     expires_at = Column(DateTime, nullable=True)
     is_active = Column(Boolean, default=True, index=True)

@@ -136,6 +136,26 @@ class TestEnsureRuntimeDatabaseEnvironment:
                 url = ensure_runtime_database_environment()
             assert "sqlite" in url, f"failed for XCAGI_DESKTOP_MODE={val!r}"
 
+    def test_desktop_explicit_remote_profile_is_not_replaced_by_bootstrap(
+        self, tmp_path, monkeypatch
+    ):
+        from app.db.init_db import ensure_runtime_database_environment
+        from app.desktop_runtime.database_profile import save_profile
+
+        monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+        monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+        url = "postgresql+psycopg://user:secret@db/company"
+        path, _ = save_profile(
+            tmp_path, {"mode": "remote", "remote": {"enabled": True, "database_url": url}}
+        )
+        original = path.read_bytes()
+        with patch(
+            "app.db.init_db.ensure_desktop_sqlite_business_tables_all_files"
+        ) as create_local:
+            assert ensure_runtime_database_environment() == url
+        create_local.assert_not_called()
+        assert path.read_bytes() == original
+
 
 # ---------------------------------------------------------------------------
 # _resolve_auth_bootstrap_engine

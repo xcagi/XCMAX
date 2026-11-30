@@ -88,6 +88,12 @@ class Transaction(Base):
     status = Column(String(16), default="completed")
     description = Column(Text, default="")
     idempotency_key = Column(String(128), default="", index=True)
+    # Existing cash/legacy credits remain cash; new member grants are separate lots
+    # inside this ledger and can only pay AI consumption, never purchases/withdrawals.
+    credit_source = Column(String(16), default="cash", server_default="cash", nullable=False)
+    expires_at = Column(DateTime, nullable=True)
+    remaining_amount = Column(Numeric(12, 2), nullable=True)
+    allocation_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=lambda: datetime.now(UTC))
 
 

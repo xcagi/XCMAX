@@ -156,6 +156,13 @@ public class PaymentController {
             enforceSvipGate(request, user);
             enforceNotLowerPlanThanCurrent(request, user);
             Map<String, Object> resolved = orderService.resolveCheckoutFields(request, user);
+            Map<String, Object> currentQuote = new HashMap<>(resolved);
+            currentQuote.put("request_id", requestId);
+            currentQuote.put("timestamp", timestamp);
+            if (!securityService.verifySignature(currentQuote, signature)) {
+                paymentMetrics.recordCheckout(payChannel, false, "quote_changed");
+                return Map.of("ok", false, "message", "报价已变化，请重新下单");
+            }
             String subject = String.valueOf(resolved.get("subject"));
             BigDecimal totalAmount = MoneyUtils.parse(resolved.get("total_amount"));
             String orderKind = String.valueOf(resolved.get("order_kind"));
@@ -375,6 +382,7 @@ public class PaymentController {
                 .toList();
         Map<String, Object> result = new HashMap<>();
         Map<String, Object> membership = activePlan.map(this::membershipToMap).orElseGet(() -> membershipToMap(null));
+        membership.putAll(entitlementService.membershipRights(user, activePlan.orElse(null)));
         result.put("plan", activePlan.map(this::userPlanToMap).orElse(null));
         result.put("membership", membership);
         result.put("quotas", quotas);

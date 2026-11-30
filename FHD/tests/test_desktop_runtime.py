@@ -343,3 +343,43 @@ def test_install_injects_creationflags_into_real_popen(monkeypatch):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
     assert seen == [no_console_children.CREATE_NO_WINDOW]
+
+
+def test_orm_reuses_explicit_desktop_postgres_profile(tmp_path, monkeypatch):
+    import app.db as database
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+    monkeypatch.setattr(database, "_get_test_db_manager", lambda: None)
+    url = "postgresql+psycopg://user:secret@db/company"
+    path, _ = save_profile(
+        tmp_path, {"mode": "remote", "remote": {"enabled": True, "database_url": url}}
+    )
+    original = path.read_bytes()
+    assert database._get_database_url() == url
+    assert path.read_bytes() == original
+    assert os.environ["DATABASE_URL"] == url
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{broken",
+        "[]",
+        '{"mode":"remote","remote":{"enabled":true,"database_url":"invalid-secret"}}',
+    ],
+)
+def test_existing_invalid_database_profile_never_silently_selects_a_new_store(
+    tmp_path, monkeypatch, raw
+):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@current/company")
+    path = tmp_path / "config" / "database.json"
+    path.parent.mkdir()
+    path.write_text(raw)
+    original = dict(os.environ)
+    with pytest.raises(RuntimeError, match="核对") as error:
+        apply_database_profile_to_env(tmp_path, local_sqlite_url=sqlite_database_url(tmp_path))
+    assert dict(os.environ) == original
+    assert path.read_text() == raw
+    assert "secret" not in str(error.value)

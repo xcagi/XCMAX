@@ -46,6 +46,12 @@ def _paired_with_public_key(context, user_id: int = 7501) -> dict:
     assert paired is not None
     assert paired["public_key"] == desktop_public
     assert paired["key_fingerprint"]
+    assert (
+        context.service.poll_desktop(
+            relay_id=desktop["relay_id"], desktop_token=desktop["desktop_token"]
+        )
+        is not None
+    )
     return {**desktop, "public_key": desktop_public, "private_key": desktop_private}
 
 
@@ -70,6 +76,7 @@ def test_encrypted_payload_is_stored_as_ciphertext_only(relay_e2ee) -> None:
         relay_id=desktop["relay_id"],
         kind="codex.invoke",
         payload=envelope,
+        client_request_id="encrypted-request",
     )
 
     with relay_e2ee.database() as db:
@@ -92,6 +99,7 @@ def test_plaintext_result_is_rejected_and_encrypted_result_accepted(relay_e2ee) 
         relay_id=desktop["relay_id"],
         kind="codex.invoke",
         payload=envelope,
+        client_request_id="encrypted-request",
     )
 
     with pytest.raises(ValueError):
@@ -122,7 +130,11 @@ def test_e2ee_error_marker_is_allowed(relay_e2ee) -> None:
     desktop = _paired_with_public_key(relay_e2ee)
     envelope, _, _ = e2ee.seal_payload({"message": "hello"}, desktop["public_key"])
     task = relay_e2ee.service.create_task(
-        user_id=7501, relay_id=desktop["relay_id"], kind="codex.invoke", payload=envelope
+        user_id=7501,
+        relay_id=desktop["relay_id"],
+        kind="codex.invoke",
+        payload=envelope,
+        client_request_id="encrypted-error-request",
     )
 
     completed = relay_e2ee.service.complete_desktop_task(
@@ -160,3 +172,47 @@ def test_completion_push_never_contains_result_body() -> None:
     assert "客户A" not in captured["body"]
     assert "欠款" not in captured["body"]
     assert "客户A" not in str(captured["data"])
+
+
+@pytest.mark.parametrize("field", ["plaintext_extra", "ct", "epk", "nonce"])
+def test_new_envelope_cannot_carry_plaintext_fields(relay_e2ee, field):
+    desktop = _paired_with_public_key(relay_e2ee)
+    envelope, _, _ = e2ee.seal_payload({"message": "synthetic"}, desktop["public_key"])
+    with pytest.raises(ValueError):
+        relay_e2ee.service.create_task(
+            user_id=7501,
+            relay_id=desktop["relay_id"],
+            kind="codex.invoke",
+            payload={**envelope, field: "must not persist"},
+            client_request_id="extra-fields",
+        )
+    with relay_e2ee.database() as db:
+        assert db.execute(text("SELECT COUNT(*) FROM mobile_relay_tasks")).scalar_one() == 0
+
+
+@pytest.mark.parametrize("marker", [False, True])
+def test_encrypted_receipt_cannot_carry_extra_plaintext_fields(relay_e2ee, marker):
+    desktop = _paired_with_public_key(relay_e2ee)
+    envelope, _, _ = e2ee.seal_payload({"message": "synthetic"}, desktop["public_key"])
+    original = relay_e2ee.service.create_task(
+        user_id=7501,
+        relay_id=desktop["relay_id"],
+        kind="codex.invoke",
+        payload=envelope,
+        client_request_id="receipt-fields",
+    )
+    _, shared = e2ee.open_envelope(envelope, desktop["private_key"])
+    result = (
+        {"e2ee_error": True}
+        if marker
+        else e2ee.seal_result({"ok": True}, shared, ref=envelope["ref"])
+    )
+    with pytest.raises(ValueError):
+        relay_e2ee.service.complete_desktop_task(
+            relay_id=desktop["relay_id"],
+            desktop_token=desktop["desktop_token"],
+            task_id=original["task_id"],
+            status="completed",
+            result={**result, "plaintext_extra": "must not persist"},
+        )
+    assert relay_e2ee.service.get_task(user_id=7501, task_id=original["task_id"]) == original

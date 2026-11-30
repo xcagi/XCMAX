@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from fastapi import Depends, HTTPException
 
@@ -103,7 +107,20 @@ def api_payment_refund(body: RefundDTO, user: User = Depends(_get_current_user))
     sf = get_session_factory()
     with sf() as session:
         user_id = int(order.get("user_id") or 0)
-        amount = float(order.get("total_amount") or 0)
+        amount = Decimal(str(order.get("total_amount") or 0))
+        kind = (order.get("order_kind") or order.get("kind") or "").strip()
+        contracted = kind == "plan" and order.get("membership_contract") is not None
+        from modstore_server.membership_contract import lock_account
+
+        lock_account(session, user_id)
+        refund_key = f"refund:{user_id}:" + hashlib.sha256(body.out_trade_no.encode()).hexdigest()
+        prior = session.query(Transaction).filter_by(user_id=user_id, idempotency_key=refund_key).first()
+        ledger_amount = Decimal(0) if contracted else -amount
+        if prior is not None:
+            if prior.txn_type != "refund" or prior.amount != ledger_amount or json.loads(prior.allocation_json).get("refund_amount") != str(amount):
+                raise HTTPException(409, "退款回执与原订单不一致")
+            payment_orders.merge_fields(body.out_trade_no, refunded=True, refund_reason=body.reason)
+            return {"ok": True}
         wallet = session.query(Wallet).filter(Wallet.user_id == user_id).with_for_update().first()
         if not wallet:
             wallet = Wallet(user_id=user_id, balance=0.0)
@@ -113,9 +130,8 @@ def api_payment_refund(body: RefundDTO, user: User = Depends(_get_current_user))
         #   wallet  — 充值退款，需从余额扣回（余额必须充足，否则拒绝）
         #   plan    — 套餐退款，同步收回已发放的 LLM 余额（向下取 0，不允许负数）
         #   item    — 市场商品通过支付宝退款，钱包余额无需变动
-        kind = (order.get("kind") or "").strip()
         if kind == "wallet":
-            current = float(wallet.balance or 0)
+            current = Decimal(str(wallet.balance or 0))
             if current < amount:
                 raise HTTPException(
                     400,
@@ -123,18 +139,28 @@ def api_payment_refund(body: RefundDTO, user: User = Depends(_get_current_user))
                 )
             wallet.balance = current - amount
         elif kind == "plan":
-            wallet.balance = max(0.0, float(wallet.balance or 0) - amount)
+            if contracted:
+                from modstore_server.membership_contract import revoke_membership
+
+                if not revoke_membership(session, user_id, body.out_trade_no, datetime.now(UTC)):
+                    raise HTTPException(409, "会员原始履约证据缺失，请先对账")
+            else:
+                wallet.balance = max(Decimal(0), Decimal(str(wallet.balance or 0)) - amount)
         # else: item/其他 — 支付宝渠道退款，不动钱包余额
         session.add(
             Transaction(
                 user_id=user_id,
-                amount=-amount,
+                amount=ledger_amount,
                 txn_type="refund",
+                idempotency_key=refund_key,
+                credit_source="membership" if contracted else "cash",
+                allocation_json=json.dumps({"source_order_id": body.out_trade_no, "refund_amount": str(amount)}),
                 status="completed",
                 description=f"退款 {body.out_trade_no}: {body.reason}",
             )
         )
         session.query(Entitlement).filter(
+            Entitlement.user_id == user_id,
             Entitlement.source_order_id == body.out_trade_no,
             Entitlement.is_active == True,  # noqa: E712
         ).update({"is_active": False})
@@ -154,6 +180,6 @@ def api_payment_refund(body: RefundDTO, user: User = Depends(_get_current_user))
                 )
         except RECOVERABLE_ERRORS:
             logger.exception("管理员退款扣回经验失败: %s", body.out_trade_no)
-        payment_orders.merge_fields(body.out_trade_no, refunded=True, refund_reason=body.reason)
         session.commit()
+    payment_orders.merge_fields(body.out_trade_no, refunded=True, refund_reason=body.reason)
     return {"ok": True}

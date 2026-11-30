@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
-import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -14,15 +15,18 @@ from sqlalchemy import text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 
-from app.application.mobile_relay_ports import RelayTaskConflict, TaskPorts
+from app.application.mobile_relay_ports import RelayDesktopOffline, RelayTaskConflict, TaskPorts
 from app.domain.shared_services.mobile_relay_utils import _json_dumps, _row_dict, _utc_now
 
 ENVELOPE_ALG = "x25519-hkdf-sha256-aesgcm"
+DESKTOP_ONLINE_LEASE_SECONDS = 30
 
 
-def is_e2ee_envelope(value: Any, *, require_epk: bool = True) -> bool:
+def is_e2ee_envelope(value: Any, *, require_epk: bool = True, strict: bool = False) -> bool:
     """手机↔桌面端到端加密信封：云端只做密文中转，不接触明文。"""
     if not isinstance(value, dict):
+        return False
+    if strict and set(value) - {"v", "alg", "epk", "nonce", "ct", "ref", "user_id"}:
         return False
     if int(value.get("v") or 0) != 1:
         return False
@@ -30,12 +34,24 @@ def is_e2ee_envelope(value: Any, *, require_epk: bool = True) -> bool:
     if alg != ENVELOPE_ALG:
         return False
     fields = ("epk", "nonce", "ct") if require_epk else ("nonce", "ct")
-    return all(isinstance(value.get(field), str) and value.get(field) for field in fields)
+    if not all(isinstance(value.get(field), str) and value.get(field) for field in fields):
+        return False
+    if strict:
+        try:
+            decoded = {field: base64.b64decode(value[field], validate=True) for field in fields}
+        except (ValueError, binascii.Error):
+            return False
+        return (
+            len(decoded["nonce"]) == 12
+            and len(decoded["ct"]) >= 16
+            and (not require_epk or len(decoded["epk"]) == 32)
+        )
+    return True
 
 
 def is_e2ee_error(value: Any) -> bool:
     """桌面端无法解密时只回传错误标记，不回传任何内容。"""
-    return isinstance(value, dict) and value.get("e2ee_error") is True
+    return isinstance(value, dict) and value == {"e2ee_error": True}
 
 
 def _request_task_id(user_id: int, relay_id: str, client_request_id: str) -> str:
@@ -95,20 +111,38 @@ class RelayTaskQueue:
     ) -> dict[str, Any] | None:
         if not self.ports.desktop_belongs_to_user(user_id=user_id, relay_id=relay_id):
             return None
-        # 桌面端已登记公钥时必须走端到端加密；旧版未登记公钥的执行端暂时保持兼容。
-        encrypted = is_e2ee_envelope(payload)
-        if (
-            client_request_id is not None
-            or self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id)
-        ) and not encrypted:
-            raise ValueError("relay payload must be end-to-end encrypted")
-        task_id = (
-            _request_task_id(user_id, relay_id, client_request_id)
-            if client_request_id is not None
-            else uuid.uuid4().hex
-        )
-        now = _utc_now()
+        client_request_id = client_request_id or ""
+        task_id = _request_task_id(user_id, relay_id, client_request_id)
         safe_kind = (kind or "codex.invoke").strip()[:64] or "codex.invoke"
+
+        def original_task():
+            original = self.ports.get_task(user_id=user_id, task_id=task_id)
+            if original is not None:
+                _same_request(
+                    original,
+                    user_id=user_id,
+                    relay_id=relay_id,
+                    client_request_id=client_request_id,
+                    kind=safe_kind,
+                    payload=payload,
+                )
+            return original
+
+        # Live ownership is checked above and in get_task. Offline retries read
+        # their original receipt before the new-work admission gate, never enqueue.
+        original = original_task()
+        if original is not None:
+            return original
+        if not is_e2ee_envelope(payload, strict=True) or not self.ports.desktop_public_key(
+            user_id=user_id, relay_id=relay_id
+        ):
+            raise ValueError("new relay payload requires end-to-end encryption and a desktop key")
+        now = _utc_now()
+        online_since = (
+            (datetime.now(UTC) - timedelta(seconds=DESKTOP_ONLINE_LEASE_SECONDS))
+            .replace(microsecond=0)
+            .isoformat()
+        )
         try:
             with self.ports.database() as db:
                 self.ports.ensure_tables(db)
@@ -126,7 +160,8 @@ class RelayTaskQueue:
                         FROM mobile_relay_desktops
                         WHERE relay_id = :relay_id AND mobile_user_id = :created_by_user_id
                           AND status = 'paired'
-                          AND (desktop_public_key = '' OR :encrypted = 1)
+                          AND desktop_public_key <> ''
+                          AND last_seen_at >= :online_since AND last_seen_at <= :created_at
                         """
                     ),
                     {
@@ -136,28 +171,24 @@ class RelayTaskQueue:
                         "payload_json": _json_dumps(payload or {}),
                         "created_by_user_id": int(user_id),
                         "client_request_id": client_request_id or "",
-                        "encrypted": int(encrypted),
+                        "online_since": online_since,
                         "created_at": now,
                         "updated_at": now,
                     },
                 )
-                if cast(CursorResult[Any], inserted).rowcount != 1:
-                    return None
+                admitted = cast(CursorResult[Any], inserted).rowcount == 1
         except IntegrityError:
-            if client_request_id is None:
-                raise
-            original = self.ports.get_task(user_id=user_id, task_id=task_id)
+            original = original_task()
             if original is None:
                 raise
-            _same_request(
-                original,
-                user_id=user_id,
-                relay_id=relay_id,
-                client_request_id=client_request_id,
-                kind=safe_kind,
-                payload=payload,
-            )
             return original
+        if not admitted:
+            original = original_task()
+            if original is not None:
+                return original
+            if not self.ports.desktop_belongs_to_user(user_id=user_id, relay_id=relay_id):
+                return None
+            raise RelayDesktopOffline("desktop offline: new business requests are read-only")
         return self.ports.get_task(user_id=user_id, task_id=task_id)
 
     def get_task_by_request(
@@ -323,8 +354,29 @@ class RelayTaskQueue:
             )
             if not desktop:
                 return None
-            # Short ciphertext retention must not erase a stable request's replay fence.
+            # Apply retention before lease cancellation changes updated_at.
             self._purge_expired(db)
+            online_since = (
+                (datetime.now(UTC) - timedelta(seconds=DESKTOP_ONLINE_LEASE_SECONDS))
+                .replace(microsecond=0)
+                .isoformat()
+            )
+            # An unclaimed request may not wait for an offline executor and later
+            # replay automatically. Keep its stable receipt, and never reset running work.
+            db.execute(
+                text("""
+                UPDATE mobile_relay_tasks
+                SET status = 'cancelled', completed_at = :now, updated_at = :now
+                WHERE relay_id = :relay_id AND status = 'queued'
+                  AND (created_at < :online_since OR :previous_seen < :online_since)
+            """),
+                {
+                    "relay_id": relay_id.strip(),
+                    "now": now,
+                    "online_since": online_since,
+                    "previous_seen": str(desktop.get("last_seen_at") or ""),
+                },
+            )
             db.execute(
                 text(
                     """
@@ -437,7 +489,7 @@ class RelayTaskQueue:
             if not desktop:
                 return None
             if str(desktop.get("desktop_public_key") or "").strip() and not (
-                is_e2ee_envelope(result, require_epk=False) or is_e2ee_error(result)
+                is_e2ee_envelope(result, require_epk=False, strict=True) or is_e2ee_error(result)
             ):
                 raise ValueError("relay result must be end-to-end encrypted")
             updated = db.execute(

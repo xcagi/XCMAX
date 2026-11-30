@@ -2462,7 +2462,7 @@ describe('SettingsView – 行业与品牌计算属性', () => {
     const vm = wrapper.vm as any
     vm.deploymentMode = 'safe'
     await nextTick()
-    expect(vm.basicSettingsSummary).toContain('安全模式')
+    expect(vm.basicSettingsSummary).toContain('在线模型预设')
     wrapper.unmount()
   })
 
@@ -2471,7 +2471,7 @@ describe('SettingsView – 行业与品牌计算属性', () => {
     const vm = wrapper.vm as any
     vm.deploymentMode = 'absolute_safe'
     await nextTick()
-    expect(vm.basicSettingsSummary).toContain('绝对安全模式')
+    expect(vm.basicSettingsSummary).toContain('本地模型预设')
     wrapper.unmount()
   })
 
@@ -2790,17 +2790,21 @@ describe('SettingsView – watch activeModIndustry', () => {
 describe('SettingsView deployment and navigation controls', () => {
   beforeEach(resetSettingsTest)
   afterEach(() => { delete (window as any).xcagiDesktop })
-  it('keeps a PostgreSQL draft while switching deployment modes', async () => {
+  it('keeps PostgreSQL selection and its draft while independently changing the other axes', async () => {
     const wrapper = await mountSettings()
     await flushPromises()
-    await wrapper.get('#settings-ai-mode').setValue('performance')
+    ;(wrapper.vm as any).desktopDatabaseVisible = true
+    await nextTick()
+    await wrapper.get('#settings-database-mode').setValue('remote_postgresql')
     await wrapper.get('#settings-postgres-url').setValue('postgresql://localhost/workspace')
-    expect((wrapper.vm as any).postgresUrlDraft).toBe('postgresql://localhost/workspace')
-    expect((wrapper.vm as any).deploymentStatusMessage).toBe(settingsI18nT('settings.performanceNeedsPg'))
     await wrapper.get('#settings-ai-mode').setValue('absolute_safe')
-    expect(wrapper.find('#settings-postgres-url').exists()).toBe(false)
+    expect(wrapper.find('#settings-postgres-url').exists()).toBe(true)
+    expect((wrapper.vm as any).databaseMode).toBe('remote_postgresql')
     expect((wrapper.vm as any).aiMode).toBe('offline')
-    await wrapper.get('#settings-ai-mode').setValue('performance')
+    await wrapper.get('#settings-model-mode').setValue('online')
+    await wrapper.get('#settings-performance-profile').setValue('performance')
+    expect((wrapper.vm as any).networkScope).toBe('lan')
+    expect((wrapper.vm as any).aiMode).toBe('online')
     expect((wrapper.get('#settings-postgres-url').element as HTMLInputElement).value).toBe('postgresql://localhost/workspace')
     wrapper.unmount()
   })

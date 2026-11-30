@@ -19,6 +19,12 @@ def _not_executed_failure(error):
 
 @pytest.fixture(autouse=True)
 def _reset_scheduler(monkeypatch: pytest.MonkeyPatch):
+    # These state-machine tests exercise already-bound jobs. Real host/SQL
+    # identity admission and forgery negatives are covered in workspace tests.
+    monkeypatch.setattr(
+        "app.application.tenant_workspace_prefs.workspace_life_identity",
+        lambda *_: {"tenant_id": 1},
+    )
     scheduler.stop_employee_scheduler(timeout=0.1)
     monkeypatch.setattr(scheduler, "_jobs", {})
     monkeypatch.setenv("MODSTORE_EMPLOYEE_AUTO_CRON_ENABLED", "1")
