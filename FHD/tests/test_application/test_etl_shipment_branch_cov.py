@@ -525,6 +525,23 @@ class TestParserShipmentHistory:
         assert rows[0].values["name"] == "面漆"
         assert rows[0].values["price"] == 15
 
+    def test_parse_quote_rows_keeps_explicit_model(self):
+        """报价表带型号列时保留型号，才能与成交记录按同一产品键比较价格。"""
+        ws = _make_sheet(
+            "报价A",
+            [
+                ["客户甲 报价单"],
+                ["型号", "品名", "规格", "单价"],
+                ["M-01", "面漆", 20, 15],
+            ],
+        )
+        rows = parser_shipment_history.parse_quote_rows(
+            ws, canonical_by_alias={"客户甲": "客户甲"}, max_rows=5
+        )
+        assert len(rows) == 1
+        assert rows[0].values["model_number"] == "M-01"
+        assert rows[0].values["price"] == 15
+
     def test_parse_quote_not_quote(self):
         ws = _make_sheet("普通", [["客户甲"], ["品名", "规格", "单价"], ["面漆", 20, 15]])
         assert (

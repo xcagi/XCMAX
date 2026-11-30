@@ -144,9 +144,7 @@ export function useChatVoiceInput({ messageInput, isLoading, sessionId }: UseCha
       voiceState.value = 'idle'
       voiceErrorText.value = ''
       voiceColdHint.value = false
-      const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
-      input?.focus()
-      try { input?.setSelectionRange(input.value.length, input.value.length) } catch { /* unsupported input */ }
+      document.getElementById('messageInput')?.focus()
     } catch (error) {
       if (!isCurrent()) return
       const message = controller.signal.aborted ? '语音识别超时，结果可能仍在处理，请稍后核对' : error instanceof Error ? error.message : '语音识别失败'

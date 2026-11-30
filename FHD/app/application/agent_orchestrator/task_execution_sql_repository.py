@@ -87,12 +87,17 @@ class SQLAlchemyTaskExecutionRepository:
         requested_by: str = "",
         priority: int = 100,
         retryable: bool = False,
+        require_new: bool = False,
     ) -> None:
         """Stage queue state in the caller's transaction; never publish it early."""
         now = utc_now_iso()
         from app.db.models.agent import AgentTaskExecutionRecord
 
         record = db.get(AgentTaskExecutionRecord, run.run_id)
+        if require_new and record is not None:
+            from app.domain.task_lifecycle.control import TaskLifecycleError
+
+            raise TaskLifecycleError("原任务已存在执行队列，不能作为首次入队")
         previous = str(record.state) if record is not None else "created"
         if record is None:
             record = AgentTaskExecutionRecord(
@@ -140,6 +145,10 @@ class SQLAlchemyTaskExecutionRepository:
                 actor=str(requested_by or ""),
             )
             book.put("agent", tenant, run.run_id, body)
+        if require_new:
+            # Arbitrate the absent row before the caller locks the parent run.
+            # A concurrent insert must fail this transaction, never become a requeue.
+            db.flush()
 
     def get(self, run_id: str) -> AgentTaskExecution | None:
         self._ensure_schema()
@@ -501,6 +510,14 @@ class SQLAlchemyTaskExecutionRepository:
 
             if existing is None:
                 return None
+            if require_claim and (
+                existing.state not in LEASED_STATES
+                or existing.lease_owner != owner_id
+                or existing.execution_count != execution_count
+                or not existing.lease_expires_at
+                or existing.lease_expires_at <= now
+            ):
+                return None
             book = SessionBook(db)
             body = book.get("agent", str(existing.tenant_id or ""), str(existing.run_id))
             if approval_actor is not None:
@@ -511,6 +528,8 @@ class SQLAlchemyTaskExecutionRepository:
             requested = canonical_execution_state(state)
             if not execution_transition_allowed(str(existing.state), requested):
                 return None
+            if canonical_execution_state(str(existing.state)) == requested:
+                return self._to_model(existing)
             visible, error_code = settle_target(
                 state,
                 error_code,

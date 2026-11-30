@@ -67,6 +67,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  CI_TEST_SCOPE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
   PYTHON_VERSION: "3.11"
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -312,8 +313,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          # 保留 HEAD~1 给手动运行；PR/base 与 push/before 在下方精确补取。
-          fetch-depth: 2
+          # PR 保留双父；分支 push 保留完整 before→after 祖先链用于来源核对。
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
 
       - name: Block new temporary scripts
         shell: bash
@@ -351,12 +352,16 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EXPECTED_SOURCE_SHA: ${{ inputs.release_sha || github.sha }}
         run: |
+          set -euo pipefail
+          env -u GITHUB_OUTPUT python3 -m unittest scripts.dev.test_change_classifier
           if [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
             git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
           fi
+          scope_args=()
+          if [ -n "$CI_TEST_SCOPE" ]; then scope_args=(--scope-report "$CI_TEST_SCOPE"); fi
           python scripts/dev/change_classifier.py --all \
             --base "$PR_BASE_SHA" --head "$PR_HEAD_SHA" \
-            --source-sha "$EXPECTED_SOURCE_SHA" --report FHD/classification.json
+            --source-sha "$EXPECTED_SOURCE_SHA" --report FHD/classification.json "${scope_args[@]}"
       - name: Plan backend partitions
         id: plan
         working-directory: .
@@ -378,11 +383,13 @@ jobs:
           fi
           python FHD/scripts/ci/backend_shards.py plan --total "$SHARD_TOTAL"
           FRONTEND_TOTAL="${VAR_FRONTEND_SHARDS:-$([ -n "$LINUX_RUNNER" ] && echo 8 || echo 4)}"
-          python -c 'import json,os,sys; n=int(sys.argv[1]); assert n in (4,8,16); m=json.dumps(dict(shard=list(range(1,n+1)))); open(os.environ["GITHUB_OUTPUT"],"a").write(f"frontend_total={n}\nfrontend_matrix={m}\n")' "$FRONTEND_TOTAL"
+          python FHD/scripts/ci/pr_test_scope.py frontend-plan --total "$FRONTEND_TOTAL"
       - uses: actions/upload-artifact@v4
         with:
           name: ci-classification-${{ github.run_attempt }}
-          path: FHD/classification.json
+          path: |
+            FHD/classification.json
+            FHD/pr-test-scope.json
           if-no-files-found: error
           retention-days: 7
 
@@ -542,7 +549,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-classification-${{ github.run_attempt }}
+          path: FHD
       - name: Set up Python ${{ env.PYTHON_VERSION }}
         uses: actions/setup-python@v7
         with:
@@ -579,7 +592,7 @@ jobs:
         working-directory: frontend
         run: bash ../scripts/ci/npm_ci_with_network_retry.sh --no-audit --no-fund
 
-      - name: Run complete suite in isolated module shard
+      - name: Run all tests in the verified execution scope
         run: |
           test "$(git rev-parse HEAD)" = "$BACKEND_SOURCE_SHA"
           mkdir -p shard-evidence
@@ -656,7 +669,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-classification-${{ github.run_attempt }}
+          path: FHD
       - name: Refuse a change that drops merge-required contracts still required on main
         working-directory: .
         run: |
@@ -707,7 +726,7 @@ jobs:
         env:
           COVERAGE_VERSION: ${{ steps.verify.outputs.coverage_version }}
         run: python -m pip install "coverage==$COVERAGE_VERSION"
-      - name: Combine coverage and enforce full and behavior ratchets
+      - name: Combine coverage and enforce the matching scope floors
         if: needs.guard-temp-scripts.outputs.backend == 'true'
         env:
           XCAGI_SKIP_LEGACY_COMPAT_ROUTES: "1"
@@ -721,6 +740,7 @@ jobs:
           path: |
             FHD/shard-summary.json
             FHD/backend-aggregate-timings.json
+            FHD/scoped-coverage-*.json
             FHD/coverage.json
             FHD/coverage-behavior.json
             FHD/coverage.xml
@@ -790,7 +810,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-classification-${{ github.run_attempt }}
+          path: FHD
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -850,7 +876,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the original affected test scope
+        if: env.CI_TEST_SCOPE != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-classification-${{ github.run_attempt }}
+          path: FHD
       - uses: actions/setup-node@v7
         if: needs.guard-temp-scripts.outputs.frontend == 'true'
         with:
@@ -870,8 +902,8 @@ jobs:
         if: needs.guard-temp-scripts.outputs.frontend == 'true'
         working-directory: frontend
         run: node ../scripts/ci/frontend_shards.mjs merge shards
-      - name: Frontend coverage ratchet gate
-        if: needs.guard-temp-scripts.outputs.frontend == 'true'
+      - name: Frontend global coverage ratchet gate
+        if: needs.guard-temp-scripts.outputs.frontend == 'true' && env.CI_TEST_SCOPE == ''
         working-directory: frontend
         run: python ../scripts/dev/coverage_ratchet.py --check --require-frontend
       - name: Upload merged JUnit report
@@ -890,6 +922,7 @@ jobs:
           path: |
             FHD/frontend/coverage/
             FHD/frontend/.frontend-merge/summary.json
+            FHD/frontend/.frontend-merge/scoped-coverage.json
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
@@ -1252,9 +1285,18 @@ jobs:
     name: Build candidate FHD API image
     needs: [backend-test, frontend-test, frontend-e2e, browser-agent-integration, security-scan, container-scan, pack-verify, arch-fitness]
     if: >-
+      ${{ !cancelled() &&
+      needs.backend-test.result == 'success' &&
+      needs.frontend-test.result == 'success' &&
+      needs.frontend-e2e.result == 'success' &&
+      needs.browser-agent-integration.result == 'success' &&
+      needs.security-scan.result == 'success' &&
+      needs.container-scan.result == 'success' &&
+      needs.pack-verify.result == 'success' &&
+      needs.arch-fitness.result == 'success' &&
       github.event_name != 'schedule' &&
       !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/FHD/v')) &&
-      needs.backend-test.outputs.skip != 'true'
+      needs.backend-test.outputs.skip != 'true' }}
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -1291,9 +1333,18 @@ jobs:
     name: Publish FHD API image
     needs: [backend-test, frontend-test, frontend-e2e, browser-agent-integration, security-scan, container-scan, pack-verify, arch-fitness]
     if: >-
+      ${{ !cancelled() &&
+      needs.backend-test.result == 'success' &&
+      needs.frontend-test.result == 'success' &&
+      needs.frontend-e2e.result == 'success' &&
+      needs.browser-agent-integration.result == 'success' &&
+      needs.security-scan.result == 'success' &&
+      needs.container-scan.result == 'success' &&
+      needs.pack-verify.result == 'success' &&
+      needs.arch-fitness.result == 'success' &&
       github.event_name != 'schedule' && github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/FHD/v')) &&
-      needs.backend-test.outputs.skip != 'true'
+      needs.backend-test.outputs.skip != 'true' }}
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     # image_tag: 用 metadata-action outputs.version（勿手搓短 sha）— docker/metadata-action#479
     outputs:
@@ -1620,7 +1671,15 @@ jobs:
   release-verify:
     name: release-verify
     needs: [backend-test, frontend-test, frontend-e2e, browser-agent-integration, pack-verify, arch-fitness]
-    if: needs.backend-test.outputs.skip != 'true'
+    if: >-
+      ${{ !cancelled() &&
+      needs.backend-test.result == 'success' &&
+      needs.frontend-test.result == 'success' &&
+      needs.frontend-e2e.result == 'success' &&
+      needs.browser-agent-integration.result == 'success' &&
+      needs.pack-verify.result == 'success' &&
+      needs.arch-fitness.result == 'success' &&
+      needs.backend-test.outputs.skip != 'true' }}
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:

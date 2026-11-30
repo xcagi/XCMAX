@@ -38,10 +38,22 @@ from app.application.agent_orchestrator.task_models import (
     task_from_run,
     tenant_id_of_run,
 )
+from app.domain.task_lifecycle.adapters import (
+    AGENT_TERMINAL_STATES,
+    LegacyTransitionError,
+    assert_legacy_transition,
+    canonicalize,
+)
 
 _TASK_ID_PATH = "$.metadata.task_context.task_id"
 _TENANT_PATH = "$.metadata.runtime_context.tenant_id"
 _MOD_PATH = "$.metadata.runtime_context._mod_authorization.mod_id"
+
+
+def _validate_run_status(status: str) -> None:
+    if not isinstance(status, str) or status != status.strip().lower():
+        raise LegacyTransitionError(f"AgentRun 状态必须使用标准拼写: {status!r}")
+    canonicalize("agent", status)
 
 
 def _sqlite_identity_columns(column, *paths: str):
@@ -231,10 +243,42 @@ def preserve_run_evidence(
     allow_safe_retry: bool = False,
     allow_planning_replacement: bool = False,
     allow_verified_xiaox_recovery: bool = False,
+    allow_checkpoint_recovery: bool = False,
+    allow_plan_revision: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
+    _validate_run_status(run.status)
     if previous is None:
+        if allow_verified_xiaox_recovery or allow_checkpoint_recovery:
+            raise ValueError("恢复投影必须绑定已存在的原任务")
         return
+    _validate_run_status(previous.status)
+    old = previous.metadata
+    settled_xiaox = bool(
+        allow_verified_xiaox_recovery
+        and previous.metadata.get("runtime_type") == "xiaox"
+        and previous.status in {"running", "waiting_user", "unknown"}
+        and (old.get("recovery") or {}).get("state") == "manual_reconciliation_required"
+        and not old.get("stream_interruption")
+        and not run.metadata.get("recovery")
+        and not run.metadata.get("non_retryable")
+        and (run.final_output.get("xiaox_result") or {}).get("exit_status")
+        == "continuation_pending"
+        and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
+    )
+    projected_xiaox = False
+    if allow_verified_xiaox_recovery:
+        from app.infrastructure.xiaox.receipt_projection import valid_receipt_projection_update
+
+        # The paired SQL boundary has fenced the original queue and child rows.
+        # Recompute its precise projection before any receipt merge changes it.
+        projected_xiaox = valid_receipt_projection_update(
+            run, previous, verified_child_recovery=settled_xiaox
+        )
+        if not projected_xiaox:
+            raise LegacyTransitionError(
+                "Xiaox recovery requires the verified original receipt projection"
+            )
     from app.application.agent_orchestrator.verification_integrity import (
         preserve_verification_receipts,
         unchanged_receipt_observation,
@@ -250,6 +294,16 @@ def preserve_run_evidence(
         mod_id_of_run(previous),
     ):
         raise ValueError("run identity cannot change")
+    if (task_id := _explicit_task_id(previous)) and _explicit_task_id(run) != task_id:
+        raise LegacyTransitionError("run task identity cannot change")
+    from app.application.agent_orchestrator.plan_revision_storage import preserve_revision_evidence
+
+    preserve_revision_evidence(
+        run,
+        previous,
+        allow_revision=allow_plan_revision,
+        allow_cas=allow_planning_replacement,
+    )
     generation, prior_generation = _planning_generation(run), _planning_generation(previous)
     if generation or prior_generation:
         if generation != prior_generation:
@@ -257,24 +311,10 @@ def preserve_run_evidence(
                 raise ValueError(
                     "planning generation replacement requires the original snapshot CAS"
                 )
+            assert_legacy_transition("agent", previous.status, run.status)
             return
-    old = previous.metadata
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    settled_xiaox = bool(
-        allow_verified_xiaox_recovery
-        and previous.metadata.get("runtime_type") == "xiaox"
-        and previous.status in {"running", "waiting_user", "unknown"}
-        and (old.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-        and not old.get("stream_interruption")
-        and not run.metadata.get("recovery")
-        and not run.metadata.get("non_retryable")
-        and (run.final_output.get("xiaox_result") or {}).get("exit_status")
-        == "continuation_pending"
-        and any(event.event_type == "runtime.reconciliation.verified" for event in run.events)
-    )
-    if allow_verified_xiaox_recovery and not settled_xiaox:
-        raise ValueError("Xiaox recovery requires the verified original child transition")
-    if old.get("non_retryable") and not (settled_pending or settled_xiaox):
+    if old.get("non_retryable") and not (settled_pending or settled_xiaox or allow_plan_revision):
         run.metadata["non_retryable"] = True
     recovery = {
         **({} if settled_pending or settled_xiaox else copy.deepcopy(old.get("recovery") or {})),
@@ -307,7 +347,7 @@ def preserve_run_evidence(
     if "receipt" in previous.final_output:
         run.final_output.setdefault("receipt", copy.deepcopy(previous.final_output["receipt"]))
     children = copy.deepcopy(old.get("child_results") or {})
-    terminal = {"completed", "failed", "cancelled", "rejected"}
+    terminal = AGENT_TERMINAL_STATES
     for child_id, receipt in (run.metadata.get("child_results") or {}).items():
         if (
             not isinstance(receipt, dict)
@@ -364,6 +404,7 @@ def preserve_run_evidence(
             elif (
                 (
                     item.status == "failed"
+                    and not allow_plan_revision
                     and (
                         old.get("non_retryable")
                         or (old.get("recovery") or {}).get("state")
@@ -399,16 +440,9 @@ def preserve_run_evidence(
     for event in run.events:
         events.setdefault(event.event_id, event)
     run.events = list(events.values())
-    if not (allow_safe_retry or settled_xiaox) and (
+    if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
         (previous.status in terminal and run.status != previous.status)
-        or (
-            previous.status == "unknown"
-            and run.status != previous.status
-            and (
-                old.get("non_retryable")
-                or (old.get("recovery") or {}).get("state") == "manual_reconciliation_required"
-            )
-        )
+        or (previous.status == "unknown" and run.status != previous.status)
         or (
             previous.status in {"paused", "blocked"}
             and run.status in {"queued", "planning", "running", "retrying"}
@@ -432,6 +466,20 @@ def preserve_run_evidence(
         # The visible verdict follows the receipts actually retained above,
         # including rejected attempts to rewrite an unknown execution.
         project_verification(run)
+    if allow_checkpoint_recovery:
+        if canonicalize("agent", previous.status) != "running" or run.status != "queued":
+            raise LegacyTransitionError("安全检查点恢复仅允许原在途任务重新入队")
+    elif not (
+        projected_xiaox
+        or (
+            settled_pending
+            and previous.status == "blocked"
+            and canonicalize("agent", run.status) == "succeeded"
+        )
+    ):
+        assert_legacy_transition(
+            "agent", previous.status, run.status, retryable=allow_safe_retry or allow_plan_revision
+        )
 
 
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
@@ -513,7 +561,10 @@ def valid_control_update(run: AgentRun, previous: AgentRun) -> bool:
     )
     if run.status == "paused":
         expected.metadata["control"]["resume_status"] = (
-            "waiting_user" if previous.status == "waiting_user" else "running"
+            previous.status
+            if previous.status
+            in {"waiting_user", "waiting_approval", "waiting_input", "waiting_auth"}
+            else "running"
         )
     before, after = expected.to_dict(), run.to_dict()
     events = after.pop("events")
@@ -622,10 +673,148 @@ class SQLAlchemyAgentRunRepository:
             run, previous
         )
 
-    def save_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
+    def save_if_unchanged(
+        self, run: AgentRun, previous: AgentRun, *, allow_safe_retry: bool = False
+    ) -> bool:
         """CAS the complete snapshot, retaining the row lock through task persistence."""
         with self.transaction() as db:
-            return self.save_if_unchanged_in_session(db, run, previous)
+            return self.save_if_unchanged_in_session(
+                db, run, previous, allow_safe_retry=allow_safe_retry
+            )
+
+    def commit_plan_revision(
+        self,
+        run: AgentRun,
+        previous: AgentRun,
+        *,
+        parent: AgentRun | None = None,
+        parent_previous: AgentRun | None = None,
+    ) -> bool:
+        """Publish original parent/child/queue together, fencing the old worker."""
+        from app.application.agent_orchestrator.plan_revision_storage import (
+            RevisionConflict,
+            settle_revision_no_effects,
+            validate_revision_parent,
+            validate_revision_update,
+        )
+        from app.application.agent_orchestrator.resume_transaction import unresolved_effects
+        from app.application.agent_orchestrator.task_execution_sql_repository import (
+            SQLAlchemyTaskExecutionRepository,
+        )
+        from app.db.models.agent import AgentTaskCommandRecord, AgentTaskExecutionRecord
+        from app.domain.task_lifecycle.adapters import execution_requeue_allowed
+        from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError, remember
+
+        validate_revision_parent(previous, parent, parent_previous)
+        validate_revision_update(run, previous)
+        queue = SQLAlchemyTaskExecutionRepository(
+            session_factory=self._session_factory, auto_create=self._auto_create
+        )
+        queue._ensure_schema()
+        try:
+            with self.transaction() as db:
+                # Workers/recovery always lock the queue before run snapshots.
+                # Child evidence precedes the parent snapshot, matching original
+                # receipt reconciliation and avoiding opposite lock order.
+                record = (
+                    db.query(AgentTaskExecutionRecord)
+                    .filter_by(run_id=previous.run_id)
+                    .with_for_update()
+                    .one_or_none()
+                )
+                if record is None:
+                    # Arbitrate the absent row before locking either run. A
+                    # racing enqueue must reject this complete transaction.
+                    try:
+                        queue.enqueue_in_session(
+                            db, run, requested_by=run.user_id, require_new=True
+                        )
+                    except TaskLifecycleError as exc:
+                        raise RevisionConflict(
+                            "original execution queue was created concurrently"
+                        ) from exc
+                else:
+                    no_effect_reconciliation = (
+                        record.state == "unknown" and record.last_error_code == "needs_verification"
+                    )
+                    if (
+                        not (
+                            execution_requeue_allowed(str(record.state), retryable=True)
+                            or no_effect_reconciliation
+                        )
+                        or record.lease_owner
+                        or record.lease_expires_at
+                    ):
+                        raise RevisionConflict("original queue is not stopped and replay-safe")
+                    matched = (
+                        db.query(AgentTaskExecutionRecord)
+                        .filter(
+                            AgentTaskExecutionRecord.run_id == previous.run_id,
+                            AgentTaskExecutionRecord.state == record.state,
+                            AgentTaskExecutionRecord.execution_count == record.execution_count,
+                            AgentTaskExecutionRecord.lease_owner == record.lease_owner,
+                            AgentTaskExecutionRecord.lease_expires_at == record.lease_expires_at,
+                        )
+                        .update(
+                            {AgentTaskExecutionRecord.updated_at: record.updated_at},
+                            synchronize_session=False,
+                        )
+                    )
+                    if matched != 1:
+                        raise RevisionConflict("original execution lease changed")
+                settled = settle_revision_no_effects(db, previous, run)
+                if record is not None and record.state == "unknown" and not settled:
+                    raise RevisionConflict("unknown queue requires original no-effect proof")
+                if unresolved_effects(db, previous):
+                    raise RevisionConflict("original effects have not been independently settled")
+                validate_revision_parent(previous, parent, parent_previous)
+                if not self.save_if_unchanged_in_session(
+                    db, run, previous, allow_plan_revision=True
+                ):
+                    raise RevisionConflict("original plan or progress changed")
+                if parent is not None and parent_previous is not None:
+                    if not self.save_if_unchanged_in_session(db, parent, parent_previous):
+                        raise RevisionConflict("parent changed before plan publication")
+                run_ids = [previous.run_id]
+                if parent_previous is not None:
+                    run_ids.append(parent_previous.run_id)
+                # Control requests use the same run-row lock. Check after the
+                # CAS acquired it so a pre-existing human stop always wins.
+                if (
+                    db.query(AgentTaskCommandRecord)
+                    .filter(
+                        AgentTaskCommandRecord.run_id.in_(run_ids),
+                        AgentTaskCommandRecord.status == "requested",
+                        AgentTaskCommandRecord.action.in_(("pause", "cancel")),
+                    )
+                    .first()
+                    is not None
+                ):
+                    raise RevisionConflict("original task has a pending human stop")
+                now = utc_now_iso()
+                if record is not None:
+                    book = SessionBook(db)
+                    body = book.get("agent", tenant_id_of_run(run), run.run_id)
+                    remember(
+                        body,
+                        at=now,
+                        source=str(record.state),
+                        target="queued",
+                        code="plan_revision_committed",
+                        actor=run.user_id,
+                    )
+                    book.put("agent", tenant_id_of_run(run), run.run_id, body)
+                    record.state = "queued"
+                    record.lease_owner = None
+                    record.lease_expires_at = None
+                    record.heartbeat_at = None
+                    record.finished_at = None
+                    record.last_error_code = None
+                    record.available_at = now
+                    record.updated_at = now
+        except (RevisionConflict, IntegrityError):
+            return False
+        return True
 
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         return valid_control_update(run, previous) and self.save_if_unchanged(run, previous)
@@ -641,10 +830,15 @@ class SQLAlchemyAgentRunRepository:
         run: AgentRun,
         previous: AgentRun,
         *,
+        allow_safe_retry: bool = False,
         allow_verified_xiaox_recovery: bool = False,
+        checkpoint_recovery_at: str | None = None,
+        allow_plan_revision: bool = False,
     ) -> bool:
         from app.db.models.agent import AgentRunRecord
 
+        if run.run_id != previous.run_id:
+            return False
         record = db.get(AgentRunRecord, previous.run_id)
         if record is None:
             return False
@@ -661,12 +855,19 @@ class SQLAlchemyAgentRunRepository:
         )
         if matched != 1:
             return False
-        self.save_in_session(
-            db,
-            run,
-            allow_planning_replacement=True,
-            allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
-        )
+        try:
+            self.save_in_session(
+                db,
+                run,
+                allow_safe_retry=allow_safe_retry,
+                allow_planning_replacement=True,
+                allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
+                checkpoint_recovery_at=checkpoint_recovery_at,
+                allow_plan_revision=allow_plan_revision,
+                require_requested_status=True,
+            )
+        except LegacyTransitionError:
+            return False
         return True
 
     def save_in_session(
@@ -677,6 +878,9 @@ class SQLAlchemyAgentRunRepository:
         allow_safe_retry: bool = False,
         allow_planning_replacement: bool = False,
         allow_verified_xiaox_recovery: bool = False,
+        checkpoint_recovery_at: str | None = None,
+        require_requested_status: bool = False,
+        allow_plan_revision: bool = False,
     ) -> None:
         """Lock then persist in the caller's transaction, preserving concurrent receipts."""
         from app.application.agent_orchestrator.business_harness import (
@@ -689,17 +893,33 @@ class SQLAlchemyAgentRunRepository:
         )
         record = db.get(AgentRunRecord, run.run_id, populate_existing=True)
         previous = self._record_to_run(record) if record is not None else None
+        if checkpoint_recovery_at is not None:
+            from app.application.agent_orchestrator.stale_run_reconciler import (
+                validate_checkpoint_recovery,
+            )
+
+            if previous is None:
+                raise ValueError("原任务不存在，不能恢复检查点")
+            validate_checkpoint_recovery(db, run, previous, now=checkpoint_recovery_at)
         if allow_safe_retry:
             from app.application.agent_orchestrator.run_lifecycle import validate_safe_retry_update
 
             if previous is None:
                 raise ValueError("原任务不存在，不能续跑")
-            validate_safe_retry_update(run, previous)
+            if previous.metadata.get("runtime_type") == "xiaox":
+                from app.infrastructure.xiaox.receipt_projection import (
+                    validate_failed_retry_update,
+                )
+
+                validate_failed_retry_update(db, run, previous)
+            else:
+                validate_safe_retry_update(run, previous)
         from app.application.agent_orchestrator.catalog_authority_retention import (
             preserve_catalog_run_authority,
         )
 
         requested_status = run.status
+        _validate_run_status(requested_status)
         catalog_fenced = preserve_catalog_run_authority(db, run, previous)
         preserve_run_evidence(
             run,
@@ -707,13 +927,20 @@ class SQLAlchemyAgentRunRepository:
             allow_safe_retry=allow_safe_retry,
             allow_planning_replacement=allow_planning_replacement,
             allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
+            allow_checkpoint_recovery=checkpoint_recovery_at is not None,
+            allow_plan_revision=allow_plan_revision,
         )
         if catalog_fenced:
             # A signed permanent dispatch fence supersedes a previous failure;
             # the generic terminal-state guard still retains its original receipt.
             run.status = "cancelled"
         original_output = copy.deepcopy(run.final_output)
+        preserved_status = run.status
         ensure_terminal_business_result(run)
+        if previous is not None and run.status != preserved_status:
+            assert_legacy_transition("agent", previous.status, run.status)
+        if require_requested_status and run.status != requested_status:
+            raise LegacyTransitionError("权威回执未接受请求的任务状态")
         run_terminal_metrics.record_state_transition(
             run,
             previous,

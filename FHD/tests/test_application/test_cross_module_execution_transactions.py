@@ -155,6 +155,7 @@ def test_stale_cross_module_claim_cannot_reach_business_writes(tmp_path, monkeyp
                 replacement is not None and replacement.execution_count == claim.execution_count + 1
             )
         before = env["queue"].get(run.run_id).to_dict()
+        previous = env["runs"].get(run.run_id).to_dict()
         history = env["queue"].lifecycle(run.run_id)
         with pytest.raises(WorkerLeaseLost):
             execute_claimed_cross_module(
@@ -168,6 +169,7 @@ def test_stale_cross_module_claim_cannot_reach_business_writes(tmp_path, monkeyp
             )
         assert _product_models(env) == []
         assert _business_lifecycle(env) == ([], 0)
+        assert env["runs"].get(run.run_id).to_dict() == previous
         assert env["queue"].get(run.run_id).to_dict() == before
         assert env["queue"].lifecycle(run.run_id) == history
 
@@ -778,6 +780,7 @@ def test_rollback_before_commit_leaves_no_rows_and_recovery_inserts_once(
         assert _product_models(env) == []
         assert _business_lifecycle(env) == ([], 0)
         assert env["queue"].get(run.run_id).state == "running"
+        assert env["runs"].get(run.run_id).status == "running"
         monkeypatch.delenv("XCAGI_TX_FAULT")
         recovered = env["queue"].claim(
             "worker-b",
@@ -835,6 +838,7 @@ def test_crash_after_commit_replays_the_stored_response(tmp_path, monkeypatch, d
                 execution=claimed,
             )
         assert _product_models(env) == ["CRASH-1", "CRASH-2"]
+        assert env["runs"].get(run.run_id).status == "running"
         committed_records, committed_keys = _lifecycle_counts(env)
         assert committed_records >= 1
         assert committed_keys == 1

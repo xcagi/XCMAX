@@ -34,12 +34,15 @@ def task_execution_context(run: AgentRun, step: Any) -> dict[str, Any]:
         from app.application.agent_orchestrator.business_action_ledger import canonical_hash
 
         preview_part = f":preview:{canonical_hash(step.params)}"
+    operation_step_id = (
+        (run.metadata.get("plan_revision") or {}).get("business_operation_step_ids") or {}
+    ).get(step.step_id, step.step_id)
     return {
         "task_id": str(task_context.get("task_id") or ""),
         "task_attempt": int(task_context.get("attempt") or 1),
-        "idempotency_key": f"agent:{run.run_id}{tenant_part}:{step.step_id}{preview_part}",
+        "idempotency_key": f"agent:{run.run_id}{tenant_part}:{operation_step_id}{preview_part}",
         **(
-            {"business_action_id": f"agent:{run.run_id}:{step.step_id}"}
+            {"business_action_id": f"agent:{run.run_id}:{operation_step_id}"}
             if step.tool_id == "catalog_products_v1"
             and step.action in {"append_price", "correct_price"}
             else {}
@@ -199,15 +202,12 @@ class BackgroundTaskExecutionMixin:
         *,
         requested_by: str = "",
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
-        if run is None or run.status not in {
-            "planning",
-            "running",
-            "queued",
-            "retrying",
-        }:
-            return cast("AgentRun | None", run)
-        run.status = "queued"
+        previous = self._repo.get(run_id)
+        if previous is None or previous.status != "queued":
+            return cast("AgentRun | None", previous)
+        if (previous.metadata.get("dispatch") or {}).get("state") == "queued":
+            return cast("AgentRun", previous)
+        run = copy.deepcopy(previous)
         run.error = ""
         run.metadata["dispatch"] = {
             "state": "queued",
@@ -220,7 +220,8 @@ class BackgroundTaskExecutionMixin:
             "任务已进入后台执行队列",
             {"requested_by": str(requested_by or "")},
         )
-        return cast("AgentRun | None", self._repo.save(run))
+        self._repo.save_if_unchanged(run, previous)
+        return cast("AgentRun | None", self._repo.get(run_id))
 
     def stage_approved_run(
         self,

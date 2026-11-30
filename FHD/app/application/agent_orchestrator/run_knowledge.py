@@ -19,6 +19,9 @@ class RunKnowledge:
         """Write accepted results back through the existing memory namespace."""
         try:
             from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+            from app.application.agent_orchestrator.redecomposition import (
+                recovery_learning_metadata,
+            )
             from app.application.agent_orchestrator.result_verification import (
                 summarize_verification,
             )
@@ -29,8 +32,6 @@ class RunKnowledge:
             )
             from app.domain.task_lifecycle.results import execution_result_error
 
-            if not agent_runtime_hooks_enabled():
-                return
             report = summarize_verification(run)
             completed = run.status == "completed"
             reason = (
@@ -53,6 +54,8 @@ class RunKnowledge:
                 committed is None
                 or committed.status != run.status
                 or canonical_hash(committed.final_output) != canonical_hash(run.final_output)
+                or canonical_hash(committed.metadata.get("plan_revision"))
+                != canonical_hash(run.metadata.get("plan_revision"))
                 or (
                     completed
                     and canonical_hash(summarize_verification(committed)) != canonical_hash(report)
@@ -67,6 +70,11 @@ class RunKnowledge:
                         "reason": "terminal_receipt_not_committed",
                     },
                 )
+                return
+            # Recovery observations use the original durable evidence and NeuroBus
+            # automatically. Optional memory/RAG rollout does not control them.
+            self._propose_recovery_learning(run)
+            if not agent_runtime_hooks_enabled():
                 return
             ctx = dict(run.metadata.get("runtime_context") or {})
             task = task_context_of(run)
@@ -103,6 +111,7 @@ class RunKnowledge:
                 "verification_status": report["status"],
                 "evidence_sha256": evidence,
                 "feedback_id": feedback_id,
+                **recovery_learning_metadata(run),
             }
             remembered = remember_run_outcome(
                 user_id=run.user_id,
@@ -120,6 +129,56 @@ class RunKnowledge:
             )
         except RECOVERABLE_ERRORS:
             logger.debug("memory writeback hook skipped", exc_info=True)
+
+    def _propose_recovery_learning(self, run: AgentRun) -> None:
+        """Queue evidence on existing NeuroBus; model training/release stay gated."""
+        from app.application.agent_orchestrator.redecomposition import (
+            RedecompositionBlocked,
+            recovery_learning_candidate,
+        )
+
+        try:
+            committed = self.repository.get(run.run_id)
+            if committed is None or committed.user_id != run.user_id:
+                raise RedecompositionBlocked(
+                    "recovery_source_uncommitted", "恢复来源不属于原 SQL 任务"
+                )
+            candidate = recovery_learning_candidate(committed)
+        except RedecompositionBlocked as exc:
+            run.metadata["recovery_learning"] = {
+                "acceptance": "BLOCKED",
+                "blocked_reason": exc.code,
+                "automatically_applied": False,
+            }
+            return
+        if not candidate:
+            return
+        previous = run.metadata.get("recovery_learning") or {}
+        if previous.get("candidate_id") == candidate["candidate_id"] and previous.get("queued"):
+            return
+        from app.mod_sdk.neuro_bus_runtime import publish_neuro_event_runtime
+
+        try:
+            queued = publish_neuro_event_runtime(
+                "evolution.reflect",
+                {
+                    "action": "propose",
+                    "target": "prompt_template",
+                    "critique": "原 SQL 局部恢复结果需要独立留出复验，尚未证明策略改进",
+                    "proposal": candidate,
+                    "evidence": candidate["source"],
+                },
+                "ai_service",
+            )
+        except RECOVERABLE_ERRORS:
+            queued = False
+            logger.debug("recovery candidate observation remains pending", exc_info=True)
+        # A queue ACK proves candidate intake only; never training or promotion.
+        run.metadata["recovery_learning"] = {
+            **candidate,
+            "queued": bool(queued),
+            "delivery_status": "queued" if queued else "neurobus_unavailable",
+        }
 
     @staticmethod
     def run_outcome_summary(run: AgentRun) -> str:

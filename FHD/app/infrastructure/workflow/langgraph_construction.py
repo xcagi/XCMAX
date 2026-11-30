@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from collections import deque
 from collections.abc import Hashable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
@@ -42,6 +43,8 @@ class LangGraphConstructionMixin:
         ) -> NodeExecutionResult: ...
         @staticmethod
         def _failure_is_local(node: WorkflowNode, result: NodeExecutionResult) -> bool: ...
+        @staticmethod
+        def _settled_node_success(success: bool, output: dict[str, Any]) -> bool: ...
         def _resolve_successor(self, node: WorkflowNode, output: dict[str, Any]) -> str | None: ...
         @staticmethod
         def _trace_entry(result: NodeExecutionResult) -> dict[str, Any]: ...
@@ -488,10 +491,8 @@ class LangGraphConstructionMixin:
             outputs = state.get("node_outputs") or {}
             if any(
                 isinstance(outputs.get(nid), dict)
-                and (
-                    outputs[nid].get("requires_confirmation")
-                    or outputs[nid].get("requires_approval")
-                )
+                and outputs[nid].get("success") is True
+                and not self._settled_node_success(True, outputs[nid])
                 for nid in executed
             ):
                 return {"next_node": "__end__"}
@@ -532,7 +533,12 @@ class LangGraphConstructionMixin:
                         }
                     selected_by_router = any(
                         source.node_id in executed
-                        and self._resolve_successor(source, outputs.get(source.node_id, {})) == nid
+                        and source.node_id not in blocked
+                        and isinstance(outputs.get(source.node_id), dict)
+                        and self._settled_node_success(
+                            outputs[source.node_id].get("success") is True, outputs[source.node_id]
+                        )
+                        and self._resolve_successor(source, outputs[source.node_id]) == nid
                         for source in routers
                     )
                     if routers and not selected_by_router:
@@ -582,17 +588,41 @@ class LangGraphConstructionMixin:
 
     @classmethod
     def _dependent_nodes(cls, plan: PlanGraph, failed_node_id: str) -> list[str]:
-        """Include dependency and routed descendants, leaving unrelated branches runnable."""
-        blocked = {failed_node_id}
-        while True:
-            previous = set(blocked)
-            for node in plan.nodes:
-                if node.node_id in blocked:
-                    blocked.update(cls._candidates(node))
-                elif any(dependency in blocked for dependency in node.depends_on):
-                    blocked.add(node.node_id)
-            if blocked == previous:
-                return sorted(blocked - {failed_node_id})
+        """Compute loss of mandatory (AND) inputs and all alternative (OR) routes.
+
+        A routed target with another potentially successful router is not yet
+        unreachable. The ready scheduler will still require actual successful
+        route evidence before dispatch; this calculation never grants permission.
+        """
+        data_successors: dict[str, set[str]] = {}
+        route_successors: dict[str, set[str]] = {}
+        route_counts: dict[str, int] = {}
+        for node in plan.nodes:
+            for dependency in node.depends_on:
+                data_successors.setdefault(dependency, set()).add(node.node_id)
+            targets = set(cls._candidates(node))
+            route_successors[node.node_id] = targets
+            for target in targets:
+                route_counts[target] = route_counts.get(target, 0) + 1
+
+        affected = {failed_node_id}
+        pending = deque([failed_node_id])
+
+        def block(target: str) -> None:
+            if target not in affected:
+                affected.add(target)
+                pending.append(target)
+
+        while pending:
+            source = pending.popleft()
+            for target in data_successors.get(source, set()):
+                block(target)
+            for target in route_successors.get(source, set()):
+                route_counts[target] -= 1
+                if route_counts[target] == 0:
+                    block(target)
+
+        return sorted(affected - {failed_node_id})
 
     @staticmethod
     def _failure_halts_graph(state: dict[str, Any]) -> bool:
@@ -612,10 +642,8 @@ class LangGraphConstructionMixin:
             # graph must stop at them; following a normal edge could execute a
             # dependent write before the user has answered or approved it.
             output = (state.get("node_outputs") or {}).get(nid, {})
-            if isinstance(output, dict) and output.get("success") is False:
-                return "__end__"
-            if isinstance(output, dict) and (
-                output.get("requires_confirmation") or output.get("requires_approval")
+            if not isinstance(output, dict) or not self._settled_node_success(
+                output.get("success") is True, output
             ):
                 return "__end__"
             if candidates:
@@ -659,6 +687,8 @@ class LangGraphConstructionMixin:
                 # validated fail-closed via apply_state_schema (raises ValueError
                 # on type/merge mismatch — never silently dropped).
                 for key, sf in schema_fields.items():
+                    if not self._settled_node_success(result.success, result.output):
+                        break
                     if key in _INTERNAL_CHANNELS or key not in result.output:
                         continue
                     value = result.output[key]

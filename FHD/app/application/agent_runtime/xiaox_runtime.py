@@ -38,6 +38,7 @@ from app.application.agent_runtime.verification_budget import (
     verification_reserve,
 )
 from app.application.tool_execution_deadline import remaining_invocation_seconds
+from app.domain.task_lifecycle.adapters import canonicalize
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES as _ACTIVE,
 )
@@ -842,7 +843,12 @@ async def run_xiaox_agent(
                     else:
                         run.metadata.pop(key, None)
                 _project_child_calls(run, rows)
-                if run.status not in _TERMINAL and run.status != "paused":
+                if (
+                    run.status not in _TERMINAL
+                    and run.status != "paused"
+                    # The legacy input projection must not erase an explicit approval gate.
+                    and (run.status, status) != ("waiting_approval", "waiting_user")
+                ):
                     run.status = status
                 elif run.status != "completed" and result["ok"]:
                     withhold_runtime_output(result, status=run.status, error="业务结果未通过核验")
@@ -928,6 +934,12 @@ async def run_xiaox_agent(
         if previous is not None:
             result["artifacts"] = [artifact.to_dict() for artifact in previous.run.artifacts]
             if (
+                answer_to_waiting_input
+                and previous.metadata.get("waiting_input")
+                and previous.run.status in {"waiting_approval", "waiting_auth"}
+            ):
+                raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+            if (
                 previous.metadata.get("coordinator_active")
                 and float(previous.metadata.get("expires_at", float("inf"))) > time.time()
             ):
@@ -986,7 +998,14 @@ async def run_xiaox_agent(
         if answer_to_waiting_input:
 
             def answer(run: AgentRun, metadata: dict[str, Any]) -> None:
-                if question := metadata.pop("waiting_input", None):
+                store._validate_current(run, metadata, generation)
+                if question := metadata.get("waiting_input"):
+                    if run.status in {"waiting_user", "waiting_input"}:
+                        # Consume this input wait before the original runtime starts again.
+                        run.status = "queued"
+                    elif canonicalize("agent", run.status) not in {"queued", "running"}:
+                        raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+                    metadata.pop("waiting_input")
                     run.add_event(
                         "runtime.input_answered",
                         "已收到原任务补充信息",
@@ -1000,12 +1019,15 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+
             now = time.time()
+            # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
             reserve = initialize_verification_budget(
                 _run,
                 metadata,
                 context_window=config.context_window,
-                max_model_calls=int(pinned.get("max_model_calls", 24)),
+                max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
                 total_seconds=limit,
             )
             metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)

@@ -24,14 +24,28 @@ def test_repeated_discovery_stops_without_claiming_business_success(
     monkeypatch.setattr(
         "app.application.capability_catalog.authorized_tool_specs", lambda *a, **kw: {}
     )
+    stopped = None
     for index in range(8 * period):
-        result = state.bridge.invoke(
-            state.grant.mcp_token, "capability_search", {"query": f"missing-tool-{index % period}"}
-        )
+        try:
+            result = state.bridge.invoke(
+                state.grant.mcp_token,
+                "capability_search",
+                {"query": f"missing-tool-{index % period}"},
+            )
+        except XiaoxBindingError as error:
+            stopped = error
+            break
         assert result["capabilities"] == []
+    assert stopped is not None and stopped.code == "tool_loop_detected"
     saved = state.store.get(state.run.run_id)
-    assert saved.metadata["tool_call_limit"]["reason"] == "tool_loop_detected"
-    assert saved.metadata["tool_call_limit"]["period"] == period
+    limit = saved.metadata["tool_call_limit"]
+    assert limit["reason"] == "tool_loop_detected"
+    # 迁移自 OpenHands StuckDetector 的模式名，或宿主补充的“结果无新信息”信号。
+    assert limit["signal"] in {
+        "repeating_action_observation",
+        "alternating_action_observation",
+        "no_progress",
+    }
     assert saved.metadata["calls"] == {} and saved.run.status == "running"
     with pytest.raises(XiaoxBindingError) as error:
         state.store.authenticate(state.grant.model_token, "model")
@@ -105,10 +119,10 @@ def _observe(store, run, grant, index, *, value=1, status="completed", name="exe
 def test_fresh_read_call_ids_cannot_disguise_repeated_unchanged_results(trusted_actor):
     actor = trusted_actor()
     store, run, grant = make_binding(actor)
-    for index in range(7):
+    for index in range(3):
         _observe(store, run, grant, index)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
-    _observe(reopened, run, grant, 7)
+    _observe(reopened, run, grant, 3)
     assert reopened.get(run.run_id).metadata["tool_call_limit"]["reason"] == "tool_loop_detected"
     assert not reopened.get(run.run_id).run.metadata.get("non_retryable")
 
@@ -122,8 +136,8 @@ def test_native_and_generic_read_share_original_sql_progress_budget(workbook_run
     )["capability"]
     params = {"file_path": state.upload["upload_id"], "header_row": 1}
     bridge = state.bridge
-    for index in range(8):
-        if index == 4:
+    for index in range(4):
+        if index == 2:
             bridge = XiaoxToolBridge(
                 XiaoxBindingStore(
                     SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
@@ -147,19 +161,19 @@ def test_native_and_generic_read_share_original_sql_progress_budget(workbook_run
         assert child.steps[0].tool_id == "excel_analysis" and child.steps[0].action == "read"
         assert child.steps[0].params == params
     saved = bridge.store.get(state.parent.run_id)
-    assert saved.metadata["tool_invocation_count"] == 9  # One description, eight actual reads.
+    assert saved.metadata["tool_invocation_count"] == 5  # One description, four actual reads.
     assert saved.metadata["tool_call_limit"]["reason"] == "tool_loop_detected"
-    assert saved.metadata["tool_call_limit"]["period"] == 1
+    assert saved.metadata["tool_call_limit"]["signal"] == "repeating_action_observation"
     calls = saved.metadata["calls"]
     with pytest.raises(XiaoxBindingError) as error:
         bridge.invoke(
             state.grant.mcp_token,
             "execute_excel_read",
-            {**common, **params, "call_id": "ninth-read"},
+            {**common, **params, "call_id": "extra-read"},
         )
     assert error.value.code == "tool_loop_detected"
     assert bridge.store.get(state.parent.run_id).metadata["calls"] == calls
-    assert bridge.store.get(state.parent.run_id).metadata["tool_invocation_count"] == 9
+    assert bridge.store.get(state.parent.run_id).metadata["tool_invocation_count"] == 5
 
 
 @pytest.mark.parametrize(

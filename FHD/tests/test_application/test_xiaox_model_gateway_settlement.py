@@ -141,11 +141,13 @@ def test_cancellation_between_retries_stops_before_second_provider_attempt(gatew
 
 
 def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
-    gateway, trusted_actor
+    gateway, trusted_actor, monkeypatch
 ):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from tests.test_application.test_xiaox_binding import make_binding
+
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "2")
 
     client, _, calls, response, app = gateway
     actor = trusted_actor(user_id=71)
@@ -373,7 +375,7 @@ def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
 
 def test_model_request_timeout_defaults_above_legacy_60s(monkeypatch):
     monkeypatch.delenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raising=False)
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
@@ -384,13 +386,13 @@ def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "9999")
     assert model_request_timeout_seconds() == 600.0
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "abc")
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
 def test_nonfinite_request_timeout_cannot_disable_the_deadline(monkeypatch, raw):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raw)
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 @pytest.mark.parametrize("as_date", [False, True])
@@ -659,6 +661,7 @@ def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(gate
     from app.infrastructure.xiaox import model_gateway
 
     client, store, calls, response, app = gateway
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "2")
     primary, backup = authorize_backup(app, store)
     backup = replace(backup, max_output_tokens=8000, max_model_calls=100)
     app.state.xiaox_model_routes = (primary, backup)
@@ -694,6 +697,7 @@ def test_fallback_retry_leaves_verification_inside_original_call_ceiling(gateway
     from tests.test_application.test_goal_verification_budget import post_review, reviewing
 
     client, store, calls, response, app = gateway
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "4")
     primary, backup = authorize_backup(app, store)
     backup = replace(backup, max_model_calls=100)
     app.state.xiaox_model_routes = (primary, backup)

@@ -10,6 +10,8 @@ vi.mock('@/utils/sidebarNavigation', () => ({
   navigateFromSidebarKey: vi.fn(async () => true),
 }))
 
+afterEach(() => { delete window.__VUE_CHAT_FILL__ })
+
 function makeRouter() {
   return { push: vi.fn() } as unknown as import('vue-router').Router
 }
@@ -72,13 +74,30 @@ describe('navigateByDeepLink', () => {
     document.body.replaceChildren()
   })
 
-  it('chat 意图跳对话页并回填 q 参数', () => {
-    const input = document.createElement('textarea')
+  it('chat 意图在路由完成后通过原宿主入口回填 q 参数', async () => {
+    const input = document.createElement('div')
     input.id = 'messageInput'
+    input.contentEditable = 'true'
+    input.tabIndex = 0
     document.body.appendChild(input)
+    const fill = vi.fn((text: string) => { input.textContent = text; return true })
+    window.__VUE_CHAT_FILL__ = fill
     navigateByDeepLink(router, { raw: 'xcagi://chat?q=hi', host: 'chat', params: { q: 'hi' } })
     expect(navigateFromSidebarKey).toHaveBeenCalledWith(router, 'chat')
-    expect(input.value).toBe('hi')
+    expect(fill).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(fill).toHaveBeenCalledExactlyOnceWith('hi')
+    expect(input.textContent).toBe('hi')
+    expect(document.activeElement).toBe(input)
+  })
+
+  it('chat 路由被拒绝时不回填隐藏会话', async () => {
+    vi.mocked(navigateFromSidebarKey).mockResolvedValueOnce(false)
+    const fill = vi.fn()
+    window.__VUE_CHAT_FILL__ = fill
+    navigateByDeepLink(router, { raw: 'xcagi://chat?q=hi', host: 'chat', params: { q: 'hi' } })
+    await Promise.resolve()
+    expect(fill).not.toHaveBeenCalled()
   })
 
   it('未知 host 回退对话页', async () => {
@@ -97,16 +116,19 @@ describe('desktop and legacy event lifecycle', () => {
     vi.useFakeTimers()
     let deepLink!: (url: string) => void, voice!: () => void
     const stopLink = vi.fn(), stopVoice = vi.fn(), router = makeRouter(), bridge = useAppShellBridge(router)
-    const input = document.createElement('textarea'); input.id = 'messageInput'; document.body.append(input)
-    const change = vi.fn(); input.addEventListener('input', change)
+    const input = document.createElement('div'); input.id = 'messageInput'; input.contentEditable = 'true'; input.tabIndex = 0; document.body.append(input)
+    const fill = vi.fn((text: string) => { input.textContent = text; return true })
+    window.__VUE_CHAT_FILL__ = fill
     desktop.xcagiDesktop = { consumeDeepLink: vi.fn().mockResolvedValue('xcagi://chat?q=pending'),
       onDeepLink: (cb) => { deepLink = cb; return stopLink }, onVoiceInvoke: (cb) => { voice = cb; return stopVoice } }
     bridge.installDesktopShellIntegrations()
     await Promise.resolve()
-    expect(input.value).toBe('pending')
+    await Promise.resolve()
+    expect(input.textContent).toBe('pending')
     deepLink(`xcagi://message?q=${'a'.repeat(600)}`)
-    expect(input.value).toHaveLength(500)
-    expect(change).toHaveBeenCalledTimes(2)
+    await Promise.resolve()
+    expect(input.textContent).toHaveLength(500)
+    expect(fill).toHaveBeenCalledTimes(2)
     deepLink('https://invalid.example'); input.blur(); voice(); await vi.runAllTimersAsync()
     expect(document.activeElement).toBe(input)
     expect(navigateFromSidebarKey).toHaveBeenCalledWith(router, 'chat')

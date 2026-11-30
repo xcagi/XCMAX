@@ -300,8 +300,10 @@ def test_approved_pause_reruns_step_with_resume_params(preview_evidence, storage
     assert run.status == "waiting_user"
     original = copy.deepcopy(run.tool_calls[0])
 
-    run.status = "running"
-    orchestrator._execute_ready_steps(
+    # Requeue with the original approval so the execution guard must reject its stale scope.
+    run.status = "queued"
+    run = repo.save(run)
+    orchestrator._execute_with_durable_lease(
         run, runtime_context=actor.context, approved_step_id=run.steps[0].step_id
     )
     assert run.status == "waiting_user"

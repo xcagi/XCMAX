@@ -227,16 +227,16 @@
       <div class="chat-speech-controls">
         <ChatSpeechToggle :enabled="ttsEnabled" @update:enabled="setTtsEnabled" />
       </div>
-      <Sender
+      <XSender
         ref="chatSender"
-        v-model="messageInput"
         class="input-wrapper chat-composer"
         variant="updown"
-        :auto-size="{ minRows: 1, maxRows: 6 }"
+        :custom-style="{ minHeight: '1.55em', maxHeight: '9.3em' }"
         :placeholder="inputPlaceholder"
         @compositionstart.capture="composerIme.compositionStart"
         @compositionend.capture="composerIme.compositionEnd"
         @keydown.capture="protectComposerEnter"
+        @change="readComposerText"
         @submit="sendMessage"
       >
         <template #prefix>
@@ -305,7 +305,7 @@
             </button>
           </div>
         </template>
-      </Sender>
+      </XSender>
       <div
         v-if="composerStatusText"
         id="chat-composer-status"
@@ -369,7 +369,7 @@ import ChatSidePanel from '@/components/chat/ChatSidePanel.vue'
 import ChatInputToolbar from '@/components/chat/ChatInputToolbar.vue'
 import ChatSpeechToggle from '@/components/chat/ChatSpeechToggle.vue'
 import EnterpriseIntelligencePicker from '@/components/chat/EnterpriseIntelligencePicker.vue'
-import { Sender } from 'vue-element-plus-x'
+import { XSender } from 'vue-element-plus-x'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import ChatHistoryModal from '@/components/chat/ChatHistoryModal.vue'
 import ChatOfficeDockingReview from '@/components/chat/ChatOfficeDockingReview.vue'
@@ -638,12 +638,54 @@ const { approveTaskWithFeedback, approveRunFromChat } = useTaskApprovalFeedback(
 })
 
 const messageInput = ref('')
-const chatSender = ref<{ inputInstance?: HTMLTextAreaElement } | null>(null)
-watch(() => chatSender.value?.inputInstance, (input) => {
-  if (!input) return
+const chatSender = ref<InstanceType<typeof XSender> | null>(null)
+const boundSenders = new WeakSet<object>()
+function bindSenderLifecycle(component: InstanceType<typeof XSender>) {
+  const sender = component.getSender()
+  if (!sender || boundSenders.has(sender)) return
+  boundSenders.add(sender)
+  const nextFrame = sender.nextTick.bind(sender)
+  const destroy = sender.destroy.bind(sender)
+  let pendingFrames = 0
+  let retiring = false
+  sender.nextTick = async (...args) => {
+    pendingFrames += 1
+    try { await nextFrame(...args) } finally { pendingFrames -= 1 }
+  }
+  sender.destroy = () => {
+    if (retiring) return
+    retiring = true
+    // 1.4.6 reset/change work spans frames. Detach its listeners now, then let
+    // in-flight work settle before the upstream destructor deletes its state.
+    sender.bus.emit(component.getPlugin().EventSet.EVENT_COMMON_DESTROY)
+    sender.bus.emit = () => {} // The Vue owner has unmounted; no more notifications.
+    const finish = () => {
+      if (pendingFrames) requestAnimationFrame(finish)
+      else destroy()
+    }
+    requestAnimationFrame(finish)
+  }
+}
+function readComposerText() {
+  messageInput.value = chatSender.value?.getModelValue().text || ''
+}
+watch([chatSender, messageInput], async ([component, text]) => {
+  if (!component) return
+  bindSenderLifecycle(component)
+  const sender = component.getSender()
+  if (!sender) return
+  const input = sender.chatElement.richText
   input.id = 'messageInput'
+  input.setAttribute('role', 'textbox')
+  input.setAttribute('aria-multiline', 'true')
   input.setAttribute('aria-label', '消息')
   input.setAttribute('aria-describedby', 'chat-composer-status')
+  if (sender.getText() === text) return
+  // XSender inserts with setText; reset replaces the entire scoped draft atomically.
+  await sender.reset({
+    clearHistory: true,
+    chatNode: text.replace(/\r\n?/g, '\n').split('\n').map(line => [{ type: 'Write', text: line }]),
+  })
 }, { flush: 'post' })
 // Compose text is scoped to the same account, Mod, and original conversation.
 // Never persist file bytes, upload handles, or approval grants with a draft.
@@ -971,12 +1013,12 @@ const composerVoiceIcons = {
 const composerIme = createChatComposerImeGuard()
 const sendMessage = async () => {
   if (isRecalling.value || composerIme.composing) return
-  const domInput = document.getElementById('messageInput') as HTMLTextAreaElement | null
-  const raw = messageInput.value || (domInput && domInput.value) || ''
+  const raw = messageInput.value || chatSender.value?.getModelValue().text || ''
   const message = raw.trim()
   if (!message) return
   restoreGeneration += 1
   messageInput.value = ''
+  chatSender.value?.clear()
   await chatSendMessage(message)
 }
 
@@ -1024,17 +1066,16 @@ const sendQuick = (text: string) => {
   // 顶部快捷按钮只填入输入框，由用户确认后再发送，避免误触直接执行。
   messageInput.value = text
   void nextTick(() => {
-    const el = document.getElementById('messageInput') as HTMLTextAreaElement | null
-    if (!el) return
-    el.focus()
-    el.setSelectionRange(text.length, text.length)
+    chatSender.value?.getSender()?.chatElement.richText.focus()
+    chatSender.value?.focus('last')
   })
 }
 
 function protectComposerEnter(event: KeyboardEvent) {
-  if (event.target !== chatSender.value?.inputInstance || event.key !== 'Enter') return
-  // Sender processes Enter itself. Keep native newline and protect interrupted IME composition.
-  if (composerIme.shouldSuppressEnter(event) || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
+  const input = chatSender.value?.getSender()?.chatElement.richText
+  if (event.key !== 'Enter' || !(event.target instanceof Node) || !input?.contains(event.target)) return
+  // XSender owns Shift+Enter line breaks; IME confirmation and modified Enter must not submit.
+  if (composerIme.shouldSuppressEnter(event) || event.ctrlKey || event.altKey || event.metaKey) {
     event.stopPropagation()
   }
 }
@@ -1096,15 +1137,15 @@ function emitSwitchView(view: string) {
   position: relative;
 }
 
-.chat-composer :deep(.el-sender) {
+.chat-composer {
   border-radius: 14px;
   background: var(--xc-color-surface);
   box-shadow: var(--xc-shadow-sm);
   &::after { content: none; }
 }
 
-.chat-composer :deep(.el-sender .el-sender-content) { padding: 10px 12px 8px; gap: 7px; }
-.chat-composer :deep(.el-sender-updown-wrap) {
+.chat-composer :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
+.chat-composer :deep(.elx-x-sender__updown-action-list) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
@@ -1118,14 +1159,14 @@ function emitSwitchView(view: string) {
   gap: 6px;
 }
 
-.chat-composer :deep(.el-sender .el-sender-content .el-sender-input .el-textarea__inner) {
+.chat-composer :deep(#messageInput) {
   padding: 7px 3px;
   font-size: 16px;
   line-height: 1.55;
   caret-color: var(--xc-color-primary);
 }
 
-.chat-composer :deep(.el-sender .el-sender-content .el-sender-input .el-textarea__inner:focus-visible) {
+.chat-composer :deep(#messageInput:focus-visible) {
   outline: var(--xc-token-focus-ring-width, 3px) solid var(--xc-color-primary);
   outline-offset: 2px;
   box-shadow: var(--app-focus-ring);
