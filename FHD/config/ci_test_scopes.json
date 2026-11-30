@@ -417,6 +417,7 @@
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/auto_approve_policy.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/branch_janitor.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/change_merge.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_submission.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py"
