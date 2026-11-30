@@ -1,0 +1,176 @@
+name: Repair GitHub Date response interval v2
+
+on:
+  push:
+    branches:
+      - codex/fix-github-date-response-interval-v2-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fix-github-date-response-interval-v2-20261201
+  cancel-in-progress: false
+
+jobs:
+  repair-verify-publish:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    env:
+      BASE_SHA: 1701fdaa188597753e647fc03353efc7349d0840
+      TARGET_BRANCH: codex/fix-github-date-response-interval-v2-20261201
+      WORKFLOW_PATH: .github/workflows/zz-fix-github-date-response-interval-v2.yml
+    steps:
+      - name: Checkout exact current-main bootstrap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      - name: Verify bounded bootstrap identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD)
+          test "${#changed[@]}" -eq 1
+          test "${changed[0]}" = "$WORKFLOW_PATH"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install focused test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest_pin="$(python FHD/scripts/dev/check_requirements_lock.py --pytest-pin)"
+          python -m pip install --disable-pip-version-check \
+            "$pytest_pin" pytest-asyncio PyYAML httpx
+
+      - name: Apply response-interval clock repair
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          source_path = Path("FHD/scripts/ci/para_pr_integration.py")
+          source = source_path.read_text(encoding="utf-8")
+          api_start = source.index("def _api(")
+          call_anchor = "    result = subprocess.run(\n"
+          call_at = source.index(call_anchor, api_start)
+          if "request_started = time.monotonic()" in source[api_start:call_at]:
+              raise SystemExit("request start already recorded")
+          source = source[:call_at] + "    request_started = time.monotonic()\n" + source[call_at:]
+
+          old_condition = "        if elapsed < 0 or observed + timedelta(seconds=1) < projected:\n"
+          new_condition = "\n".join(
+              [
+                  "        if (",
+                  "            elapsed < 0",
+                  "            or received < request_started",
+                  "            or observed",
+                  "            + timedelta(seconds=received - request_started + 1)",
+                  "            < projected",
+                  "        ):",
+              ]
+          ) + "\n"
+          if source.count(old_condition) != 1:
+              raise SystemExit("GitHub clock validation anchor changed")
+          source_path.write_text(source.replace(old_condition, new_condition, 1), encoding="utf-8")
+
+          test_path = Path("FHD/tests/test_ci/test_para_pr_cli.py")
+          tests = test_path.read_text(encoding="utf-8")
+          start = tests.index("def test_older_server_date_cannot_refresh_the_clock_anchor(monkeypatch):")
+          end_marker = '\n\n\n@pytest.mark.parametrize("action",'
+          end = tests.index(end_marker, start)
+          replacement = "\n".join(
+              [
+                  "def test_response_interval_can_explain_older_server_date(monkeypatch):",
+                  '    monkeypatch.setattr(integration._API_CLOCK, "evidence", (NOW, 100), raising=False)',
+                  "    ticks = iter([100, 102, 102])",
+                  '    monkeypatch.setattr(integration.time, "monotonic", lambda: next(ticks))',
+                  "    monkeypatch.setattr(",
+                  "        integration.subprocess,",
+                  '        "run",',
+                  "        lambda *a, **kw: SimpleNamespace(",
+                  "            returncode=0,",
+                  '            stderr="",',
+                  '            stdout="HTTP/2.0 200 OK\\nDate: Mon, 30 Nov 2026 18:00:00 GMT\\n\\n{}",',
+                  "        ),",
+                  "    )",
+                  '    integration.github("")',
+                  "    assert integration._API_CLOCK.evidence == (NOW + timedelta(seconds=2), 102)",
+                  "    assert integration.github_now() == NOW + timedelta(seconds=2)",
+                  "",
+                  "",
+                  "def test_unexplained_older_server_date_cannot_refresh_clock_anchor(monkeypatch):",
+                  "    original = (NOW, 100)",
+                  '    monkeypatch.setattr(integration._API_CLOCK, "evidence", original, raising=False)',
+                  "    ticks = iter([101.9, 102])",
+                  '    monkeypatch.setattr(integration.time, "monotonic", lambda: next(ticks))',
+                  "    monkeypatch.setattr(",
+                  "        integration.subprocess,",
+                  '        "run",',
+                  "        lambda *a, **kw: SimpleNamespace(",
+                  "            returncode=0,",
+                  '            stderr="",',
+                  '            stdout="HTTP/2.0 200 OK\\nDate: Mon, 30 Nov 2026 18:00:00 GMT\\n\\n{}",',
+                  "        ),",
+                  "    )",
+                  '    with pytest.raises(coordination.CoordinationBlocked, match="backwards"):',
+                  '        integration.github("")',
+                  "    assert integration._API_CLOCK.evidence == original",
+              ]
+          )
+          test_path.write_text(tests[:start] + replacement + tests[end:], encoding="utf-8")
+          PY
+          git diff --check
+
+      - name: Run focused clock regressions
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest tests/test_ci/test_para_pr_cli.py -q \
+            --confcutdir=tests/test_ci \
+            -k 'same_second_server_date or response_interval_can_explain or unexplained_older_server_date or authenticated_date'
+
+      - name: Commit current-main product repair
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add FHD/scripts/ci/para_pr_integration.py FHD/tests/test_ci/test_para_pr_cli.py
+          git diff --cached --check
+          git commit -m 'fix(ci): account for GitHub Date response intervals'
+
+      - name: Refresh governed records and preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm "$WORKFLOW_PATH"
+          cd FHD
+          python scripts/dev/check_net_deletion.py --update --force \
+            --reason '共享工程状态时钟按认证响应传输区间消除GitHub Date秒级量化误判并保留超界倒退硬阻断'
+          python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          cd ..
+          git checkout HEAD -- "$WORKFLOW_PATH"
+          git add -A -- FHD
+          git diff --cached --check
+          if ! git diff --cached --quiet; then
+            git commit -m 'chore(ci): record GitHub Date interval repair'
+          fi
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Publish under exact branch lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git push origin "HEAD:refs/heads/$TARGET_BRANCH"
