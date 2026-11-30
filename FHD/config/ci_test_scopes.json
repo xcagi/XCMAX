@@ -427,6 +427,7 @@
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/auto_approve_policy.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/branch_janitor.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/change_merge.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_submission.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py",
@@ -478,7 +479,10 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_xss_sanitizer.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_evolution.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_experiment_lifecycle.py",
-        "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_workflow_experiment.py"
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_workflow_experiment.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_autonomy_posthoc_auditor.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_self_maintenance_loop_runner_policy.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_self_evolution_loop.py"
       ]
     },
     {
@@ -834,7 +838,25 @@
         "FHD/app/infrastructure/mods/management/http_routes.py",
         "FHD/app/mod_sdk/edition_policy.py",
         "FHD/app/mod_sdk/employee_pack_locations.py",
-        "FHD/app/mod_sdk/product_plane.py"
+        "FHD/app/mod_sdk/product_plane.py",
+        "scripts/dev/sync_duty_roster.py",
+        "FHD/scripts/build_mod.py",
+        "FHD/scripts/dev/mod_publish_plan.py",
+        "FHD/scripts/dev/verify_employee_contract.py",
+        "FHD/tests/test_top_architect_blueprints.py",
+        "FHD/.github/workflows/mod-auto-publish.yml",
+        ".github/workflows/fhd-mod-auto-publish.yml",
+        "FHD/app/mod_sdk/employee_ssot_contacts.py",
+        "FHD/app/fastapi_routes/system_routes.py",
+        "FHD/frontend/src/domain/yuangonDutyRoster.ts",
+        "FHD/frontend/src/constants/enterpriseWorkflowEstablishment.ts",
+        "FHD/mobile-flutter-poc/lib/src/data/duty_roster_ssot.dart",
+        "成都修茈科技有限公司/MODstore_deploy/market/src/domain/yuangonDutyRoster.ts",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/duty_roster.py",
+        "FHD/app/infrastructure/mods/catalog_visibility.py",
+        "FHD/app/mod_sdk/employee_tools/employees.py",
+        "FHD/app/fastapi_routes/mobile_extensions/employee_catalog.py",
+        "FHD/app/application/group_chat/employee_registry.py"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_register_workflow_employee_catalog.py",
@@ -846,7 +868,31 @@
         "FHD/tests/test_edition_policy.py",
         "FHD/tests/test_mod_sdk/test_edition_policy_cov.py",
         "FHD/tests/test_infrastructure/test_mod_manager*.py",
-        "FHD/tests/test_routes/test_duty_roster_isolation.py"
+        "FHD/tests/test_routes/test_duty_roster_isolation.py",
+        "FHD/tests/test_employee_ssot.py",
+        "FHD/tests/test_dev/test_build_mod.py",
+        "FHD/tests/test_dev/test_mod_publish_plan.py",
+        "FHD/tests/test_top_architect_blueprints.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools.py",
+        "FHD/tests/test_mod_sdk/test_employee_ssot_contacts.py",
+        "FHD/tests/test_routes/test_mobile_api_extensions_branch_cov.py",
+        "FHD/tests/test_application/test_ai_group_chat_service_branch_cov.py"
+      ],
+      "frontend": [
+        "FHD/frontend/src/domain/yuangonDutyRoster.test.ts",
+        "FHD/frontend/src/constants/enterpriseWorkflowEstablishment.test.ts",
+        "FHD/frontend/src/constants/enterpriseWorkflowEstablishment.functions.test.ts",
+        "FHD/frontend/src/utils/syncEnterpriseWorkflowRegistry.test.ts",
+        "FHD/frontend/src/components/DutyGap.admin-console.test.ts",
+        "FHD/frontend/src/components/workflow/EnterpriseEstablishmentGraph.test.ts",
+        "FHD/frontend/src/components/workflow/DutyRosterWorkflowLoopView.test.ts",
+        "FHD/frontend/src/views/ModStore.enhanced.test.ts",
+        "FHD/frontend/src/views/ModStore.coverage.test.ts"
+      ],
+      "mobile": [
+        "FHD/mobile-flutter-poc/test/duty_roster_ssot_test.dart",
+        "FHD/mobile-flutter-poc/test/ai_employee_profile_test.dart",
+        "FHD/mobile-flutter-poc/test/widget_test.dart"
       ]
     },
     {
