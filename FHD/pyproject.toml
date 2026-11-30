@@ -52,6 +52,7 @@ proactive-push = [
     "apprise>=1.12,<2",
 ]
 server-api = [
+    "ortools==9.15.6755",
     "fastapi>=0.136.1",
     "uvicorn[standard]>=0.27.0",
     "starlette>=1.3.1",

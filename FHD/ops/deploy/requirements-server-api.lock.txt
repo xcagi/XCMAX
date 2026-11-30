@@ -65,3 +65,4 @@ semantic-router==1.1.2
 fastembed==0.9.1
 openai-codex==0.171.0
 openai-codex-cli-bin==0.171.0
+ortools==9.15.6755

@@ -74,6 +74,11 @@ class RunKnowledge:
             # Recovery observations use the original durable evidence and NeuroBus
             # automatically. Optional memory/RAG rollout does not control them.
             self._propose_recovery_learning(run)
+            from app.application.agent_orchestrator.plan_selection_feedback import (
+                propose_selection_learning,
+            )
+
+            propose_selection_learning(self.repository, run)
             if not agent_runtime_hooks_enabled():
                 return
             ctx = dict(run.metadata.get("runtime_context") or {})

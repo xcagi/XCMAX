@@ -874,6 +874,12 @@ def goal_report_coverage(
             result["errors"] = ["方案缺少宿主验证的交付记录"]
             return result
         review, errors = validate_goal_review(report.get("review"), contract, snapshot, output)
+        # All final projections share the same frozen-obligation fence, including
+        # cached reports, classification and independent outcome learning. The
+        # local import avoids coupling module initialization to selection DTOs.
+        from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
+
+        errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers or ()))
         plan_verified = _plan_proofs_match(review, report.get("plan_capabilities", []))
         if not plan_verified:
             errors.append("方案缺少与成稿动作一致的宿主能力校验证据")

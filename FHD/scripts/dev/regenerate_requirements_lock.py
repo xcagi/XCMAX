@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REQ = ROOT / "requirements-server-api.txt"
-LOCK = ROOT / "deploy" / "requirements-server-api.lock.txt"
+LOCK = ROOT / "ops" / "deploy" / "requirements-server-api.lock.txt"
 
 PKG_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 
