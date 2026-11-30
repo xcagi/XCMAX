@@ -406,6 +406,7 @@
         "FHD/app/infrastructure/llm/client.py",
         "FHD/app/infrastructure/llm/invoke.py",
         "FHD/app/infrastructure/llm/model_*.py",
+        "FHD/app/infrastructure/llm/response_completion.py",
         "FHD/app/infrastructure/llm/structured_output.py",
         "FHD/app/infrastructure/llm/token_estimator.py"
       ],
