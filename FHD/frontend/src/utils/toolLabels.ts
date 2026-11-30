@@ -14,6 +14,7 @@ const EXACT_TOOL_LABELS: Record<string, string> = {
   task_evidence: '任务证据',
   request_input: '请求补充',
   shipment_orders: '发货单',
+  shipment_records: '发货记录',
   sales_orders: '销售订单',
   purchase_orders: '采购订单',
   employees: '员工',
@@ -21,6 +22,16 @@ const EXACT_TOOL_LABELS: Record<string, string> = {
   inventory: '库存',
   knowledge: '知识库',
   finance: '财务',
+  conversation_history: '会话记录',
+  sales: '销售',
+  purchase: '采购',
+  reports: '报表',
+  business_db: '业务数据库',
+  business_event: '业务事件',
+  employee: '员工执行',
+  dataset_rag: '知识数据',
+  memory_v2: '对话记忆',
+  enterprise_cognition: '企业认知',
 }
 
 const TOOL_LABELS: Array<[RegExp, string]> = [
