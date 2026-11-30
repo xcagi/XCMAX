@@ -46,6 +46,7 @@ def build_scope(root: Path, source: str, head: str) -> dict:
         raise ValueError("PR scope requires the actual two-parent merge and original head")
     base = parents[0]
     tracked = set(git(root, "ls-tree", "-rz", "--name-only", source).decode().split("\0")) - {""}
+    base_tracked = set(git(root, "ls-tree", "-rz", "--name-only", base).decode().split("\0")) - {""}
     changed = sorted(
         set(
             git(root, "diff", "--name-only", "--no-renames", "-z", base, source)
@@ -54,7 +55,12 @@ def build_scope(root: Path, source: str, head: str) -> dict:
         )
         - {""}
     )
-    catalog_bytes = git(root, "show", f"{source}:{CATALOG}")
+    if CATALOG not in base_tracked:
+        raise ValueError(
+            f"trusted scope catalog absent from first parent {base}: {CATALOG}; "
+            "independent mainline approval is required"
+        )
+    catalog_bytes = git(root, "show", f"{base}:{CATALOG}")
     catalog = json.loads(catalog_bytes)
     if catalog.get("schema") != 1 or not changed:
         raise ValueError("invalid scope catalog or empty merge change")
@@ -91,6 +97,10 @@ def build_scope(root: Path, source: str, head: str) -> dict:
             for lane in tests:
                 patterns = group.get(lane, [])
                 if patterns:
+                    required = {path for path in base_tracked if matches(path, patterns)}
+                    if missing := sorted(required - tracked):
+                        raise ValueError("missing trusted base tests: " + ", ".join(missing))
+                    tests[lane].update(required)
                     tests[lane].update(path for path in tracked if matches(path, patterns))
     required_backend_nodes = set()
     if tests["backend"]:
@@ -167,6 +177,7 @@ def build_scope(root: Path, source: str, head: str) -> dict:
         "base_sha": base,
         "source_tree": git(root, "rev-parse", f"{source}^{{tree}}").decode().strip(),
         "base_tree": git(root, "rev-parse", f"{base}^{{tree}}").decode().strip(),
+        "catalog_sha256": hashlib.sha256(catalog_bytes).hexdigest(),
         "paths": reasons,
         "lanes": lanes,
         "source_files": source_files,

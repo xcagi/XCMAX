@@ -461,6 +461,9 @@ def _stream_receipt(service, user_id: int, message: str, context: dict[str, Any]
         read = None
         async with aclosing(stream):
             try:
+                # Drain through EOF after done/error so the producer runs its cleanup.
+                # Keep one awaited read; timed waits flush bounded observations.
+                # Direct CLI idle/hard limits belong to CliExecutor.run_cli_streaming.
                 while True:
                     if read is None:
                         read = asyncio.create_task(anext(stream))

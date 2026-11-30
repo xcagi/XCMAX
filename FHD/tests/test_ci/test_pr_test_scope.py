@@ -41,6 +41,7 @@ def merge_repo(tmp_path):
         "FHD/app/__init__.py": "",
         "FHD/scripts/ci/frontend_shards.mjs": "// fixture evidence verifier\n",
         "FHD/tests/test_example.py": "from app.example import pick\ndef test_pick():\n    assert pick(True)==1\n    assert pick(False)==0\n",
+        "FHD/tests/test_coverage.py": "from app.example import pick\ndef test_cover():\n    pick(True)\n    pick(False)\n",
         "FHD/tests/test_core.py": "def test_core(): assert True\n",
         "FHD/tests/test_unrelated.py": "raise AssertionError('unrelated test was imported')\n",
         "FHD/config/business_contract_floor.json": json.dumps(
@@ -52,8 +53,13 @@ def merge_repo(tmp_path):
                 "groups": [
                     {
                         "name": "example",
-                        "paths": ["FHD/app/example.py", "FHD/config/business_contract_floor.json"],
-                        "backend": ["FHD/tests/test_example.py"],
+                        "paths": [
+                            "FHD/app/example.py",
+                            "FHD/tests/test_example*.py",
+                            "FHD/config/business_contract_floor.json",
+                            "FHD/config/ci_test_scopes.json",
+                        ],
+                        "backend": ["FHD/tests/test_example*.py"],
                     }
                 ],
             }
@@ -104,6 +110,14 @@ def test_scope_contains_changed_tests_and_base_business_floor(merge_repo, monkey
     ]
     assert scope["base_sha"] == git(root, "rev-parse", "HEAD^1")
     assert scope["source_tree"] == git(root, "rev-parse", "HEAD^{tree}")
+    assert (
+        scope["catalog_sha256"]
+        == hashlib.sha256(
+            subprocess.check_output(
+                ["git", "-C", str(root), "show", "HEAD^1:FHD/config/ci_test_scopes.json"]
+            )
+        ).hexdigest()
+    )
 
 
 @pytest.mark.parametrize(
@@ -152,7 +166,7 @@ def test_missing_pr_manifest_is_not_a_full_run(tmp_path, monkeypatch):
         read_scope(tmp_path)
 
 
-def run_backend_scope(root, scope, *arguments):
+def run_backend_scope(root, scope, *arguments, expected_exit_code=0):
     env = {
         **os.environ,
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -184,8 +198,96 @@ def run_backend_scope(root, scope, *arguments):
         capture_output=True,
         timeout=30,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == expected_exit_code, result.stdout + result.stderr
     return json.loads((root / "execution.json").read_text())
+
+
+def merge_branch(root, branch):
+    git(root, "add", ".")
+    git(root, "commit", "-qm", branch)
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "--no-ff", "-qm", "merge " + branch, branch)
+    return root, head, git(root, "rev-parse", "HEAD")
+
+
+def test_source_catalog_cannot_replace_security_assertions_with_coverage(merge_repo, monkeypatch):
+    root, _, _ = merge_repo
+    git(root, "checkout", "-qb", "remap-security-test")
+    (root / "FHD/app/example.py").write_text("def pick(value):\n    return 0 if value else 1\n")
+    catalog_path = root / "FHD/config/ci_test_scopes.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["groups"][0]["backend"] = ["FHD/tests/test_coverage.py"]
+    catalog_path.write_text(json.dumps(catalog))
+    root, scope, _ = bind_scope(merge_branch(root, "remap-security-test"), monkeypatch)
+    # The original assertion detects the regression. The replacement calls both
+    # branches without checking their results, so coverage alone cannot detect it.
+    original = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/test_example.py", "-q"],
+        cwd=root / "FHD",
+        env={
+            **os.environ,
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "PYTHONPATH": str(root / "FHD"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert original.returncode == 1, original.stdout + original.stderr
+    assert "FAILED tests/test_example.py::test_pick" in original.stdout
+    evidence = run_backend_scope(
+        root,
+        scope,
+        "-p",
+        "pytest_cov.plugin",
+        "--cov",
+        "--cov-branch",
+        "--cov-report=term-missing",
+        expected_exit_code=1,
+    )
+    assert evidence["assigned_files"] == ["tests/test_core.py", "tests/test_example.py"]
+
+
+def test_source_catalog_cannot_bootstrap_its_own_trust(merge_repo):
+    root, _, _ = merge_repo
+    catalog_path = root / "FHD/config/ci_test_scopes.json"
+    catalog = catalog_path.read_bytes()
+    git(root, "rm", "FHD/config/ci_test_scopes.json")
+    git(root, "commit", "-qm", "base predates trusted scope catalog")
+    git(root, "checkout", "-qb", "introduce-scope-catalog")
+    catalog_path.write_bytes(catalog)
+    root, head, source = merge_branch(root, "introduce-scope-catalog")
+    with pytest.raises(ValueError, match="trusted scope catalog absent from first parent"):
+        build_scope(root, source, head)
+
+
+@pytest.mark.parametrize("remap", [False, True])
+def test_deleted_base_selected_test_never_disappears_from_scope(merge_repo, remap):
+    root, _, _ = merge_repo
+    git(root, "checkout", "-qb", "delete-selected-test")
+    git(root, "rm", "FHD/tests/test_example.py")
+    if remap:
+        catalog_path = root / "FHD/config/ci_test_scopes.json"
+        catalog = json.loads(catalog_path.read_text())
+        catalog["groups"][0]["backend"] = ["FHD/tests/test_coverage.py"]
+        catalog_path.write_text(json.dumps(catalog))
+    root, head, source = merge_branch(root, "delete-selected-test")
+    with pytest.raises(ValueError, match="missing trusted base tests: FHD/tests/test_example.py"):
+        build_scope(root, source, head)
+
+
+def test_source_catalog_cannot_authorize_an_unmapped_production_path(merge_repo):
+    root, _, _ = merge_repo
+    git(root, "checkout", "-qb", "self-map-new-source")
+    catalog_path = root / "FHD/config/ci_test_scopes.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["groups"][0]["paths"].append("FHD/app/unreviewed.py")
+    catalog_path.write_text(json.dumps(catalog))
+    (root / "FHD/app/unreviewed.py").write_text("value = 1\n")
+    root, head, source = merge_branch(root, "self-map-new-source")
+    with pytest.raises(ValueError, match="unmapped PR paths: FHD/app/unreviewed.py"):
+        build_scope(root, source, head)
 
 
 def test_actual_backend_collector_runs_exact_scope_without_importing_unrelated_test(

@@ -180,13 +180,13 @@ PR Fast CI
 
 ## 分片执行与耗时观测（2026-11-30）
 
-保留现有 11 个 required checks、非 PR 全量模式及覆盖率数值门槛。PR 使用已提交的 `FHD/config/ci_test_scopes.json` 映射改动路径与关联测试，未知路径或缺失范围直接阻断。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
+保留现有 11 个 required checks、非 PR 全量模式及覆盖率数值门槛。PR 只使用实际 merge 第一父提交中的 `FHD/config/ci_test_scopes.json` 映射改动路径与关联测试；本次 PR 对映射的修改在合入后才对后续 PR 生效。主干缺少首版目录、未知路径或缺失范围直接阻断，首版目录须先沿既有主序列审批进入主干，不从 PR 自行初始化。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
 
 | 环节 | 执行与验证口径 |
 | --- | --- |
 | 事件去重 | Flutter、Android smoke、Market E2E 和 Retort 的分支 push 限定 main/develop/master，特性分支由 PR 验证；保留 tag、手动及既有定时入口。源 workflow 与根镜像的触发路径分别保留，生成器仅重写精确的根路径。 |
 | 旧轮取消 | 无副作用的 PR 测试和守卫按 workflow/PR 分组取消旧轮；非 PR 以 run_id 隔离。可信主线的 `cancel-superseded-ci.yml` 在同仓 PR synchronize 后只读元数据：新 head 冲突等原因未触发原生取消时，对同 PR、同主 CI、旧 head 的原始 attempt 请求官方普通 cancel；只有同 attempt 已有 cancelled job 且仍未完成时才使用 force-cancel 收尾。取消前复查事件 head、live PR、run/attempt、时间边界和完整 jobs，身份缺失或漂移即停止；没有取消证据的人工重跑不启动清理。它不检出 PR 内容，也不修改检查结论；当前 head 的 `always()` 聚合仍失败阻断。发布、部署及缓存预热沿用各自策略。Mac 专项分类精确补取 base/head 后读取 diff，缺失时仍保守全跑。 |
-| 统一分类 | `change_classifier.py --all` 绑定实际 checkout；PR 由 `pr_test_scope.py` 核实两父 merge、原 head、实际 base/tree，生成唯一范围 manifest。每次消费重算范围并校验测试、被测源码和验证脚本哈希；缺失、篡改或未映射路径均失败，不回退全量。非 PR 保留原分类模式。 |
+| 统一分类 | `change_classifier.py --all` 绑定实际 checkout；PR 由 `pr_test_scope.py` 核实两父 merge、原 head、实际 base/tree，沿受信 base 目录生成唯一范围 manifest。保留 base 中已选测试，源树删除它们时阻断；源树新增的匹配测试及直接变更的测试仍加入范围。每次消费重算范围并校验测试、被测源码和验证脚本哈希；缺失、篡改或未映射路径均失败，不回退全量。同路径测试内容的变更仍须代码审查。非 PR 保留原分类模式。 |
 | 后端分片 | 自适应并发：未设 `vars.XCAGI_LINUX_RUNNER` 时默认 8 片跑 `ubuntu-latest`，设置后切至弹性 runner 并默认 32 片（`vars.XCAGI_BACKEND_SHARDS` 或手动 `backend_shards` 可选 4/8/16/24/32/48/64，`max-parallel: 64`）。导入前按当前 pytest 配置枚举文件；PR 再按 manifest 限定范围，保留 base/source 必需业务节点并集。按历史模块耗时分配，汇总重算应执行集合，逐文件核对收集回执、节点完成及文件哈希。 |
 | 后端安装 | uv 使用同一 Python 安装现有 requirements，并从同一 uv.lock 同时固定 pytest、pytest-cov、coverage；锁缺失或歧义时在安装前停止。缓存绑定 requirements、uv.lock 及本地包声明，安装后校验依赖一致性，每片保存解析版本。其余间接依赖仍以实际清单和回归为准。 |
 | 后端报告 | stdlib 先验证所有证据及工具链，再只安装分片实际使用的 coverage 版本。非 PR 的 full/behavior 数据隔离生成 JSON，保留 XML 和两道 ratchet；PR 对改动源码核对原数值门槛，报告标记 `measurement=pr-scope`、`global_coverage=false`，不写全局 ratchet/history。HTML 仅手动 `--html`。逐阶段耗时保存在 `backend-aggregate-timings.json`。 |
