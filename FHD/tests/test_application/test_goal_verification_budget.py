@@ -186,8 +186,9 @@ def test_inadequate_remaining_cost_is_rejected_before_any_call(gateway, amount, 
     assert not calls and not store.binding.metadata.get("model_requests")
 
 
-def test_execution_cannot_consume_final_review_call_allowance(gateway):
+def test_execution_cannot_consume_final_review_call_allowance(gateway, monkeypatch):
     client, store, calls, _, _ = gateway
+    monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
     reserve(store.run, store.binding.metadata)
     store.binding.metadata["model_requests"] = {
         str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)

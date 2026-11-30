@@ -1,5 +1,6 @@
 """Xiaox provider retries, deadlines and settlement."""
 
+import copy
 import json
 import time
 from contextlib import contextmanager
@@ -140,12 +141,22 @@ def test_cancellation_between_retries_stops_before_second_provider_attempt(gatew
     assert not store.binding.metadata.get("model_reconciliation_required")
 
 
+@pytest.mark.parametrize(
+    "initial_ceiling,restored_ceiling",
+    [(None, None), ("2", "4")],
+    ids=["unset-global", "raised-global"],
+)
 def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
-    gateway, trusted_actor
+    gateway, trusted_actor, monkeypatch, initial_ceiling, restored_ceiling
 ):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from tests.test_application.test_xiaox_binding import make_binding
+
+    if initial_ceiling is None:
+        monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
+    else:
+        monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", initial_ceiling)
 
     client, _, calls, response, app = gateway
     actor = trusted_actor(user_id=71)
@@ -181,6 +192,11 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
     assert len(requests) == len(llm_calls) == 2
     assert {item["state"] for item in requests.values()} == {"completed"}
 
+    if restored_ceiling is None:
+        monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
+    else:
+        monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", restored_ceiling)
+
     for new_generation in (False, True):
         store = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
         token = grant.model_token
@@ -196,6 +212,12 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
         assert rejected.status_code == 429 and "call limit" in rejected.json()["detail"]
         assert len(calls) == 2
         saved = store.repository.get(parent.run_id)
+        assert saved.metadata["xiaox_runtime"]["runtime_config"]["max_model_calls"] == 2
+        assert saved.metadata["xiaox_runtime"]["model_call_limit"] == {
+            "reason": "model_call_budget_exhausted",
+            "max_model_calls": 2,
+            "used_model_calls": 2,
+        }
         assert saved.metadata["xiaox_runtime"]["deadline_at"] == deadline
         assert saved.metadata["xiaox_runtime"]["model_requests"] == requests
         assert [call.to_dict() for call in saved.llm_calls] == llm_calls
@@ -203,6 +225,33 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
         assert saved.metadata["ai_cost_units_total"] == 4
         assert ledger.get_model_wallet("71")["balance_units"] == 96
         assert [run.run_id for run in store.repository.list_recent()] == [parent.run_id]
+
+
+def test_live_model_ceiling_can_tighten_without_rewriting_the_frozen_budget(gateway, monkeypatch):
+    client, store, calls, _, _ = gateway
+    metadata = store.binding.metadata
+    pinned = copy.deepcopy(metadata["runtime_config"])
+    deadline = metadata["deadline_at"]
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", str(pinned["max_model_calls"]))
+    assert post(client).status_code == 200
+    requests = copy.deepcopy(metadata["model_requests"])
+    assert len(requests) == len(store.run.llm_calls) == len(calls) == 1
+
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "1")
+    rejected = post(client)
+    assert rejected.status_code == 429 and "call limit" in rejected.json()["detail"]
+    assert metadata["model_call_limit"] == {
+        "reason": "model_call_budget_exhausted",
+        "max_model_calls": 1,
+        "used_model_calls": 1,
+    }
+    assert metadata["runtime_config"] == pinned
+    assert metadata["model_requests"] == requests
+    assert metadata["deadline_at"] == deadline
+    assert len(store.run.llm_calls) == len(calls) == 1
+    assert store.run.metadata["reserved_cost_units"] == 0
+    assert store.run.metadata["ai_cost_units_total"] == 2
+    assert ledger.get_model_wallet("71")["balance_units"] == 98
 
 
 @pytest.fixture
@@ -373,7 +422,7 @@ def test_model_request_deadline_requires_a_live_task_deadline(monkeypatch):
 
 def test_model_request_timeout_defaults_above_legacy_60s(monkeypatch):
     monkeypatch.delenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raising=False)
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
@@ -384,13 +433,13 @@ def test_model_request_timeout_is_configurable_and_bounded(monkeypatch):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "9999")
     assert model_request_timeout_seconds() == 600.0
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "abc")
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
 def test_nonfinite_request_timeout_cannot_disable_the_deadline(monkeypatch, raw):
     monkeypatch.setenv("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", raw)
-    assert model_request_timeout_seconds() == 180.0
+    assert model_request_timeout_seconds() == 300.0
 
 
 @pytest.mark.parametrize("as_date", [False, True])
@@ -659,6 +708,7 @@ def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(gate
     from app.infrastructure.xiaox import model_gateway
 
     client, store, calls, response, app = gateway
+    monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
     primary, backup = authorize_backup(app, store)
     backup = replace(backup, max_output_tokens=8000, max_model_calls=100)
     app.state.xiaox_model_routes = (primary, backup)
@@ -694,6 +744,7 @@ def test_fallback_retry_leaves_verification_inside_original_call_ceiling(gateway
     from tests.test_application.test_goal_verification_budget import post_review, reviewing
 
     client, store, calls, response, app = gateway
+    monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
     primary, backup = authorize_backup(app, store)
     backup = replace(backup, max_model_calls=100)
     app.state.xiaox_model_routes = (primary, backup)

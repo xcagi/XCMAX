@@ -344,7 +344,9 @@ def verify_independent_result(
     *, run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Read server-selected evidence under the original authenticated task scope."""
-    action = (step.tool_id, step.action)
+    from app.application.agent_orchestrator.tool_spec import execution_tool_identity
+
+    action = execution_tool_identity(step.tool_id, step.action, step.params)
     if action == ("super_employee", "execute"):
         from app.application.super_employee.canonical import verify_receipt
 
