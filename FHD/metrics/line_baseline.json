@@ -1,5 +1,5 @@
 {
-  "lines": 2849584,
+  "lines": 2849651,
   "updated": "2026-11-30",
-  "note": "独立治理 PR：为 #3809 补齐 response_completion.py 与 checkpoint_bridge.py 的可信范围映射（+3 行）"
+  "note": "同步 main (#3838) 并登记 #3842 可信范围映射增量（+3 行）"
 }
