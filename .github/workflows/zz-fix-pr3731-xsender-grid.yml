@@ -155,8 +155,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          verify_growth() {
+            local candidate_sha="$1"
+            local candidate_tree tested_merge_sha
+            candidate_tree="$(git rev-parse "${candidate_sha}^{tree}")"
+            tested_merge_sha="$(
+              printf '%s\n' 'test: bind XSender repair to synthetic PR merge' |
+                git commit-tree "$candidate_tree" -p "$BASE_SHA" -p "$candidate_sha"
+            )"
+            git checkout --detach "$tested_merge_sha"
+            python scripts/dev/source_growth_review.py \
+              --base "$BASE_SHA" \
+              --head "$candidate_sha" \
+              --pr-merge-sha "$tested_merge_sha"
+            git checkout --detach "$candidate_sha"
+          }
           candidate_sha="$(git rev-parse HEAD)"
-          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head "$candidate_sha" --pr-merge-sha "$candidate_sha"
+          verify_growth "$candidate_sha"
           cd FHD
           python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
           cd ..
@@ -166,7 +183,7 @@ jobs:
             git commit -m 'chore(chat): refresh XSender repair governance records'
           fi
           candidate_sha="$(git rev-parse HEAD)"
-          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head "$candidate_sha" --pr-merge-sha "$candidate_sha"
+          verify_growth "$candidate_sha"
           cd FHD
           python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
           cd ..
