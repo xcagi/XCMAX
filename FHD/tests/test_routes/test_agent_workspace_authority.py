@@ -42,13 +42,17 @@ def _dispatch(context, outside, monkeypatch, *, registered=False):
     from app.application.employee_runtime import agent, task_continuity
 
     seen = {}
-    original = task_continuity.maybe_continue_employee_task
+    original = agent.EmployeeAgent.run
 
-    def observe(employee_id, task, payload, **kwargs):
+    def observe(employee, task, payload, **kwargs):
         seen.update(kwargs)
-        return original(employee_id, task, payload, **kwargs)
+        return original(employee, task, payload, **kwargs)
 
-    monkeypatch.setattr(task_continuity, "maybe_continue_employee_task", observe)
+    def forbidden_continuation(*args, **kwargs):
+        pytest.fail("retired commands must be rejected before employee continuity")
+
+    monkeypatch.setattr(agent.EmployeeAgent, "run", observe)
+    monkeypatch.setattr(task_continuity, "maybe_continue_employee_task", forbidden_continuation)
     monkeypatch.setattr(
         agent,
         "load_employee_pack_from_disk",

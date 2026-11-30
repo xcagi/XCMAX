@@ -1092,9 +1092,10 @@ class XiaoxBindingStore:
                 )
             )
             if node.get("budget_units") is not None:
+                assert plan is not None
                 remaining = dict(node["budget_scope_limits"])
                 original_calls = {row["child_task_id"]: row for row in calls.values()}
-                plan_nodes = (plan or {}).get("nodes") or {}
+                plan_nodes = plan["nodes"]
                 for row in original_calls.values():
                     prior_node_id = row.get("goal_node_id")
                     consumed = int(row.get("accounted_cost_units") or 0) + int(

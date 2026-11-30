@@ -118,7 +118,9 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
-        "FHD/tests/test_application/test_redecomposition_decisions.py"
+        "FHD/tests/test_application/test_redecomposition_decisions.py",
+        "FHD/tests/domain/test_hierarchical_plan.py",
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py"
       ]
     },
     {

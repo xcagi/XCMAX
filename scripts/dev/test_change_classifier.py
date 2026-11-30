@@ -675,7 +675,9 @@ class CliContractTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}):
             for argument in ("--base", "--head"):
                 with self.subTest(argument=argument), self.assertRaises(SystemExit):
-                    classifier_main(["--all", "--scope-report", "scope.json", argument, "a" * 40])
+                    classifier_main(
+                        ["--all", "--scope-report", "scope.json", argument, "a" * 40]
+                    )
 
 
 # —— CI 加速专项 2026-10-12 清单回归测试（计划 Task 6，TDD）——

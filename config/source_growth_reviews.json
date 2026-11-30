@@ -33,7 +33,7 @@
       "after_lines": 1559,
       "reason": "在原四维状态、模型及原生轮次回执保护中，追加层级计划、根归属、原调用和修订事件的同事务CAS约束；普通陈旧快照不能抹除计划或释放预算。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "仅扩展现有AgentRun保存边界，复用原SQLAlchemy事务和唯一账本，完整提案从原事件重新派生校验，不新增表或任务事实源。",
-      "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
+      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
       "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
       "review_owner": "@42433422"
     },
@@ -165,21 +165,9 @@
       "after_lines": 874,
       "reason": "在原canonical任务准入和恢复中，从SQL祖先的原始业务调用重建层级权限交集与上下文选择，防止Employee重新获得完整包权限或召回被排除数据。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "保留原账号、租户、Mod、审批、原目标及原预算准入；使用已有运行入口，不添加运行时或调度器。",
-      "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
+      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
       "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
       "review_owner": "@42433422"
-    },
-    "FHD/app/application/agent_runtime/goal_verifier.py": {
-      "reason": "保留原始全文、冻结来源与真实业务回执的独立评审，增加精确层级摘要和原调用映射；旧计划、未展开目标或子Agent自报不能证明原目标完成。 本登记为精确源码增长评审请求，不代表人工架构批准。",
-      "boundary": "核验请求、响应和报告仍使用原目标核验协议；层级结构只作为额外必要证据，不替代原目标覆盖核验，不新建评审执行器。",
-      "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
-      "review_owner": "@42433422",
-      "base_file": "FHD/app/application/agent_runtime/goal_verifier.py",
-      "base_blob": "17e6327f3732f050cfe7e490b2b402cb0b388e18",
-      "head_blob": "6295b2301fb0cabe8bbc7d1b09a1429b7d98208a",
-      "before_lines": 913,
-      "after_lines": 966,
-      "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。"
     },
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
@@ -189,7 +177,7 @@
       "after_lines": 1562,
       "reason": "在现有Codex SDK有界轮次、补答与补偿执行中，将未完成层级目标反馈给原线程并绑定当前核验身份；不重置预算或把最终JSON转成另一工具循环。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "只延伸现役SDK与SQL检查点接缝，树反馈分页且不重复整树正文，终态仍要求原始目标独立核验。",
-      "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
+      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
       "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
       "review_owner": "@42433422"
     },
@@ -652,12 +640,12 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "048500ef0d2e82322ba1daa4679e8794adb11343",
-      "head_blob": "197014c04c833b273d7d2af80088c7b5935fcae3",
+      "head_blob": "2cb1112bf2b085e09a063a41071ccb752626fd2c",
       "before_lines": 828,
-      "after_lines": 1273,
+      "after_lines": 1274,
       "reason": "在原native生命周期、调用幂等、根预算及发布授权事务中，接入根范围唯一计划、局部版本CAS、真实SQL依赖回执和全祖先预算额度。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "继续复用原AgentRun/call/业务子task及单活跃调用；已提交叶、祖先和已消费依赖不可重解释，未知效果不重发，不增加运行时或资金账本。",
-      "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
+      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
       "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
       "review_owner": "@42433422"
     },
@@ -1221,7 +1209,7 @@
       "after_lines": 862,
       "reason": "保留原等待、未知和崩溃核验恢复，并以统一review_input_identity重核层级计划及原业务证据，阻止陈旧接受报告在恢复时发布成功。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "沿用原queue/run/task和执行租约事务；恢复仍只读原已结算响应，不重放已完成业务或创建第二恢复调度器。",
-      "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
+      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
       "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
       "review_owner": "@42433422"
     }
