@@ -57,7 +57,12 @@
         "FHD/app/fastapi_routes/platform_shell_routes.py",
         "FHD/app/fastapi_routes/workspace_prefs_routes.py",
         "FHD/app/fastapi_routes/xcmax_admin.py",
-        "FHD/app/infrastructure/auth/dependencies.py"
+        "FHD/app/infrastructure/auth/dependencies.py",
+        "FHD/app/security/secrets_redactor.py",
+        "FHD/tests/fixtures/goal_verification_task.py",
+        "FHD/tests/fixtures/xiaox_goal_review.py",
+        "FHD/app/domain/neuro/cognition/plan_constraints.py",
+        "FHD/app/domain/app_pure/git_workspace_manager.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -118,8 +123,52 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
+        "FHD/tests/test_application/test_subtask_contract*.py",
         "FHD/tests/test_application/test_redecomposition_decisions.py",
-        "FHD/tests/test_application/test_recovery_strategy*.py"
+        "FHD/tests/domain/test_hierarchical_plan.py",
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_neuro_bus/test_cognitive_full_stack.py",
+        "FHD/tests/stability/test_model_transport_faults.py",
+        "FHD/tests/test_application/test_action_plan_delivery.py",
+        "FHD/tests/test_application/test_business_full_chain_acceptance.py",
+        "FHD/tests/test_application/test_customer_uncertain_entrypoint_receipts.py",
+        "FHD/tests/test_application/test_goal_inventory_recovery.py",
+        "FHD/tests/test_application/test_goal_obligation_inventory.py",
+        "FHD/tests/test_application/test_goal_review_repair.py",
+        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
+        "FHD/tests/test_application/test_goal_review_segments.py",
+        "FHD/tests/test_application/test_model_original_receipt_reconciliation.py",
+        "FHD/tests/test_application/test_model_quality_feedback.py",
+        "FHD/tests/test_application/test_model_response_completion.py",
+        "FHD/tests/test_application/test_onboarding_seed_app_service.py",
+        "FHD/tests/test_application/test_owned_attachment_http.py",
+        "FHD/tests/test_application/test_purchase_result_verification.py",
+        "FHD/tests/test_application/test_react_progress_contract.py",
+        "FHD/tests/test_application/test_reply_artifact_isolation.py",
+        "FHD/tests/test_application/test_report_export_reconciliation.py",
+        "FHD/tests/test_application/test_run_trace_quality.py",
+        "FHD/tests/test_application/test_sales_accounting_reconciliation.py",
+        "FHD/tests/test_application/test_sales_agent_acceptance.py",
+        "FHD/tests/test_application/test_sales_refund_reconciliation.py",
+        "FHD/tests/test_application/test_sales_verification_readback.py",
+        "FHD/tests/test_application/test_shipment_mutation_readback.py",
+        "FHD/tests/test_application/test_stale_handoff_recovery.py",
+        "FHD/tests/test_application/test_strategy_assessment.py",
+        "FHD/tests/test_application/test_strategy_candidates.py",
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_wo2055_intake_precedes_slot.py",
+        "FHD/tests/test_neuro_bus/test_learning_sql_recovery.py",
+        "FHD/tests/test_neuro_bus/test_online_learner.py",
+        "FHD/tests/test_routes/test_compat_stream_shipment_2067.py",
+        "FHD/tests/test_scripts/test_task_benchmark_execution.py",
+        "FHD/tests/test_security/test_public_exception_boundaries.py",
+        "FHD/tests/test_domain/test_execution_migration.py",
+        "FHD/tests/test_domain/test_hierarchy_forward_repair.py",
+        "FHD/tests/test_infrastructure/test_checkpoint_reference_validation.py",
+        "FHD/tests/test_infrastructure/test_xiaox_receipt_definite_failure.py",
+        "FHD/tests/test_application/test_plan_selection*.py",
+        "FHD/tests/test_application/test_recovery_strategy*.py",
+        "FHD/tests/test_application/test_git_workspace_manager.py"
       ]
     },
     {
@@ -135,7 +184,11 @@
         "FHD/app/application/workflow/ready_batch_optimizer.py",
         "FHD/app/application/workflow/resource_policy.py",
         "FHD/app/application/workflow/workflow_types.py",
-        "FHD/app/infrastructure/workflow/langgraph_runtime.py"
+        "FHD/app/infrastructure/workflow/langgraph_runtime.py",
+        "FHD/app/application/workflow/checkpointer.py",
+        "FHD/app/domain/task_lifecycle/dependency_contracts.py",
+        "FHD/app/domain/task_lifecycle/ready_batch_optimizer.py",
+        "FHD/app/domain/task_lifecycle/resource_policy.py"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
@@ -156,7 +209,14 @@
         "FHD/tests/application/test_dependency_*.py",
         "FHD/tests/application/test_ready_batch_optimizer.py",
         "FHD/tests/test_infrastructure/test_checkpoint_bridge.py",
-        "FHD/tests/test_application/test_native_task_recovery.py"
+        "FHD/tests/test_infrastructure/test_checkpoint_reference_validation.py",
+        "FHD/tests/test_application/test_native_task_recovery*.py",
+        "FHD/tests/test_application/test_xiaox_plan_migrations.py",
+        "FHD/tests/test_application/test_xiaox_migration_storage.py",
+        "FHD/tests/test_application/test_native_task_recovery.py",
+        "FHD/tests/test_application/test_workflow_planner_absorb.py",
+        "FHD/tests/test_application/test_workflow_clarification.py",
+        "FHD/tests/test_application/test_workflow_definition_app_service.py"
       ]
     },
     {
@@ -205,6 +265,15 @@
         "FHD/scripts/ci/trusted_backend_controls.py",
         "FHD/scripts/dev/check_business_contract_evidence.py",
         "FHD/scripts/ci/para_pr_integration.py",
+        "FHD/scripts/ci/para_pr_coordination.py",
+        "FHD/scripts/ci/para_pr_state.py",
+        "FHD/scripts/ci/pr_hygiene.py",
+        "FHD/scripts/ci/ai_self_heal_sla.py",
+        "FHD/scripts/dev/push_preflight.py",
+        "FHD/.github/workflows/ai-self-heal-auto-merge.yml",
+        ".github/workflows/fhd-ai-self-heal-auto-merge.yml",
+        "FHD/.github/workflows/pr-hygiene.yml",
+        ".github/workflows/fhd-pr-hygiene.yml",
         "FHD/config/ci_test_scopes.json",
         "scripts/dev/change_classifier.py",
         "scripts/dev/test_change_classifier.py",
@@ -220,19 +289,48 @@
         "FHD/tests/test_ci/backend_shard_fixtures.py",
         "FHD/tests/test_ci/conftest.py",
         "FHD/.github/workflows/ci-mobile-flutter.yml",
-        ".github/workflows/fhd-ci-mobile-flutter.yml"
+        ".github/workflows/fhd-ci-mobile-flutter.yml",
+        "FHD/scripts/dev/para_issue_dispatch.py",
+        "FHD/scripts/ci/self_heal_freshness.py",
+        "FHD/tests/test_ci/test_self_heal_freshness.py",
+        "FHD/app/domain/shared_services/gate.py",
+        "FHD/scripts/ci/measure_required_checks.py",
+        "FHD/scripts/ci/para_pr_coordination_store.py",
+        "FHD/scripts/autonomy/runtime_tools/merge_worker.mjs",
+        "FHD/scripts/autonomy/runtime_tools/merge_worker.test.mjs"
       ],
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
         "FHD/tests/test_ci/test_pr_test_scope.py",
         "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_ci/test_para_pr_integration.py",
+        "FHD/tests/test_ci/test_ai_self_heal_sla.py",
+        "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
+        "FHD/tests/test_dev/test_push_preflight.py",
+        "FHD/tests/test_ci/test_para_pr_coordination.py",
+        "FHD/tests/test_ci/test_para_pr_state.py",
+        "FHD/tests/test_ci/test_para_pr_lifecycle.py",
+        "FHD/tests/test_ci/test_pr_hygiene.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py",
         "FHD/tests/release_gate/test_para_nightly_release.py",
         "FHD/tests/test_ci/test_business_contract_evidence.py",
         "FHD/tests/test_ci/test_performance_evidence.py",
         "FHD/tests/test_scripts/test_agent_fault_regression.py",
         "FHD/tests/test_ci/test_workflow_gate_contracts.py",
-        "FHD/tests/test_ci/test_shard_order_contracts.py"
+        "FHD/tests/test_ci/test_shard_order_contracts.py",
+        "FHD/tests/test_ci/test_trusted_backend_controls.py",
+        "FHD/tests/test_dev/test_para_issue_dispatch.py",
+        "FHD/tests/test_dev/test_original_pr_promotion.py",
+        "FHD/tests/test_ci/test_automation_workflow_contract.py",
+        "FHD/tests/test_ci/test_self_heal_freshness.py",
+        "FHD/tests/test_ci/test_original_pr_recovery.py",
+        "FHD/tests/test_ci/test_self_heal_repository_transfer.py",
+        "FHD/tests/test_services/test_work_order_remote.py",
+        "FHD/tests/test_dev/test_self_heal_loop.py",
+        "FHD/tests/test_ci/test_required_check_metrics.py",
+        "FHD/tests/test_ci/test_pr_check_sources.py",
+        "FHD/tests/test_ci/test_para_pr_coordination_store.py",
+        "FHD/tests/test_ci/test_para_pr_cli.py"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRuns.test.ts",
@@ -315,7 +413,13 @@
         "成都修茈科技有限公司/MODstore_deploy/.github/workflows/ci-backend-python.yml",
         "成都修茈科技有限公司/MODstore_deploy/docs/coverage-gates.md",
         "FHD/scripts/ci/pr_test_scope.py",
-        "FHD/scripts/ci/backend_shards.py"
+        "FHD/scripts/ci/backend_shards.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/auto_approve_policy.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/branch_janitor.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/change_merge.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_submission.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_llm*.py",
@@ -345,7 +449,14 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_release_train.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_release_train_orchestrator.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_self_maintenance_diff_quality.py",
-        "成都修茈科技有限公司/MODstore_deploy/tests/test_self_maintenance_memory_reconciliation.py"
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_self_maintenance_memory_reconciliation.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_change_merge.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_branch_janitor.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_change_request_api.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_production_line_employee.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_terminal_failure.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_employee_pack.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_policy_extra.py"
       ]
     },
     {
@@ -466,7 +577,15 @@
         "FHD/app/neuro_bus/*",
         "FHD/config/neuro_bus_events.yaml",
         "FHD/.github/workflows/capability-trainer.yml",
-        ".github/workflows/fhd-capability-trainer.yml"
+        ".github/workflows/fhd-capability-trainer.yml",
+        "FHD/scripts/dev/xiaoc_independent_eval.py",
+        "FHD/scripts/train_routing_policy.py",
+        "FHD/scripts/dev/train_routing_policy.py",
+        "FHD/scripts/dev/neuro_bus_events_ssot.py",
+        "FHD/assets/contracts/openapi.json",
+        "FHD/app/application/replanning_experience.py",
+        "FHD/app/application/replanning_evolution.py",
+        "FHD/app/infrastructure/experience_readback.py"
       ],
       "backend": [
         "FHD/tests/neuro/test_*.py",
@@ -480,7 +599,10 @@
         "FHD/tests/langgraph_absorption/test_neuro_bus_bridge.py",
         "FHD/tests/test_neuro/test_end_to_end_orchestration.py",
         "FHD/tests/test_services/test_neuro_event_publisher_mixin.py",
-        "FHD/tests/test_ci/test_workflow_gate_contracts.py"
+        "FHD/tests/test_ci/test_workflow_gate_contracts.py",
+        "FHD/tests/test_scripts/test_xiaoc_independent_eval.py",
+        "FHD/tests/test_application/test_replanning_evolution.py",
+        "FHD/tests/test_application/test_replanning_learning_integration.py"
       ]
     },
     {
@@ -504,7 +626,8 @@
         "FHD/tests/test_infrastructure/test_dataset*.py",
         "FHD/tests/test_document*.py",
         "FHD/tests/test_routes/test_dataset_access.py",
-        "FHD/tests/test_routes/test_knowledge*.py"
+        "FHD/tests/test_routes/test_knowledge*.py",
+        "FHD/tests/test_application/test_web_fetch.py"
       ]
     },
     {
@@ -541,7 +664,8 @@
         "FHD/scripts/dev/autonomy_stability_evidence.py",
         "FHD/scripts/observability/verify_production_slo_window.py",
         "FHD/.github/workflows/closure-evidence-report.yml",
-        ".github/workflows/fhd-closure-evidence-report.yml"
+        ".github/workflows/fhd-closure-evidence-report.yml",
+        "FHD/scripts/dev/autonomy_operating_gate.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_run_trace*.py",
@@ -557,7 +681,8 @@
         "FHD/tests/test_application/test_loop_observation.py",
         "FHD/tests/test_application/test_agent_diagnostic_evidence.py",
         "FHD/tests/test_application/test_agent_run_diagnostics.py",
-        "FHD/tests/test_production_prometheus_config.py"
+        "FHD/tests/test_production_prometheus_config.py",
+        "FHD/tests/test_scripts/test_autonomy_operating_gate.py"
       ]
     },
     {
@@ -594,7 +719,12 @@
         "FHD/frontend/e2e/admin-display.spec.ts",
         "FHD/frontend/visual-regression/shell.spec.ts",
         "FHD/frontend/visual-regression/a11y-shell.spec.ts",
-        "FHD/frontend/interaction-perf/interaction.spec.ts"
+        "FHD/frontend/interaction-perf/interaction.spec.ts",
+        "FHD/frontend/scripts/vendor_x_sender.py",
+        "FHD/frontend/src/test-stubs/chatComposer.ts",
+        "FHD/frontend/src/composables/useAppShellBridge.ts",
+        "FHD/frontend/e2e/_run_sidebar_capability_closed_loop.mjs",
+        "FHD/frontend/compat-vue-element-plus-x.tgz"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRunApproval.test.*",
@@ -613,7 +743,9 @@
         "FHD/frontend/src/views/ChatView*.test.*",
         "FHD/frontend/src/views/ChatTaskNavigation*.test.*",
         "FHD/frontend/src/views/settings-view/SettingsEnterpriseModelCard.test.*",
-        "FHD/frontend/src/utils/chatComposer*.test.*"
+        "FHD/frontend/src/utils/chatComposer*.test.*",
+        "FHD/frontend/src/utils/xSenderLifecycle.test.ts",
+        "FHD/frontend/src/composables/useAppShellBridge.test.ts"
       ]
     },
     {
@@ -627,7 +759,8 @@
         "FHD/requirements-server-api.txt",
         "FHD/requirements.txt",
         "FHD/uv.lock",
-        "FHD/scripts/package/xcagi_backend.spec"
+        "FHD/scripts/package/xcagi_backend.spec",
+        "FHD/scripts/dev/regenerate_requirements_lock.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_xiaox*.py",
@@ -660,33 +793,23 @@
       ]
     },
     {
-      "name": "xiaox-goal-review-shared-fixture",
-      "reason": "The shared goal-review fixture feeds the original verifier, repair, loop-observation and forward-recovery consumers; scope them from the trusted mainline catalog before any candidate reuses it, keeping every existing assertion.",
+      "name": "business-readback-and-receipt-fixtures",
+      "reason": "Independent business database readback and shared receipt fixtures affect their direct workflow, verification, task-state, goal-review and result-aggregation consumers; retain the original assertions and scope them from the trusted mainline catalog.",
       "paths": [
-        "FHD/tests/fixtures/xiaox_goal_review.py"
+        "FHD/app/application/business_db_write_verification.py",
+        "FHD/tests/fixtures/result_verification.py"
       ],
       "backend": [
-        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
-        "FHD/tests/test_application/test_goal_review_repair.py",
-        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
-        "FHD/tests/test_application/test_goal_review_segments.py",
-        "FHD/tests/test_application/test_loop_observation.py",
-        "FHD/tests/test_application/test_model_quality_feedback.py",
-        "FHD/tests/test_application/test_react_progress_contract.py",
-        "FHD/tests/test_application/test_run_trace_quality.py",
-        "FHD/tests/test_application/test_xiaox_forward_repair.py",
-        "FHD/tests/test_application/test_xiaox_goal_source_evidence.py",
-        "FHD/tests/test_application/test_xiaox_goal_verifier.py",
+        "FHD/tests/test_application/test_business_readback_quality.py",
+        "FHD/tests/test_application/test_chat_employee_db_workflow_tools.py",
+        "FHD/tests/test_application/test_result_aggregation.py",
+        "FHD/tests/test_application/test_result_verification_engine.py",
+        "FHD/tests/test_application/test_run_state_dimensions.py",
+        "FHD/tests/test_application/test_tools_workflow_registered_branch_cov2.py",
+        "FHD/tests/test_application/test_verification_readback.py",
+        "FHD/tests/test_application/test_workflow_business_db.py",
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
-        "FHD/tests/test_application/test_xiaox_runtime.py",
-        "FHD/tests/test_application/test_xiaox_runtime_compensation.py",
-        "FHD/tests/test_application/test_strategy_evidence.py",
-        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
-        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
-        "FHD/tests/test_application/test_xiaox_workbook_write.py",
-        "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
-        "FHD/tests/test_application/test_xiaox_plan_revision_development.py",
-        "FHD/tests/test_application/test_xiaox_plan_revisions.py"
+        "FHD/tests/test_services/test_tools_workflow_registered_branch_cov2.py"
       ]
     },
     {
@@ -707,19 +830,6 @@
         "FHD/tests/test_application/test_reviewed_query_executor_boundary.py",
         "FHD/tests/test_application/test_enterprise_acceptance.py",
         "FHD/tests/test_application/test_xiaox_plan_revision*.py"
-      ]
-    },
-    {
-      "name": "xiaox-workbook-runtime-shared-fixture",
-      "reason": "The original SQL workbook fixture is shared by native workbook, revision, receipt-recovery and strategy-evidence consumers; retain each real consumer when its task or goal binding changes.",
-      "paths": [
-        "FHD/tests/fixtures/xiaox_workbook_runtime.py"
-      ],
-      "backend": [
-        "FHD/tests/test_application/test_strategy_evidence.py",
-        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
-        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
-        "FHD/tests/test_application/test_xiaox_workbook_write.py"
       ]
     },
     {
@@ -822,6 +932,16 @@
       ]
     },
     {
+      "name": "charter-mobile-deployment-contract",
+      "reason": "The existing generated mobile deployment defaults and LAN connection selection retain their direct native Dart contract.",
+      "paths": [
+        "FHD/mobile-flutter-poc/lib/src/data/deployment_modes_ssot.dart"
+      ],
+      "mobile": [
+        "FHD/mobile-flutter-poc/test/deployment_modes_ssot_test.dart"
+      ]
+    },
+    {
       "name": "charter-relay-admission",
       "reason": "Desktop liveness and encrypted request identity are enforced through the existing relay port and original resume/ownership tests.",
       "paths": [
@@ -856,6 +976,7 @@
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/identity.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/db_base.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py",
+        "成都修茈科技有限公司/MODstore_deploy/alembic/versions/20261130_membership_ledger.py",
         "成都修茈科技有限公司/MODstore_deploy/alembic/versions/20261130_membership_contracts.py"
       ],
       "modstore": [
@@ -872,6 +993,10 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_billing_unified.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_ensure_columns_frozen.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_alembic_sqlite_bootstrap.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_alembic_legacy_sqlite_recovery.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_db_base_postgresql_compat.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_ledger_migration.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_upgrade_database.py"
       ]
     },
@@ -919,6 +1044,171 @@
         "FHD/tests/test_dev/test_ssot_plugins.py",
         "FHD/tests/scripts/test_dora_metrics_pipeline.py"
       ]
+    },
+    {
+      "name": "governed-memory-candidates-and-projections",
+      "reason": "Candidate lifecycle and post-commit indexing share ownership, revision and review authority; retain existing memory, relation, projection, employee and learning consumers.",
+      "paths": [
+        "FHD/app/application/user_memory/candidates.py",
+        "FHD/app/application/user_memory/projections.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_memory*.py",
+        "FHD/tests/test_application/test_historical_memory_auto_review.py",
+        "FHD/tests/test_application/test_recallable_memory_ownership.py",
+        "FHD/tests/test_application/test_erp_memory_legacy_recall_fence.py",
+        "FHD/tests/test_application/test_long_term_memory_backend.py",
+        "FHD/tests/test_application/test_rag_retrieval_policy.py",
+        "FHD/tests/test_application/test_persy_memory_app_service.py",
+        "FHD/tests/test_application/test_enterprise_outcomes.py",
+        "FHD/tests/test_application/test_agent_runtime_pipeline.py",
+        "FHD/tests/test_services/test_user_memory*.py",
+        "FHD/tests/test_user_memory*.py",
+        "FHD/tests/test_infrastructure/test_semantic_memory_projection.py",
+        "FHD/tests/test_infrastructure/test_user_memory_vector*.py",
+        "FHD/tests/test_routes/test_persy_memory_routes.py",
+        "FHD/tests/application/test_employee_memory_isolation.py",
+        "FHD/tests/application/test_employee_runtime_memory.py"
+      ]
+    },
+    {
+      "name": "published-openapi-contract",
+      "reason": "The generated public OpenAPI contract includes AgentRunEvent; retain the existing snapshot generator, runtime-route consistency and compatibility consumers.",
+      "paths": [
+        "FHD/assets/contracts/openapi.json"
+      ],
+      "backend": [
+        "FHD/tests/test_dev/test_neuro_bus_events_ssot.py",
+        "FHD/tests/test_openapi_consistency.py",
+        "FHD/tests/test_phase1_p1_domains_routes.py",
+        "FHD/tests/test_routes/test_openapi_enrichment*.py",
+        "FHD/tests/test_routes/test_openapi_route_compat*.py",
+        "FHD/tests/test_utils/test_openapi_path.py"
+      ]
+    },
+    {
+      "name": "xiaox-goal-review-shared-fixture",
+      "reason": "The shared goal-review fixture feeds the original verifier, repair, loop-observation and forward-recovery consumers; scope them from the trusted mainline catalog before any candidate reuses it, keeping every existing assertion.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_goal_review.py"
+      ],
+      "backend": [
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_application/test_goal_review_repair.py",
+        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
+        "FHD/tests/test_application/test_goal_review_segments.py",
+        "FHD/tests/test_application/test_loop_observation.py",
+        "FHD/tests/test_application/test_model_quality_feedback.py",
+        "FHD/tests/test_application/test_react_progress_contract.py",
+        "FHD/tests/test_application/test_run_trace_quality.py",
+        "FHD/tests/test_application/test_xiaox_forward_repair.py",
+        "FHD/tests/test_application/test_xiaox_goal_source_evidence.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
+        "FHD/tests/test_application/test_xiaox_runtime.py",
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py",
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_development.py",
+        "FHD/tests/test_application/test_xiaox_plan_revisions.py"
+      ]
+    },
+    {
+      "name": "pr-retirement-safety",
+      "reason": "Retain original branch retirement and workflow publication consumers while requiring live PR protection and commit-bound deletion evidence.",
+      "paths": [
+        "FHD/.github/workflows/pr-hygiene.yml",
+        ".github/workflows/fhd-pr-hygiene.yml",
+        "FHD/scripts/dev/prune_stale_branches.py"
+      ],
+      "backend": [
+        "FHD/tests/test_dev/test_prune_stale_branches.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
+    },
+    {
+      "name": "intent-benchmark-publication",
+      "reason": "Intent benchmark publication retains the original rule and model measurement contract plus source-to-root workflow publication consumers.",
+      "paths": [
+        "FHD/.github/workflows/intent-benchmark.yml",
+        ".github/workflows/fhd-intent-benchmark.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_scripts/test_intent_benchmark_contract.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py",
+        "FHD/tests/benchmarks/test_ai_title_routing.py",
+        "FHD/tests/test_application/test_holdout_response_evidence.py",
+        "FHD/tests/scripts/test_dora_metrics_pipeline.py",
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
+      ]
+    },
+    {
+      "name": "legacy-usage-publication",
+      "reason": "Legacy usage publication retains the original unknown-window and observation evidence contract plus source-to-root workflow publication consumers.",
+      "paths": [
+        "FHD/.github/workflows/legacy-usage-weekly.yml",
+        ".github/workflows/fhd-legacy-usage-weekly.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_legacy_usage_report.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py",
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
+      ]
+    },
+    {
+      "name": "slo-metrics-publication",
+      "reason": "SLO metrics publication retains the original Git publication guard, production evidence, SSH receipts and source-to-root workflow publication consumers.",
+      "paths": [
+        "FHD/.github/workflows/slo-metrics-collect.yml",
+        ".github/workflows/fhd-slo-metrics-collect.yml"
+      ],
+      "backend": [
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py",
+        "FHD/tests/test_utils/test_production_slo_evidence.py",
+        "FHD/tests/test_ci/test_ops_workflow_receipts.py",
+        "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
+    },
+    {
+      "name": "xiaox-workbook-runtime-shared-fixture",
+      "reason": "The original SQL workbook fixture is shared by native workbook, revision, receipt-recovery and strategy-evidence consumers; retain each real consumer when its task or goal binding changes.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_workbook_runtime.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py"
+      ]
     }
-  ]
+  ],
+  "mandatory_controls": {
+    "backend": [
+      "FHD/tests/test_application/test_agent_user_decision_pause.py",
+      "FHD/tests/test_application/test_approval_scope_binding.py",
+      "FHD/tests/test_application/test_readonly_tool_retry.py",
+      "FHD/tests/test_application/test_xiaox_binding.py",
+      "FHD/tests/test_application/test_xiaox_model_gateway.py",
+      "FHD/tests/test_application/test_xiaox_model_gateway_settlement.py",
+      "FHD/tests/test_application/test_xiaox_tool_stability.py",
+      "FHD/tests/test_routes/test_auth_component_boundaries.py",
+      "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
+      "FHD/tests/test_routes/test_mobile_employee_authority.py",
+      "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
+      "FHD/tests/test_routes/test_trial_session_authorization.py",
+      "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py",
+      "FHD/tests/test_ci/test_para_pr_integration.py",
+      "FHD/tests/test_ci/test_ai_self_heal_sla.py",
+      "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
+      "FHD/tests/test_dev/test_push_preflight.py",
+      "FHD/tests/test_ci/test_automation_workflow_contract.py"
+    ],
+    "postgresql": [
+      "FHD/tests/test_application/test_approval_persistence.py"
+    ]
+  }
 }

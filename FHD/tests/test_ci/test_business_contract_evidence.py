@@ -348,3 +348,49 @@ def test_parameterized_required_test_passes_when_every_instance_passes(tmp_path:
     )
     assert r03["status"] == "PASS"
     assert len(r03["attempts"]) == 2
+
+
+def test_required_nodes_use_the_explicit_parent_floor_and_catalog():
+    floor = {"required_tests": {"parent": "tests/test_parent.py::test_original"}}
+    data = {
+        "contracts": [
+            {
+                "scenario_id": "parent",
+                "tests": [
+                    "tests/test_extra.py::test_isolated",
+                    "tests/test_parent.py::test_original",
+                    None,
+                    "tests/test_extra.py::test_isolated",
+                ],
+            },
+            {"scenario_id": "optional", "tests": ["tests/test_other.py::test_other"]},
+        ]
+    }
+    assert required_node_ids(data, floor=floor) == {
+        "parent": [
+            "tests/test_parent.py::test_original",
+            "tests/test_extra.py::test_isolated",
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        "tests/test_application/test_employee_handoff_e25.py::test_cross_tenant_handoff_is_blocked",
+        "tests/test_application/test_agent_tool_acceptance_effects.py::test_cross_tenant_rows_tools_and_concurrent_codes_stay_isolated",
+    ],
+)
+@pytest.mark.parametrize("fault", ["missing", "skipped"])
+def test_tenant_scope_requires_every_catalog_control(tmp_path, node, fault):
+    path, name = node.split("::")
+    classname = path[:-3].replace("/", ".")
+    case = _case(classname, name)
+    body = _passing_pair()
+    assert case in body
+    _write(
+        tmp_path,
+        body.replace(case, "" if fault == "missing" else _case(classname, name, "<skipped/>")),
+    )
+    with pytest.raises(ValueError, match="R10-tenant-scope: NOT RUN"):
+        ci_gate(tmp_path, source_sha="a" * 40, run_id="9", run_attempt="1", backend="ran")
