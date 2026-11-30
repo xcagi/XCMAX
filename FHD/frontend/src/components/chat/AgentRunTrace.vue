@@ -111,6 +111,7 @@ import type {
 } from '@/utils/agentRunTraceModel'
 import { executionObservationDetails } from '@/utils/agentRunTraceModel'
 import { getToolPermission, setToolPermission, type ToolPermissionScope } from '@/utils/toolPermissionCache'
+import { actionDisplayName, toolDisplayName } from '@/utils/toolLabels'
 
 const props = defineProps<{
   trace: AgentRunTraceData
@@ -130,35 +131,6 @@ const STATUS_LABELS: Record<string, string> = {
   blocked: '已阻断',
   paused: '已暂停',
   cancelled: '已取消',
-}
-
-const TOOL_LABELS: Array<[RegExp, string]> = [
-  [/business[_-]?db|database|sql/i, '业务数据库'],
-  [/browser|web/i, '浏览器'],
-  [/search/i, '搜索'],
-  [/shell|terminal|command|exec/i, '终端'],
-  [/file|document|word|pdf/i, '文档'],
-  [/excel|sheet/i, '表格'],
-  [/mail|message|wechat|wecom/i, '消息'],
-  [/approval|approve/i, '审批中心'],
-  [/customer/i, '客户资料'],
-  [/product|material|inventory/i, '业务资料'],
-]
-
-const ACTION_LABELS: Record<string, string> = {
-  write: '写入',
-  create: '创建',
-  update: '更新',
-  delete: '删除',
-  query: '查询',
-  list: '读取列表',
-  search: '搜索',
-  read: '读取',
-  import: '导入',
-  export: '导出',
-  execute: '执行',
-  send: '发送',
-  approve: '审批',
 }
 
 const INTENT_LABELS: Record<string, string> = {
@@ -184,7 +156,7 @@ const taskTitle = computed(() => {
     return `${toolDisplayName(primary.tool_id)} · ${actionDisplayName(primary.action)}`
   }
   if (intent) {
-    const readable = intent.replace(/[_-]+/g, ' ').trim()
+    const readable = toolDisplayName(intent)
     return readable.length > 36 ? `${readable.slice(0, 36)}…` : readable
   }
   return toolPhases.value.length > 1 ? '多工具协同任务' : '智能任务'
@@ -211,17 +183,6 @@ function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`
   if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`
   return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`
-}
-
-function toolDisplayName(toolId: string): string {
-  const raw = String(toolId || '').trim()
-  const match = TOOL_LABELS.find(([pattern]) => pattern.test(raw))
-  return match?.[1] || raw.replace(/[_-]+/g, ' ') || '工具'
-}
-
-function actionDisplayName(action: string): string {
-  const raw = String(action || '').trim().toLowerCase()
-  return ACTION_LABELS[raw] || raw.replace(/[_-]+/g, ' ') || '执行'
 }
 
 function toolIconClass(toolId: string, action = ''): string {
