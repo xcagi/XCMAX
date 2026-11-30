@@ -241,11 +241,8 @@ async def _try_grant_market_entitlements(
     return result
 
 
-@router.get("/prefs")
-def get_workspace_prefs_endpoint(request: Request, response: Response | None = None):
-    """读取当前登录用户所属租户/会话的工作区偏好。"""
-    if response is not None:
-        response.headers["Cache-Control"] = "private, no-store"
+def get_workspace_prefs_endpoint(request: Request) -> dict[str, Any]:
+    """Read shared workspace preferences for non-HTTP adapters."""
     try:
         user = resolve_session_user(request)
         if user is None:
@@ -269,6 +266,13 @@ def get_workspace_prefs_endpoint(request: Request, response: Response | None = N
     except RECOVERABLE_ERRORS as exc:
         logger.exception("get_workspace_prefs_endpoint failed")
         raise HTTPException(503, "当前工作区身份或状态无法核验，请稍后重试") from exc
+
+
+@router.get("/prefs")
+def get_workspace_prefs_http_endpoint(request: Request, response: Response) -> dict[str, Any]:
+    """读取当前登录用户所属租户/会话的工作区偏好。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return get_workspace_prefs_endpoint(request)
 
 
 def _patch_local_prefs(body: WorkspacePrefsPatch, request: Request):
