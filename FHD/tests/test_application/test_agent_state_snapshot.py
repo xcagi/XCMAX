@@ -215,6 +215,17 @@ async def _public_task_views(runs, queue, monkeypatch, task_id):
     )
 
 
+def _stored_task_facts(factory):
+    with factory() as db:
+        return {
+            model.__tablename__: [
+                tuple(getattr(row, column.name) for column in model.__table__.columns)
+                for row in db.query(model).order_by(*model.__table__.primary_key).all()
+            ]
+            for model in (AgentTaskRecord, AgentRunRecord, AgentTaskExecutionRecord)
+        }
+
+
 @pytest.mark.asyncio
 async def test_legacy_task_dimensions_preserve_approval_across_task_views(
     admission_sessions, monkeypatch
@@ -262,17 +273,7 @@ async def test_legacy_task_dimensions_preserve_approval_across_task_views(
                 row.archived_at = archived_at
             row.metadata_json = json.dumps(metadata)
 
-    def stored_facts():
-        with factory() as db:
-            return {
-                model.__tablename__: [
-                    tuple(getattr(row, column.name) for column in model.__table__.columns)
-                    for row in db.query(model).order_by(*model.__table__.primary_key).all()
-                ]
-                for model in (AgentTaskRecord, AgentRunRecord, AgentTaskExecutionRecord)
-            }
-
-    original = stored_facts()
+    original = _stored_task_facts(factory)
     listed, detail, streamed = await _public_task_views(runs, queue, monkeypatch, "legacy-approval")
     assert "legacy-archived" not in streamed
     assert listed["legacy-archived"]["archived_at"] == archived_at
@@ -284,7 +285,7 @@ async def test_legacy_task_dimensions_preserve_approval_across_task_views(
         )
     # Reading the upgrade projection must not migrate rows, touch timestamps,
     # acknowledge results, or alter the original run / parked queue evidence.
-    assert stored_facts() == original
+    assert _stored_task_facts(factory) == original
     approval_views = (listed["legacy-approval"], detail, streamed["legacy-approval"])
     assert [
         (view["approval_status"], view["approval_required"], view["attention_state"])
@@ -378,6 +379,77 @@ async def test_legacy_task_projection_uses_the_original_saved_identity_rules(
     assert runs.get(run.run_id).metadata.get("task_context") is None
     with factory() as db:
         assert json.loads(db.query(AgentTaskRecord).one().metadata_json) == metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queue_state", ["unknown", "failed"])
+async def test_legacy_current_queue_is_read_alongside_indexed_history(
+    admission_sessions, monkeypatch, queue_state
+):
+    factory = admission_sessions
+    runs = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    task_id = "mixed-history"
+    earlier = AgentRun(user_id="owner", message="Earlier indexed attempt", status="queued")
+    earlier.metadata = {
+        "runtime_context": {"tenant_id": "tenant"},
+        "task_context": {"task_id": task_id, "attempt": 1},
+    }
+    current = AgentRun(user_id="owner", message="Current legacy attempt", status="queued")
+    current.metadata = {
+        "runtime_context": {"tenant_id": "tenant", "task_id": task_id, "task_attempt": 2}
+    }
+    for run, state in ((earlier, "failed"), (current, queue_state)):
+        runs.save(run)
+        queue.enqueue(run)
+        claim = queue.claim("worker", lease_seconds=60, run_id=run.run_id, tenant_id="tenant")
+        assert claim is not None
+        run.status = "running"
+        runs.save(run)
+        stopped = queue.finish(
+            run.run_id,
+            "worker",
+            state,
+            execution_count=claim.execution_count,
+            error_code="worker_incomplete_state",
+        )
+        assert stopped is not None and stopped.state == state
+    assert [run.run_id for run in runs.list_task_runs(user_id="owner", task_id=task_id)] == [
+        earlier.run_id
+    ]
+    assert runs.get(current.run_id).metadata.get("task_context") is None
+    with factory.begin() as db:
+        row = db.query(AgentTaskRecord).one()
+        assert (row.active_run_id, row.attempt, row.status) == (current.run_id, 2, "running")
+        metadata = json.loads(row.metadata_json)
+        metadata.pop("state_dimensions")
+        row.metadata_json = json.dumps(metadata)
+    original = _stored_task_facts(factory)
+    writes = []
+
+    def record_write(connection, cursor, statement, parameters, context, many):
+        if statement.lstrip().split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(statement)
+
+    engine = factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", record_write)
+    try:
+        listed, detail, streamed = await _public_task_views(runs, queue, monkeypatch, task_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_write)
+    assert writes == []
+    assert _stored_task_facts(factory) == original
+    for view in (listed[task_id], streamed[task_id], detail):
+        assert (view["active_run_id"], view["attempt"]) == (current.run_id, 2)
+        assert (view["execution"], view["status"]) == (stopped.to_dict(), queue_state)
+        if queue_state == "unknown":
+            assert view["metadata"]["non_retryable"] is True
+            assert view["metadata"]["recovery"]["state"] == "manual_reconciliation_required"
+    assert detail["active_run"]["run_id"] == current.run_id
+    assert detail["active_run"]["status"] == queue_state
+    assert [(run["run_id"], run["status"]) for run in detail["runs"]] == [
+        (earlier.run_id, "failed")
+    ]
 
 
 def test_complete_task_dimensions_do_not_add_run_reads(admission_sessions):

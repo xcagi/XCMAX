@@ -244,8 +244,11 @@ def _task_envelope(
         active = None
     task = _project_legacy_task_dimensions(task, lambda _: active, viewer)
     if executions is None:
+        run_ids = [run.run_id for run in runs]
+        if active is not None and active.run_id not in run_ids:
+            run_ids.append(active.run_id)
         executions = (execution_repository or get_task_execution_repository()).list_for_run_ids(
-            [run.run_id for run in runs] or ([active.run_id] if active is not None else [])
+            run_ids
         )
     execution = None
     if active is not None:

@@ -1,5 +1,5 @@
 {
-  "lines": 2857357,
+  "lines": 2857432,
   "updated": "2026-11-30",
-  "note": "相对 main 6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc，维护行数2845560→2857357，净增11797：产品及评测胶水 +2905、测试 +7500、文档 +125、CI/配置/治理 +1267。保留d76统一投影、共享HTTP恢复夹具和全部并行实现；本轮仅增加5维护行，把两份Performance工作流映射到既有ci-evidence与原合同测试，并在原runner step初始化外置证据目录，修复真实CI路径拒绝及无效job上下文；unknown路径、dirty检测、覆盖母集与门槛不变。用户已授权001的56项实施；10项精确源码增长仍待人工架构评审，不代表批准，最终head CI、主序列、真实模型和四端生产验收另核。"
+  "note": "PR #3809 authorized convergence, preserving published e3d837e4/d76ee055/1fc13fc0 and main 6c3ab149. Main 2845560 -> 2857432 (+11872 maintained lines): tests/eval +7592, CI +819, runtime/clients +2888, docs/config +573. This increment repairs a reproduced legacy mixed-history queue lookup by adding only the already validated current run to the existing batch read, with real SQL unknown/failed and no-write regressions. Current app and source tests match the verified 28-pass/15-original-PostgreSQL-skip candidate. Original scope paths, performance evidence rules, thresholds, retired modules and 10 pending architecture-growth reviews remain intact; implementation authorization is not architecture approval."
 }
