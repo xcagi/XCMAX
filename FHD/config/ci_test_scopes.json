@@ -122,6 +122,7 @@
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_application/test_plan_revision*.py",
+        "FHD/tests/test_application/test_subtask_contract*.py",
         "FHD/tests/test_application/test_redecomposition_decisions.py",
         "FHD/tests/domain/test_hierarchical_plan.py",
         "FHD/tests/test_agent_runtime_hierarchy_integration.py",
@@ -1014,6 +1015,29 @@
         "FHD/tests/test_routes/test_openapi_enrichment*.py",
         "FHD/tests/test_routes/test_openapi_route_compat*.py",
         "FHD/tests/test_utils/test_openapi_path.py"
+      ]
+    },
+    {
+      "name": "xiaox-goal-review-shared-fixture",
+      "reason": "The shared goal-review fixture feeds the original verifier, repair, loop-observation and forward-recovery consumers; scope them from the trusted mainline catalog before any candidate reuses it, keeping every existing assertion.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_goal_review.py"
+      ],
+      "backend": [
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_application/test_goal_review_repair.py",
+        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
+        "FHD/tests/test_application/test_goal_review_segments.py",
+        "FHD/tests/test_application/test_loop_observation.py",
+        "FHD/tests/test_application/test_model_quality_feedback.py",
+        "FHD/tests/test_application/test_react_progress_contract.py",
+        "FHD/tests/test_application/test_run_trace_quality.py",
+        "FHD/tests/test_application/test_xiaox_forward_repair.py",
+        "FHD/tests/test_application/test_xiaox_goal_source_evidence.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
+        "FHD/tests/test_application/test_xiaox_runtime.py",
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
       ]
     }
   ],

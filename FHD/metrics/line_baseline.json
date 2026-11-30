@@ -1,5 +1,5 @@
 {
-  "lines": 2851234,
+  "lines": 2851283,
   "updated": "2026-11-30",
-  "note": "Combine all reviewed scope-source candidates (#3836/#3852 and #3848/#3846/#3847/#3851) while preserving every original path, consumer and mandatory control. Keep the full original recovery/goal tests in existing modules below 40KB, include RP10 future consumers and both OpenAPI groups, and retain real CSV owner controls; no source-governance or coverage threshold changes."
+  "note": "按本轮已授权修复阻塞并合入全部PR，保留已审52fa的原始控制、真实所有者夹具及全部映射，并真实合入最新同步来源与main a5。实测维护行2851283，较actual main a5的2849682净增1601行：既有综合治理1576行，本次子任务关联、共享夹具精确双组和未来消费者合同及说明25行；相对52fa另包含已在main合入的3853目录24行。所有原断言、业务地板、覆盖率及结构阈值保留，不删除无关代码抵数。"
 }

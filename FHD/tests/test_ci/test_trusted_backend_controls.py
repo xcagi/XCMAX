@@ -43,12 +43,13 @@ def controls_repo(merge_repo):
     return root
 
 
-def _reviewed_source_scope(root, source_path, consumer):
+def _reviewed_source_scope(root, source_path, consumer, expected_groups):
     catalog_path = root / "FHD/config/ci_test_scopes.json"
     catalog = json.loads(catalog_path.read_text())
     reviewed = json.loads((FHD / "config/ci_test_scopes.json").read_text())
     groups = [group for group in reviewed["groups"] if matches(source_path, group["paths"])]
     assert groups
+    assert [group["name"] for group in groups] == list(expected_groups)
     catalog["groups"].extend(groups)
     catalog_path.write_text(json.dumps(catalog))
     for name, text in {
@@ -64,27 +65,30 @@ def _reviewed_source_scope(root, source_path, consumer):
 
 
 @pytest.mark.parametrize(
-    "source_path,consumer",
+    "source_path,consumer,expected_groups",
     [
         (
             "FHD/assets/contracts/openapi.json",
             "tests/test_dev/test_neuro_bus_events_ssot.py",
+            ("observation-feedback-learning", "published-openapi-contract"),
         ),
         (
             "FHD/tests/fixtures/goal_verification_task.py",
             "tests/test_application/test_goal_verification_task.py",
+            ("agent-runtime",),
         ),
         (
             "FHD/tests/fixtures/xiaox_goal_review.py",
             "tests/test_neuro_bus/test_online_learner.py",
+            ("agent-runtime", "xiaox-goal-review-shared-fixture"),
         ),
     ],
 )
 def test_reviewed_goal_and_event_sources_select_unchanged_consumers(
-    controls_repo, source_path, consumer
+    controls_repo, source_path, consumer, expected_groups
 ):
     root = controls_repo
-    group = _reviewed_source_scope(root, source_path, consumer)
+    group = _reviewed_source_scope(root, source_path, consumer, expected_groups)
     git(root, "checkout", "-qb", "source-only-change")
     (root / source_path).write_text('{"revision": 1}\n')
     root, head, source = merge_branch(root, "source-only-change")
@@ -97,12 +101,28 @@ def test_reviewed_goal_and_event_sources_select_unchanged_consumers(
     )
 
 
-def test_reviewed_future_goal_consumer_is_selected_after_its_original_addition(controls_repo):
+@pytest.mark.parametrize(
+    "source_path,original,future,expected_groups",
+    [
+        (
+            "FHD/tests/fixtures/xiaox_goal_review.py",
+            "tests/test_application/test_goal_verification_task.py",
+            "tests/test_application/test_goal_obligation_inventory.py",
+            ("agent-runtime", "xiaox-goal-review-shared-fixture"),
+        ),
+        (
+            "FHD/app/application/agent_orchestrator/subtask_contracts.py",
+            "tests/test_application/test_plan_revision_contract.py",
+            "tests/test_application/test_subtask_contract_admission.py",
+            ("agent-runtime",),
+        ),
+    ],
+)
+def test_reviewed_future_goal_consumer_is_selected_after_its_original_addition(
+    controls_repo, source_path, original, future, expected_groups
+):
     root = controls_repo
-    source_path = "FHD/tests/fixtures/xiaox_goal_review.py"
-    original = "tests/test_application/test_goal_verification_task.py"
-    future = "tests/test_application/test_goal_obligation_inventory.py"
-    group = _reviewed_source_scope(root, source_path, original)
+    group = _reviewed_source_scope(root, source_path, original, expected_groups)
     assert not (root / "FHD" / future).exists()
     git(root, "checkout", "-qb", "first-fixture-change")
     (root / source_path).write_text('{"revision": 1}\n')
