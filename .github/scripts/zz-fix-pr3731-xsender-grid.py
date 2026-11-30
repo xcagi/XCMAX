@@ -35,6 +35,11 @@ replace_exact(
     'package["version"] = "1.4.6-xcagi.1"',
     'package["version"] = "1.4.6-xcagi.2"',
 )
+replace_exact(
+    VENDOR,
+    'version = "2.0.3+xcagi.1" if args.vue_package else "1.4.6-xcagi.1"',
+    'version = "2.0.3+xcagi.1" if args.vue_package else "1.4.6-xcagi.2"',
+)
 
 TEST_CASE = r'''
   it('normalizes a browser-replaced grid before publishing native input', async () => {
