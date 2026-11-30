@@ -254,6 +254,35 @@ def resolve_owned_upload_path(file_path: str, context: dict[str, Any]) -> str:
     return value
 
 
+def _shipment_output_file(file_path: str, context: dict[str, Any]) -> tuple[bytes, str] | None:
+    """读取当前租户 shipment_outputs 下由发货流程生成的文档。
+
+    发货单文档由 ``shipment_orders.generate`` 写入 ``tenants/<tenant>/shipment_outputs``，
+    既不是聊天上传也不是跨轮次的 run 产物，后续 ``excel_analysis.read`` 仅凭展示名
+    无法命中上传/产物解析。这里限定只接受当前租户受控输出目录内、且位于该目录直接
+    子级的常规表格文件；归属由已认证租户作用域决定，绝不采用工具入参路径。
+    """
+    value = str(file_path or "").strip()
+    if not value or "\\" in value:
+        return None
+    tenant = str(context.get("tenant_id") or "").strip()
+    if not tenant.isdigit():
+        return None
+    root = (Path(get_app_data_dir()) / "tenants" / tenant / "shipment_outputs").resolve()
+    target = (root / value if Path(value).name == value else Path(value)).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    suffix = target.suffix.lower()
+    if suffix not in {".xlsx", ".xlsm", ".xltx", ".xltm", ".csv"} or not target.is_file():
+        return None
+    size = target.stat().st_size
+    if size <= 0 or size > excel_export_limits.MAX_EXPORT_INPUT_BYTES:
+        return None
+    return target.read_bytes(), suffix
+
+
 @contextmanager
 def workflow_file_snapshot(file_path: str, context: dict[str, Any]) -> Iterator[Path]:
     from app.application.agent_runtime.conversation_attachments import resolve_conversation_upload
@@ -266,6 +295,8 @@ def workflow_file_snapshot(file_path: str, context: dict[str, Any]) -> Iterator[
         from app.infrastructure.xiaox.receipts import read_action_artifact
 
         prior = read_action_artifact(file_path, context)
+    if prior is None and reference is None:
+        prior = _shipment_output_file(file_path, context)
     if prior is not None:
         content, suffix = prior
     else:

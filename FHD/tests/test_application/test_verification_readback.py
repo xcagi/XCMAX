@@ -725,3 +725,39 @@ def test_customer_readback_restores_original_tenant_and_mod_then_leaves_caller_u
     finally:
         reset_request_active_mod_id(token)
     assert observed == [(mod_id, actor.tenant_id)]
+
+
+def test_shipment_generate_verifies_generated_document_artifact(owner):
+    case = invocation(
+        owner,
+        "shipment_orders",
+        "generate",
+        {
+            "unit_name": "鑫顺家私",
+            "products": [{"model_number": "608AA", "tin_spec": "18", "quantity_tins": "1"}],
+        },
+    )
+    artifact = store_run_file(
+        case.run.run_id, _content("xlsx"), name="发货单_26-12-00002A.xlsx"
+    )
+    output = {
+        "success": True,
+        "doc_name": "发货单_26-12-00002A.xlsx",
+        "artifacts": [artifact],
+    }
+    result = verify(case, output)
+    assert result["status"] == "verified", result
+    assert result["checks"][0]["evidence"]["verification_scope"] == "artifact_integrity"
+
+
+def test_shipment_generate_without_artifact_is_not_verifier_unavailable(owner):
+    case = invocation(
+        owner,
+        "shipment_orders",
+        "generate",
+        {"unit_name": "鑫顺家私", "products": [{"model_number": "608AA"}]},
+    )
+    result = verify(case, {"success": True, "doc_name": "发货单.xlsx"})
+    # 生成工具已进入 artifact 核验分支，而不是落入“无核验器”兜底被判 blocked。
+    assert result["code"] != "result_verifier_unavailable"
+    assert result["status"] != "verified"
