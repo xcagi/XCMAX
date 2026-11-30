@@ -98,8 +98,8 @@ test('artifact verification rejects missing, duplicate, stale and altered eviden
   }
 })
 
-test('real PR merge uses one scope for native collection, execution and source coverage', { timeout: 60000 }, () => {
-  const repo = path.join(root, 'scoped')
+for (const eventName of ['pull_request', 'push']) test(`real ${eventName} uses one scope for native collection, execution and source coverage`, { timeout: 60000 }, () => {
+  const repo = path.join(root, `scoped-${eventName}`)
   const fixture = path.join(repo, 'FHD/frontend')
   mkdirSync(path.join(fixture, 'src'), { recursive: true })
   mkdirSync(path.join(fixture, 'tests'))
@@ -128,13 +128,17 @@ test('real PR merge uses one scope for native collection, execution and source c
   put(path.join(repo, 'FHD/metrics/coverage_ratchet_baseline.json'), { frontend_floors: { lines: 92, branches: 81, functions: 90, statements: 92 } })
   put(path.join(repo, 'FHD/config/business_contract_floor.json'), { required_tests: {} })
   put(path.join(repo, 'FHD/config/ci_test_scopes.json'), { schema: 1, groups: [
-    { name: 'math', paths: ['FHD/frontend/src/math.js'], frontend: ['FHD/frontend/tests/true.test.js', 'FHD/frontend/tests/false.test.js'] },
+    { name: 'math', paths: ['FHD/frontend/src/math.js', 'FHD/frontend/e2e/startup-readiness.spec.ts', 'FHD/frontend/src/types/example.d.ts'], frontend: ['FHD/frontend/tests/true.test.js', 'FHD/frontend/tests/false.test.js'] },
   ] })
   git('add', 'FHD')
   git('commit', '-qm', 'base')
   git('checkout', '-qb', 'feature')
   writeFileSync(path.join(fixture, 'src/math.js'), 'export function pick(flag) { return flag ? 1 : 0 }\n// changed\n')
-  git('add', 'FHD/frontend/src/math.js')
+  mkdirSync(path.join(fixture, 'e2e'))
+  mkdirSync(path.join(fixture, 'src/types'))
+  writeFileSync(path.join(fixture, 'e2e/startup-readiness.spec.ts'), "throw Error('Playwright spec must never run in Vitest')\n")
+  writeFileSync(path.join(fixture, 'src/types/example.d.ts'), 'declare const value: string\n')
+  git('add', 'FHD/frontend/src/math.js', 'FHD/frontend/e2e/startup-readiness.spec.ts', 'FHD/frontend/src/types/example.d.ts')
   git('commit', '-qm', 'feature')
   const head = git('rev-parse', 'HEAD')
   git('checkout', '-q', 'main')
@@ -142,10 +146,15 @@ test('real PR merge uses one scope for native collection, execution and source c
   const source = git('rev-parse', 'HEAD')
   const manifest = path.join(repo, 'scope.json')
   const scopeTool = fileURLToPath(new URL('../../scripts/ci/pr_test_scope.py', import.meta.url))
-  const planned = spawnSync('python3', [scopeTool, 'create', '--root', repo, '--source', source, '--head', head, '--output', manifest], { encoding: 'utf8' })
-  assert.equal(planned.status, 0, planned.stderr)
+  const eventFile = path.join(repo, 'event.json')
+  put(eventFile, { before: git('rev-parse', 'HEAD^1'), after: source, ref: 'refs/heads/main',
+    repository: { full_name: 'example/scope' }, created: false, deleted: false, forced: false })
   const env = { ...process.env, ...expected, GITHUB_SHA: source, FRONTEND_SOURCE_SHA: source,
-    GITHUB_EVENT_NAME: 'pull_request', CI_TEST_SCOPE: manifest, FRONTEND_SHARD_TOTAL: '2', CI: 'true' }
+    GITHUB_EVENT_NAME: eventName, GITHUB_EVENT_PATH: eventFile, GITHUB_REF: 'refs/heads/main',
+    GITHUB_REPOSITORY: 'example/scope', CI_TEST_SCOPE: manifest, FRONTEND_SHARD_TOTAL: '2', CI: 'true' }
+  const planned = spawnSync('python3', [scopeTool, 'create', '--root', repo, '--source', source,
+    '--head', eventName === 'pull_request' ? head : '', '--output', manifest], { env, encoding: 'utf8' })
+  assert.equal(planned.status, 0, planned.stderr)
   const ctx = context(fixture, env)
   const shards = path.join(fixture, 'shards')
   mkdirSync(shards)
@@ -153,7 +162,7 @@ test('real PR merge uses one scope for native collection, execution and source c
   mergeShards(ctx, shards)
   const summary = get(path.join(fixture, '.frontend-merge/summary.json'))
   assert.equal(summary.tests, 2)
-  assert.equal(summary.measurement, 'pr-scope')
+  assert.equal(summary.measurement, eventName === 'pull_request' ? 'pr-scope' : 'push-scope')
   assert.equal(summary.global_coverage, false)
   const measured = get(path.join(fixture, '.frontend-merge/scoped-coverage.json'))
   assert.equal(measured.status, 'passed')
@@ -163,7 +172,7 @@ test('real PR merge uses one scope for native collection, execution and source c
   const narrowed = get(manifest)
   narrowed.lanes.frontend.tests.pop()
   put(manifest, narrowed)
-  assert.throws(() => context(fixture, env), /Verify PR test scope/)
+  assert.throws(() => context(fixture, env), /Verify affected test scope/)
 })
 
 test('real Vitest V8 four-shard merge equals full run and rejects coverage-free blobs', { timeout: 120000 }, () => {

@@ -502,3 +502,109 @@ def classify_runtime_result(
         runtime_completed=runtime_status == "completed",
     )
     return "completed"
+
+
+def hierarchy_incomplete_update(hierarchy: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "error_code": hierarchy.get("error_code") or "hierarchy_incomplete",
+        "feedback": "层级任务仍有未核验目标；请继续原任务分解或执行，不能报告整体完成。",
+        "pending_goal_node_ids": [
+            key
+            for key, node in hierarchy.get("nodes", {}).items()
+            if not node.get("child_node_ids") and node.get("state") != "verified"
+        ],
+    }
+
+
+def hierarchy_review_payload(
+    hierarchy: dict[str, Any], rows: list[dict[str, Any]]
+) -> tuple[dict[str, Any], str]:
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    task_hierarchy = {
+        **{
+            key: hierarchy[key]
+            for key in ("version", "hierarchy_digest", "root_node_id", "all_business_verified")
+        },
+        "dependency_digest": canonical_digest(hierarchy["execution_dependencies"]),
+        "nodes": {
+            key: {
+                **{field: node[field] for field in ("parent_node_id", "kind", "state")},
+                "evidence_ids": sorted(
+                    {row["child_run_id"] for row in rows if row.get("goal_node_id") == key}
+                ),
+            }
+            for key, node in hierarchy["nodes"].items()
+        },
+    }
+    rule = (
+        "任务树是执行者提交的目标组织方式，不定义验收范围。逐层对照独立业务回执核验，"
+        "再独立检查全部原始请求与约束；已核验子节点不能替代原始目标完整性判断。"
+    )
+    return task_hierarchy, rule
+
+
+def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Send outcome facts once; keep full receipts for host-side verification."""
+    view = []
+    for row in rows:
+        receipt = row["receipt"]
+        verification = receipt.get("verification") or {}
+        calls = []
+        for call in receipt.get("tool_calls") or []:
+            item = {
+                key: call.get(key) for key in ("tool_id", "action", "status", "output", "error")
+            }
+            if call.get("params") != row.get("params"):
+                item["params"] = call.get("params")
+            calls.append(item)
+        view.append(
+            {
+                "evidence_id": row["evidence_id"],
+                "tool_id": row["tool_id"],
+                "action": row["action"],
+                "params": row["params"],
+                "read_only": row["read_only"],
+                "state": row["state"],
+                "receipt": {
+                    key: receipt.get(key)
+                    for key in (
+                        "success",
+                        "verified",
+                        "status",
+                        "message",
+                        "pending_approval",
+                        "needs_user_input",
+                        "reconciliation_required",
+                    )
+                }
+                | {
+                    "verification": {
+                        "status": verification.get("status"),
+                        "accepted": verification.get("accepted"),
+                        "steps": [
+                            {key: step.get(key) for key in ("status", "accepted", "code", "checks")}
+                            for step in verification.get("steps") or []
+                        ],
+                    },
+                    "tool_calls": calls,
+                    "artifacts": [
+                        {
+                            key: artifact.get(key)
+                            for key in (
+                                "artifact_id",
+                                "artifact_type",
+                                "name",
+                                "uri",
+                                "mime_type",
+                            )
+                        }
+                        | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
+                        for artifact in receipt.get("artifacts") or []
+                    ],
+                },
+            }
+        )
+    return view
+
+

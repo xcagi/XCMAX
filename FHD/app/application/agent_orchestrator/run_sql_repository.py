@@ -324,7 +324,7 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
             run.metadata.pop(key, None)
         else:
             run.metadata[key] = copy.deepcopy(prior)
-        if prior is not None or old_owner is not None:
+        if previous is not None and (prior is not None or old_owner is not None):
             # All hierarchy actions publish through the binding CAS; ordinary
             # stale saves cannot erase their calls or free their reservations.
             previous_runtime = previous.metadata.get("xiaox_runtime") or {}
@@ -398,9 +398,12 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
     event = new_events[0]
     contract = previous.metadata["runtime_goal_contract"]
     runtime = previous.metadata.get("xiaox_runtime") or {}
+    proposal = event.data.get("proposal")
+    if not isinstance(proposal, dict):
+        raise ValueError("hierarchy revision requires a proposal mapping")
     expected = revise_hierarchy(
         prior,
-        event.data.get("proposal"),
+        proposal,
         original_goal=contract["request"]["text"],
         calls=runtime.get("calls") or {},
         allowed_actions=runtime.get("allowed_actions"),

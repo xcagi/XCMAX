@@ -27,14 +27,15 @@ export function context(root, env = process.env) {
   assert(Number.isInteger(total) && total > 0, 'FRONTEND_SHARD_TOTAL is required')
   const configFiles = ['vitest.config.js', 'package-lock.json', 'vitest.polyfill.cjs']
   let scope = null
-  if (env.CI_TEST_SCOPE || env.GITHUB_EVENT_NAME === 'pull_request') {
+  if (env.CI_TEST_SCOPE || env.GITHUB_EVENT_NAME === 'pull_request' ||
+    (env.GITHUB_EVENT_NAME === 'push' && !env.GITHUB_REF?.startsWith('refs/tags/'))) {
     const result = spawnSync('python3', [scopeTool, 'read', '--root', path.resolve(root, '../..'), '--lane', 'frontend'], { cwd: root, env, encoding: 'utf8' })
-    requireSuccess(result, 'Verify PR test scope')
+    requireSuccess(result, 'Verify affected test scope')
     scope = JSON.parse(result.stdout)
     assert(scope?.tests?.length, 'Frontend PR scope must contain tests')
   }
   const configurationIdentity = configFiles.map(file => [file, sha256(readRegular(path.join(root, file)))])
-  if (scope) configurationIdentity.push(['pr-scope', scope.sha256])
+  if (scope) configurationIdentity.push([scope.measurement, scope.sha256])
   const configSha = sha256(stableJson(configurationIdentity))
   return { root, expected, version, total, configSha, env, scope }
 }
@@ -117,7 +118,7 @@ export function runShard(ctx, directory) {
     schema: 1, ...ctx.expected, index, total: ctx.total, root: ctx.root,
     vitest_version: ctx.version, config_sha256: ctx.configSha, exit_code: 0,
     full, selected, coverage, outputs,
-    measurement: ctx.scope ? 'pr-scope' : 'full', scope_sha256: ctx.scope?.sha256 ?? null,
+    measurement: ctx.scope?.measurement ?? 'full', scope_sha256: ctx.scope?.sha256 ?? null,
   })
 }
 
@@ -159,14 +160,14 @@ export function mergeShards(ctx, directory, output = '.frontend-merge') {
       '--root', path.resolve(ctx.root, '../..'),
       '--report', path.join(ctx.root, 'coverage/coverage-summary.json'),
       '--output', path.join(output, 'scoped-coverage.json'),
-    ], { cwd: ctx.root, env: ctx.env, stdio: 'inherit' }), 'PR source coverage floors')
+    ], { cwd: ctx.root, env: ctx.env, stdio: 'inherit' }), 'Affected source coverage floors')
   }
   writeJson(path.join(output, 'summary.json'), {
     schema: 1, ...ctx.expected, files: full.length, tests: report.tests.length,
     shards: ctx.total, vitest_version: ctx.version,
     collection_sha256: sha256(stableJson(full)), coverage,
     coverage_summary: summary.total,
-    measurement: ctx.scope ? 'pr-scope' : 'full', scope_sha256: ctx.scope?.sha256 ?? null,
+    measurement: ctx.scope?.measurement ?? 'full', scope_sha256: ctx.scope?.sha256 ?? null,
     global_coverage: !ctx.scope,
   })
 }

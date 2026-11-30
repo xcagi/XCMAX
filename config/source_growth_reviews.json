@@ -28,9 +28,9 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "63d88824b33691f87a4b9a750a309061ecc0b323",
-      "head_blob": "d1419c38dbc1093737bde4b9d381cd0ce433aa72",
+      "head_blob": "80d33c34845d62ee6cdd0bac3ba77ee2d2a91d7b",
       "before_lines": 1420,
-      "after_lines": 1556,
+      "after_lines": 1559,
       "reason": "在原四维状态、模型及原生轮次回执保护中，追加层级计划、根归属、原调用和修订事件的同事务CAS约束；普通陈旧快照不能抹除计划或释放预算。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "仅扩展现有AgentRun保存边界，复用原SQLAlchemy事务和唯一账本，完整提案从原事件重新派生校验，不新增表或任务事实源。",
       "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
@@ -652,9 +652,9 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "048500ef0d2e82322ba1daa4679e8794adb11343",
-      "head_blob": "952dc2f40516f692b0b938b29400ae6993c68501",
+      "head_blob": "197014c04c833b273d7d2af80088c7b5935fcae3",
       "before_lines": 828,
-      "after_lines": 1272,
+      "after_lines": 1273,
       "reason": "在原native生命周期、调用幂等、根预算及发布授权事务中，接入根范围唯一计划、局部版本CAS、真实SQL依赖回执和全祖先预算额度。 本登记为精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "继续复用原AgentRun/call/业务子task及单活跃调用；已提交叶、祖先和已消费依赖不可重解释，未知效果不重发，不增加运行时或资金账本。",
       "validation": "本轮按002实际改动运行27个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。",
