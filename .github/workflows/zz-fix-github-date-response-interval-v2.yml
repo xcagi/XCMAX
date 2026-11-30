@@ -157,14 +157,21 @@ jobs:
           cd FHD
           python scripts/dev/check_net_deletion.py --update --force \
             --reason '共享工程状态时钟按认证响应传输区间消除GitHub Date秒级量化误判并保留超界倒退硬阻断'
+          set +e
           python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          first_preflight_rc=$?
+          set -e
+          echo "first_preflight_rc=$first_preflight_rc"
           cd ..
-          git checkout HEAD -- "$WORKFLOW_PATH"
-          git add -A -- FHD
+          git add -A -- FHD 成都修茈科技有限公司/capabilities
           git diff --cached --check
           if ! git diff --cached --quiet; then
             git commit -m 'chore(ci): record GitHub Date interval repair'
           fi
+          cd FHD
+          python scripts/dev/push_preflight.py --base "$BASE_SHA"
+          cd ..
+          git checkout HEAD -- "$WORKFLOW_PATH"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
 
       - name: Publish under exact branch lease
