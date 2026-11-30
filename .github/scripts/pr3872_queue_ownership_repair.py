@@ -147,12 +147,6 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
         "                                None if needs_verification else current\n"
         "                            ),\n",
     )
-    replace_once(
-        QUEUE,
-        "            observe_queue_time(db, existing, now=now, finished=require_claim)\n",
-        "            if observe_queue_time(db, existing, now=now, finished=require_claim):\n"
-        "                raise ValueError(\"queue activity ownership changed\")\n",
-    )
 
 
 def refresh() -> None:
@@ -160,8 +154,8 @@ def refresh() -> None:
     reviews = payload["reviews"]
     note = (
         " Current repair quarantines historical child-ownership drift as "
-        "needs_verification during lease recovery while retaining fail-closed "
-        "behavior for winning state transitions."
+        "needs_verification during lease recovery while normal transitions "
+        "continue to leave unowned activity unsettled."
     )
     for local in (BUDGET, QUEUE):
         repo_path = local.relative_to(ROOT).as_posix()
