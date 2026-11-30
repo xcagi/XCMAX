@@ -23,6 +23,13 @@ def _isolated_agent_usage_ledger(tmp_path, monkeypatch):
         "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
         lambda *_args: (None, None),
     )
+    # Synthetic actors have no live account catalogue. Preserve the exact
+    # registered schemas at this mocked-dispatch boundary; real scoped schema
+    # and revocation checks remain in test_approval_scope_binding.
+    monkeypatch.setattr(
+        "app.application.capability_catalog.authorized_tool_specs",
+        lambda _context, *, include_aiopen=False, specs=None: specs or {},
+    )
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "model_usage_ledger.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)

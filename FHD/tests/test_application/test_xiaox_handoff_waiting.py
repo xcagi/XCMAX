@@ -164,10 +164,11 @@ def test_two_scanners_enqueue_one_continuation_from_the_same_sql_parent(receipt_
     ready = Barrier(2)
     enqueue = queued_runtime.enqueue_resume
 
-    def race_admission(store, parent, mutation):
+    def race_admission(store, parent, mutation, *, receipt_continuation=False):
         assert parent.run_id == state.parent_id
+        assert receipt_continuation is True
         ready.wait(timeout=10)
-        return enqueue(store, parent, mutation)
+        return enqueue(store, parent, mutation, receipt_continuation=receipt_continuation)
 
     monkeypatch.setattr(queued_runtime, "enqueue_resume", race_admission)
     with ThreadPoolExecutor(max_workers=2) as workers:

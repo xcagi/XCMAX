@@ -679,7 +679,14 @@
         "FHD/tests/test_application/test_xiaox_goal_verifier.py",
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
         "FHD/tests/test_application/test_xiaox_runtime.py",
-        "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py",
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_development.py",
+        "FHD/tests/test_application/test_xiaox_plan_revisions.py"
       ]
     },
     {
@@ -700,6 +707,19 @@
         "FHD/tests/test_application/test_reviewed_query_executor_boundary.py",
         "FHD/tests/test_application/test_enterprise_acceptance.py",
         "FHD/tests/test_application/test_xiaox_plan_revision*.py"
+      ]
+    },
+    {
+      "name": "xiaox-workbook-runtime-shared-fixture",
+      "reason": "The original SQL workbook fixture is shared by native workbook, revision, receipt-recovery and strategy-evidence consumers; retain each real consumer when its task or goal binding changes.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_workbook_runtime.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py"
       ]
     }
   ]

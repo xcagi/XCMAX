@@ -8,6 +8,8 @@ Cover:
 
 from __future__ import annotations
 
+import pytest
+
 from app.application.workflow.checkpointer import WorkflowCheckpointer
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from app.infrastructure.workflow.langgraph_runtime import XCAGILangGraphRuntime as WorkflowEngine
@@ -167,3 +169,50 @@ class TestWorkflowCheckpointList:
         for c in checkpoints:
             assert c["plan_id"] == plan.plan_id
             assert c["executed_nodes"]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("unsettled", ["unknown", "requires_approval", "requires_user_decision"])
+def test_partial_checkpoint_preserves_unsettled_receipt_on_resume(parallel, unsettled):
+    def read_node(name, dependencies=()):
+        return WorkflowNode(
+            node_id=name,
+            tool_id="business_db",
+            action="read",
+            params={"entity": "products", "keyword": name},
+            risk="low",
+            idempotent=True,
+            depends_on=list(dependencies),
+        )
+
+    nodes = [read_node("good")]
+    if unsettled != "unknown":
+        nodes.append(read_node("failed"))
+    nodes.extend([read_node("unsettled"), read_node("dependent", ["unsettled"])])
+    plan = PlanGraph(plan_id="unsettled-resume", intent="test", nodes=nodes)
+    cp = WorkflowCheckpointer()
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        if name == "failed":
+            return {"success": False, "error_code": "business_rule"}
+        if name == "unsettled":
+            if unsettled == "unknown":
+                return {"success": False, "outcome": "unknown", "reconciliation_required": True}
+            return {"success": True, unsettled: True}
+        return {"success": True}
+
+    first = WorkflowEngine(dispatch).run(plan, checkpointer=cp, parallel=parallel, max_retries=0)
+    assert not first.success
+    checkpoint = cp.latest_checkpoint(plan.plan_id)
+    retained = checkpoint["runtime_context"]["node_outputs"]
+    assert retained["good"]["success"] is True
+    assert "unsettled" in retained
+    calls = []
+    resumed = WorkflowEngine(lambda *args: calls.append(args) or {"success": True}).resume_run(
+        plan, checkpoint["checkpoint_id"], checkpointer=cp, parallel=parallel
+    )
+    assert not resumed.success
+    assert calls == []
+    assert not WorkflowEngine(dispatch).replay_run(plan.plan_id, checkpointer=cp).success
+    assert resumed.final_context["node_outputs"]["unsettled"] == retained["unsettled"]
