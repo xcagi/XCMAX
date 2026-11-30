@@ -7,12 +7,19 @@ from typing import Any
 
 import pytest
 
-from app.services import work_order_gate
-from app.services import work_order_ssot as wo
+from app.domain.shared_services import gate as work_order_gate
+from app.domain.shared_services import ssot as wo
 
 
 @pytest.fixture
 def isolated_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for key in (
+        "WORK_ORDER_MARKET_BASE",
+        "WORK_ORDER_MARKET_URL",
+        "WORK_ORDER_MARKET_TOKEN",
+        "MARKET_ADMIN_TOKEN",
+    ):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("WORK_ORDER_SSOT_DIR", str(tmp_path))
     monkeypatch.setattr(wo, "_STORE_DIR", tmp_path)
     monkeypatch.setattr(wo, "_EVENTS_FILE", tmp_path / "work_orders.jsonl")
@@ -61,6 +68,7 @@ _FIXTURE_RESPONSE: dict[str, dict[str, Any]] = {
         "ok": True,
     },
     "/api/work-orders/WO-abcdef123456": {
+        "wo_id": "WO-abcdef123456",
         "history": [
             {
                 "event": "gate",
@@ -168,6 +176,124 @@ class TestRemoteFallback:
         assert result["created"] is True
         assert "remote" not in result
         assert wo.list_work_orders() != []
+
+
+@pytest.fixture
+def cached_gate(isolated_store: Path) -> tuple[str, bytes]:
+    wo_id = wo.upsert_candidate(source="gate-test", dedup_key="cached-gate", reason="r")["wo_id"]
+    assert work_order_gate.record_gate(wo_id, "diagnosis", "DIAGNOSED")["ok"]
+    return wo_id, isolated_store.read_bytes()
+
+
+class TestSharedGateAuthority:
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            "unavailable",
+            "empty",
+            "wrong_id",
+            "missing_id",
+            "bad_history",
+            "bad_event",
+            "empty_gate",
+            "bad_ref",
+            "conflicting_status",
+            "conflicting_gate",
+            "missing_status",
+        ],
+    )
+    def test_unknown_shared_receipt_cannot_reuse_local_pass(
+        self, cached_gate, isolated_store, monkeypatch, failure
+    ):
+        wo_id, original = cached_gate
+        view = {
+            "wo_id": wo_id,
+            "history": [
+                {
+                    "event": "gate",
+                    "ref": {
+                        "gate": "diagnosis",
+                        "gate_status": "DIAGNOSED",
+                    },
+                }
+            ],
+        }
+        if failure == "empty":
+            view = {}
+        elif failure == "wrong_id":
+            view["wo_id"] = "WO-000000000000"
+        elif failure == "missing_id":
+            del view["wo_id"]
+        elif failure == "bad_history":
+            view["history"] = {"diagnosis": "DIAGNOSED"}
+        elif failure == "bad_event":
+            view["history"].append(None)
+        elif failure == "empty_gate":
+            view["history"].append({"event": "gate", "ref": {}})
+        elif failure == "bad_ref":
+            view["history"].append({"event": "gate", "ref": []})
+        elif failure == "conflicting_status":
+            view["history"][0]["gate_status"] = "rejected"
+        elif failure == "conflicting_gate":
+            view["history"][0]["gate"] = "other"
+        elif failure == "missing_status":
+            del view["history"][0]["ref"]["gate_status"]
+
+        def request(*_args, **_kwargs):
+            if failure == "unavailable":
+                raise wo._RemoteUnavailable()
+            return view
+
+        monkeypatch.setattr(wo, "_remote_enabled", lambda: True)
+        monkeypatch.setattr(wo, "_remote_request", request)
+        assert work_order_gate.gate_receipts(wo_id) == {}
+        assert isolated_store.read_bytes() == original
+
+    @pytest.mark.parametrize("url_key", ["WORK_ORDER_MARKET_BASE", "WORK_ORDER_MARKET_URL"])
+    @pytest.mark.parametrize("failure", ["no_token", "no_transport"])
+    def test_configured_shared_host_cannot_become_local(
+        self, cached_gate, isolated_store, monkeypatch, url_key, failure
+    ):
+        wo_id, original = cached_gate
+        monkeypatch.setenv(url_key, "https://market.test")
+        if failure == "no_transport":
+            monkeypatch.setenv("WORK_ORDER_MARKET_TOKEN", "test-only-token")
+            monkeypatch.setattr(wo, "urllib", None)
+        assert not wo._remote_enabled()
+        assert work_order_gate.gate_receipts(wo_id) == {}
+        result = work_order_gate.record_gate(wo_id, "owner", "approved")
+        assert result == {"ok": False, "reason": "remote_unavailable", "wo_id": wo_id}
+        assert isolated_store.read_bytes() == original
+
+    def test_shared_rejection_wins_over_cached_pass(self, cached_gate, monkeypatch):
+        wo_id, _ = cached_gate
+        monkeypatch.setattr(wo, "_remote_enabled", lambda: True)
+        monkeypatch.setattr(
+            wo,
+            "_remote_request",
+            lambda *_: {
+                "wo_id": wo_id,
+                "history": [
+                    {
+                        "event": "gate",
+                        "ref": {
+                            "gate": "diagnosis",
+                            "gate_status": "rejected",
+                            "evidence": {},
+                        },
+                    }
+                ],
+            },
+        )
+        assert work_order_gate.gate_receipts(wo_id)["diagnosis"]["gate_status"] == "rejected"
+
+    def test_unconfigured_local_authority_remains_usable(self, cached_gate, monkeypatch):
+        wo_id, _ = cached_gate
+        monkeypatch.setenv("MARKET_ADMIN_TOKEN", "unrelated-market-token")
+        assert not wo._remote_enabled()
+        assert work_order_gate.gate_receipts(wo_id)["diagnosis"]["gate_status"] == "DIAGNOSED"
+        assert work_order_gate.record_gate(wo_id, "owner", "approved")["ok"]
+        assert work_order_gate.gate_receipts(wo_id)["owner"]["gate_status"] == "approved"
 
 
 class TestRemoteHttpRealPath:

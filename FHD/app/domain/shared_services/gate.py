@@ -19,14 +19,23 @@ session cookie 或用户原文。落盘走 ``work_order_ssot`` 的同一把文�
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any
 
-from app.services import work_order_ssot as ssot
+from app.domain.shared_services import ssot
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["attach_issue", "gate_receipts", "record_gate"]
+
+
+def _shared_authority_required() -> bool:
+    """A configured shared host cannot silently become local when credentials fail."""
+    return ssot._remote_enabled() or any(
+        str(os.environ.get(name) or "").strip()
+        for name in ("WORK_ORDER_MARKET_BASE", "WORK_ORDER_MARKET_URL")
+    )
 
 
 def _append_checked(wo_id: str, event: dict[str, Any]) -> dict[str, Any]:
@@ -79,7 +88,9 @@ def record_gate(
     if not name:
         return {"ok": False, "reason": "empty_gate", "wo_id": wo_id}
     gate_status = str(status or "")
-    if ssot._remote_enabled():
+    if _shared_authority_required():
+        if not ssot._remote_enabled():
+            return {"ok": False, "reason": "remote_unavailable", "wo_id": wo_id}
         try:
             remote = ssot._remote_request(
                 "POST",
@@ -126,17 +137,40 @@ def record_gate(
 
 def gate_receipts(wo_id: str) -> dict[str, dict[str, Any]]:
     """按闸门名取最近一次收据（后写覆盖先写），供 fail-closed 判定。"""
-    if ssot._remote_enabled():
-        view = ssot.get_work_order(wo_id)
+    if not ssot._WO_ID_RE.fullmatch(str(wo_id or "")):
+        return {}
+    shared = _shared_authority_required()
+    if shared:
+        if not ssot._remote_enabled():
+            logger.warning("shared work_order gate credentials unavailable: %s", wo_id)
+            return {}
+        try:
+            view = ssot._remote_request("GET", f"/api/work-orders/{wo_id}")
+        except ssot._RemoteUnavailable:
+            logger.warning("shared work_order gate lookup unavailable: %s", wo_id)
+            return {}
+        if not isinstance(view, dict) or view.get("wo_id") != wo_id:
+            return {}
     else:
         view = ssot._fold(ssot._load_events()).get(wo_id)
-    if view is None:
+    history = view.get("history") if isinstance(view, dict) else None
+    if not isinstance(history, list) or any(not isinstance(rec, dict) for rec in history):
         return {}
     out: dict[str, dict[str, Any]] = {}
-    for rec in view.get("history") or []:
+    for rec in history:
         if rec.get("event") != "gate":
             continue
         ref = rec.get("ref") if isinstance(rec.get("ref"), dict) else {}
+        if shared:
+            if "ref" in rec and not isinstance(rec["ref"], dict):
+                return {}
+            for field in ("gate", "gate_status"):
+                values = [item[field] for item in (rec, ref) if field in item]
+                if not values or any(
+                    not isinstance(value, str) or not value.strip() or value != values[0]
+                    for value in values
+                ):
+                    return {}
         gate_name = str(rec.get("gate") or ref.get("gate") or "")
         if not gate_name:
             continue
