@@ -247,10 +247,13 @@ def _hierarchy_feedback(binding: Any, rows: list[dict[str, Any]]) -> dict[str, A
     pending = [
         key
         for key, node in hierarchy["nodes"].items()
-        if not node["child_node_ids"] and node["state"] != "verified"
+        if not node["child_node_ids"]
+        and node["state"] != "verified"
+        and not node.get("replacement_node_id")
     ]
     return {
         "feedback": "原任务层级尚未完成。调用 task_plan_read 和 task_plan_revise 按需细化或修订未执行目标，"
+        "已证实没有业务效果的失败可保留原节点并用 replacements 关联替代节点；"
         "用 pending_goal_node_ids 按节点读取完整目标，按 next_offset 翻页；"
         "通过原工具入口执行就绪原子目标，仅在全部回执核验后提交完整结果。",
         "hierarchy_digest": hierarchy["hierarchy_digest"],
@@ -1051,6 +1054,20 @@ async def run_xiaox_agent(
                     record_user_feedback(run, run.events[-1])
 
             mutate(answer)
+
+        if any(
+            row.get("state") in {"prepared", "waiting"}
+            for row in (binding.run.metadata.get("runtime_migrations") or {}).values()
+        ):
+            from app.infrastructure.xiaox.plan_migrations import resume_pending_plan_migration
+            from app.infrastructure.xiaox.tools import XiaoxToolBridge
+
+            # Recover the original handoff before another metered model request
+            # changes its frozen resource facts. Restore the same host actor;
+            # current authority, controls and plan are rechecked inside SQL.
+            recovery_bridge = tool_bridge or XiaoxToolBridge(store, run_id=run_id)
+            with store.scope(grant.mcp_token, "mcp") as current:
+                binding = resume_pending_plan_migration(recovery_bridge, current)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
             # A control command can arrive after the answer was committed but

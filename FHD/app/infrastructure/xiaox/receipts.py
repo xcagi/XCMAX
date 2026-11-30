@@ -12,6 +12,7 @@ from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, tool_call_from_dict
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.tool_permission import redact
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES,
     WAITING_STATES,
@@ -311,6 +312,22 @@ def read_call_receipt(
         or (child.metadata.get("task_context") or {}).get("task_id") != call["child_task_id"]
     ):
         raise XiaoxBindingError("owner_changed", "业务回执不属于当前运行范围")
+    # Unknown outcomes still belong to one frozen operation. Validate before
+    # reading costs or projecting any payload, including interrupted receipts.
+    nodes = (child.metadata.get("plan") or {}).get("nodes") or []
+    if len(nodes) != 1 or len(child.steps) != 1:
+        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
+    node, step = nodes[0], child.steps[0]
+    if (
+        canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
+        != call.get("fingerprint")
+        or node.get("node_id") != step.node_id
+        or node.get("tool_id") != step.tool_id
+        or node.get("action") != step.action
+        or node.get("params") != step.params
+        or list(node.get("depends_on") or []) != step.depends_on
+    ):
+        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
     outputs = [step.output for step in child.steps] + [record.output for record in child.tool_calls]
     total_cost = max(
         int(child.metadata.get("ai_cost_units_total") or 0),
@@ -343,7 +360,12 @@ def read_call_receipt(
             and record.call_id not in pending_calls
             and (
                 record.output.get("success") is True
-                or (child.status in {"blocked", "failed"} and execution is None)
+                or (
+                    child.status
+                    in (AGENT_TERMINAL_STATES - {"completed", "succeeded"})
+                    | {"blocked", "paused", "unknown"}
+                    and execution is None
+                )
             )
             for record in child.tool_calls
         )
@@ -368,20 +390,6 @@ def read_call_receipt(
             "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
             "call_receipts": project_call_receipts(child),
         }
-    nodes = (child.metadata.get("plan") or {}).get("nodes") or []
-    if len(nodes) != 1 or len(child.steps) != 1:
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    node, step = nodes[0], child.steps[0]
-    if (
-        canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
-        != call["fingerprint"]
-        or node.get("node_id") != step.node_id
-        or node.get("tool_id") != step.tool_id
-        or node.get("action") != step.action
-        or node.get("params") != step.params
-        or list(node.get("depends_on") or []) != step.depends_on
-    ):
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
     latest = {record.step_id: record for record in child.tool_calls}
     completed_steps = [step for step in child.steps if step.status != "skipped"]
     verified = (
@@ -461,6 +469,7 @@ def read_call_receipt(
         "clarification": clarification,
         "retryable": False,
         "reconciliation_required": False,
+        "definitive_failure": status == "failed" and execution is not None,
         **({"execution": execution} if execution is not None else {}),
         "message": message,
         "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],

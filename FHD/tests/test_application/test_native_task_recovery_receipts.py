@@ -398,11 +398,22 @@ def test_retry_queue_failure_rolls_back_receipt_and_terminal_transition(trusted_
     assert queue.get(original.run_id).to_dict() == execution
 
 
-def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor):
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        {"backend": "langgraph", "schema_version": 999},
+        {"backend": "langgraph", "schema_version": True, "thread_id": "agent:" + "0" * 64},
+        {"backend": "langgraph", "schema_version": 1.0, "thread_id": "agent:" + "0" * 64},
+        {"backend": "langgraph", "schema_version": 1},
+        {"backend": "langgraph", "schema_version": 1, "thread_id": "agent:broken"},
+    ],
+    ids=["future-version", "boolean-version", "float-version", "missing-thread", "bad-thread"],
+)
+def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor, checkpoint):
     actor = trusted_actor(role="admin")
     repository, _ = _repositories(actor)
     run = _run(actor)
-    run.metadata["checkpoint"] = {"backend": "langgraph", "schema_version": 999}
+    run.metadata["checkpoint"] = checkpoint
     repository.save(run)
     calls = []
     service = AgentOrchestrator(
@@ -417,10 +428,7 @@ def test_unknown_checkpoint_version_fails_before_tool_dispatch(trusted_actor):
     assert "任务检查点版本不受支持" not in json.dumps(stored.to_dict(), ensure_ascii=False)
     assert stored.tool_calls == [] and all(step.status == "pending" for step in stored.steps)
     assert service.execute_dispatched_run(run.run_id, recovered=True).to_dict() == stored.to_dict()
-    assert repository.get(run.run_id).metadata["checkpoint"] == {
-        "backend": "langgraph",
-        "schema_version": 999,
-    }
+    assert repository.get(run.run_id).metadata["checkpoint"] == checkpoint
     assert calls == []
 
 

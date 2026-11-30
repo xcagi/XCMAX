@@ -295,7 +295,10 @@ def goal_evidence_snapshot(
     answers: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deduplicate aliases while binding complete receipts, including failed attempts."""
+    from app.domain.task_lifecycle.execution_migration import no_effect_repair_sources
+
     contract = validate_goal_contract(contract)
+    repaired = no_effect_repair_sources(rows)
     evidence: dict[str, dict[str, Any]] = {}
     tasks: dict[str, str] = {}
     effects: dict[str, str] = {}
@@ -314,7 +317,16 @@ def goal_evidence_snapshot(
             "state": row.get("state"),
             "created_at": row.get("created_at"),
             "receipt": receipt,
+            **(
+                {
+                    "goal_node_id": row.get("goal_node_id"),
+                    "repair_source_node_ids": row.get("repair_source_node_ids", []),
+                }
+                if child in repaired or row.get("repair_source_node_ids")
+                else {}
+            ),
         }
+        tracks_effect = not item["read_only"] and child not in repaired
         if (
             not child
             or not task
@@ -324,12 +336,12 @@ def goal_evidence_snapshot(
             or receipt.get("task_id") != task
             or tasks.get(task, child) != child
             or (child in evidence and evidence[child] != item)
-            or (not item["read_only"] and fingerprint in effects and effects[fingerprint] != child)
+            or (tracks_effect and fingerprint in effects and effects[fingerprint] != child)
         ):
             conflicts.append(child or task or "missing_child_identity")
         else:
             evidence[child], tasks[task] = item, child
-            if not item["read_only"]:
+            if tracks_effect:
                 effects[fingerprint] = child
     snapshot = {
         "goal_digest": contract["digest"],

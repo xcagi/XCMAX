@@ -30,6 +30,13 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 @pytest.fixture
 def admin_employee(monkeypatch, trusted_actor):
+    from collections import OrderedDict
+
+    from app.utils.resilience import rate_limiter
+
+    # Each case owns a new database but reuses tenant 7. Keep tool health local
+    # to that case; repeated requests still share its original circuit state.
+    monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
     actor = trusted_actor(user_id=17, role="admin")
     factory = actor.factory
     repository = SQLAlchemyAgentRunRepository(session_factory=factory)

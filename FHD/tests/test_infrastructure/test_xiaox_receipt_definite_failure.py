@@ -10,6 +10,7 @@ import pytest
 from app.application.agent_orchestrator import result_verification
 from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.infrastructure.xiaox import receipts
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
@@ -69,6 +70,7 @@ def test_no_effect_receipt_requires_original_frozen_binding(monkeypatch):
     ],
 )
 def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
+    operation = {"tool_id": "customers", "action": "ensure_exists", "params": {}}
     step = AgentStep("write", "customers", "ensure_exists", status="failed", output=output)
     record = ToolCall(
         step.step_id, step.node_id, step.tool_id, step.action, status="failed", output=output
@@ -81,6 +83,7 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
         metadata={
             "runtime_context": {"tenant_id": "tenant", "parent_run_id": "parent"},
             "task_context": {"task_id": "task"},
+            "plan": {"nodes": [{"node_id": "write", "depends_on": [], **operation}]},
         },
         steps=[step],
         tool_calls=[record],
@@ -90,7 +93,7 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
     monkeypatch.setattr(
         result_verification,
         "summarize_verification",
-        lambda run: {"accepted": False, "status": "inconclusive"},
+        lambda run: {"accepted": False, "status": "inconclusive", "steps": []},
     )
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = child
@@ -99,7 +102,12 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
     result = receipts.read_call_receipt(
         XiaoxBindingStore(repository),
         binding,
-        {"child_task_id": "task", "child_run_id": "original"},
+        {
+            "child_task_id": "task",
+            "child_run_id": "original",
+            "fingerprint": canonical_digest(operation),
+            **operation,
+        },
     )
     assert result["status"] == "unknown"
     assert result["retryable"] is False

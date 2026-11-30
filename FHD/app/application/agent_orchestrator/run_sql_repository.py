@@ -378,6 +378,7 @@ def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, ca
                     "hierarchy_parent_node_id",
                     "narrowed_allowed_actions",
                     "context_keys",
+                    "repair_source_node_ids",
                     "fingerprint",
                     "child_task_id",
                 )
@@ -439,6 +440,9 @@ def preserve_run_evidence(
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     _validate_run_status(run.status)
     _preserve_hierarchy_evidence(run, previous, cas=allow_planning_replacement)
+    from app.infrastructure.xiaox.plan_migrations import preserve_migration_evidence
+
+    preserve_migration_evidence(run, previous, cas=allow_planning_replacement)
     if previous is None:
         if allow_verified_xiaox_recovery or allow_checkpoint_recovery:
             raise ValueError("恢复投影必须绑定已存在的原任务")

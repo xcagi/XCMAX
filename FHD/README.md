@@ -34,6 +34,8 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 
 ## 开源组件选型
 
+执行迁移沿用本节固定的 SQLAlchemy、LangGraph 和 Codex SDK，并复用 [Pydantic 2.13.5](https://github.com/pydantic/pydantic)（MIT）校验合同。原任务先持久准备记录、冻结受影响的新派发，再以原 SQL CAS 同时激活计划和迁移回执；续跑在新模型请求前恢复交接。前向修复保留原失败节点，仅凭原 SQL 冻结回执证明未产生效果时允许显式替代，原目标继续独立验收。通用编排组件不掌握宿主的租户、审批及业务效果证据，新增代码只表达这些准入和继承规则；详细范围见[流程 SSOT §13](docs/architecture/PROCESS_FLOW_SSOT.md#13-执行迁移与生命连续性)。
+
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
 模型和工具统一回读 `xcagi.call-receipt.v1`：已授权任务 API 与 Xiaox 原业务回执的 `call_receipts` 从上述 SQL 原记录派生，包含 task/run/step/call/request、租户、尝试、执行、独立核验、用量、时序及原记录摘要。预留或未决模型请求也可读；缺少计量为 `null`，不假设零消耗。执行完成不替代业务核验，未知结果不重放；投影视图不授予重试权限、不写第二份账本，也不进入原快照 CAS。相同原调用按身份去重并保留终态，不按用量相似性合并。此适配只表达宿主授权和证据语义，继续复用既有 SQLAlchemy 事务与结果核验器，版本和许可不变。

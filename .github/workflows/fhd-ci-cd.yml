@@ -170,6 +170,8 @@ jobs:
             tests/test_application/test_agent_state_snapshot.py \
             tests/test_application/test_xiaox_lifecycle.py \
             tests/test_application/test_xiaox_hierarchy_binding.py \
+            tests/test_application/test_xiaox_plan_migrations.py \
+            tests/test_application/test_xiaox_migration_storage.py \
             tests/test_application/test_task_execution_repository.py \
             tests/test_application/test_task_event_durability.py \
             tests/test_application/test_task_dispatcher.py \

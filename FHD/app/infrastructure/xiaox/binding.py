@@ -552,9 +552,15 @@ class XiaoxBindingStore:
     def _validate_current(
         self, run: AgentRun, metadata: dict[str, Any], generation: int | None
     ) -> None:
+        self._validate_control(run)
+        self._validate_grant(run, metadata, generation)
+        self._validate_authority(run, metadata)
+
+    @staticmethod
+    def _validate_grant(run: AgentRun, metadata: dict[str, Any], generation: int | None) -> None:
+        """Recheck the original grant inside an execution admission transaction."""
         from app.application.agent_runtime.verification_budget import phase_deadline
 
-        self._validate_control(run)
         if metadata.get("revoked"):
             code = str(metadata.get("close_reason") or "token_invalid")
             raise XiaoxBindingError(code, "运行授权已结束")
@@ -566,7 +572,6 @@ class XiaoxBindingStore:
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         if generation is not None and metadata.get("generation") != generation:
             raise XiaoxBindingError("token_invalid", "运行授权已被更新")
-        self._validate_authority(run, metadata)
 
     def authenticate(self, token: str, audience: str = "mcp") -> XiaoxBinding:
         if audience not in _AUDIENCES or not isinstance(token, str) or len(token) > 512:
@@ -806,121 +811,14 @@ class XiaoxBindingStore:
         generation: int,
         validator: Callable[[XiaoxBinding, dict[str, Any]], None] | None = None,
     ) -> XiaoxBinding:
-        """Commit one model-proposed refinement in the original run's SQL CAS."""
-        from pydantic import ValidationError
-
-        from app.domain.task_lifecycle.hierarchy import (
-            HierarchyError,
-            HierarchyRevision,
-            revise_hierarchy,
+        from app.infrastructure.xiaox.plan_migrations import (
+            commit_plan_revision,
+            prepare_plan_revision,
         )
 
-        try:
-            normalized = HierarchyRevision.model_validate(proposal).model_dump(mode="json")
-        except ValidationError as exc:
-            raise XiaoxBindingError("hierarchy_invalid", "任务分解修订不符合当前合同") from exc
-
-        def own_root(db: Any, run: AgentRun, metadata: dict[str, Any], current: bool) -> None:
-            from app.db.models.agent import AgentRunRecord
-
-            error = self.publication_error_in_session(
-                db, run, metadata, generation=generation, credential_current=current
-            )
-            if error is not None:
-                raise error
-            root = run
-            for _ in range(16):
-                parent_id = (root.metadata.get("runtime_context") or {}).get("parent_run_id")
-                if not parent_id:
-                    break
-                record = db.get(AgentRunRecord, parent_id, populate_existing=True)
-                parent = self.repository._record_to_run(record) if record is not None else None
-                if parent is None:
-                    raise XiaoxBindingError("owner_changed", "原父任务不可核验")
-                if parent.metadata.get("runtime_hierarchy"):
-                    raise XiaoxBindingError(
-                        "hierarchy_owned_by_ancestor", "请由原父任务细化同一目标树，不能另建分解树"
-                    )
-                root = parent
-            owner = root.metadata.get("runtime_hierarchy_owner_run_id")
-            if owner not in (None, run.run_id):
-                raise XiaoxBindingError(
-                    "hierarchy_owned_by_ancestor", "同一根任务已有层级计划，请继续原目标树"
-                )
-            context_root = (run.metadata.get("runtime_context") or {}).get("root_run_id")
-            task_root = (run.metadata.get("task_context") or {}).get("root_run_id")
-            if root.run_id != run.run_id and context_root in (None, "") and task_root in (None, ""):
-                raise XiaoxBindingError("owner_changed", "后代任务缺少原根任务身份，不能另立根目标")
-            if context_root not in (None, "", root.run_id) or task_root not in (
-                None,
-                "",
-                root.run_id,
-            ):
-                raise XiaoxBindingError("owner_changed", "根任务身份与原 SQL 父子关联不一致")
-            if owner is None:
-                original = copy.deepcopy(root)
-                root.metadata["runtime_hierarchy_owner_run_id"] = run.run_id
-                root.add_event(
-                    "runtime.hierarchy.owner",
-                    data={"root_run_id": root.run_id, "owner_run_id": run.run_id},
-                )
-                if root is not run and not self.repository.save_if_unchanged_in_session(
-                    db, root, original
-                ):
-                    raise XiaoxBindingError(
-                        "hierarchy_version_conflict", "原根任务已变化，请重新读取"
-                    )
-
-        def revise(run: AgentRun, metadata: dict[str, Any]) -> None:
-            if metadata.get("active_phase") == "verification":
-                raise XiaoxBindingError("verification_only", "独立核验阶段不能修改任务分解")
-            if metadata.get("waiting_input"):
-                raise XiaoxBindingError("waiting_user", "请先补充原任务所需信息")
-            self._validate_goal(run, metadata)
-            contract = run.metadata.get("runtime_goal_contract")
-            if not isinstance(contract, dict):
-                raise XiaoxBindingError("goal_required", "原任务缺少持久目标合同")
-            previous = run.metadata.get("runtime_hierarchy")
-            if previous and any(
-                revision.get("proposal") == normalized for revision in previous.get("revisions", [])
-            ):
-                # A lost commit response must return the committed current tree,
-                # never repeat the patch or consume another plan version.
-                return
-            try:
-                plan = revise_hierarchy(
-                    previous,
-                    normalized,
-                    original_goal=contract["request"]["text"],
-                    calls=metadata.get("calls") or {},
-                    allowed_actions=metadata.get("allowed_actions"),
-                    budget_units=run.metadata.get("ai_cost_budget_units"),
-                )
-            except HierarchyError as exc:
-                raise XiaoxBindingError(exc.code, str(exc)) from exc
-            plan.update(
-                owner_run_id=run.run_id,
-                root_run_id=(run.metadata.get("task_context") or {}).get("root_run_id")
-                or (run.metadata.get("runtime_context") or {}).get("root_run_id")
-                or run.run_id,
-                goal_contract_digest=contract["digest"],
-            )
-            if validator is not None:
-                validator(XiaoxBinding(run), plan)
-            run.metadata["runtime_hierarchy"] = plan
-            run.add_event(
-                "runtime.hierarchy.revised",
-                "原任务层级计划已持久化",
-                {
-                    "version": plan["version"],
-                    "proposal": normalized,
-                    "previous_digest": canonical_digest(previous),
-                    "plan_digest": canonical_digest(plan),
-                },
-            )
-
-        return self.update(
-            run_id, revise, generation=generation, guard=own_root, skip_unchanged=True
+        prepare_plan_revision(self, run_id, proposal, generation=generation, validator=validator)
+        return commit_plan_revision(
+            self, run_id, proposal, generation=generation, validator=validator
         )
 
     def claim_call(
@@ -958,6 +856,8 @@ class XiaoxBindingStore:
         def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal created
             created = False
+            operation_task_id, legacy_task_id = child_task_id, renamed_task_id
+            repair_sources = []
             if metadata.get("active_phase") == "verification":
                 raise XiaoxBindingError("verification_only", "独立核验阶段不能派发业务工具")
             if metadata.get("waiting_input"):
@@ -1018,8 +918,27 @@ class XiaoxBindingStore:
                     )
                 except HierarchyError as exc:
                     raise XiaoxBindingError(exc.code, str(exc)) from exc
+                repair_sources = node.get("repair_sources", [])
+                if repair_sources:
+                    if not read_only and any(
+                        row["fingerprint"] == fingerprint
+                        and row.get("goal_node_id") not in repair_sources
+                        for row in calls.values()
+                    ):
+                        raise XiaoxBindingError(
+                            "hierarchy_call_conflict", "替代节点不能重放其他目标已登记的业务效果"
+                        )
+                    # This explicit forward-repair attempt follows a proved
+                    # no-effect rejection. Keep its lineage and original failed
+                    # call, while retries of this new node share one identity.
+                    repair = canonical_digest(
+                        [run_id, fingerprint, "repair", goal_node_id, repair_sources]
+                    )
+                    operation_task_id = legacy_task_id = f"codex_{repair[:40]}"
             matches = [
-                c for c in calls.values() if c["child_task_id"] in (child_task_id, renamed_task_id)
+                c
+                for c in calls.values()
+                if c["child_task_id"] in (operation_task_id, legacy_task_id)
             ]
             if len({c["child_task_id"] for c in matches}) > 1 or any(
                 c["fingerprint"] != fingerprint for c in matches
@@ -1038,6 +957,15 @@ class XiaoxBindingStore:
                     )
                 calls[call_id] = copy.deepcopy(matches[0])
                 return
+            from app.domain.task_lifecycle.execution_migration import (
+                MigrationError,
+                assert_dispatch_unfrozen,
+            )
+
+            try:
+                assert_dispatch_unfrozen(run.metadata.get("runtime_migrations") or {}, goal_node_id)
+            except MigrationError as exc:
+                raise XiaoxBindingError(exc.code, str(exc)) from exc
             level = (run.metadata.get("runtime_context") or {}).get("execution_autonomy_level")
             # Isolated file outputs retain write receipts and reservations, but
             # they do not spend the enterprise's business mutation allowance.
@@ -1112,10 +1040,16 @@ class XiaoxBindingStore:
                     consumed = int(row.get("accounted_cost_units") or 0) + int(
                         row.get("reservation_units") or 0
                     )
-                    while prior_node_id and prior_node_id in plan_nodes:
-                        if prior_node_id in remaining:
-                            remaining[prior_node_id] -= consumed
-                        prior_node_id = plan_nodes[prior_node_id]["parent_node_id"]
+                    scopes = [prior_node_id, *(row.get("repair_source_node_ids") or [])]
+                    charged = set()
+                    while scopes:
+                        scope = scopes.pop()
+                        if not scope or scope not in plan_nodes or scope in charged:
+                            continue
+                        charged.add(scope)
+                        if scope in remaining:
+                            remaining[scope] -= consumed
+                        scopes.append(plan_nodes[scope]["parent_node_id"])
                 node_budget = max(0, min(remaining.values()))
                 if cost_units > node_budget:
                     raise XiaoxBindingError("budget_exceeded", "子目标预算不足，未创建业务任务")
@@ -1131,7 +1065,7 @@ class XiaoxBindingStore:
                 "tool_id": tool_id,
                 "action": action,
                 "params": copy.deepcopy(params),
-                "child_task_id": child_task_id,
+                "child_task_id": operation_task_id,
                 "child_run_id": "",
                 "state": "claimed",
                 "receipt": {},
@@ -1144,6 +1078,7 @@ class XiaoxBindingStore:
                 "reservation_state": "held",
                 "accounted_cost_units": 0,
                 "budget_units": capacity,
+                **({"repair_source_node_ids": repair_sources} if repair_sources else {}),
                 **(
                     {
                         "goal_node_id": goal_node_id,

@@ -222,6 +222,7 @@ def mcp_tool_definitions(
                     "提交模型自主选择的局部层级分解；expected_version 来自 task_plan_read。"
                     "替换指定父目标的直接子节点，保留其他分支及已执行节点；"
                     "需求 source 必须引用原始目标原文。按需递归，无最少三个任务限制。"
+                    "保留原失败节点；原回执证明没有业务效果时，可用 replacements 显式关联新替代节点。"
                     "只提交计划，实际动作仍使用 execute_action/execute_employee 和 goal_node_id。"
                 ),
                 input_schema=HierarchyRevision.model_json_schema(),

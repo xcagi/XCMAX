@@ -243,6 +243,18 @@ class XiaoxToolBridge:
                 raise XiaoxBindingError("unknown_tool", "工具不属于当前运行接口")
             if name == "execute_action" and isinstance(arguments.get("params"), dict):
                 self.action_parameters(arguments)
+            # Receipt reads and user input remain available during handoff.
+            # Resume the original prepared proposal before admitting new work.
+            if name in {
+                "execute_action",
+                "execute_employee",
+                "task_plan_read",
+                "task_plan_revise",
+                *DIRECT_ACTION_TOOLS,
+            }:
+                from app.infrastructure.xiaox.plan_migrations import resume_pending_plan_migration
+
+                binding = resume_pending_plan_migration(self, binding)
             binding = self.store.admit_tool_invocation(
                 binding.run_id, name, arguments, generation=binding.metadata["generation"]
             )

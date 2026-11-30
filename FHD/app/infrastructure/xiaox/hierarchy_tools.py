@@ -39,10 +39,15 @@ def invoke_plan_tool(
         hierarchy_snapshot,
         hierarchy_view,
     )
+    from app.infrastructure.xiaox.plan_migrations import migration_view
 
     if name == "task_plan_read" and arguments.keys() - {"node_id", "offset", "limit"}:
         raise XiaoxBindingError("invalid_arguments", "读取目标树不接受任务或身份参数")
     try:
+        bridge.store.receipt_snapshot(binding.run_id)
+        binding = bridge.store.check_current(
+            binding.run_id, generation=binding.metadata["generation"]
+        )
         if name == "task_plan_revise":
             binding = bridge.store.revise_hierarchy(
                 binding.run_id,
@@ -52,7 +57,6 @@ def invoke_plan_tool(
                     bridge, current, plan
                 ),
             )
-        bridge.store.receipt_snapshot(binding.run_id)
         binding = bridge.store.check_current(
             binding.run_id, generation=binding.metadata["generation"]
         )
@@ -73,6 +77,7 @@ def invoke_plan_tool(
         "planning_only": True,
         "original_goal": binding.run.metadata["runtime_goal_contract"]["request"]["text"],
         "hierarchy": view,
+        "migrations": migration_view(binding.run),
         "resources": {
             "budget_units": binding.run.metadata.get("ai_cost_budget_units"),
             "spent_units": binding.run.metadata.get("ai_cost_units_total", 0),

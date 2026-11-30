@@ -11,9 +11,17 @@ import unicodedata
 from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Any, Literal, NoReturn
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationError,
+    model_serializer,
+)
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 
 PROTOCOL = "xcmax.hierarchy.v1"
 MAX_DEPTH = 8
@@ -87,6 +95,14 @@ class HierarchyRevision(_Contract):
     benefit_reason: str = Field(default="", max_length=4000)
     alternatives: list[HierarchyAlternative] = Field(default_factory=list, max_length=4)
     selected_candidate_id: NodeId | None = None
+    replacements: dict[NodeId, NodeId] = Field(default_factory=dict, max_length=MAX_CHILDREN)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.replacements:
+            data.pop("replacements", None)
+        return data
 
 
 def _reject(code: str, message: str) -> NoReturn:
@@ -135,11 +151,108 @@ def _leaves(node_id: str, children: dict[str, list[str]]) -> set[str]:
     return {key for key in {node_id, *_descendants(node_id, children)} if not children[key]}
 
 
+def _replacement_map(plan: dict[str, Any]) -> dict[str, str]:
+    """Validate explicit responsibility edges without changing historical nodes."""
+    mapping, nodes = plan.get("replacements", {}), plan["nodes"]
+    if not isinstance(mapping, dict) or len(mapping) > MAX_NODES:
+        _reject("hierarchy_replacement_invalid", "替代关系无效")
+    targets: set[str] = set()
+    for source, target in mapping.items():
+        if (
+            not isinstance(source, str)
+            or not isinstance(target, str)
+            or source not in nodes
+            or target not in nodes
+            or target in targets
+            or source == ROOT_NODE_ID
+            or target == ROOT_NODE_ID
+        ):
+            _reject("hierarchy_replacement_invalid", "替代须保留唯一的原目标与新目标")
+        targets.add(target)
+        old, new = nodes[source], nodes[target]
+        if (
+            old["kind"] != "atomic"
+            or new["kind"] != "atomic"
+            or old["parent_node_id"] != new["parent_node_id"]
+            or not set(old["covers"]) <= set(new["covers"])
+            or not set(old["depends_on"]) <= set(new["depends_on"])
+            or not set(old["exclusive_resources"]) <= set(new["exclusive_resources"])
+        ):
+            _reject("hierarchy_replacement_invalid", "替代目标必须继承同父原子目标的需求与前置约束")
+        for field in ("allowed_actions", "context_keys"):
+            if old[field] is not None and (
+                new[field] is None or not set(new[field]) <= set(old[field])
+            ):
+                _reject("hierarchy_permission_expansion", "替代目标不能扩大原目标权限或上下文")
+        if old["budget_units"] is not None and (
+            new["budget_units"] is None or new["budget_units"] > old["budget_units"]
+        ):
+            _reject("hierarchy_budget_exceeded", "替代目标不能重置或扩大原目标额度")
+    for source in mapping:
+        visited: set[str] = set()
+        while source in mapping:
+            if source in visited:
+                _reject("hierarchy_replacement_cycle", "替代关系不能形成循环")
+            visited.add(source)
+            source = mapping[source]
+    return mapping
+
+
+def hierarchy_repair_sources(plan: dict[str, Any], node_id: str) -> list[str]:
+    """Oldest-first immutable predecessors; also used by the host's cost ledger."""
+    reverse = {target: source for source, target in _replacement_map(plan).items()}
+    sources = []
+    while node_id in reverse:
+        node_id = reverse[node_id]
+        sources.append(node_id)
+    return list(reversed(sources))
+
+
+def _resolve_replacement(node_id: str, mapping: dict[str, str]) -> str:
+    while node_id in mapping:
+        node_id = mapping[node_id]
+    return node_id
+
+
+def _validate_replacement_receipts(plan: dict[str, Any], calls: dict[str, dict[str, Any]]) -> None:
+    for source in _replacement_map(plan):
+        aliases = [call for call in calls.values() if call.get("goal_node_id") == source]
+        if not aliases:
+            _reject("hierarchy_replacement_unsafe", "替代缺少原调用的确定未执行回执")
+        call = aliases[0]
+        receipt = call.get("receipt") or {}
+        capability = plan["nodes"][source]["capability"]
+        if not (
+            all(alias == call for alias in aliases)
+            and call.get("state") == "failed"
+            and isinstance(receipt, dict)
+            and receipt.get("status") == "failed"
+            and receipt.get("definitive_failure") is True
+            and execution_result_proven_not_executed(receipt)
+            and not receipt.get("artifacts")
+            and isinstance(call.get("fingerprint"), str)
+            and bool(call["fingerprint"])
+            and isinstance(call.get("child_task_id"), str)
+            and bool(call["child_task_id"])
+            and isinstance(call.get("child_run_id"), str)
+            and bool(call["child_run_id"])
+            and receipt.get("task_id") == call["child_task_id"]
+            and receipt.get("run_id") == call["child_run_id"]
+            and type(call.get("hierarchy_plan_version")) is int
+            and 1 <= call["hierarchy_plan_version"] <= plan["version"]
+            and capability
+            and (call.get("tool_id"), call.get("action"))
+            == (capability["tool_id"], capability["action"])
+        ):
+            _reject("hierarchy_replacement_unsafe", "仅确定未产生效果的原失败调用可以前向修复")
+
+
 def _validate_tree(plan: dict[str, Any]) -> dict[str, list[str]]:
     nodes = plan["nodes"]
     if not isinstance(nodes, dict) or ROOT_NODE_ID not in nodes or len(nodes) > MAX_NODES + 1:
         _reject("hierarchy_node_limit", "目标树节点数量无效或已达到上限")
     children = _children(nodes)
+    replacements = _replacement_map(plan)
     if len(_descendants(ROOT_NODE_ID, children)) != len(nodes) - 1:
         _reject("hierarchy_cycle", "所有目标必须归属于同一原始目标")
     seen: dict[str, str] = {}
@@ -158,9 +271,13 @@ def _validate_tree(plan: dict[str, Any]) -> dict[str, list[str]]:
             _reject("hierarchy_depth_limit", "递归深度已达边界，请直接执行、缩减或保留阻塞")
         normalized = _goal_key(node["goal"])
         if normalized in seen and not (
-            node["kind"] == "atomic"
-            and seen[normalized] == node.get("parent_node_id")
-            and len(children[seen[normalized]]) == 1
+            _resolve_replacement(seen[normalized], replacements)
+            == _resolve_replacement(key, replacements)
+            or (
+                node["kind"] == "atomic"
+                and seen[normalized] == node.get("parent_node_id")
+                and len(set(children[seen[normalized]]) - replacements.keys()) == 1
+            )
         ):
             _reject("hierarchy_duplicate_goal", "重复目标或递归空转，不能再次分解同一目标")
         seen[normalized] = key
@@ -172,7 +289,13 @@ def _validate_tree(plan: dict[str, Any]) -> dict[str, list[str]]:
         if children[key]:
             if node["kind"] != "composite":
                 _reject("hierarchy_not_composite", "原子目标不能同时包含下级目标")
-            covered = set().union(*(set(nodes[child]["covers"]) for child in children[key]))
+            covered = set().union(
+                *(
+                    set(nodes[child]["covers"])
+                    for child in children[key]
+                    if child not in replacements
+                )
+            )
             if covered != coverage:
                 _reject("hierarchy_coverage_gap", "直接子目标必须完整覆盖父目标的已声明需求")
         if key != ROOT_NODE_ID:
@@ -191,7 +314,12 @@ def _validate_tree(plan: dict[str, Any]) -> dict[str, list[str]]:
         capacity = node["budget_units"]
         if (
             capacity is not None
-            and sum(nodes[child]["budget_units"] or 0 for child in children[key]) > capacity
+            and sum(
+                nodes[child]["budget_units"] or 0
+                for child in children[key]
+                if child not in replacements
+            )
+            > capacity
         ):
             _reject("hierarchy_budget_exceeded", "子目标的已分配预算总额超过父目标预算")
         capability = node.get("capability")
@@ -211,7 +339,10 @@ def _validate_tree(plan: dict[str, Any]) -> dict[str, list[str]]:
             if dependency in _descendants(key, children):
                 _reject("hierarchy_dependency_invalid", "父目标不能依赖其内部尚未完成的目标")
             for leaf in _leaves(key, children):
-                dependencies[leaf].update(_leaves(dependency, children))
+                dependencies[leaf].update(
+                    _resolve_replacement(item, replacements)
+                    for item in _leaves(dependency, children)
+                )
     try:
         TopologicalSorter(dependencies).prepare()
     except CycleError as exc:
@@ -222,7 +353,7 @@ def _validate_tree(plan: dict[str, Any]) -> dict[str, list[str]]:
         predecessors[key] = set(dependencies[key])
         for parent in dependencies[key]:
             predecessors[key].update(predecessors[parent])
-    leaves = sorted(dependencies)
+    leaves = sorted(dependencies.keys() - replacements.keys())
     for index, first in enumerate(leaves):
         first_resources = set(nodes[first]["exclusive_resources"])
         for ancestor in _ancestors(first, nodes):
@@ -329,6 +460,17 @@ def revise_hierarchy(
         _reject("hierarchy_node_duplicate", "子目标标识不能重复")
     children = _children(nodes)
     old_direct = set(children[parent_id])
+    replacements = dict(_replacement_map(plan))
+    repair_sources = {target: source for source, target in revision.replacements.items()}
+    if len(repair_sources) != len(revision.replacements) or any(
+        source not in old_direct
+        or source in replacements
+        or source not in incoming
+        or target in nodes
+        or target not in incoming
+        for source, target in revision.replacements.items()
+    ):
+        _reject("hierarchy_replacement_invalid", "只能为未替代的原同层目标增加唯一新目标")
     if ROOT_NODE_ID in incoming or any(key in nodes and key not in old_direct for key in incoming):
         _reject("hierarchy_identity_conflict", "不能移动已有目标、引用父目标或重用其他分支标识")
     removed = old_direct - incoming.keys()
@@ -345,12 +487,23 @@ def revise_hierarchy(
         del nodes[key]
     for key, node in incoming.items():
         node["parent_node_id"] = parent_id
+        if key in repair_sources:
+            source = nodes[repair_sources[key]]
+            for field in ("allowed_actions", "context_keys", "budget_units"):
+                if node[field] is None:
+                    node[field] = copy.deepcopy(source[field])
+            for field in ("depends_on", "exclusive_resources"):
+                node[field] = sorted(set(node[field]) | set(source[field]))
         for field in ("allowed_actions", "context_keys"):
             if node[field] is None:
                 node[field] = copy.deepcopy(nodes[parent_id][field])
         if key in protected and node != nodes[key]:
             _reject("hierarchy_started_node", "已提交业务的目标及其祖先不能重新解释")
         nodes[key] = node
+    if revision.replacements:
+        replacements.update(revision.replacements)
+        plan["replacements"] = replacements
+    _validate_replacement_receipts(plan, calls)
     if previous and nodes == previous["nodes"]:
         _reject("hierarchy_no_progress", "计划没有结构变化，不能以重复分解代替执行")
     dependencies = _validate_tree(plan)
@@ -389,7 +542,11 @@ def revise_hierarchy(
 
 def _quality(plan: dict[str, Any]) -> dict[str, Any]:
     children = _children(plan["nodes"])
-    leaves = [node for key, node in plan["nodes"].items() if not children[key]]
+    leaves = [
+        node
+        for key, node in plan["nodes"].items()
+        if not children[key] and key not in plan.get("replacements", {})
+    ]
     executable = sum(node["kind"] == "atomic" and not node["blocked_on"] for node in leaves)
     return {
         "declared_coverage": 1.0,
@@ -464,7 +621,9 @@ def hierarchy_snapshot(
         _reject("hierarchy_invalid", "层级任务协议无效")
     nodes = plan["nodes"]
     children = _children(nodes)
+    replacements = _replacement_map(plan)
     dependencies = _validate_tree(plan)
+    _validate_replacement_receipts(plan, calls)
     if dependencies != plan.get("execution_dependencies"):
         _reject("hierarchy_dependency_invalid", "持久计划的执行依赖与目标树不一致")
     for call in calls.values():
@@ -483,7 +642,9 @@ def hierarchy_snapshot(
         if node["blocked_on"]:
             state = "blocked"
         elif children[key]:
-            states = {snapshots[child]["state"] for child in children[key]}
+            states = {
+                snapshots[child]["state"] for child in children[key] if child not in replacements
+            }
             state = (
                 "verified"
                 if states == {"verified"}
@@ -550,6 +711,29 @@ def hierarchy_snapshot(
             ),
             "task_ids": sorted(str(identity[0]) for identity in associated),
         }
+    repair_view: dict[str, Any] = {}
+    if replacements:
+        active = sorted(_leaves(ROOT_NODE_ID, children) - replacements.keys())
+        for key, row in snapshots.items():
+            resolved = _resolve_replacement(key, replacements)
+            row.update(
+                replacement_node_id=replacements.get(key, ""),
+                resolved_node_id=resolved,
+                repair_sources=hierarchy_repair_sources(plan, key),
+                effective_state=snapshots[resolved]["state"],
+            )
+        repair_view = {
+            "replacements": copy.deepcopy(replacements),
+            "active_leaf_node_ids": active,
+            "ready_node_ids": [
+                key
+                for key in active
+                if nodes[key]["kind"] == "atomic"
+                and snapshots[key]["state"] == "pending"
+                and not any(nodes[parent]["blocked_on"] for parent in _ancestors(key, nodes))
+                and all(snapshots[item]["state"] == "verified" for item in dependencies[key])
+            ],
+        }
     digest = hierarchy_identity(plan, calls)
     return {
         "version": plan["version"],
@@ -576,6 +760,7 @@ def hierarchy_snapshot(
             }
             for revision in plan["revisions"][-8:]
         ],
+        **repair_view,
     }
 
 
@@ -592,6 +777,8 @@ def validate_hierarchy_call(
     node = plan["nodes"].get(node_id)
     if node is None or node["kind"] != "atomic":
         _reject("hierarchy_atomic_required", "业务动作必须绑定当前计划的原子目标")
+    if node_id in _replacement_map(plan):
+        _reject("hierarchy_replaced_node", "原目标已由显式前向修复接续，只能读取原回执")
     if not node["capability"] or any(
         plan["nodes"][key]["blocked_on"] for key in [node_id, *_ancestors(node_id, plan["nodes"])]
     ):
@@ -608,18 +795,22 @@ def validate_hierarchy_call(
     ):
         _reject("hierarchy_dependency_pending", "原子目标的执行依赖尚未获得独立核验回执")
     resolved: dict[str, Any] = copy.deepcopy(node)
+    repair_sources = hierarchy_repair_sources(plan, node_id)
+    scope_ids = [node_id, *repair_sources, *_ancestors(node_id, plan["nodes"])]
     budgets = [
         plan["nodes"][key]["budget_units"]
-        for key in [node_id, *_ancestors(node_id, plan["nodes"])]
+        for key in scope_ids
         if plan["nodes"][key]["budget_units"] is not None
     ]
     resolved["budget_units"] = min(budgets) if budgets else None
     resolved["ancestor_node_ids"] = _ancestors(node_id, plan["nodes"])
     resolved["budget_scope_limits"] = {
         key: plan["nodes"][key]["budget_units"]
-        for key in [node_id, *resolved["ancestor_node_ids"]]
+        for key in scope_ids
         if plan["nodes"][key]["budget_units"] is not None
     }
+    if repair_sources:
+        resolved["repair_sources"] = repair_sources
     return resolved
 
 

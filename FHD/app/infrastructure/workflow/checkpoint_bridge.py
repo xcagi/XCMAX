@@ -191,6 +191,19 @@ def open_run_checkpointer(repository: Any) -> Iterator[Any]:
         raise ValueError("任务数据库没有受支持的持久检查点后端")
 
 
+def _validate_run_reference(reference: Any) -> None:
+    if (
+        not isinstance(reference, dict)
+        or reference.get("backend") != "langgraph"
+        or type(reference.get("schema_version")) is not int
+        or reference["schema_version"] != 1
+    ):
+        raise ValueError("任务检查点版本不受支持，需要显式迁移后恢复")
+    thread_id = reference.get("thread_id")
+    if not isinstance(thread_id, str) or re.fullmatch(r"agent:[0-9a-f]{64}", thread_id) is None:
+        raise ValueError("任务检查点引用无效，需要显式迁移后恢复")
+
+
 def run_checkpoint_thread(run: Any, plan: Any, *, parallel: bool) -> str:
     """Version accepted plan revisions within the immutable tenant/user/run identity."""
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
@@ -198,12 +211,8 @@ def run_checkpoint_thread(run: Any, plan: Any, *, parallel: bool) -> str:
     from app.application.workflow.workflow_types import plan_fingerprint
 
     previous = run.metadata.get("checkpoint")
-    if previous is not None and (
-        not isinstance(previous, dict)
-        or previous.get("backend") != "langgraph"
-        or previous.get("schema_version") != 1
-    ):
-        raise ValueError("任务检查点版本不受支持，需要显式迁移后恢复")
+    if previous is not None:
+        _validate_run_reference(previous)
     identity = {
         "schema_version": 1,
         "tenant_id": tenant_id_of_run(run),
@@ -232,10 +241,31 @@ def _snapshot(
     }
 
 
-def _to_legacy(checkpoint: Any) -> dict[str, Any]:
-    """Rebuild the legacy ``Checkpoint`` dict from a LangGraph checkpoint."""
-    values = checkpoint.get("channel_values", {})
-    snapshot = values.get(_SNAPSHOT_CHANNEL) or {}
+def _to_legacy(saved: Any, plan_id: str) -> dict[str, Any]:
+    """Read only the supported snapshot contract under its original storage key."""
+    checkpoint = saved.checkpoint
+    if (
+        not isinstance(checkpoint, dict)
+        or type(checkpoint.get("v")) is not int
+        or checkpoint["v"] != 1
+    ):
+        raise ValueError("工作流检查点版本不受支持，需要显式迁移后恢复")
+    values = checkpoint.get("channel_values")
+    snapshot = values.get(_SNAPSHOT_CHANNEL) if isinstance(values, dict) else None
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("plan_id") != plan_id
+        or checkpoint.get("id") != saved.config["configurable"]["checkpoint_id"]
+        or type(snapshot.get("step_index")) is not int
+        or snapshot["step_index"] < 0
+        or not isinstance(snapshot.get("runtime_context"), dict)
+        or any(
+            not isinstance(snapshot.get(key), list)
+            or any(not isinstance(node_id, str) for node_id in snapshot[key])
+            for key in ("executed_nodes", "blocked")
+        )
+    ):
+        raise ValueError("工作流检查点状态或来源不匹配，拒绝恢复")
     return {
         "plan_id": snapshot.get("plan_id"),
         "checkpoint_id": checkpoint.get("id"),
@@ -360,19 +390,19 @@ class LanggraphCheckpointBridge:
     def get_checkpoint(self, plan_id: str, checkpoint_id: str) -> dict[str, Any] | None:
         """Return the snapshot for ``checkpoint_id`` under ``plan_id`` or ``None``."""
         result = self._saver.get_tuple(self._config(plan_id, checkpoint_id))
-        return _to_legacy(result.checkpoint) if result is not None else None
+        return _to_legacy(result, plan_id) if result is not None else None
 
     def list_checkpoints(self, plan_id: str) -> list[dict[str, Any]]:
         """List all checkpoints for ``plan_id`` ordered by ``step_index`` ascending."""
         tuples = list(self._saver.list(self._config(plan_id)))
-        items = [_to_legacy(tp.checkpoint) for tp in tuples]
+        items = [_to_legacy(tp, plan_id) for tp in tuples]
         items.sort(key=lambda cp: int(cp.get("step_index", 0)))
         return items
 
     def latest_checkpoint(self, plan_id: str) -> dict[str, Any] | None:
         """Return the most advanced checkpoint for ``plan_id`` or ``None``."""
         result = self._saver.get_tuple(self._config(plan_id))
-        return _to_legacy(result.checkpoint) if result is not None else None
+        return _to_legacy(result, plan_id) if result is not None else None
 
     # -- short-named thin aliases over the legacy CheckpointStore methods -----
 
