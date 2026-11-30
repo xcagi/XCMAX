@@ -527,6 +527,7 @@ def build_tool_specs_v2() -> dict[tuple[str, str], ToolActionSpecV2]:
                         "requires_write_approval",
                         "provider_scope",
                         "data_scope",
+                        "execution_alias",
                     )
                     if key in action_meta
                 },
@@ -546,6 +547,23 @@ def get_tool_action_spec(tool_id: str, action: str) -> ToolActionSpecV2 | None:
         else _normalize_tool_action(str(action or "view"))
     )
     return build_tool_specs_v2().get((normalized_tool_id, normalized_action))
+
+
+def execution_tool_identity(tool_id: str, action: str, params: dict[str, Any]) -> tuple[str, str]:
+    """Resolve host-registered semantics without rewriting approvals or durable claim keys."""
+    spec = get_tool_action_spec(tool_id, action)
+    if spec is None:
+        return tool_id, action
+    alias = spec.policy.get("execution_alias")
+    if isinstance(alias, dict):
+        when_param = alias.get("when_param")
+        selector = params.get(when_param) if isinstance(when_param, str) else None
+        if isinstance(selector, str) and selector.strip():
+            target = get_tool_action_spec(alias["tool_id"], alias["action"])
+            if target is None:
+                raise ValueError("Registered execution alias has no target contract")
+            return target.tool_id, target.action
+    return spec.tool_id, spec.action
 
 
 def _validate_input_schema(spec: ToolActionSpecV2, params: dict[str, Any]) -> tuple[bool, str]:

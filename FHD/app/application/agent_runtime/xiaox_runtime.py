@@ -1019,12 +1019,15 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+
             now = time.time()
+            # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
             reserve = initialize_verification_budget(
                 _run,
                 metadata,
                 context_window=config.context_window,
-                max_model_calls=int(pinned.get("max_model_calls", 24)),
+                max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
                 total_seconds=limit,
             )
             metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)
