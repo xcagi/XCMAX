@@ -1,0 +1,111 @@
+name: B08 source-bound verification replay
+
+on:
+  push:
+    branches:
+      - codex/b08-bound-verification-replay-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: b08-source-bound-verification-replay
+  cancel-in-progress: false
+
+jobs:
+  replay-and-verify:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      BASE_SHA: b8696141f40d85f0351c4d1c5ff6aa12043fbf17
+      IMPLEMENTATION_SHA: 01f6cbc8220161f39409f92a0436d59c69525ca9
+      FORMAT_SHA: 144ed8f7df027c9f6a556eca51a999ca7d660e29
+      TARGET_BRANCH: codex/b08-bound-verification-replay-20261201
+      MODSTORE_DIR: 成都修茈科技有限公司/MODstore_deploy
+    steps:
+      - name: Checkout exact isolated candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Replay preserved implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags origin "$IMPLEMENTATION_SHA" "$FORMAT_SHA"
+          git cherry-pick "$IMPLEMENTATION_SHA"
+          git cherry-pick "$FORMAT_SHA"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install bounded MODstore test dependencies
+        working-directory: ${{ env.MODSTORE_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest_pin="$(python "$GITHUB_WORKSPACE/FHD/scripts/dev/check_requirements_lock.py" --pytest-pin)"
+          [[ "$pytest_pin" =~ ^pytest==[0-9]+(\.[0-9]+){2}$ ]]
+          python -m pip install --upgrade pip
+          pip install "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_core" \
+            "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_checkpoint" \
+            "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_checkpoint_backends/checkpoint-sqlite" \
+            "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
+            "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_prebuilt" \
+            "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_sdk" \
+            -e "$GITHUB_WORKSPACE/packages/retort_engine" \
+            -e "$GITHUB_WORKSPACE/packages/xcagi_common" -e ".[web,dev,governance]" "$pytest_pin"
+
+      - name: Run bounded formatter and behavior checks
+        working-directory: ${{ env.MODSTORE_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          black --check --diff \
+            modstore_server/cr_narrow_ci.py \
+            modstore_server/employee_change_request_service.py \
+            modstore_server/employee_change_request_verification.py \
+            tests/test_change_merge.py
+          isort --check-only --diff \
+            modstore_server/cr_narrow_ci.py \
+            modstore_server/employee_change_request_service.py \
+            modstore_server/employee_change_request_verification.py \
+            tests/test_change_merge.py
+          python -m pytest tests/test_change_merge.py -q --tb=short
+          if test -f tests/test_cr_narrow_ci.py; then
+            python -m pytest tests/test_cr_narrow_ci.py -q --tb=short
+          fi
+
+      - name: Remove staging workflow and prove bounded tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm .github/workflows/zz-b08-bound-replay.yml
+          git add -A
+          git commit -m 'chore(ci): remove isolated B08 replay workflow'
+          mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD | LC_ALL=C sort)
+          expected=(
+            '成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py'
+            '成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py'
+            '成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py'
+            '成都修茈科技有限公司/MODstore_deploy/tests/test_change_merge.py'
+          )
+          mapfile -t expected_sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          test "${changed[*]}" = "${expected_sorted[*]}"
+          git diff --check "$BASE_SHA"...HEAD
+          test -z "$(git status --porcelain)"
+
+      - name: Publish isolated verified tree under exact lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin "refs/heads/$TARGET_BRANCH" | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git push origin "HEAD:$TARGET_BRANCH"
