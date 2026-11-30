@@ -1,0 +1,61 @@
+name: PR 3867 repair-script literal fix
+
+on:
+  push:
+    branches:
+      - codex/engineering-state-lifecycle-20261130
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pr-3867-repair-script-literal-fix
+  cancel-in-progress: false
+
+jobs:
+  patch:
+    if: github.event.head_commit.message == 'fix(ci): repair PR 3867 repair literal'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out exact trigger
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Make embedded source literals raw
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path('.github/scripts/pr3867_backend_mypy_repair.py')
+          text = path.read_text(encoding='utf-8')
+          anchor = 'replace(\n    "tests/test_change_merge.py",'
+          start = text.find(anchor)
+          if start < 0:
+              raise SystemExit('test repair block not found')
+          head, tail = text[:start], text[start:]
+          needle = "\n    '''def test_llm_error_does_not_return_the_later_version"
+          replacement = "\n    r'''def test_llm_error_does_not_return_the_later_version"
+          count = tail.count(needle)
+          if count != 2:
+              raise SystemExit(f'expected two non-raw test literals, found {count}')
+          path.write_text(head + tail.replace(needle, replacement, 2), encoding='utf-8')
+          PY
+          python -m py_compile .github/scripts/pr3867_backend_mypy_repair.py
+          git diff --check
+
+      - name: Remove one-shot literal fixer and push with lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rm .github/workflows/zz-pr-3867-repair-script-literal-fix.yml
+          remote_head="$(git ls-remote origin refs/heads/codex/engineering-state-lifecycle-20261130 | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .github/scripts/pr3867_backend_mypy_repair.py
+          git commit -m 'fix(ci): preserve escaped test literals in repair script'
+          git push origin HEAD:codex/engineering-state-lifecycle-20261130
