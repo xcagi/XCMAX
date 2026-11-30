@@ -660,13 +660,21 @@ def test_failed_observation_cannot_be_retried_as_an_execution_plan() -> None:
     assert "观察记录" in retry.json()["message"]
 
 
-def test_approved_agent_run_without_source_evidence_stays_blocked(local_tools) -> None:
+def test_approved_agent_run_without_source_evidence_stays_blocked(
+    local_tools, trusted_actor, monkeypatch
+) -> None:
     get_agent_run_repository().clear()
-    client = _client()
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, role="admin")
+    client = _client(actor=actor)
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool"
     ) as mock_execute:
-        queued = _seed_legacy_run(write=True, runtime_context={"source": "route-continue-test"})
+        queued = _seed_legacy_run(
+            user_id=str(actor.user_id),
+            write=True,
+            runtime_context={**actor.context, "source": "route-continue-test"},
+        )
         assert queued.status == "queued"
         waiting = _drain_background_run(queued.run_id)
         approval_response = client.get(f"/api/agent/runs/{waiting.run_id}").json()
@@ -711,15 +719,19 @@ def test_agent_routes_require_authentication_and_enforce_ownership() -> None:
 
 
 def test_continue_rejects_missing_mismatched_and_replayed_grants(
-    local_tools,
+    local_tools, trusted_actor, monkeypatch
 ) -> None:
     get_agent_run_repository().clear()
-    owner = _client("owner")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, role="admin")
+    owner = _client(actor=actor)
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
         return_value={"success": True},
     ) as execute:
-        run_id = _seed_legacy_run(user_id="owner", write=True).run_id
+        run_id = _seed_legacy_run(
+            user_id=str(actor.user_id), runtime_context=actor.context, write=True
+        ).run_id
         _drain_background_run(run_id)
         grant = owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
         second_grant = owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
@@ -765,7 +777,7 @@ def test_continue_rejects_missing_mismatched_and_replayed_grants(
 
 
 def test_approval_storage_failure_preserves_waiting_run_and_allows_retry(
-    tmp_path, monkeypatch, local_tools
+    tmp_path, monkeypatch, local_tools, trusted_actor
 ):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
@@ -775,7 +787,9 @@ def test_approval_storage_failure_preserves_waiting_run_and_allows_retry(
         SQLAlchemyApprovalConsumptionRepository,
     )
 
-    owner = _client("owner")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, role="admin")
+    owner = _client(actor=actor)
     engine = create_engine(f"sqlite:///{tmp_path / 'unmigrated.db'}")
     durable_repository = approval_grant._consumption_repository()
     unavailable_repository = SQLAlchemyApprovalConsumptionRepository(sessionmaker(bind=engine))
@@ -784,7 +798,9 @@ def test_approval_storage_failure_preserves_waiting_run_and_allows_retry(
             "app.application.facades.tools_facade.execute_registered_workflow_tool",
             return_value={"success": True},
         ) as execute:
-            run_id = _seed_legacy_run(user_id="owner", write=True).run_id
+            run_id = _seed_legacy_run(
+                user_id=str(actor.user_id), runtime_context=actor.context, write=True
+            ).run_id
             _drain_background_run(run_id)
             grant = owner.get(f"/api/agent/runs/{run_id}").json()["approval"]["grant"]
             monkeypatch.setattr(
@@ -1273,11 +1289,13 @@ def test_get_agent_run_returns_404_for_missing_run() -> None:
 
 
 def test_unified_task_requires_approval_and_deduplicates_execution(
-    local_tools,
+    local_tools, trusted_actor, monkeypatch
 ) -> None:
     repository = get_agent_run_repository()
     repository.clear()
-    client = _client("task-owner")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(user_id=17, role="admin")
+    client = _client(actor=actor)
     body = {
         "task_id": "chat-shipment-001",
         "title": "生成客户甲发货单",

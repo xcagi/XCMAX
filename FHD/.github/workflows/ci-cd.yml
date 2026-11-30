@@ -1308,9 +1308,18 @@ jobs:
     name: Build candidate FHD API image
     needs: [backend-test, frontend-test, frontend-e2e, browser-agent-integration, security-scan, container-scan, pack-verify, arch-fitness]
     if: >-
+      ${{ !cancelled() &&
+      needs.backend-test.result == 'success' &&
+      needs.frontend-test.result == 'success' &&
+      needs.frontend-e2e.result == 'success' &&
+      needs.browser-agent-integration.result == 'success' &&
+      needs.security-scan.result == 'success' &&
+      needs.container-scan.result == 'success' &&
+      needs.pack-verify.result == 'success' &&
+      needs.arch-fitness.result == 'success' &&
       github.event_name != 'schedule' &&
       !(github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/FHD/v')) &&
-      needs.backend-test.outputs.skip != 'true'
+      needs.backend-test.outputs.skip != 'true' }}
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -1347,9 +1356,18 @@ jobs:
     name: Publish FHD API image
     needs: [backend-test, frontend-test, frontend-e2e, browser-agent-integration, security-scan, container-scan, pack-verify, arch-fitness]
     if: >-
+      ${{ !cancelled() &&
+      needs.backend-test.result == 'success' &&
+      needs.frontend-test.result == 'success' &&
+      needs.frontend-e2e.result == 'success' &&
+      needs.browser-agent-integration.result == 'success' &&
+      needs.security-scan.result == 'success' &&
+      needs.container-scan.result == 'success' &&
+      needs.pack-verify.result == 'success' &&
+      needs.arch-fitness.result == 'success' &&
       github.event_name != 'schedule' && github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/FHD/v')) &&
-      needs.backend-test.outputs.skip != 'true'
+      needs.backend-test.outputs.skip != 'true' }}
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     # image_tag: 用 metadata-action outputs.version（勿手搓短 sha）— docker/metadata-action#479
     outputs:
@@ -1676,7 +1694,15 @@ jobs:
   release-verify:
     name: release-verify
     needs: [backend-test, frontend-test, frontend-e2e, browser-agent-integration, pack-verify, arch-fitness]
-    if: needs.backend-test.outputs.skip != 'true'
+    if: >-
+      ${{ !cancelled() &&
+      needs.backend-test.result == 'success' &&
+      needs.frontend-test.result == 'success' &&
+      needs.frontend-e2e.result == 'success' &&
+      needs.browser-agent-integration.result == 'success' &&
+      needs.pack-verify.result == 'success' &&
+      needs.arch-fitness.result == 'success' &&
+      needs.backend-test.outputs.skip != 'true' }}
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
