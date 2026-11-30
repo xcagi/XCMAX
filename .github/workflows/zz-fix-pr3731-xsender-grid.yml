@@ -155,7 +155,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head HEAD --pr-merge-sha HEAD
+          candidate_sha="$(git rev-parse HEAD)"
+          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head "$candidate_sha" --pr-merge-sha "$candidate_sha"
           cd FHD
           python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
           cd ..
@@ -164,7 +165,8 @@ jobs:
             git diff --cached --check
             git commit -m 'chore(chat): refresh XSender repair governance records'
           fi
-          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head HEAD --pr-merge-sha HEAD
+          candidate_sha="$(git rev-parse HEAD)"
+          python scripts/dev/source_growth_review.py --base "$BASE_SHA" --head "$candidate_sha" --pr-merge-sha "$candidate_sha"
           cd FHD
           python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
           cd ..
