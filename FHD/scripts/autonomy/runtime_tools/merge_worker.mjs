@@ -320,7 +320,7 @@ function readFileSyncSafe(path) {
 function saveProcessed(state) {
   mkdirSync(dirname(STATE_FILE), { recursive: true, mode: 0o700 });
   const temporary = `${STATE_FILE}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600, flush: true });
   renameSync(temporary, STATE_FILE);
 }
 
@@ -374,6 +374,127 @@ async function reportMergeConflict(token, task, reason, source = 'merge-worker')
 async function reportMerged(token, task, sha) {
   return postJson(token, `/api/tasks/${task.id}/merge`, { merge_commit_sha: sha });
 }
+
+export function mergeTaskIdentity(task) {
+  const repository = parseGithubRepo(task?.repo_url).toLowerCase();
+  const subtasks = task?.subTasks;
+  if (typeof task?.id !== 'string' || !task.id || !repository
+      || !Array.isArray(subtasks) || !subtasks.length
+      || subtasks.some((sub) => typeof sub?.id !== 'string' || !sub.id
+        || typeof sub.branch_name !== 'string' || !sub.branch_name
+        || sub.status !== 'completed'
+        || !Number.isSafeInteger(sub.attempt_count ?? 0) || (sub.attempt_count ?? 0) < 0)) {
+    throw new Error('invalid-merge-task-identity');
+  }
+  const sources = subtasks.map((sub) => ({
+    id: sub.id, branch: sub.branch_name, attempt: sub.attempt_count ?? 0,
+  })).sort((a, b) => a.id.localeCompare(b.id));
+  if (new Set(sources.map((sub) => sub.id)).size !== sources.length
+      || new Set(sources.map((sub) => sub.branch)).size !== sources.length) {
+    throw new Error('ambiguous-merge-task-sources');
+  }
+  return { id: task.id, repository, branch: String(task.branch || 'main'), subtasks: sources };
+}
+
+function validateMergeReceipt(source, sha, receipts, baseBranch) {
+  if (!/^[0-9a-f]{40}$/.test(sha || '') || sha === '0'.repeat(40)
+      || typeof baseBranch !== 'string' || !baseBranch
+      || !Array.isArray(receipts) || receipts.length !== source.subtasks.length
+      || receipts.some((receipt) => receipt.merged !== true
+        || !source.subtasks.some((sub) => sub.branch === receipt.branch)
+        || !Number.isSafeInteger(receipt.number) || receipt.number < 1
+        || !/^[0-9a-f]{40}$/.test(receipt.sha || '') || receipt.sha === '0'.repeat(40)
+        || !/^[0-9a-f]{40}$/.test(receipt.headSha || '') || receipt.headSha === '0'.repeat(40))
+      || new Set(receipts.map((receipt) => receipt.branch)).size !== receipts.length
+      || new Set(receipts.map((receipt) => receipt.number)).size !== receipts.length) {
+    throw new Error('incomplete-task-merge-receipt');
+  }
+}
+
+export function queueMergeReport(task, state, sha, receipts, baseBranch, save = saveProcessed) {
+  const source = mergeTaskIdentity(task);
+  validateMergeReceipt(source, sha, receipts, baseBranch);
+  // Persist before the first POST; a lost ACK must not re-enter branch merging.
+  state[task.id] = { status: 'merge_report_pending', at: new Date().toISOString(),
+    sha, source, baseBranch, run_id: extractSelfMaintenanceRunId(task),
+    prs: receipts.map((receipt) => ({ ...receipt })) };
+  save(state);
+}
+
+async function readMergeEvidence(repository, path) {
+  const { stdout } = await execFileAsync('gh', ['api', 'repos/' + repository + '/' + path],
+    { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 });
+  return JSON.parse(stdout);
+}
+
+export async function verifyMergeReport(record, read = readMergeEvidence) {
+  validateMergeReceipt(record.source, record.sha, record.prs, record.baseBranch);
+  const repository = record.source.repository;
+  const proof = async (path) => read(repository, path);
+  const owner = await proof('');
+  if (!Number.isSafeInteger(owner?.id) || owner.id < 1
+      || (usesOrderedMainIntegration(repository)
+        ? owner.id !== 1262665373 || String(owner.full_name).toLowerCase() !== 'xcagi/xcmax'
+        : String(owner.full_name).toLowerCase() !== repository)) {
+    throw new Error('merge-report-repository-identity-mismatch');
+  }
+  for (const receipt of record.prs) {
+    const pull = await proof('pulls/' + receipt.number);
+    if (pull?.number !== Number(receipt.number) || pull.state !== 'closed' || pull.merged !== true
+        || pull.merge_commit_sha !== receipt.sha || pull.head?.sha !== receipt.headSha
+        || pull.head?.ref !== receipt.branch || pull.base?.ref !== record.baseBranch
+        || pull.head?.repo?.id !== owner.id || pull.base?.repo?.id !== owner.id
+        || String(pull.head?.repo?.full_name || '').toLowerCase() !== String(owner.full_name).toLowerCase()
+        || String(pull.base?.repo?.full_name || '').toLowerCase() !== String(owner.full_name).toLowerCase()) {
+      throw new Error('merge-report-pr-identity-mismatch');
+    }
+    if (!['ahead', 'identical'].includes(
+      (await proof('compare/' + receipt.sha + '...' + record.sha))?.status,
+    )) throw new Error('merge-report-source-not-integrated');
+  }
+  // The frozen completion SHA must still be on the original target branch.
+  await readIntegratedMainSha(repository, [{ sha: record.sha }], proof, record.baseBranch);
+}
+
+export async function reconcileMergeReports(token, state, {
+  readTask = fetchTask, send = reportMerged, verify = verifyMergeReport,
+  save = saveProcessed, taskId = null,
+} = {}) {
+  for (const [id, record] of Object.entries(state)) {
+    if (record?.status !== 'merge_report_pending' || (taskId !== null && id !== taskId)) continue;
+    try {
+      const task = await readTask(token, id);
+      if (JSON.stringify(mergeTaskIdentity(task)) !== JSON.stringify(record.source)) {
+        throw new Error('merge-report-task-identity-changed');
+      }
+      await verify(record);
+      let acknowledged = task;
+      if (task.status !== 'merged') {
+        if (task.status !== 'completed') throw new Error('merge-report-task-not-completed');
+        save(state);
+        const response = await send(token, task, record.sha);
+        if (!response.ok || response.body?.success !== true
+            || response.body?.mergeCommitSha !== record.sha) {
+          throw new Error('merge-report-unacknowledged-http-' + response.status);
+        }
+        acknowledged = response.body.task;
+      }
+      if (acknowledged?.status !== 'merged' || acknowledged.merge_commit_sha !== record.sha
+          || JSON.stringify(mergeTaskIdentity(acknowledged)) !== JSON.stringify(record.source)) {
+        throw new Error('merge-report-acknowledgement-mismatch');
+      }
+      state[id] = { ...record, status: 'ai_reviewed_merged', at: new Date().toISOString(),
+        deployment: { status: 'pending', at: new Date().toISOString() } };
+      delete state[id].report_error;
+      save(state);
+    } catch (error) {
+      record.report_error = String(error?.message || error).slice(0, 1000);
+      save(state);
+      log('task ' + id + ' merge report pending: ' + record.report_error);
+    }
+  }
+}
+
 
 // 解析 GitHub repo owner/name，用于 gh --repo 参数
 export function parseGithubRepo(repoUrl) {
@@ -579,8 +700,9 @@ export async function readIntegratedMainSha(repoFull, receipts, read = async (pa
     timeout: 30_000, maxBuffer: 10 * 1024 * 1024,
   });
   return JSON.parse(stdout);
-}) {
-  const sha = (await read('git/ref/heads/main'))?.object?.sha || '';
+}, baseBranch = 'main') {
+  const branchPath = baseBranch.split('/').map(encodeURIComponent).join('/');
+  const sha = (await read('git/ref/heads/' + branchPath))?.object?.sha || '';
   if (!/^[0-9a-f]{40}$/.test(sha) || receipts.length === 0) {
     throw new Error('invalid-integrated-main-receipt');
   }
@@ -1440,11 +1562,20 @@ async function aiReviewPR(workspace, branch, baseBranch, prNumber, repoFull) {
   return review;
 }
 
+export function mergedPullReceipt(pr) {
+  const sha = pr?.mergeCommit?.oid, headSha = pr?.headRefOid;
+  if (pr?.state !== 'MERGED' || !/^[0-9a-f]{40}$/.test(sha || '') || sha === '0'.repeat(40)
+      || !/^[0-9a-f]{40}$/.test(headSha || '') || headSha === '0'.repeat(40)) {
+    throw new Error('missing-exact-merged-pr-receipt');
+  }
+  return { sha, headSha };
+}
+
 async function mergePR(workspace, prNumber, repoFull) {
   const cwd = workspace || process.env.HOME;
   const viewArgs = [
     'pr', 'view', prNumber,
-    '--json', 'state,mergeCommit,labels,statusCheckRollup',
+    '--json', 'state,mergeCommit,headRefOid,labels,statusCheckRollup',
   ];
   if (repoFull) viewArgs.push('--repo', repoFull);
   if (REQUIRE_BOT_IDENTITY) {
@@ -1498,31 +1629,19 @@ async function mergePR(workspace, prNumber, repoFull) {
     await new Promise((r) => setTimeout(r, 30_000));
     let pr = {};
     let prState = '';
-    let mergeOid = '';
     try {
       const { stdout } = await execFileAsync('gh', viewArgs, {
         cwd,
         maxBuffer: 10 * 1024 * 1024,
         timeout: 30_000,
       });
-      ({ pr, prState, mergeOid } = parseMergePollSnapshot(stdout));
+      ({ pr, prState } = parseMergePollSnapshot(stdout));
     } catch (err) {
       log(`  轮询 PR #${prNumber} 状态失败: ${String(err).slice(0, 200)}`);
       continue;
     }
     if (prState === 'MERGED') {
-      if (mergeOid) return mergeOid;
-      // fallback：从 GitHub API 取 HEAD commit
-      try {
-        const headArgs = ['pr', 'view', prNumber, '--json', 'headRefOid'];
-        if (repoFull) headArgs.push('--repo', repoFull);
-        const { stdout: headOut } = await execFileAsync('gh', headArgs, {
-          cwd, maxBuffer: 10 * 1024 * 1024, timeout: 30_000,
-        });
-        return JSON.parse(headOut || '{}').headRefOid || '';
-      } catch {
-        return '';
-      }
+      return mergedPullReceipt(pr);
     }
     if (prState === 'CLOSED') {
       throw new Error(`PR #${prNumber} closed without merge`);
@@ -1533,32 +1652,50 @@ async function mergePR(workspace, prNumber, repoFull) {
   throw new Error(`PR #${prNumber} 30 分钟内未 merge`);
 }
 
-async function checkExistingPR(workspace, branch, baseBranch, repoFull) {
-  // 检查分支是否已有 PR（merged/open/closed），避免重复创建
-  try {
-    const scheduled = usesOrderedMainIntegration(repoFull, baseBranch);
-    const fields = 'number,state,mergeCommit,url';
-    const args = [
-      'pr', 'list',
-      '--head', branch,
-      '--base', baseBranch,
-      '--state', 'all',
-      '--json', scheduled ? `${fields},isCrossRepository,mergeable` : fields,
-      '--limit', '5',
-    ];
-    if (repoFull) args.push('--repo', repoFull);
-    const cwd = workspace || process.env.HOME;
-    const { stdout } = await execFileAsync('gh', args, {
-      cwd,
-      maxBuffer: 10 * 1024 * 1024,
-      timeout: 30_000,
-    });
-    const prs = JSON.parse(stdout || '[]');
-    return (scheduled ? prs.find((pr) => pr.isCrossRepository === false) : prs[0]) || null;
-  } catch (error) {
-    if (usesOrderedMainIntegration(repoFull, baseBranch)) throw error;
-    return null;
+export async function checkExistingPR(workspace, branch, baseBranch, repoFull, {
+  run = execFileAsync, receipt = null,
+} = {}) {
+  const cwd = workspace || process.env.HOME;
+  const options = { cwd, maxBuffer: 10 * 1024 * 1024, timeout: 30_000 };
+  const args = ['pr', 'list', '--head', branch, '--base', baseBranch, '--state', 'all',
+    '--json', 'number,state,mergeCommit,url,isCrossRepository,mergeable,headRefName,headRefOid,baseRefName',
+    '--limit', '100', '--repo', repoFull];
+  const { stdout } = await run('gh', args, options);
+  // Empty/malformed output is unavailable evidence, never an empty PR inventory.
+  const prs = JSON.parse(stdout);
+  if (!Array.isArray(prs) || prs.length >= 100
+      || prs.some((pr) => !pr || !Number.isSafeInteger(pr.number) || pr.number < 1
+        || !['OPEN', 'CLOSED', 'MERGED'].includes(pr.state)
+        || typeof pr.isCrossRepository !== 'boolean'
+        || pr.headRefName !== branch || pr.baseRefName !== baseBranch
+        || !/^[0-9a-f]{40}$/.test(pr.headRefOid || '') || pr.headRefOid === '0'.repeat(40)
+        || typeof pr.url !== 'string' || !pr.url
+        || (pr.state === 'MERGED' && (!/^[0-9a-f]{40}$/.test(pr.mergeCommit?.oid || '')
+          || pr.mergeCommit.oid === '0'.repeat(40))))
+      || new Set(prs.map((pr) => pr.number)).size !== prs.length) {
+    throw new Error('invalid-or-incomplete-existing-pr-inventory');
   }
+  const existing = prs.filter((pr) => !pr.isCrossRepository)
+    .sort((a, b) => b.number - a.number)[0] || null;
+  if (existing?.state !== 'MERGED') return existing;
+  const route = 'repos/' + repoFull + '/git/ref/heads/'
+    + branch.split('/').map(encodeURIComponent).join('/');
+  let head;
+  try {
+    head = JSON.parse((await run('gh', ['api', route], options)).stdout);
+  } catch (error) {
+    // A deleted branch is acceptable only with this task's previously frozen
+    // PR number and exact head. Authentication/network/parse failures still block.
+    const deleted = error.status === 404 || /\(HTTP 404\)/.test(String(error.stderr || ''));
+    if (deleted && Number(receipt?.number) === existing.number
+        && receipt?.headSha === existing.headRefOid) return existing;
+    throw error;
+  }
+  if (head?.ref !== 'refs/heads/' + branch || head?.object?.type !== 'commit'
+      || head.object.sha !== existing.headRefOid) {
+    throw new Error('merged-pr-head-mismatch');
+  }
+  return existing;
 }
 
 function isExternalReviewRemediationTask(task) {
@@ -1631,7 +1768,7 @@ async function fallbackDirectMerge(workspace, branches, baseBranch) {
 }
 
 async function processTask(token, task, state) {
-  if (state[task.id]?.status === 'merged' || state[task.id]?.status === 'ai_reviewed_merged' || state[task.id]?.status === 'conflict') {
+  if (['merged', 'ai_reviewed_merged', 'merge_report_pending', 'conflict'].includes(state[task.id]?.status)) {
     return;
   }
   const previousState = state[task.id];
@@ -1699,32 +1836,10 @@ async function processTask(token, task, state) {
   log(`task ${task.id} 处理：${branches.length} 个分支 → base=${baseBranch} @ ${workspaceExists ? workspace : 'GitHub-only'}`);
 
   try {
-    // 检查是否已有 merged PR（处理 task 之前已 merge 但 state 未记录的情况，
-    // 比如手动 merge 后 task 又被重新放入 merge-queue）
+    const taskSource = isGithub ? mergeTaskIdentity(task) : null;
     if (isGithub) {
       const actor = await verifyAutomationIdentity(workspaceExists ? workspace : '', repoFull);
       log(`  GitHub automation actor=${actor}`);
-    }
-    if (isGithub && !scheduled) {
-      for (const branch of branches) {
-        const existingPR = await checkExistingPR(workspaceExists ? workspace : '', branch, baseBranch, repoFull);
-        if (existingPR && String(existingPR.state || '').toUpperCase() === 'MERGED') {
-          const sha = existingPR.mergeCommit?.oid || '';
-          log(`task ${task.id} 跳过：分支 ${branch} 已有 merged PR #${existingPR.number} (sha=${sha.slice(0, 10)})`);
-          const { ok } = await reportMerged(token, task, sha);
-          if (ok) {
-            state[task.id] = {
-              status: 'ai_reviewed_merged',
-              at: new Date().toISOString(),
-              sha,
-              prs: [{ branch, number: existingPR.number, url: existingPR.url, merged: true }],
-            };
-            saveProcessed(state);
-            log(`task ${task.id} → ai_reviewed_merged (跳过重复处理)`);
-          }
-          return;
-        }
-      }
     }
 
     if (isGithub) {
@@ -1734,21 +1849,25 @@ async function processTask(token, task, state) {
         await ensureBaseBranchOnOrigin(workspace, baseBranch);
       }
       const results = [];
+      const priorReceipts = JSON.stringify(previousState?.taskSource) === JSON.stringify(taskSource)
+        ? previousState?.prs || [] : [];
       for (const branch of branches) {
         try {
           // 先检查是否已有 OPEN PR，避免重复创建
-          const existingPR = await checkExistingPR(workspaceExists ? workspace : '', branch, baseBranch, repoFull);
+          const existingPR = await checkExistingPR(workspaceExists ? workspace : '', branch, baseBranch, repoFull,
+            { receipt: priorReceipts.find((receipt) => receipt.branch === branch) });
+          let prHeadSha = existingPR?.headRefOid || '';
           let prNumber = '';
           let prUrl = '';
-          if (scheduled && existingPR?.state === 'MERGED') {
+          if (existingPR?.state === 'MERGED') {
             if (!/^[0-9a-f]{40}$/.test(existingPR.mergeCommit?.oid || '')) {
               throw new Error('missing-merge-commit');
             }
             results.push({ branch, prNumber: existingPR.number, prUrl: existingPR.url,
-              merged: true, sha: existingPR.mergeCommit.oid });
+              merged: true, sha: existingPR.mergeCommit.oid, headSha: existingPR.headRefOid });
             continue;
           }
-          if (scheduled && existingPR?.state === 'CLOSED') {
+          if (existingPR?.state === 'CLOSED') {
             results.push({ branch, prNumber: existingPR.number, prUrl: existingPR.url,
               merged: false, reason: 'pr-closed-without-merge', vetoed: true });
             continue;
@@ -1765,6 +1884,11 @@ async function processTask(token, task, state) {
             const created = await createPullRequest(workspaceExists ? workspace : '', branch, baseBranch, task, repoFull);
             prUrl = created.url;
             prNumber = created.number;
+            const confirmed = await checkExistingPR(workspaceExists ? workspace : '', branch, baseBranch, repoFull);
+            if (confirmed?.state !== 'OPEN' || confirmed.number !== Number(prNumber)) {
+              throw new Error('created-pr-readback-mismatch');
+            }
+            prHeadSha = confirmed.headRefOid;
             log(`  ✓ ${branch} → PR #${prNumber}: ${prUrl}`);
           }
 
@@ -1777,7 +1901,7 @@ async function processTask(token, task, state) {
             }
             // The GitHub bot reads the reviewed order and owns the merge.
             // Reusing a PR here must not change its reviewed head or remove a hold.
-            results.push({ branch, prNumber, prUrl, merged: false, pendingIntegration: true });
+            results.push({ branch, prNumber, prUrl, headSha: prHeadSha, merged: false, pendingIntegration: true });
             continue;
           }
 
@@ -1823,9 +1947,9 @@ async function processTask(token, task, state) {
               workspaceExists ? workspace : '', prNumber, repoFull, INITIAL_PR_LABELS,
             );
             if (!holdRemoved) throw new Error('hold-merge-label-remove-failed-after-review');
-            let mergeSha = '';
+            let mergeReceipt;
             try {
-              mergeSha = await mergePR(
+              mergeReceipt = await mergePR(
                 workspaceExists ? workspace : '',
                 prNumber,
                 repoFull,
@@ -1839,8 +1963,8 @@ async function processTask(token, task, state) {
               );
               throw err;
             }
-            results.push({ branch, prUrl, prNumber, merged: true, sha: mergeSha });
-            log(`  ✓ merged (${mergeSha.slice(0, 10)})`);
+            results.push({ branch, prUrl, prNumber, merged: true, ...mergeReceipt });
+            log(`  ✓ merged (${mergeReceipt.sha.slice(0, 10)})`);
           } else if (review.reason === 'indeterminate-review') {
             const diagnostics = JSON.stringify(review.diagnostics || {});
             const reason = `indeterminate-review: ${diagnostics}`;
@@ -1877,9 +2001,9 @@ async function processTask(token, task, state) {
 
       const merged = results.filter((r) => r.merged);
       const failed = results.filter((r) => !r.merged && !r.pendingIntegration);
-      const receipts = results.map((r) => ({ branch: r.branch, number: r.prNumber,
-        url: r.prUrl, merged: r.merged, sha: r.sha }));
-      state[task.id] = { ...state[task.id], prs: receipts };
+      const receipts = results.map((r) => ({ branch: r.branch, number: Number(r.prNumber),
+        url: r.prUrl, merged: r.merged, sha: r.sha, headSha: r.headSha }));
+      state[task.id] = { ...state[task.id], prs: receipts, taskSource };
       saveProcessed(state);
 
       if (scheduled && awaitingMainIntegration(results)) {
@@ -1888,32 +2012,17 @@ async function processTask(token, task, state) {
           at: new Date().toISOString(),
           next_retry_at: new Date(Date.now() + BOT_MERGE_WATCHDOG_CHECK_MS).toISOString(),
           attempts: Number(previousState?.attempts || 0),
-          prs: receipts,
+          prs: receipts, taskSource,
         };
         saveProcessed(state);
         log(`task ${task.id} 等待主线集成回执 (${merged.length}/${branches.length})`);
         return;
       }
-      if (merged.length > 0 && (!scheduled || failed.length === 0)) {
-        const finalSha = scheduled
-          ? await readIntegratedMainSha(repoFull, merged)
-          : merged[merged.length - 1].sha;
-        const { ok, status, body } = await reportMerged(token, task, finalSha);
-        if (ok) {
-          state[task.id] = {
-            status: 'ai_reviewed_merged',
-            at: new Date().toISOString(),
-            sha: finalSha,
-            run_id: extractSelfMaintenanceRunId(task),
-            deployment: { status: 'pending', at: new Date().toISOString() },
-            prs: receipts,
-          };
-          saveProcessed(state);
-          log(`task ${task.id} → ai_reviewed_merged (${merged.length}/${results.length} PR merged)`);
-          await reconcileMergedDeployments(token, state);
-        } else {
-          log(`task ${task.id} merge 回传失败 ${status}: ${JSON.stringify(body).slice(0, 200)}`);
-        }
+      if (merged.length === branches.length && failed.length === 0) {
+        const finalSha = await readIntegratedMainSha(repoFull, merged, undefined, baseBranch);
+        queueMergeReport(task, state, finalSha, receipts, baseBranch);
+        await reconcileMergeReports(token, state, { taskId: task.id });
+        await reconcileMergedDeployments(token, state);
       } else if (failed.length > 0) {
         // Review/policy vetoes are terminal. Operational failures retry with
         // bounded exponential backoff before being reported as a conflict.
@@ -1923,6 +2032,7 @@ async function processTask(token, task, state) {
         if (retryable) {
           const retry = nextMergeRetryState(state[task.id], reason);
           retry.prs = receipts;
+          retry.taskSource = taskSource;
           if (!retry.exhausted) {
             state[task.id] = retry;
             saveProcessed(state);
@@ -1966,10 +2076,16 @@ async function processTask(token, task, state) {
   } catch (err) {
     const reason = String(err);
     log(`task ${task.id} 异常：${reason.slice(0, 300)}`);
+    if (state[task.id]?.status === 'merge_report_pending') {
+      state[task.id].report_error = reason.slice(0, 1000);
+      saveProcessed(state);
+      return;
+    }
     let terminalAttempts = Number(state[task.id]?.attempts || 0);
     if (isTransientMergeFailure(reason)) {
       const retry = nextMergeRetryState(state[task.id], reason);
       retry.prs = state[task.id]?.prs;
+      retry.taskSource = state[task.id]?.taskSource;
       if (!retry.exhausted) {
         state[task.id] = retry;
         saveProcessed(state);
@@ -2048,6 +2164,7 @@ async function main() {
       authFailureState.count = 0;
       authFailureState.lastAt = 0;
       clearParaAuthFailClosedMarker();
+      await reconcileMergeReports(token, state);
       await reconcileMergedDeployments(token, state);
       const queue = await fetchMergeQueue(token);
       const queueById = new Map(queue.map((task) => [String(task?.id || ''), task]));

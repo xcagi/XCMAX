@@ -212,8 +212,9 @@ def _run_py_compile(content: str, rel_path: str) -> Dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="modstore_pycache_") as pycache_dir:
             env = os.environ.copy()
             env.setdefault("PYTHONPYCACHEPREFIX", pycache_dir)
+            command = [sys.executable, "-m", "py_compile", tmp_path]
             proc = subprocess.run(
-                [sys.executable, "-m", "py_compile", tmp_path],
+                command,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -223,6 +224,8 @@ def _run_py_compile(content: str, rel_path: str) -> Dict[str, Any]:
         return {
             "ok": ok,
             "step": "py_compile",
+            "command": command,
+            "returncode": proc.returncode,
             "stderr": (proc.stderr or "")[:500],
         }
     except BOUNDARY_ERRORS as exc:  # noqa: BLE001
