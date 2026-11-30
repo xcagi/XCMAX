@@ -64,6 +64,7 @@ export interface AgentToolCall {
 
 export interface AgentArtifact {
   artifact_id: string
+  run_id?: string
   artifact_type?: string
   name?: string
   source?: string

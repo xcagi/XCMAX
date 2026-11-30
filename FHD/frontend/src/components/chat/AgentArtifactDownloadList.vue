@@ -109,6 +109,15 @@ const scopeKey = () => JSON.stringify([props.scope, props.files.map(file => [fil
 watch(scopeKey, retire, { flush: 'sync' })
 onBeforeUnmount(retire)
 
+function externalArtifactUrl(uri: string): string | null {
+  try {
+    const url = new URL(uri, window.location.href)
+    return /^https?:$/.test(url.protocol) && url.origin !== window.location.origin ? url.href : null
+  } catch {
+    return null
+  }
+}
+
 async function fetchBlob(file: AgentArtifactDownload): Promise<Blob> {
   const canonical = `/api/agent/runs/${file.run_id}/artifacts/${file.artifact_id}`
   const response = await agentRunsApi.downloadArtifactUrl(file.uri)
@@ -143,6 +152,14 @@ async function download(file: AgentArtifactDownload): Promise<void> {
   downloadError.value = ''
   downloadMessage.value = ''
   try {
+    const externalUrl = externalArtifactUrl(file.uri)
+    if (externalUrl) {
+      window.open(externalUrl, '_blank', 'noopener,noreferrer')
+      if (isCurrent()) {
+        downloadMessage.value = `已请求浏览器打开 ${file.name}，请查看浏览器下载记录。`
+      }
+      return
+    }
     // Ask for the destination first: the native save dialog needs this click's
     // user activation, which a slow network request can consume.
     let handle: SaveFileHandle | null = null
@@ -169,7 +186,7 @@ async function download(file: AgentArtifactDownload): Promise<void> {
       downloadMessage.value = `已保存到「${handle.name}」。`
     } else {
       downloadBlob(blob, file.name)
-      downloadMessage.value = `已下载 ${file.name}，保存在系统「下载」目录。`
+      downloadMessage.value = `已发起下载，请查看浏览器下载记录。`
     }
   } catch (error) {
     if (isCurrent()) downloadError.value = error instanceof ArtifactDownloadIntegrityError ? error.message : '下载失败，请重试。'
@@ -193,6 +210,23 @@ async function preview(file: AgentArtifactDownload): Promise<void> {
   const isCurrent = () => epoch === downloadEpoch && requestedScope === scopeKey()
   busyId.value = file.uri
   previewId.value = file.uri
+  downloadError.value = ''
+  downloadMessage.value = ''
+  const externalUrl = externalArtifactUrl(file.uri)
+  if (externalUrl) {
+    try {
+      window.open(externalUrl, '_blank', 'noopener,noreferrer')
+      if (isCurrent()) downloadMessage.value = `已请求浏览器打开 ${file.name}。`
+    } catch {
+      if (isCurrent()) downloadError.value = '无法打开外部文件地址，请重试。'
+    } finally {
+      if (epoch === downloadEpoch) {
+        busyId.value = ''
+        previewId.value = ''
+      }
+    }
+    return
+  }
   previewFile.value = file
   previewName.value = file.name
   previewVisible.value = true
