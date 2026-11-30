@@ -111,11 +111,11 @@ _TIME_WRITERS: ContextVar[frozenset[str]] = ContextVar("agent_time_budget_writer
 
 
 
-_TIME_READS: ContextVar[dict[str, dict[str, Any]]] = ContextVar("agent_time_budget_reads", default={})
+_TIME_READS: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar("agent_time_budget_reads", default=None)
 
 
 def _time_reads(run_id):
-    return _TIME_READS.get().get(run_id)
+    return (_TIME_READS.get() or {}).get(run_id)
 
 
 def fence_time_observations(db, run) -> bool:
@@ -155,7 +155,7 @@ def fence_time_observations(db, run) -> bool:
 def time_budget_write(run_id: str):
     token = _TIME_WRITERS.set(_TIME_WRITERS.get() | {run_id})
     observed = _TIME_READS.set({
-        **_TIME_READS.get(), run_id: {"queues": {}, "children": {}, "claims": set()}
+        **(_TIME_READS.get() or {}), run_id: {"queues": {}, "children": {}, "claims": set()}
     })
     try:
         yield
@@ -528,7 +528,7 @@ def observe_queue_time(db, execution, *, now, finished=False) -> None:
         saved = db.query(AgentRunRecord).filter(AgentRunRecord.run_id == child_id).with_for_update().populate_existing().one_or_none()
         child = _record_to_run(saved) if saved is not None else None
         activity = ((child.metadata.get("execution") or {}).get("active_time") if child else None)
-        if not activity:
+        if child is None or not activity:
             continue
         if child_id != queued.run_id and not any(
             _owned_time_child(queued, child, call)
@@ -582,6 +582,14 @@ def preserve_time_budget(run, previous) -> None:
     if new_runtime.get("active_budget") and not old_runtime.get("active_budget"):
         if new_runtime["active_budget"]["initial_seconds"] != old_runtime.get("active_seconds", 0):
             raise ValueError("time accounting must retain original pre-upgrade consumption")
+    if old_runtime.get("active_budget") or "max_active_seconds" in (old_runtime.get("runtime_config") or {}):
+        current_calls = new_runtime.get("calls") or {}
+        for call_id, original in (old_runtime.get("calls") or {}).items():
+            current_call = current_calls.get(call_id)
+            if not isinstance(current_call, dict) or current_call.get("child_task_id") != original.get("child_task_id") or (
+                original.get("child_run_id") and current_call.get("child_run_id") != original["child_run_id"]
+            ):
+                raise ValueError("original time budget child binding cannot change or disappear")
     if old_runtime.get("active_budget"):
         old, new = old_runtime["active_budget"], new_runtime.get("active_budget")
         if not new or any(new.get(k) != old.get(k) for k in ("version", "initial_seconds", "limit", "verification_seconds")):
@@ -609,7 +617,11 @@ def preserve_time_budget(run, previous) -> None:
                 raise ValueError("original child activity cannot be rewritten")
             if old.get("finished_at") is not None and new != old:
                 raise ValueError("finished child activity is immutable")
-    if previous and (old_runtime.get("active_budget") or old_child):
-        old_context, new_context = previous.metadata.get("runtime_context") or {}, run.metadata.get("runtime_context") or {}
-        if any(old_context.get(k) != new_context.get(k) for k in ("parent_run_id", "parent_task_id", "root_run_id")):
-            raise ValueError("original time budget ancestry cannot change")
+    old_context = (previous.metadata.get("runtime_context") or {}) if previous else {}
+    if previous and (old_runtime.get("active_budget") or old_child or old_context.get("source") == "xiaox_runtime"):
+        new_context = run.metadata.get("runtime_context") or {}
+        keys = ("parent_run_id", "parent_task_id", "root_run_id")
+        if old_child or old_context.get("source") == "xiaox_runtime":
+            keys += ("source",)
+        if any(old_context.get(k) != new_context.get(k) for k in keys):
+            raise ValueError("original time budget source or ancestry cannot change")
