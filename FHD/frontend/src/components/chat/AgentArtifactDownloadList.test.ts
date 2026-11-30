@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import agentRunsApi from '@/api/agentRuns'
+import * as downloads from '@/utils'
 import { readAgentArtifactDownloads } from '@/utils/agentArtifactDownloads'
 import { updateProductReadAccountScope } from '@/utils/productReadAccountScope'
 import AgentArtifactDownloadList from './AgentArtifactDownloadList.vue'
@@ -37,14 +38,24 @@ describe('verified artifact delivery', () => {
     expect(readAgentArtifactDownloads([{ ...file, metadata: { ...file.metadata, size_bytes: -1 } }])).toEqual([])
   })
 
-  it('downloads through the artifact custom address without an extra request', async () => {
-    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl')
+  it('downloads through the artifact custom address with authenticated request headers', async () => {
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockResolvedValue(response())
+    const save = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
     const wrapper = mount(AgentArtifactDownloadList, { props: { files: [file], scope: 'turn-1' } })
-    const link = wrapper.get('.agent-artifact-download')
-    expect(link.attributes('href')).toBe(file.uri)
-    expect(link.attributes('download')).toBe(file.name)
-    await link.trigger('click')
-    expect(request).not.toHaveBeenCalled()
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(request).toHaveBeenCalledExactlyOnceWith(file.uri)
+    expect(save.mock.calls[0]?.[1]).toBe(file.name)
+  })
+
+  it('uses a tool-provided custom download address', async () => {
+    const custom = { ...file, uri: '/api/shipment/documents/42/download' }
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockResolvedValue(new Response(content))
+    const save = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
+    const wrapper = mount(AgentArtifactDownloadList, { props: { files: [custom], scope: 'turn-1' } })
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(request).toHaveBeenCalledExactlyOnceWith(custom.uri)
   })
 
   it('previews only bytes matching the original receipt', async () => {

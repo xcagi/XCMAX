@@ -9,13 +9,14 @@
         :disabled="Boolean(busyId)"
         @click.stop="preview(file)"
       >{{ previewId === file.uri ? '预览中…' : '预览' }}</button>
-      <a
+      <button
+        type="button"
         class="btn btn-primary btn-sm agent-artifact-download"
-        :href="downloadHref(file)"
-        :download="file.name"
-        @click.stop
-      >下载</a>
+        :disabled="Boolean(busyId)"
+        @click.stop="download(file)"
+      >{{ downloadId === file.uri ? '下载中…' : '下载' }}</button>
     </div>
+    <p v-if="downloadError" role="alert">{{ downloadError }}</p>
     <div v-if="previewVisible" class="agent-preview-mask" role="dialog" aria-modal="true" @click.self="closePreview">
       <div class="agent-preview-dialog">
         <header class="agent-preview-head">
@@ -47,12 +48,13 @@
         <pre v-else-if="previewText" class="agent-preview-text">{{ previewText }}</pre>
         <div v-else class="agent-preview-note">文件内容为空。</div>
         <footer class="agent-preview-foot">
-          <a
+          <button
             v-if="previewFile"
+            type="button"
             class="btn btn-primary btn-sm"
-            :href="downloadHref(previewFile)"
-            :download="previewFile.name"
-          >下载文件</a>
+            :disabled="Boolean(busyId)"
+            @click="download(previewFile)"
+          >下载文件</button>
         </footer>
       </div>
     </div>
@@ -63,7 +65,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import agentRunsApi from '@/api/agentRuns'
-import { buildFullApiUrl } from '@/api/core'
+import { downloadBlob } from '@/utils'
 import { ArtifactDownloadIntegrityError, verifiedArtifactDownload, type AgentArtifactDownload } from '@/utils/agentArtifactDownloads'
 import { getAuthSessionEpoch } from '@/utils/authSessionCache'
 import { readActiveModIdFromStorage } from '@/utils/chatStorageKeys'
@@ -71,6 +73,8 @@ import { productReadScopeKey } from '@/utils/productReadAccountScope'
 
 const props = defineProps<{ files: AgentArtifactDownload[]; scope: string }>()
 const busyId = ref('')
+const downloadId = ref('')
+const downloadError = ref('')
 const previewId = ref('')
 const previewVisible = ref(false)
 const previewName = ref('')
@@ -86,6 +90,8 @@ let downloadEpoch = 0
 function retire(): void {
   downloadEpoch++
   busyId.value = ''
+  downloadId.value = ''
+  downloadError.value = ''
   previewId.value = ''
   previewVisible.value = false
   previewLoading.value = false
@@ -100,18 +106,33 @@ const scopeKey = () => JSON.stringify([props.scope, props.files.map(file => [fil
 watch(scopeKey, retire, { flush: 'sync' })
 onBeforeUnmount(retire)
 
-function downloadHref(file: AgentArtifactDownload): string {
-  return buildFullApiUrl(file.uri)
-}
-
 async function fetchBlob(file: AgentArtifactDownload): Promise<Blob> {
   const canonical = `/api/agent/runs/${file.run_id}/artifacts/${file.artifact_id}`
   const response = await agentRunsApi.downloadArtifactUrl(file.uri)
-  if (file.uri !== canonical) {
-    if (!response.ok) throw new Error('artifact preview failed')
-    return response.blob()
-  }
+  if (!response.ok) throw new Error('artifact request failed')
+  if (file.uri !== canonical) return response.blob()
   return verifiedArtifactDownload(response, file)
+}
+
+async function download(file: AgentArtifactDownload): Promise<void> {
+  if (busyId.value || !props.files.includes(file)) return
+  const requestedScope = scopeKey()
+  const epoch = ++downloadEpoch
+  const isCurrent = () => epoch === downloadEpoch && requestedScope === scopeKey()
+  busyId.value = file.uri
+  downloadId.value = file.uri
+  downloadError.value = ''
+  try {
+    const blob = await fetchBlob(file)
+    if (isCurrent()) downloadBlob(blob, file.name)
+  } catch (error) {
+    if (isCurrent()) downloadError.value = error instanceof ArtifactDownloadIntegrityError ? error.message : '下载失败，请重试。'
+  } finally {
+    if (epoch === downloadEpoch) {
+      busyId.value = ''
+      downloadId.value = ''
+    }
+  }
 }
 
 function fileExtension(name: string): string {

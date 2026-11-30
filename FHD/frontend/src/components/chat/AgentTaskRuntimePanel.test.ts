@@ -80,12 +80,12 @@ describe('AgentTaskRuntimePanel', () => {
       success: true,
       data: { task_id: 'task-1', runs: [], active_run: { run_id: 'run-parent', artifacts: [artifact(childRun, content)] } } as unknown as AgentTaskSummary,
     })
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockResolvedValue(artifactResponse(content))
     const wrapper = mountTask()
     await vi.waitFor(() => expect(wrapper.findAll('.agent-artifact-file')).toHaveLength(1))
     expect(wrapper.get('.agent-artifact-name').text()).toBe('销售报表.xlsx')
-    const link = wrapper.get('.agent-artifact-download')
-    expect(link.attributes('href')).toBe(`/api/agent/runs/${childRun}/artifacts/xlsx-1`)
-    expect(link.attributes('download')).toBe('销售报表.xlsx')
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await vi.waitFor(() => expect(request).toHaveBeenCalledWith(`/api/agent/runs/${childRun}/artifacts/xlsx-1`))
   })
 
   it('previews a text artifact inline and closes the preview', async () => {
@@ -110,7 +110,7 @@ describe('AgentTaskRuntimePanel', () => {
     const wrapper = mountTask({
       payload: { taskId: 'task-1', artifacts: [artifact('run-1', content)] },
     })
-    expect(wrapper.get('.agent-artifact-download').attributes('href')).toContain('/api/agent/runs/run-1/artifacts/xlsx-1')
+    expect(wrapper.get('.agent-artifact-download').text()).toBe('下载')
     const preview = wrapper.findAll('.agent-artifact-file button').find(button => button.text() === '预览')!
     await preview.trigger('click')
     await flushPromises()
