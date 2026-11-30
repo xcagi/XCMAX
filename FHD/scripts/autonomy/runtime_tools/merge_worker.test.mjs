@@ -93,9 +93,15 @@ test('a missing merge ancestor or malformed main never produces a completion rec
 });
 
 test('Para uses the Shanghai integration window for the canonical XCMAX main only', () => {
-  assert.equal(usesOrderedMainIntegration('42433422/XCMAX'), true);
-  assert.equal(usesOrderedMainIntegration('42433422/XCMAX', 'release'), false);
-  assert.equal(usesOrderedMainIntegration('another/XCMAX'), false);
+  for (const repository of ['xcagi/XCMAX', 'XCAGI/xcmax', '42433422/XCMAX']) {
+    assert.equal(usesOrderedMainIntegration(repository), true, repository);
+    for (const base of ['release', 'feature', 'main-other', '']) {
+      assert.equal(usesOrderedMainIntegration(repository, base), false, `${repository}:${base}`);
+    }
+  }
+  for (const repository of ['another/XCMAX', 'xcagi/XCMAX-fork', 'evil/xcagi/XCMAX', '', null]) {
+    assert.equal(usesOrderedMainIntegration(repository), false, String(repository));
+  }
   for (const [time, expected] of [
     ['2026-11-19T17:59:59Z', false],
     ['2026-11-19T18:00:00Z', true],
