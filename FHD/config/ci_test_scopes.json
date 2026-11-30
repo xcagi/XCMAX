@@ -123,11 +123,17 @@
     },
     {
       "name": "plan-graph-failure-continuity",
-      "reason": "PlanGraph admission, LangGraph failure isolation, routing and checkpoints share authoritative tool policies and settled results; verify schema admission, preserved progress and suspended or unknown outcomes.",
+      "reason": "PlanGraph admission, dependency data contracts, resource-constrained scheduling and LangGraph routing/checkpoints share authoritative tool policies and settled results; verify typed state, concurrency, preserved progress and unknown outcomes.",
       "paths": [
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
         "FHD/app/infrastructure/workflow/langgraph_execution.py",
-        "FHD/app/application/workflow/planning_graph_policy.py"
+        "FHD/app/application/workflow/planning_graph_policy.py",
+        "FHD/app/application/workflow/dependency_contracts.py",
+        "FHD/app/application/workflow/ports/__init__.py",
+        "FHD/app/application/workflow/ready_batch_optimizer.py",
+        "FHD/app/application/workflow/resource_policy.py",
+        "FHD/app/application/workflow/workflow_types.py",
+        "FHD/app/infrastructure/workflow/langgraph_runtime.py"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
@@ -138,12 +144,20 @@
         "FHD/tests/test_application/test_planner_component_boundaries.py",
         "FHD/tests/test_application/test_tool_schema_execution_contract.py",
         "FHD/tests/test_application/test_goal_review_boundaries.py",
-        "FHD/tests/test_application/test_clarification_schema_inputs.py"
+        "FHD/tests/test_application/test_clarification_schema_inputs.py",
+        "FHD/tests/test_application/test_workflow_conditional_edges.py",
+        "FHD/tests/test_application/test_workflow_parallel.py",
+        "FHD/tests/test_application/test_workflow_state_schema.py",
+        "FHD/tests/test_application/test_workflow_state_update.py",
+        "FHD/tests/test_application/test_workflow_plan_store.py",
+        "FHD/tests/test_di/test_workflow_composition.py",
+        "FHD/tests/application/test_dependency_*.py",
+        "FHD/tests/application/test_ready_batch_optimizer.py"
       ]
     },
     {
       "name": "task-workspace",
-      "reason": "Run projection, workspace routing and task center presentation share state and navigation contracts.",
+      "reason": "Run projection, execution graphs, workspace routing and task center presentation share state and navigation contracts.",
       "paths": [
         "FHD/frontend/src/components/chat/TaskWorkspaceContextBar.*",
         "FHD/frontend/src/components/task-center/GlobalTaskCenter.*",
@@ -154,7 +168,11 @@
         "FHD/frontend/src/utils/taskWorkspacePresentation.*",
         "FHD/frontend/src/utils/workflowEmployeeTaskState.*",
         "FHD/frontend/src/api/agentRuns.ts",
-        "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts"
+        "FHD/frontend/src/views/ChatTaskNavigation.mod.test.ts",
+        "FHD/frontend/src/components/employeeWorkspace/EmployeeWorkspaceLoopConsole.*",
+        "FHD/frontend/src/components/employeeWorkspace/TaskExecutionGraph.*",
+        "FHD/frontend/src/components/employeeWorkspace/executionGraph.*",
+        "FHD/frontend/src/utils/agentRunTraceToMermaid.*"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRuns.test.ts",
@@ -166,7 +184,11 @@
         "FHD/frontend/src/utils/agentTaskWorkspaceModel.test.*",
         "FHD/frontend/src/utils/taskWorkspacePresentation.test.*",
         "FHD/frontend/src/utils/workflowEmployeeTaskState.test.*",
-        "FHD/frontend/src/composables/useWorkflowEmployeeDesks*.test.*"
+        "FHD/frontend/src/composables/useWorkflowEmployeeDesks*.test.*",
+        "FHD/frontend/src/components/employeeWorkspace/EmployeeWorkspaceLoopConsole.test.*",
+        "FHD/frontend/src/components/employeeWorkspace/TaskExecutionGraph.test.*",
+        "FHD/frontend/src/components/employeeWorkspace/executionGraph.test.*",
+        "FHD/frontend/src/utils/agentRunTraceToMermaid.test.*"
       ]
     },
     {
