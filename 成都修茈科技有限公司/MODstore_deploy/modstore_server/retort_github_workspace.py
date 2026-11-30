@@ -501,6 +501,22 @@ def verify_execution(request_id, state):
                 "score": None,
                 "domain_status": "UNRATED",
             }
+        if result.get("status") == "checks_passed":
+            from modstore_server.retort_training_candidates import (
+                verify_host_training_source,
+            )
+
+            try:
+                host_source = verify_host_training_source(request_id, execution["target_sha"])
+            except ValueError:
+                return {
+                    "status": "checks_failed",
+                    "reason": "training_host_approved_source_changed",
+                    "score": None,
+                    "domain_status": "UNRATED",
+                }
+            if host_source is not None:
+                result["host_decomposition_source"] = host_source
         result["evidence_archive"] = _retain_artifact(request_id, matches[0]["digest"], root)
     result.update(
         artifact_id=matches[0]["id"],

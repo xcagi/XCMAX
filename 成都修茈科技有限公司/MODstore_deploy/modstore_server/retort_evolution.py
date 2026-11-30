@@ -268,8 +268,22 @@ class ComponentPorts:
 
     def delivery(self, state):
         from modstore_server.retort_delivery import collect_delivery
+        from modstore_server.retort_training_candidates import (
+            verify_host_training_source,
+        )
 
-        return collect_delivery(state)
+        result = collect_delivery(state)
+        if result.get("status") == "deployment_verified":
+            try:
+                source = verify_host_training_source(self.request_id, result.get("release_sha"))
+            except ValueError:
+                return {
+                    "status": "waiting_delivery",
+                    "reason": "training_host_release_source_changed",
+                }
+            if source is not None:
+                result["host_decomposition_source"] = source
+        return result
 
     def impact(self, state):
         from modstore_server.retort_customer_feedback import read_impact

@@ -17,6 +17,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_evidence_snapshot,
 )
 from app.domain.task_lifecycle.agent_runtime_results import withhold_runtime_output
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 
 @pytest.fixture(params=[False, True], ids=["uploaded", "recalled"])
@@ -30,7 +31,7 @@ def verified_document(request):
         "turn_id": "original-turn",
         "_conversation_revision": 2,
     }
-    run = AgentRun("11", "Summarize the receipt", run_id="verified-run", status="completed")
+    run = AgentRun("11", "Summarize the receipt", run_id="verified-run")
     run.metadata.update(runtime_type="xiaox", runtime_context=scope)
     reference = "conversation-upload:" + "a" * 40 if request.param else "upload-scoped"
     passage = "[表格 1 行 3 列 2] Receipt confirmed"
@@ -61,6 +62,10 @@ def verified_document(request):
                 }
             ],
         )
+    run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    inventory = freeze_inventory(run, [{"source": run.message, "kind": "reply"}])
+    contract = run.metadata["runtime_goal_contract"]
+    run.status = "completed"
     result = {
         "ok": True,
         "run_id": run.run_id,
@@ -79,7 +84,7 @@ def verified_document(request):
         "review": {
             "goals": [
                 {
-                    "goal_id": "receipt",
+                    "goal_id": inventory["goals"][0]["goal_id"],
                     "source_id": "request",
                     "source": run.message,
                     "kind": "reply",

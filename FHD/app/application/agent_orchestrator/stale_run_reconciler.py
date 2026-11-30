@@ -177,7 +177,9 @@ def _approved_unsubmitted_step(db: Any, run: AgentRun) -> str:
     )
 
 
-def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
+def _owns_current_task(
+    db: Any, repository: Any, run: AgentRun, *, allow_parked: bool = False
+) -> bool:
     """Fence the active attempt or an originally registered same-task handoff."""
     from app.application.agent_orchestrator.run_audit_scope import _result_scope
     from app.application.agent_orchestrator.task_context import task_context_of
@@ -193,6 +195,8 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
     )
     target = observed.active_run_id if observed is not None else run.run_id
     live_states = {"planning", "queued", "running", "retrying", "waiting_user"}
+    if allow_parked:
+        live_states.add("blocked")
     seen: set[str] = set()
     child = run
     for _ in range(16):
@@ -324,6 +328,60 @@ def _checkpoint_recovery_steps(
     ):
         return approved, checkpoint_id
     return None
+
+
+def _park_checkpoint_readback(
+    db: Any,
+    repository: Any,
+    run: AgentRun,
+    execution: Any,
+    *,
+    owned: bool,
+    effects: list[str],
+    now: str,
+) -> bool:
+    """Release only the fenced dead reader; the existing observer performs I/O."""
+    from app.application.agent_orchestrator.result_verification import project_verification
+    from app.application.agent_orchestrator.task_execution_models import _task_id_of
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.application.agent_orchestrator.verification_recovery import checkpoint_readback_source
+    from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
+
+    if (
+        not owned
+        or effects
+        or execution is None
+        or execution.state not in {"queued", "claimed", "running"}
+        or int(execution.execution_count or 0) >= DEFAULT_MAX_ATTEMPTS
+        or (execution.task_id, execution.user_id, str(execution.tenant_id or ""))
+        != (_task_id_of(run), run.user_id, tenant_id_of_run(run))
+        or not any(
+            (call.metadata.get("verification") or {}).get("code") == "awaiting_independent_readback"
+            and (call.metadata.get("verification") or {}).get("status") == "pending"
+            for call in run.tool_calls
+        )
+        or not (source := checkpoint_readback_source(run))
+    ):
+        return False
+    run.metadata["interrupted"] = {
+        "error_code": INTERRUPTED_ERROR_CODE,
+        "reconciled_at": now,
+        "previous_status": run.status,
+        "reason": "checkpoint_readback_pending",
+        "checkpoint_readback_sha256": source,
+        "execution_count": int(execution.execution_count or 0),
+    }
+    run.status, run.error = "blocked", "原执行回执已保留，等待核验后继续未开始的安全步骤"
+    run.metadata["execution"] = {**(run.metadata.get("execution") or {}), "state": "idle"}
+    project_verification(run)
+    run.add_event("run.interrupted", run.error, dict(run.metadata["interrupted"]))
+    repository.save_in_session(db, run)
+    _remember_queue_recovery(db, execution, "blocked", now)
+    execution.recovery_count = int(execution.recovery_count or 0) + 1
+    execution.state, execution.last_error_code = "blocked", "needs_verification"
+    execution.lease_owner = execution.lease_expires_at = execution.heartbeat_at = None
+    execution.finished_at, execution.updated_at = None, now
+    return True
 
 
 def validate_checkpoint_recovery(
@@ -573,6 +631,17 @@ def reconcile_stale_running_runs(
                     )
                     execution.finished_at = None
                 queue.enqueue_in_session(db, interrupted, requested_by="startup")
+                reconciled += 1
+                continue
+            if _park_checkpoint_readback(
+                db,
+                repository,
+                interrupted,
+                execution,
+                owned=owns_current_task,
+                effects=unknown_effects,
+                now=current,
+            ):
                 reconciled += 1
                 continue
             payload["updated_at"] = current

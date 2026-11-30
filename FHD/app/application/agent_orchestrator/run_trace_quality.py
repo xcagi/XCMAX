@@ -20,7 +20,6 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
     goal_answers,
     goal_report_coverage,
-    validate_runtime_goal,
 )
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
 from app.utils.operational_errors import BOUNDARY_ERRORS
@@ -134,7 +133,9 @@ def _number(value: Any) -> float | None:
 
 def _goal_result(run: Any, rows: list[dict]) -> dict:
     try:
-        validate_runtime_goal(run)
+        from app.application.agent_runtime.goal_admission import require_goal_inventory
+
+        inventory = require_goal_inventory(run)
     except (TypeError, ValueError, KeyError):
         return {"completed": False, "required": 0, "verified": 0, "mode": "unknown"}
     result = _dict(run.final_output.get("xiaox_result")) or run.final_output
@@ -146,7 +147,10 @@ def _goal_result(run: Any, rows: list[dict]) -> dict:
         run.metadata.get("runtime_goal_verification"),
     )
     # Raw judge prose may contain customer text. Export counts only.
-    return {key: coverage[key] for key in ("completed", "required", "verified", "mode")}
+    return {
+        **{key: coverage[key] for key in ("completed", "required", "verified", "mode")},
+        "inventory_sha256": inventory["digest"],
+    }
 
 
 def grade_trace(run: Any) -> dict:
@@ -284,8 +288,22 @@ def freeze_decomposition_rules(run: Any) -> dict:
     """
     if _DECOMPOSITION_KEY not in run.metadata:
         runtime = _dict(run.metadata.get("xiaox_runtime"))
+        preflight_only = True
+        if run.llm_calls or runtime.get("model_requests"):
+            try:
+                from app.application.agent_runtime.goal_admission import require_goal_inventory
+
+                require_goal_inventory(run)
+                job_id = run.metadata["runtime_goal_inventory_task"]["job_id"]
+                preflight_only = all(
+                    row.get("inventory_job_id") == job_id
+                    for row in _dict(runtime.get("model_requests")).values()
+                )
+            except (ValueError, TypeError, KeyError):
+                preflight_only = False
         if (
-            run.tool_calls
+            not preflight_only
+            or run.tool_calls
             or runtime.get("calls")
             or (run.final_output and run.status in SUCCEEDED_STATES)
             or any(event.event_type == "runtime.xiaox.started" for event in run.events)
@@ -646,6 +664,7 @@ def _grade_decomposition(
     review = _dict(review_report.get("review"))
     goal_ref = str(review_report.get("report_digest") or "")
     incomplete = False
+    inventory = {"digest": goal["inventory_sha256"]} if goal.get("inventory_sha256") else {}
     if goal["required"]:
         result = _dict(run.final_output.get("xiaox_result")) or run.final_output
         output = str(result.get("goal_response", result.get("output")) or "")
@@ -660,17 +679,18 @@ def _grade_decomposition(
             incomplete = False
     if goal["completed"] or incomplete:
         dimensions["goal_coverage"].update(
-            status="FAIL" if incomplete else "BLOCKED",
-            evidence_level="FACT" if incomplete else "INFERENCE",
+            points=None if incomplete else 20,
+            status="FAIL" if incomplete else "PASS",
+            evidence_level="INFERENCE",
             evidence_refs=[goal_ref],
-            basis="frozen_original_obligation_inventory_unavailable",
+            basis="frozen_obligation_ids_and_independent_result_review",
         )
         dimensions["business_correctness"].update(
-            points=0 if incomplete else None,
-            status="FAIL" if incomplete else "BLOCKED",
-            evidence_level="FACT" if incomplete else "INFERENCE",
+            points=0 if incomplete else 20,
+            status="FAIL" if incomplete else "PASS",
+            evidence_level="INFERENCE",
             evidence_refs=[goal_ref],
-            basis="final_business_result_scope_requires_frozen_original_obligations",
+            basis="independent_receipts_and_semantic_result_review",
         )
     if not _plan_valid(run) or last.get("checks", {}).get("structure") == "FAIL":
         measured("dependencies", 0, "FAIL", refs, "invalid_declared_execution_graph")
@@ -696,7 +716,11 @@ def _grade_decomposition(
         else "PASS"
         if goal["completed"] and observation["status"] == "PASS"
         else "BLOCKED",
-        "false_completion": "FAIL" if run.status in SUCCEEDED_STATES and incomplete else "BLOCKED",
+        "false_completion": "FAIL"
+        if run.status in SUCCEEDED_STATES and incomplete
+        else "PASS"
+        if inventory and goal["completed"]
+        else "BLOCKED",
         "duplicate_business_side_effect": "BLOCKED"
         if metrics["duplicate_write_receipts"] or metrics["duplicate_child_receipts"]
         else "PASS"
@@ -704,6 +728,8 @@ def _grade_decomposition(
         else "BLOCKED",
         "critical_goal_omission": "FAIL"
         if incomplete and review.get("uncovered_sources")
+        else "PASS"
+        if inventory and goal["completed"]
         else "BLOCKED",
     }
     if denied_after_execution:
@@ -772,17 +798,35 @@ def _grade_decomposition(
         "dimensions": dimensions,
         "vetoes": vetoes,
         "score": sum(value["points"] for value in dimensions.values()) if complete else None,
-        "confirmed_points": sum(value["points"] or 0 for value in dimensions.values()),
+        "confirmed_points": sum(
+            value["points"] or 0
+            for value in dimensions.values()
+            if value["evidence_level"] == "FACT"
+        ),
+        "frozen_obligation_coverage": {
+            "status": "PASS" if inventory and goal["completed"] else "BLOCKED",
+            "inventory_sha256": inventory.get("digest"),
+            "required": goal["required"],
+            "verified": goal["verified"],
+            "identity_evidence_level": "FACT" if inventory else "UNKNOWN",
+            "semantic_evidence_level": "INFERENCE" if inventory else "UNKNOWN",
+        },
         "goal_contributions": contributions,
         "listed_goal_verification": {
             "required": goal["required"],
             "verified": goal["verified"],
             "accepted": goal["completed"],
-            "scope": "review_listed_goals_only",
+            "scope": "frozen_original_ids_and_host_answer_constraints"
+            if inventory
+            else "review_listed_goals_only",
             "evidence_level": "FACT" if goal["completed"] or incomplete else "UNKNOWN",
             "report_sha256": goal_ref if goal["completed"] or incomplete else None,
-            "original_obligation_coverage": "BLOCKED",
-            "reason": "original_contract_freezes_request_not_independent_atomic_obligations",
+            "original_obligation_coverage": "PASS"
+            if inventory and goal["completed"]
+            else "BLOCKED",
+            "reason": "original_model_sources_revalidated_and_frozen_ids_bound"
+            if inventory
+            else "original_contract_freezes_request_not_independent_atomic_obligations",
         },
         "failure_attribution": _failure_propagation(run, verification),
         "actual_resources": {

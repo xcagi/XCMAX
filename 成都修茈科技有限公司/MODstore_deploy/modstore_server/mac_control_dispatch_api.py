@@ -129,11 +129,12 @@ class TrainingCandidateRequest(BaseModel):
     request_key: str = Field(min_length=8, max_length=128)
     surface: str = Field(
         default="employee_prompt",
-        pattern=r"^(employee_prompt|workflow_nl_prompt|rag_context_prompt)$",
+        pattern=r"^(employee_prompt|workflow_nl_prompt|rag_context_prompt|host_decomposition_policy)$",
     )
     employee_id: str = Field(default="", pattern=r"^(?:[A-Za-z0-9_-]{1,128})?$")
     resource_id: str = Field(
-        default="", pattern=r"^(?:workflow_nl_generator|employee_rag_context)?$"
+        default="",
+        pattern=r"^(?:workflow_nl_generator|employee_rag_context|xiaox_decomposition)?$",
     )
     source_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     failure_run_ids: list[str] = Field(min_length=1, max_length=20)

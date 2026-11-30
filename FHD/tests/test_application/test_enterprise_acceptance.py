@@ -41,7 +41,6 @@ from app.domain.shared_services import user_memory_service
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -116,6 +115,23 @@ def _approve_and_execute(actor, repository, queue, dispatcher, run):
     return result, grant["grant"]
 
 
+def _order_obligations(prompt):
+    """Initial test-model declaration; independent of approvals and execution outcomes."""
+    return [
+        {"source": "先审批确认订单", "kind": "write"},
+        {
+            "source": "再审批交付全部数量",
+            "kind": "constraint",
+            "acceptance": "确认之后必须再审批，并交付原订单全部剩余数量；交付效果归宿主objective核验。",
+        },
+        {
+            "source_id": "objective",
+            "source": prompt["host_scope"]["constraints"]["objective"],
+            "kind": "write",
+        },
+    ]
+
+
 @pytest.mark.parametrize("phase", ["before_stage", "before_dispatch"])
 def test_sql_approval_cannot_forget_its_original_enterprise_binding(
     trusted_actor, tmp_path, monkeypatch, phase, dynamic_chat_runtime
@@ -126,6 +142,7 @@ def test_sql_approval_cannot_forget_its_original_enterprise_binding(
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     state = dynamic_chat_runtime
+    state.inventory_requirements = _order_obligations
     actor = state.actor
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, ledger_id = _seed_order(actor)
@@ -240,6 +257,7 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
     monkeypatch.setattr(user_memory_service.UserMemoryService, "_instance", None)
     monkeypatch.setattr(user_memory_service, "_user_memory_service", None)
     state = dynamic_chat_runtime
+    state.inventory_requirements = _order_obligations
     actor = state.actor
     # Configure test-owned stores; no permission, source, execution or outcome
     # response is replaced by a test double.
@@ -290,21 +308,22 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
             for row in prompt["evidence"]
             if row["receipt"].get("verified") is True
         }
-        result = fixture_goal_review(
-            prompt, kind="write", source="先审批确认订单", evidence_ids=[verified["confirm"]]
-        )
-        result["goals"].append(
-            {
-                "goal_id": "original-business-objective",
-                "source_id": "objective",
-                "source": prompt["host_constraints"]["objective"],
-                "kind": "write",
-                "status": "satisfied",
-                "evidence_ids": [verified["deliver"]],
-                "reason": "Verify the original order remaining quantity against independently read delivery receipts",
-            }
-        )
-        return result
+        return {
+            "goals": [
+                {
+                    **{key: item[key] for key in ("goal_id", "source_id", "source", "kind")},
+                    "status": "satisfied",
+                    "evidence_ids": [
+                        verified["confirm" if item["source"] == "先审批确认订单" else "deliver"]
+                    ],
+                    "reason": "原确认、交付审批与剩余数量均按各自独立SQL回执核对；交付约束与objective指向同一效果。",
+                }
+                for item in prompt["original_obligations"]
+            ],
+            "violations": [],
+            "uncovered_sources": [],
+            "feedback": "",
+        }
 
     state.review = review
     state.reply = "原订单已按两次原任务审批完成确认和交付。"

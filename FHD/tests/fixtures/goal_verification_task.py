@@ -28,7 +28,13 @@ from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 def review_task(trusted_actor, request):
     actor = trusted_actor(role="admin")
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    run = AgentRun(str(actor.user_id), "解释库存的含义", status="running", intent="xiaox.runtime")
+    scenario = request.param if isinstance(getattr(request, "param", None), dict) else {}
+    run = AgentRun(
+        str(actor.user_id),
+        scenario.get("message", "解释库存的含义"),
+        status="running",
+        intent="xiaox.runtime",
+    )
     run.metadata.update(runtime_type="xiaox", runtime_context=copy.deepcopy(actor.context))
     if getattr(request, "param", "") == "conversation":
         from app.application.task_conversation_store import task_conversation_store
@@ -58,6 +64,14 @@ def review_task(trusted_actor, request):
                 else {}
             ),
         },
+    )
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
+
+    store.update(
+        run.run_id,
+        lambda current, _metadata: freeze_inventory(
+            current, scenario.get("requirements", [{"source": current.message, "kind": "reply"}])
+        ),
     )
     store.update(
         run.run_id,
@@ -106,7 +120,7 @@ def _review(state, *, status="verified", error_code=""):
         "review": {
             "goals": [
                 {
-                    "goal_id": "original",
+                    "goal_id": contract["obligations"]["goals"][0]["goal_id"],
                     "source_id": "request",
                     "source": run.message,
                     "kind": "reply",

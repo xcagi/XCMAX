@@ -23,8 +23,10 @@ MAX_SAMPLE_AGE_SECONDS = 90 * 86400
 
 
 def _eligible_sample(row: dict[str, Any]) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get("extra"), dict):
+        return False
     reward, recorded = row.get("reward"), row.get("ts")
-    extra = row.get("extra") or {}
+    extra = row["extra"]
     return bool(
         row.get("eligible") is True
         and type(row.get("success")) is bool
@@ -242,15 +244,36 @@ def _consume_scope(
     token, state = claimed
     result: dict[str, Any] = {"scope": scope, "updated": False, "version": None}
     try:
+        from app.application.neuro_learning import revalidate_learning_sample
+
+        source_checks: dict[str, bool] = {}
+
+        def eligible_now(row: dict[str, Any]) -> bool:
+            if not _eligible_sample(row):
+                return False
+            extra = row["extra"]
+            if (
+                extra.get("source") != "agent_run_sql_readback"
+                and "trace_quality_status" not in extra
+            ):
+                return True
+            try:
+                key = digest(row)
+            except (ValueError, TypeError):
+                return False
+            if key not in source_checks:
+                source_checks[key] = revalidate_learning_sample(row, store=store)
+            return source_checks[key]
+
         offset = int(state.get("offset") or 0)
         rows = store.samples(scope, offset)
-        eligible = [row for row in rows if _eligible_sample(row)]
-        window = {
-            _task_identity(row): row for row in state.get("window", []) if _eligible_sample(row)
-        }
+        eligible = [row for row in rows if eligible_now(row)]
+        window = {_task_identity(row): row for row in state.get("window", []) if eligible_now(row)}
         holdout = {
-            _task_identity(row): row for row in state.get("holdout", []) if _eligible_sample(row)
+            _task_identity(row): row for row in state.get("holdout", []) if eligible_now(row)
         }
+        for key in ("shadow_window", "monitor_window"):
+            state[key] = [row for row in state.get(key, []) if eligible_now(row)]
         for row in eligible:
             (holdout if _holdout(row) else window)[_task_identity(row)] = row
         state.update(
@@ -260,7 +283,7 @@ def _consume_scope(
             last_observed=time.time(),
             last_error="",
             blocked_samples=sum(
-                row.get("eligible") is True and not _eligible_sample(row) for row in rows
+                row.get("eligible") is True and not eligible_now(row) for row in rows
             ),
         )
         # Window and consumed sequence advance atomically BEFORE compute. If
@@ -269,7 +292,7 @@ def _consume_scope(
         # Evaluation has its own durable ACK within this same control record.
         # A crash after ingestion cannot discard shadow/canary business results.
         evaluation_rows = store.samples(scope, int(state.get("evaluation_offset") or 0))
-        evaluation_eligible = [row for row in evaluation_rows if _eligible_sample(row)]
+        evaluation_eligible = [row for row in evaluation_rows if eligible_now(row)]
         evaluated_state = copy.deepcopy(state)
         _advance_candidate(scope, evaluated_state, evaluation_eligible)
         if evaluation_rows:

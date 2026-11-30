@@ -26,6 +26,10 @@ def reference_chat(dynamic_chat_runtime, monkeypatch):
     from app.legacy.routes.conversation.compat_routes import router
 
     state = dynamic_chat_runtime
+    state.inventory_requirements = [
+        {"source": "查询候选", "kind": "read"},
+        {"source": "以选中名称新增客户", "kind": "write"},
+    ]
     state.business_calls = []
 
     def dispatch(tool, action, _params):

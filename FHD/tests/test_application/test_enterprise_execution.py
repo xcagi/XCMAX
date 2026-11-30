@@ -28,6 +28,18 @@ CONTEXT = {"tenant_id": "7", "user_id": "19", "actor_id": "19", "mod_id": ""}
 @pytest.fixture
 def execution_env(dynamic_chat_runtime, trusted_actor):
     state = dynamic_chat_runtime
+    state.inventory_requirements = lambda prompt: [
+        {
+            "source": prompt["original_request"]["text"],
+            "kind": "constraint",
+            "acceptance": "原订单、数量和先审批限制必须成立；同一交付效果由宿主objective独立核验。",
+        },
+        {
+            "source_id": "objective",
+            "source": prompt["host_scope"]["constraints"]["objective"],
+            "kind": "write",
+        },
+    ]
     actor = trusted_actor(user_id=19, tenant_id=7, role="admin")
     projections = Projections()
     goals = GoalService(actor.factory, projections=projections)

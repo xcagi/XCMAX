@@ -824,6 +824,40 @@ async def run_xiaox_agent(
                     error_code="goal_verification_interrupted",
                     error="独立核验中断，原执行结果与核验检查点已保留",
                 )
+            if (
+                cancelled is None
+                and fatal_error is None
+                and runtime_status in {"failed", "interrupted"}
+                and not result.get("reconciliation_required")
+            ):
+                from app.application.agent_runtime.goal_admission import (
+                    INVENTORY_KEY,
+                    inventory_recovery_ready,
+                )
+
+                inventory_ready = inventory_recovery_ready(binding.run)
+                if inventory_ready or str(result.get("error_code") or "").startswith(
+                    "goal_inventory_"
+                ):
+                    status = "blocked"
+                    result.update(
+                        ok=False,
+                        business_completed=False,
+                        reply_completed=False,
+                        runtime_completed=False,
+                        execution_state="blocked",
+                        exit_status="goal_inventory_required",
+                        retryable=inventory_ready,
+                        resume_required=inventory_ready,
+                        inventory_state=(binding.run.metadata.get(INVENTORY_KEY) or {}).get(
+                            "state", "blocked"
+                        ),
+                    )
+                    if inventory_ready:
+                        result.update(
+                            error_code="goal_inventory_interrupted",
+                            error="执行前目标核验中断，原任务和已结算响应已保留",
+                        )
             budget_stop = _budget_stop_reason(binding)
             if budget_stop:
                 result["planning_stop_reason"] = budget_stop
@@ -893,6 +927,14 @@ async def run_xiaox_agent(
                     metadata["active_seconds"] = float(metadata.get("active_seconds", 0)) + max(
                         0.0, time.time() - float(started_at)
                     )
+                if result.get("error_code") == "goal_inventory_interrupted":
+                    from app.application.agent_runtime.goal_admission import (
+                        inventory_recovery_ready,
+                    )
+
+                    result["retryable"] = result["resume_required"] = float(
+                        metadata.get("active_seconds") or 0
+                    ) < float(config.turn_timeout_seconds) and inventory_recovery_ready(run)
                 interrupted_verification(
                     run,
                     metadata,
@@ -1271,6 +1313,58 @@ async def run_xiaox_agent(
 
             mutate(bind_goal)
         binding = store.get(run_id)
+        if not verification_only and not binding.metadata.get("waiting_input"):
+            from app.application.agent_runtime.goal_admission import (
+                INVENTORY_KEY,
+                advance_goal_inventory,
+                prepare_goal_inventory,
+                require_goal_inventory,
+            )
+            from app.application.agent_runtime.goal_verifier import invoke_goal_inventory
+            from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+
+            def advance_inventory(run: AgentRun, metadata: dict[str, Any]) -> None:
+                store._validate_current(run, metadata, generation)
+                if run.status in {"queued", "planning", "retrying", "blocked"}:
+                    run.status = "running"
+                prepare_goal_inventory(run, metadata)
+                advance_goal_inventory(run, metadata)
+
+            try:
+                # Reopen an already settled response before spending another call.
+                # Extraction and its independent review share the original execution
+                # envelope; the final-result verification reserve remains untouched.
+                mutate(advance_inventory)
+                for _ in range(2):
+                    binding = store.get(run_id)
+                    inventory = binding.run.metadata[INVENTORY_KEY]
+                    if inventory["state"] == "frozen":
+                        break
+                    phase = inventory["phase"]
+                    remaining = float(binding.metadata["execution_deadline_at"]) - time.time()
+                    if remaining <= 0:
+                        raise XiaoxBindingError(
+                            "goal_inventory_unavailable", "原执行预算不足以冻结完整目标，未执行业务"
+                        )
+                    store.authenticate(grant.model_token, "model")
+                    async with asyncio.timeout(remaining):
+                        await asyncio.to_thread(
+                            invoke_goal_inventory,
+                            binding,
+                            replace(actual_config, turn_timeout_seconds=remaining),
+                        )
+                    store.authenticate(grant.model_token, "model")
+                    mutate(advance_inventory)
+                    binding = store.get(run_id)
+                    after = binding.run.metadata[INVENTORY_KEY]
+                    if after["state"] != "frozen" and after["phase"] == phase:
+                        raise XiaoxBindingError(
+                            "goal_inventory_unavailable", "原义务核验尚无已结算证据，未执行业务"
+                        )
+                require_goal_inventory(store.get(run_id).run)
+            except AgentRuntimeContractError as exc:
+                raise XiaoxBindingError(exc.code, str(exc)) from exc
+            binding = store.get(run_id)
         skill_rules = [
             rule
             for evidence in (binding.run.metadata.get("runtime_goal_contract") or {})

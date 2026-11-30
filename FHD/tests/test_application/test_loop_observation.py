@@ -403,7 +403,7 @@ def test_progress_requires_new_verified_original_receipt():
 
 def test_actual_runtime_automatically_records_round_and_independent_exit(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     events = completed("private final reply")
     events.insert(1, event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}))
     events.insert(
@@ -429,7 +429,7 @@ def test_actual_runtime_automatically_records_round_and_independent_exit(setup_r
 
 def test_actual_runtime_replayed_plan_does_not_duplicate_native_events_or_trajectory(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     events = completed("private reply")
     plan = event("turn/plan/updated", {"plan": [{"step": "private", "status": "completed"}]})
     events[1:1] = [

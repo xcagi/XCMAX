@@ -157,6 +157,7 @@ def test_mimo_review_reserves_reasoning_output_within_qualified_capacity(
 def test_long_request_reserves_more_than_8192_on_qualified_route_first_attempt(verifier):
     verifier.run.message = "请逐项核对以下原始要求：" + "原始任务细节。" * 1500
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze({"source": "原始任务细节。", "kind": "read"})
     verifier.config.context_window = 64000
     verifier.config.auto_compact_token_limit = 32000
     verifier.replies = [response(review(goal("原始任务细节。", status="unmet", evidence_ids=[])))]

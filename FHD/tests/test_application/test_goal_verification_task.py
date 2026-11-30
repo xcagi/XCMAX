@@ -435,6 +435,7 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
         return "原请求已完成并核对原业务回执。"
 
     state.script = script
+    state.inventory_kind = kind
     state.review = lambda prompt: fixture_goal_review(
         prompt,
         kind=kind,

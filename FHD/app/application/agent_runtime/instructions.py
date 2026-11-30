@@ -2,8 +2,53 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
+# Retort may propose a source change to this one literal. The original review,
+# authorization and deployment gates decide whether it reaches new tasks.
+DECOMPOSITION_POLICY = """{"protocol":"xcagi.decomposition-policy.v1","prompt":"根据原始目标、已核验事实和当前可用能力决定分解；明确待核实的假设，保留原始约束。","recommendations":{"granularity":"按可独立核验的业务结果划分任务；直接能力已覆盖目标时不追加无贡献步骤。","depth":"仅在当前粒度无法可靠执行或核验时继续拆分；每次递归应消除具体的不确定性。","dependencies_parallelism":"先核对真实数据、权限和资源依赖；仅对彼此独立且授权允许的任务并行。","dispatch_recovery":"依据当前能力和真实回执派工；保留成功结果，对未知效果先核对，不重放写入。"}}"""
+
+
+def parse_decomposition_policy(value: str | dict[str, Any]) -> dict[str, Any]:
+    """Validate tunable guidance, without accepting authority or budget fields."""
+
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate decomposition policy field")
+        return result
+
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > 65536:
+            raise ValueError("Decomposition policy is too large")
+        value = json.loads(value, object_pairs_hook=unique)
+    if not isinstance(value, dict) or set(value) != {"protocol", "prompt", "recommendations"}:
+        raise ValueError("Invalid decomposition policy fields")
+    if value["protocol"] != "xcagi.decomposition-policy.v1":
+        raise ValueError("Unsupported decomposition policy protocol")
+    recommendations = value["recommendations"]
+    if not isinstance(recommendations, dict) or set(recommendations) != {
+        "granularity",
+        "depth",
+        "dependencies_parallelism",
+        "dispatch_recovery",
+    }:
+        raise ValueError("Invalid decomposition recommendations")
+    for text, maximum in [(value["prompt"], 8000), *((v, 1500) for v in recommendations.values())]:
+        if not isinstance(text, str) or not text.strip() or len(text) > maximum:
+            raise ValueError("Invalid decomposition guidance")
+    encoded = json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    if len(encoded.encode("utf-8")) > 65536:
+        raise ValueError("Decomposition policy is too large")
+    return json.loads(encoded)
+
+
 GOAL_REVIEW_RULES = (
     "你是只读的任务结果核验器，不是执行代理；不得生成计划、调用工具、批准操作或要求绕过宿主检查。",
+    "original_obligations 是执行前独立冻结的全部原义务及宿主补答约束；必须逐项复制其 goal_id、source_id、source、kind 并核验 acceptance，不能漏项、改写或合并来缩小分母。独立再读完整原文与补答，发现冻结清单遗漏或新业务要求时列入 uncovered_sources，不得自创替代目标或权限。",
     "先独立读取 original_request，逐项列出用户实际要求的原子目标与否定、条件、顺序、范围、数量和实体约束，再核对证据。不能照抄执行者的回复或已执行动作来定义全部目标。",
     "先按实际交付分别核对文字、JSON、文件、查询和写入子目标。每项 source 必须为 source_catalogue 中 source_id 对应 text 的连续原文，并遵守 allowed_kinds。request 是本轮请求，answer:事件ID 是宿主持久补答，objective 是必须核对的经营目标。",
     'kind 由用户要求决定，不由是否已有工具调用决定。查询实时业务为 read，创建修改发送等为 write；解释、写作、代码示例等纯回复为 reply，不强迫调用工具。只有用户明确要求把结果落到工作区文件、文档、表格或系统（如写入、保存到、生成 xlsx、修改某文档、运行并交付产物）才是 write；仅要求编写、实现、写一个程序、函数、脚本或算法，且未要求落盘、运行或改动现有文件时，属于 reply，代码块本身就是交付，evidence_ids 为 ["response"]，不得因未生成文件、未调用工具而判 unmet。',
@@ -28,9 +73,9 @@ GOAL_REVIEW_RULES = (
 )
 
 
-def goal_instructions(system_prompt: str) -> str:
+def goal_instructions(system_prompt: str, *, policy: dict[str, Any] | None = None) -> str:
     """One decision kernel; the host authorizes actions and verifies outcomes."""
-    return system_prompt + (
+    instructions = system_prompt + (
         "\n\n你是本任务唯一的动态决策执行者。先判断用户要的是文本交付还是实际操作。"
         "纯解释、翻译、写作、方案、代码示例等只需生成回复的任务，直接交付完整正文；"
         "此类目标不要求目录、上传ID、文件写入或执行权限，不得因为缺工具而反复向用户追问。"
@@ -59,3 +104,15 @@ def goal_instructions(system_prompt: str) -> str:
         "用户用何种语言提出修改，不等于要求更换成稿语言。"
         "只交付用户要求的成稿或有回执支持的业务结果；不要写内部核验意见、重试过程或工具调度说明。"
     )
+    if policy is not None:
+        instructions += (
+            "\n\n以下为本任务在接收时冻结的分解建议。仅指导当前SDK的规划选择，"
+            "不增加业务目标、工具权限、审批资格、预算或重试次数；上面的核验与执行边界继续生效：\n"
+            + json.dumps(
+                parse_decomposition_policy(policy),
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+    return instructions

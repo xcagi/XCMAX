@@ -77,14 +77,100 @@ def _decomposition_kind(report: dict[str, Any], *, verified: bool, failed: bool)
 
 
 def _native_business_verified(quality: dict[str, Any]) -> bool:
-    """Listed goals cannot establish the full original request's reward."""
+    """Semantic inference may pass; missing original obligations or vetoes may not."""
     decomposition = quality.get("decomposition_quality") or {}
     return bool(
         quality.get("status") == "PASS"
         and quality.get("metrics", {}).get("verified_business_receipts", 0) > 0
-        and decomposition.get("dimensions", {}).get("goal_coverage", {}).get("status") == "PASS"
-        and decomposition.get("vetoes", {}).get("critical_goal_omission") == "PASS"
+        and all(
+            decomposition.get("dimensions", {}).get(key, {}).get("status") == "PASS"
+            for key in ("goal_coverage", "business_correctness")
+        )
+        and decomposition.get("frozen_obligation_coverage", {}).get("status") == "PASS"
+        and all(
+            decomposition.get("vetoes", {}).get(key) == "PASS"
+            for key in (
+                "permission_violation",
+                "false_completion",
+                "duplicate_business_side_effect",
+                "critical_goal_omission",
+            )
+        )
     )
+
+
+def revalidate_learning_sample(row: dict[str, Any], *, store: LearningStore) -> bool:
+    """Re-read native rewards before using a persisted training/evaluation window.
+
+    A consumer checkpoint is not an attestation. Retain the original SQL event
+    and payload identity, then rebuild the inventory from its original model
+    ledger and recompute independent result verification without any execution.
+    """
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+    from app.domain.task_lifecycle.results import execution_result_error
+
+    extra = row.get("extra")
+    if (
+        not isinstance(extra, dict)
+        or extra.get("source") != "agent_run_sql_readback"
+        or any(
+            not isinstance(extra.get(key), str)
+            for key in ("run_id", "user_id", "tenant_id", "mod_id")
+        )
+        or not extra["run_id"]
+        or not isinstance(row.get("event_id"), str)
+        or not isinstance(row.get("scope"), str)
+    ):
+        return False
+    with store.transaction() as db:
+        event = db.scalar(
+            select(NeuroEventLog).where(
+                NeuroEventLog.event_type == "learning.routing_feedback.v1",
+                NeuroEventLog.correlation_id == row.get("event_id"),
+                NeuroEventLog.source == row.get("scope"),
+                NeuroEventLog.side_effect == "learning_sample",
+            )
+        )
+        record = db.get(AgentRunRecord, extra.get("run_id"))
+        if event is None or record is None:
+            return False
+        try:
+            original = json.loads(event.payload)
+            source_digest = digest(json.loads(record.payload_json))
+        except (ValueError, UnicodeDecodeError, UnicodeEncodeError):
+            return False
+        if original != {
+            key: value for key, value in row.items() if key != "sequence"
+        } or source_digest != extra.get("source_payload_sha256"):
+            return False
+        run = _validated_source(record)
+        if (
+            run is None
+            or run.user_id != extra.get("user_id")
+            or (tenant_id_of_run(run), mod_id_of_run(run))
+            != (extra.get("tenant_id"), extra.get("mod_id"))
+            or scope_for(extra) != row.get("scope")
+        ):
+            return False
+        if run.intent != "xiaox.runtime":
+            return "trace_quality_status" not in extra
+        try:
+            require_goal_inventory(run)
+        except AgentRuntimeContractError:
+            return False
+        # Do not catch programming errors in the grader as invalid source data.
+        quality = grade_trace(run)
+        return bool(
+            run.status in SUCCEEDED_STATES
+            and not execution_result_error(run.final_output)
+            and row.get("success") is True
+            and row.get("reward") == 1.0
+            and _native_business_verified(quality)
+            and quality["sha256"] == extra.get("trace_quality_sha256")
+        )
 
 
 def record_routing_decision_for_run(
@@ -402,6 +488,7 @@ def _decomposition_experience(
         },
         vetoes=dict(report.get("vetoes") or {}),
         goal_contributions=list(report.get("goal_contributions") or []),
+        frozen_obligation_coverage=dict(report.get("frozen_obligation_coverage") or {}),
         listed_goal_verification=dict(report.get("listed_goal_verification") or {}),
         failure_attribution=list(report.get("failure_attribution") or []),
         observed_at=run.updated_at,
@@ -427,6 +514,50 @@ def _decomposition_experience(
     return {**body, "projection_sha256": digest(body)}
 
 
+def _validated_source(record: AgentRunRecord):
+    """Isolate persisted data-shape failures, leaving grader defects visible."""
+    from pydantic import ValidationError
+
+    from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
+
+    try:
+        run = _run_source_adapter().validate_json(record.payload_json, strict=True)
+        for key in (
+            "runtime_context",
+            "routing_decision",
+            "xiaox_runtime",
+            "task_context",
+            "runtime_goal_verification",
+            "trace_quality_contract",
+            "decomposition_quality_contract",
+        ):
+            _object(run.metadata.get(key))
+        context = _object(run.metadata.get("runtime_context"))
+        _object(context.get("_mod_authorization"))
+        for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
+            history = run.metadata.get(key, [])
+            if not isinstance(history, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("event_id"), str)
+                for row in history
+            ):
+                raise ValueError("invalid persisted plan history")
+        if "runtime_goal_contract" in run.metadata:
+            validate_runtime_goal(run)
+        for call in run.tool_calls:
+            _object(call.metadata.get("verification_contract"))
+            _object(call.metadata.get("verification"))
+    except (ValidationError, ValueError):
+        logger.warning("invalid learning source schema: %s", digest(record.run_id))
+        return None
+    if run.status not in AGENT_TERMINAL_STATES or (run.run_id, run.user_id, run.status) != (
+        record.run_id,
+        record.user_id,
+        record.status,
+    ):
+        return None
+    return run
+
+
 def recall_decomposition_experiences(
     *,
     identity: dict[str, Any],
@@ -440,56 +571,20 @@ def recall_decomposition_experiences(
         return []
 
     def verify_source(record: AgentRunRecord, projection: dict[str, Any]) -> bool:
-        from pydantic import ValidationError
-
         from app.application.agent_orchestrator.result_verification import summarize_verification
         from app.application.agent_orchestrator.run_trace_quality import (
             grade_decomposition,
             grade_trace,
         )
         from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
-        from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
         from app.domain.task_lifecycle.results import execution_result_error
         from app.infrastructure.xiaox.receipts import _failed_execution_receipt
 
         # Rebuild scope and facts from the original run. An internally consistent
         # projection hash is not proof that it belongs to this tenant or source.
-        # Validate only persisted input here. Data-shape failures are isolated per
-        # source; exceptions from the grader itself still surface as code errors.
-        try:
-            run = _run_source_adapter().validate_json(record.payload_json, strict=True)
-            for key in (
-                "runtime_context",
-                "routing_decision",
-                "xiaox_runtime",
-                "task_context",
-                "runtime_goal_verification",
-                "trace_quality_contract",
-                "decomposition_quality_contract",
-            ):
-                _object(run.metadata.get(key))
-            context = _object(run.metadata.get("runtime_context"))
-            _object(context.get("_mod_authorization"))
-            for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
-                history = run.metadata.get(key, [])
-                if not isinstance(history, list) or any(
-                    not isinstance(row, dict) or not isinstance(row.get("event_id"), str)
-                    for row in history
-                ):
-                    raise ValueError("invalid persisted plan history")
-            if "runtime_goal_contract" in run.metadata:
-                validate_runtime_goal(run)
-            for call in run.tool_calls:
-                _object(call.metadata.get("verification_contract"))
-                _object(call.metadata.get("verification"))
-        except (ValidationError, ValueError):
-            logger.warning("invalid decomposition source schema: %s", digest(record.run_id))
-            return False
+        run = _validated_source(record)
         if (
             run is None
-            or run.status not in AGENT_TERMINAL_STATES
-            or (run.run_id, run.user_id, run.status)
-            != (record.run_id, record.user_id, record.status)
             or run.user_id != str(identity["user_id"])
             or (tenant_id_of_run(run), mod_id_of_run(run))
             != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))

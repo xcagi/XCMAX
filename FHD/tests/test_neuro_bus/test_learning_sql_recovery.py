@@ -269,13 +269,9 @@ def test_native_trace_self_report_cannot_bypass_independent_readback(ledger, mon
     assert rows(factory)[-1]["success"] is None
 
 
-@pytest.mark.parametrize("status", ["completed", "succeeded"])
-def test_native_listed_goals_preserve_routing_attribution_without_full_goal_reward(
-    ledger, verifier, status
-):
+def complete_native_source(store, verifier, status="completed"):
     from app.application.agent_orchestrator.run_trace_quality import freeze_trace_rules, grade_trace
 
-    store, factory = ledger
     run = verifier.run
     run.intent = "xiaox.runtime"
     bind_decision(store, run)
@@ -291,15 +287,27 @@ def test_native_listed_goals_preserve_routing_attribution_without_full_goal_rewa
     run.add_event("run.completed")
     run.metadata["trace_quality"] = grade_trace(run)
     assert run.metadata["trace_quality"]["status"] == "PASS"
+    return run
+
+
+@pytest.mark.parametrize("status", ["completed", "succeeded"])
+def test_native_frozen_goals_bind_routing_reward_to_original_sql(ledger, verifier, status):
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+
+    store, factory = ledger
+    run = complete_native_source(store, verifier, status)
     save_run(factory, run)
     learned = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
-    assert not learned["eligible"] and learned["inserted"]
+    assert learned["eligible"] and learned["inserted"]
     sample = storage.LearningStore(factory).samples(learned["scope"], 0)[-1]
-    assert sample["reward"] is None and sample["success"] is None
-    assert sample["extra"]["original_goal_coverage_status"] == "BLOCKED"
+    assert sample["reward"] == 1.0 and sample["success"] is True
+    assert sample["extra"]["original_goal_coverage_status"] == "PASS"
     assert sample["extra"]["trace_quality_sha256"] == grade_trace(run)["sha256"]
     assert sample["extra"]["routing_attribution"] == "verified"
     assert sample["sla_hit"] is None
+    dimension = grade_trace(run)["decomposition_quality"]["dimensions"]["goal_coverage"]
+    assert dimension["evidence_level"] == "INFERENCE"
+    assert service.revalidate_learning_sample(sample, store=store)
     assert not service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)[
         "inserted"
     ]
@@ -312,6 +320,58 @@ def test_native_listed_goals_preserve_routing_attribution_without_full_goal_rewa
     ]
     assert rows(factory)[-1]["extra"]["trace_quality_status"] == "BLOCKED"
     assert rows(factory)[-1]["success"] is None
+
+
+@pytest.mark.parametrize("missing", ["model_request", "model_call", "freeze_event", "receipt"])
+def test_native_cached_windows_revalidate_original_inventory_and_receipts(
+    ledger, verifier, missing
+):
+    store, factory = ledger
+    run = complete_native_source(store, verifier)
+    save_run(factory, run)
+    learned = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+    sample = rows(factory)[-1]
+    assert learned["eligible"] and service.revalidate_learning_sample(sample, store=store)
+    if missing == "model_request":
+        run.metadata["xiaox_runtime"]["model_requests"].pop("fixture_inventory_extract")
+    elif missing == "model_call":
+        run.llm_calls[:] = [
+            call for call in run.llm_calls if call.call_id != "fixture_inventory_extract"
+        ]
+    elif missing == "freeze_event":
+        run.events[:] = [
+            event for event in run.events if event.event_type != "runtime.goal.inventory.frozen"
+        ]
+    else:
+        run.metadata["xiaox_runtime"]["calls"]["call-first"]["receipt"]["verified"] = False
+    save_run(factory, run)
+    # Even a privileged rewrite of self-computed hashes cannot replace missing
+    # original proof. No live append API grants this corrupted event eligibility.
+    sample["extra"]["source_payload_sha256"] = storage.digest(run.to_dict())
+    sample["event_id"] = storage.digest(
+        {key: value for key, value in sample.items() if key not in {"sequence", "ts", "event_id"}}
+    )
+    with factory.begin() as db:
+        event = db.get(NeuroEventLog, sample["sequence"])
+        event.correlation_id = sample["event_id"]
+        event.payload = storage.canonical(
+            {key: value for key, value in sample.items() if key != "sequence"}
+        )
+    token, state = store.claim(learned["scope"])
+    state.update(
+        offset=sample["sequence"],
+        evaluation_offset=sample["sequence"],
+        **{key: [sample] for key in ("window", "holdout", "shadow_window", "monitor_window")},
+    )
+    store.checkpoint(learned["scope"], token, state, release=True)
+    assert sample["extra"]["original_goal_coverage_status"] == "PASS"
+    assert not service.revalidate_learning_sample(sample, store=store)
+    assert not consumer.consume_learning_feedback(update_threshold=1)["updated"]
+    restored = store.state(learned["scope"])
+    assert all(
+        not restored[key] for key in ("window", "holdout", "shadow_window", "monitor_window")
+    )
+    assert not restored.get("candidate")
 
 
 def test_native_review_cannot_shorten_the_reward_goal_denominator(ledger, verifier):
@@ -328,7 +388,7 @@ def test_native_review_cannot_shorten_the_reward_goal_denominator(ledger, verifi
     verifier.output = "已查询first。"
     verifier.replies = [response(review(goal()))]
     report = verifier.verify()
-    assert report["accepted"] is True  # Existing verifier only proves its listed goal.
+    assert report["accepted"] is False  # The review cannot omit the second frozen original ID.
     run.metadata["runtime_goal_verification"] = report
     run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
     run.final_output["xiaox_result"] = {"output": verifier.output}
@@ -342,7 +402,7 @@ def test_native_review_cannot_shorten_the_reward_goal_denominator(ledger, verifi
     projection = sample["extra"]["decomposition_experience"]
     assert projection["kind"] == "diagnostic"
     listed = projection["listed_goal_verification"]
-    assert listed["required"] == listed["verified"] == 1
+    assert listed["required"] == 2 and listed["verified"] != 2
     assert listed["original_obligation_coverage"] == "BLOCKED"
 
 

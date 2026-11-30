@@ -670,6 +670,7 @@ def test_employee_document_write_uses_one_durable_child_approval(
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from app.infrastructure.xiaox.tools import XiaoxToolBridge
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
@@ -707,6 +708,11 @@ def test_employee_document_write_uses_one_durable_child_approval(
     )
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    requirements = [{"source": "生成合同", "kind": "write"}]
+    objective = contract["scope"]["constraints"].get("objective")
+    if isinstance(objective, str) and objective.strip():
+        requirements.append({"source_id": "objective", "source": objective, "kind": "write"})
+    freeze_inventory(parent, requirements)
     repository = SQLAlchemyAgentRunRepository(session_factory=principal.factory)
     repository.save(parent)
     store = XiaoxBindingStore(repository)

@@ -3,40 +3,41 @@
 import io
 import json
 
-import httpx
-import openai
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.application.agent_runtime import gateway, xiaox_runtime
 from app.application.elt.service_uploads import UploadServiceMixin
 from app.db.models.elt import EltUpload
 from app.db.session import get_db
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
 from tests.fixtures.xiaox_http_runtime import fixture_goal_review
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
 @pytest.fixture
-def owned_runtime(runtime_entry, tmp_path, monkeypatch):
-    state = runtime_entry
-    state.model_requests, state.runtime_inputs, state.transports = [], [], []
+def owned_runtime(dynamic_chat_runtime, tmp_path, monkeypatch):
+    state = dynamic_chat_runtime
+    state.runtime_inputs = []
     state.source = "Read the attached prices."
     state.reply = "The attached price is 120."
-    real_openai = openai.OpenAI
 
-    def response(request):
-        body = json.loads(request.content)
-        assert body["tools"] == [] and body["store"] is False
-        prompt = json.loads(body["input"][1]["content"])
+    def requirements(prompt):
+        # Declare the attachment-reading reply from original input before any
+        # SDK turn. The shared fixture settles both requests in the real SQL
+        # model gateway; no result review or reply supplies the denominator.
+        assert prompt["original_request"]["text"] == state.source
+        _assert_owned_artifact(prompt["original_request"]["attachments"], state)
+        return [{"source": state.source, "kind": "reply", "acceptance": state.source}]
+
+    def review(prompt):
         assert prompt["task"] == "verify_runtime_goal"
         assert prompt["original_request"]["text"] == state.source
         assert prompt["response"] == state.reply
         assert prompt["evidence"] == []
         _assert_owned_artifact(prompt["original_request"]["attachments"], state)
-        state.model_requests.append(prompt)
         assessment = fixture_goal_review(prompt, kind="reply", source=state.source)
         (goal,) = assessment["goals"]
         document = prompt["file_evidence"][state.upload["upload_id"]]
@@ -49,80 +50,18 @@ def owned_runtime(runtime_entry, tmp_path, monkeypatch):
             file_citations=[{"source_block_id": source_id, "response_block_id": response_id}],
         )
         assessment["feedback_disposition"] = "none"
-        content = json.dumps(assessment)
-        return httpx.Response(
-            200,
-            json={
-                "id": "resp_fixture",
-                "object": "response",
-                "created_at": 1,
-                "model": "test-fixture-model",
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_fixture",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": content, "annotations": []}],
-                    }
-                ],
-                "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
-            },
-        )
+        return assessment
 
-    def client(**kwargs):
-        kwargs.pop("http_client").close()
-        return real_openai(
-            **kwargs, http_client=httpx.Client(transport=httpx.MockTransport(response))
-        )
+    def script(binding, text):
+        request = binding.run.metadata["runtime_goal_contract"]["request"]
+        assert request["text"] == state.source
+        _assert_owned_artifact(request["attachments"], state)
+        assert json.dumps(request["attachments"], ensure_ascii=False) in text
+        state.runtime_inputs.append(text)
+        return state.reply
 
-    class Transport:
-        def __init__(self, config):
-            self.config = config
-            state.transports.append(self)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_exc):
-            return None
-
-        async def start_thread(self, *, developer_instructions):
-            return "thread-owned-upload"
-
-        async def interrupt(self):
-            return None
-
-        async def stream_turn(self, text):
-            bridge = state.servers[-1].state.xiaox_tool_bridge
-            binding = bridge.store.authenticate(self.config.mcp_token)
-            request = binding.run.metadata["runtime_goal_contract"]["request"]
-            assert request["text"] == state.source
-            _assert_owned_artifact(request["attachments"], state)
-            assert json.dumps(request["attachments"], ensure_ascii=False) in text
-            state.runtime_inputs.append(text)
-            for method, payload in (
-                ("turn/started", {"turn": {"status": "inProgress"}}),
-                (
-                    "item/completed",
-                    {"item": {"id": "reply", "type": "agentMessage", "text": state.reply}},
-                ),
-                ("turn/completed", {"turn": {"status": "completed"}}),
-            ):
-                yield {
-                    "method": method,
-                    "payload": payload,
-                    "thread_id": "thread-owned-upload",
-                    "turn_id": "turn-owned-upload",
-                }
-
-    monkeypatch.setattr(openai, "OpenAI", client)
-    monkeypatch.setattr(gateway, "run_xiaox_agent", xiaox_runtime.run_xiaox_agent)
-    monkeypatch.setattr("app.infrastructure.xiaox.XiaoxTransport", Transport)
-    monkeypatch.setattr(
-        "app.application.agent_runtime.gateway.runtime_settings", lambda: state.settings
-    )
+    state.inventory_requirements = requirements
+    state.review, state.script = review, script
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
     with tenant_scope(state.actor.tenant_id), get_db() as db:
         state.upload = UploadServiceMixin().save_upload(

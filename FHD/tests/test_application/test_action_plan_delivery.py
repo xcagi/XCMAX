@@ -42,6 +42,7 @@ def plan(verifier, monkeypatch):
             }
         ],
     )
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(()))
     verifier.binding = XiaoxBinding(verifier.run)
@@ -70,6 +71,9 @@ def test_cannot_promote_reply_to_new_action_plan(plan):
 def test_existing_legacy_plan_keeps_its_original_contract(plan):
     plan.run.metadata.pop("plan_delivery_version")
     plan.run.metadata["runtime_goal_contract"] = build_goal_contract(plan.run)
+    # The legacy delivery schema still declares its original reply obligation
+    # before any result exists; an already executed missing inventory is blocked.
+    plan.freeze({"source": plan.run.message, "kind": "reply"})
     plan.output = "逐项确认库区、货架、托盘和标签。"
     plan.replies = [
         response(review(goal(plan.run.message, kind="reply", evidence_ids=["response"])))
@@ -245,7 +249,11 @@ def test_wire_plan_schema_exposes_only_complete_step_variants(plan, monkeypatch)
     ]
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(specs))
     route = SimpleNamespace(
-        model="fixture", max_output_tokens=400, gateway_kind="market", upstream_vendor="fixture"
+        model="fixture",
+        max_output_tokens=400,
+        context_window=32000,
+        gateway_kind="market",
+        upstream_vendor="fixture",
     )
     schema = plan_delivery_schema(plan.binding)
     envelope = {"type": "json_schema", "name": "plan", "strict": True, "schema": schema}

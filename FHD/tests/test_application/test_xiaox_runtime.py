@@ -34,7 +34,7 @@ def test_native_run_automatically_recalls_scoped_patterns_without_granting_autho
     setup_runtime, monkeypatch, unavailable
 ):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     captured = []
 
     def recall(**kwargs):
@@ -104,7 +104,7 @@ def test_optional_recall_timeout_preserves_original_deadline_and_sdk_turn(
         "app.infrastructure.xiaox.tools.XiaoxToolBridge.visible_actions", visible_actions
     )
     monkeypatch.setattr("app.application.neuro_learning.recall_decomposition_experiences", recall)
-    store = Store()
+    store = Store(goal_kind="reply")
     transport = Transport(store, completed("继续执行原任务"))
     try:
         result = asyncio.run(invoke(store, transport, completion_mode="reply"))
@@ -176,7 +176,7 @@ def test_optional_recall_saturation_still_runs_sdk(setup_runtime, monkeypatch):
     slots = threading.BoundedSemaphore(2)
     monkeypatch.setattr(runtime, "_EXPERIENCE_SLOTS", slots)
     assert slots.acquire(blocking=False) and slots.acquire(blocking=False)
-    store = Store()
+    store = Store(goal_kind="reply")
     transport = Transport(store, completed("目录繁忙时仍处理原任务"))
     try:
         result = asyncio.run(invoke(store, transport, completion_mode="reply"))
@@ -213,7 +213,7 @@ def test_optional_recall_programming_error_is_observable_without_failing_sdk(
     )
     if broken_logging:
         monkeypatch.setattr(runtime.logger, "error", unavailable_logger)
-    store = Store()
+    store = Store(goal_kind="reply")
     transport = Transport(store, completed("可选诊断异常时仍处理原任务"))
     with caplog.at_level(logging.ERROR, logger=runtime.__name__):
         result = asyncio.run(invoke(store, transport, completion_mode="reply"))
@@ -323,7 +323,7 @@ def test_experience_prompt_clips_structural_view_without_rewriting_original_evid
 @pytest.mark.parametrize("history_revision", [3, 2])
 def test_native_history_requires_frozen_sql_snapshot(setup_runtime, history_revision):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     summary = {"role": "user", "content": "retained summary evidence"}
     prior = [
         {"role": "user", "content": "prior user preference"},
@@ -345,6 +345,8 @@ def test_native_history_requires_frozen_sql_snapshot(setup_runtime, history_revi
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals()
+    contract = store.run.metadata["runtime_goal_contract"]
     transport = Transport(store)
     result = asyncio.run(invoke(store, transport, completion_mode="reply"))
     assert result["ok"] is True
@@ -362,7 +364,7 @@ def test_missing_runtime_component_is_identified_before_model_start(setup_runtim
 
     monkeypatch.setattr(goal_admission, "prepare_runtime_goal", unavailable)
     invoke, _ = setup_runtime
-    store = Store(rows=[])
+    store = Store(goal_kind="reply", rows=[])
     del store.run.metadata["runtime_goal_contract"], store.run.metadata["runtime_goal_digest"]
     transport = Transport(store)
     result = asyncio.run(invoke(store, transport, completion_mode="reply"))
@@ -395,7 +397,7 @@ def test_model_call_budget_exhaustion_is_a_distinguishable_stop_reason(setup_run
 
 def test_reply_is_completed_without_claiming_business_success(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     transport = Transport(store, completed("收到"))
     result = asyncio.run(invoke(store, transport, completion_mode="reply"))
     assert result["ok"] is True and result["business_completed"] is False
@@ -414,7 +416,7 @@ def test_reply_is_completed_without_claiming_business_success(setup_runtime):
 
 def test_reply_delivers_final_answer_without_commentary(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     events = completed("第一天游故宫，第二天游颐和园。")
     events[1]["payload"]["item"]["phase"] = "final_answer"
     events[1:1] = [
@@ -466,7 +468,7 @@ def test_reply_delivers_final_answer_without_commentary(setup_runtime):
 
 def test_email_revision_delivers_only_the_reviewed_english_draft(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     request = "再正式一些，并补充工作交接安排。"
     previous = (
         "Subject: Annual Leave Request\n\nDear Manager, I would like to request annual leave."
@@ -487,6 +489,8 @@ def test_email_revision_delivers_only_the_reviewed_english_draft(setup_runtime):
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals()
+    contract = store.run.metadata["runtime_goal_contract"]
     store.reviews = [
         review(
             goal(request, kind="reply", status="unmet", evidence_ids=["response"]),
@@ -535,7 +539,7 @@ def test_model_completion_without_receipt_cannot_complete_business(setup_runtime
 @pytest.mark.parametrize("text", ["", "   \n"])
 def test_empty_model_turn_is_not_a_completed_reply(setup_runtime, text):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     result = asyncio.run(invoke(store, Transport(store, completed(text)), completion_mode="reply"))
     assert result["ok"] is False and result["reply_completed"] is False
     assert result["exit_status"] == "goal_verification_invalid_gap"
@@ -651,7 +655,49 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
     parent.metadata["runtime_context"] = actor.context
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    parent.add_event("runtime.goal.bound", data={"goal_digest": contract["digest"]})
     repository.save(parent)
+    from tests.fixtures.xiaox_goal_review import settle_inventory_response
+
+    def inventory_response(binding, _config):
+        job = binding.run.metadata["runtime_goal_inventory_task"]
+        payload = (
+            {
+                "obligations": [
+                    {
+                        "source_id": "request",
+                        "source": parent.message,
+                        "kind": "reply",
+                        "acceptance": parent.message,
+                    }
+                ],
+                "unresolved": [],
+            }
+            if job["phase"] == "extract"
+            else {
+                "obligations": [
+                    {
+                        "goal_id": item["goal_id"],
+                        "verdict": "supported",
+                        "reason": "Declared initial reply",
+                    }
+                    for item in json.loads(job["request"]["input"][1]["content"])[
+                        "candidate_obligations"
+                    ]
+                ],
+                "omissions": [],
+                "unresolved": [],
+            }
+        )
+        XiaoxBindingStore(repository).update(
+            parent.run_id,
+            lambda current, _metadata: settle_inventory_response(current, payload),
+            generation=binding.metadata["generation"],
+        )
+
+    monkeypatch.setattr(
+        "app.application.agent_runtime.goal_verifier.invoke_goal_inventory", inventory_response
+    )
     config = XiaoxTransportConfig(
         runtime_root=tmp_path.resolve(),
         scope_id="fixture",
@@ -694,10 +740,12 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
         positive,
     ]
     reserved = []
+    frozen_contracts = []
 
     def observe(_request):
         saved = repository.get(parent.run_id)
         reserved.append(saved.metadata["xiaox_runtime"].get("goal_format_retry_used", False))
+        frozen_contracts.append(saved.metadata["runtime_goal_contract"])
 
     verifier.observe_request = observe
 
@@ -713,10 +761,13 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
     trace = PersistedTrace()
     first = CandidateTransport(trace)
     result = asyncio.run(invoke(XiaoxBindingStore(repository), first))
-    assert result["ok"] is False and len(first.inputs) == 3
+    assert result["ok"] is False and len(first.inputs) == 3, result
     assert len(verifier.requests) == 4 and len(verifier.replies) == 1
     assert reserved == [False, True, True, True], "reservation must precede the second HTTP request"
     saved = repository.get(parent.run_id)
+    assert all(item == frozen_contracts[0] for item in frozen_contracts)
+    assert frozen_contracts[0]["request"] == contract["request"]
+    contract = frozen_contracts[0]
     assert saved.metadata["xiaox_runtime"]["goal_format_retry_used"] is True
     assert saved.metadata["runtime_goal_contract"] == contract
     # An unavailable review cannot reopen execution after a worker restart.
@@ -738,7 +789,7 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
 
 def test_only_persisted_host_skills_become_developer_guidance(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     contract = build_goal_contract(
         store.run,
         context_evidence=[
@@ -752,6 +803,8 @@ def test_only_persisted_host_skills_become_developer_guidance(setup_runtime):
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals()
+    contract = store.run.metadata["runtime_goal_contract"]
     transport = Transport(store)
     result = asyncio.run(
         invoke(
@@ -775,7 +828,7 @@ async def test_new_plan_delivers_host_rendered_steps_from_first_sdk_turn(
 
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(()))
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     store.run.message = "给出库区清单核对方案"
     store.run.metadata.update(
         runtime_requested_deliverable="action_plan",
@@ -794,6 +847,8 @@ async def test_new_plan_delivers_host_rendered_steps_from_first_sdk_turn(
         ],
     )
     store.run.metadata.update(runtime_goal_contract=frozen, runtime_goal_digest=frozen["digest"])
+    store.declare_goals()
+    frozen = store.run.metadata["runtime_goal_contract"]
     raw = '{"plan":{"kind":"steps","steps":[{"kind":"navigation","navigation_id":"inventory","inputs":{}}]}}'
     transport = Transport(store, completed(raw))
     result = await invoke(store, transport, completion_mode="reply")
@@ -821,7 +876,7 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
     )
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(()))
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     store.run.message = "给出核对方案"
     store.run.metadata.update(
         runtime_requested_deliverable="action_plan",
@@ -830,6 +885,8 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
     )
     frozen = build_goal_contract(store.run)
     store.run.metadata.update(runtime_goal_contract=frozen, runtime_goal_digest=frozen["digest"])
+    store.declare_goals()
+    frozen = store.run.metadata["runtime_goal_contract"]
     transport = Transport(
         store, completed('{"plan":{"kind":"unavailable","reason":"missing_input"}}')
     )

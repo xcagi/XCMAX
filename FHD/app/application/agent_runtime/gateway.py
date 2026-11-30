@@ -22,6 +22,7 @@ from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgen
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.application.agent_orchestrator.task_context import apply_task_context
 from app.application.agent_orchestrator.tool_permission import redact
+from app.application.agent_runtime import instructions as runtime_instructions
 from app.application.agent_runtime.configuration import (
     RuntimeSetupError,
     get_account_runtime_settings,
@@ -372,6 +373,31 @@ def _request_persistence_uncertain(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _frozen_developer_instructions(run: AgentRun, system_prompt: str) -> str:
+    """A deployed prompt candidate affects new tasks, never an in-flight task."""
+    keys = (
+        "runtime_decomposition_policy",
+        "runtime_decomposition_policy_digest",
+        "_xiaox_developer_instructions",
+        "runtime_developer_instruction_digest",
+    )
+    if not any(key in run.metadata for key in keys):
+        return _goal_instructions(system_prompt)  # Original tasks predate tunable guidance.
+    try:
+        policy = runtime_instructions.parse_decomposition_policy(run.metadata[keys[0]])
+        instructions = run.metadata[keys[2]]
+        if (
+            not isinstance(instructions, str)
+            or not instructions
+            or canonical_digest(policy) != run.metadata[keys[1]]
+            or canonical_digest(instructions) != run.metadata[keys[3]]
+        ):
+            raise ValueError("Frozen instruction identity changed")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise XiaoxBindingError("runtime_changed", "原任务的分解策略或运行指令已变化") from exc
+    return instructions
+
+
 async def run_runtime_task_async(
     *,
     task: str,
@@ -611,6 +637,10 @@ async def run_runtime_task_async(
 
             queue = durable_queue(repository)
         if not is_resume:
+            policy = runtime_instructions.parse_decomposition_policy(
+                runtime_instructions.DECOMPOSITION_POLICY
+            )
+            developer_instructions = _goal_instructions(system_prompt, policy=policy)
             parent = AgentRun(
                 user_id=owner, message=task, run_id=resolved_id, intent="xiaox.runtime"
             )
@@ -623,6 +653,10 @@ async def run_runtime_task_async(
                 runtime_route=route.runtime_identity(),
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
+                runtime_decomposition_policy=policy,
+                runtime_decomposition_policy_digest=canonical_digest(policy),
+                _xiaox_developer_instructions=developer_instructions,
+                runtime_developer_instruction_digest=canonical_digest(developer_instructions),
                 runtime_completion_mode=completion_mode,
                 **(
                     {"runtime_requested_deliverable": "action_plan", "plan_delivery_version": 1}
@@ -780,7 +814,7 @@ async def run_runtime_task_async(
             result = await run_xiaox_agent(
                 run_id=resolved_id,
                 task=task,
-                system_prompt=_goal_instructions(system_prompt),
+                system_prompt=_frozen_developer_instructions(parent, system_prompt),
                 config=config,
                 binding_store=store,
                 history=history,

@@ -23,6 +23,7 @@ from app.infrastructure.xiaox.binding import (
 )
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 _PRIVATE_CONTROL_MARKERS = (
     "/srv/private/xiaox/control.json",
@@ -32,7 +33,7 @@ _PRIVATE_CONTROL_MARKERS = (
 
 
 @pytest.fixture
-def control_setup(trusted_actor, monkeypatch):
+def control_setup(trusted_actor, monkeypatch, request):
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["customer.edit", "product.view"])
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
@@ -40,8 +41,12 @@ def control_setup(trusted_actor, monkeypatch):
     set_task_execution_repository_for_tests(
         SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
     )
+    original_goal = getattr(request, "param", {"message": "创建客户fixture", "kind": "write"})
     run = AgentRun(
-        user_id=str(actor.user_id), message="原任务", status="running", intent="xiaox.runtime"
+        user_id=str(actor.user_id),
+        message=original_goal["message"],
+        status="running",
+        intent="xiaox.runtime",
     )
     run.metadata.update(
         runtime_context=actor.context,
@@ -57,6 +62,12 @@ def control_setup(trusted_actor, monkeypatch):
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id)
+    store.update(
+        run.run_id,
+        lambda current, _metadata: freeze_inventory(
+            current, [{"source": current.message, "kind": original_goal["kind"]}]
+        ),
+    )
     orchestrator = AgentOrchestrator(repository=repository)
     app = FastAPI()
     app.include_router(router)
@@ -120,6 +131,9 @@ def test_cancel_revokes_root_and_cancels_pending_child(control_setup):
         setup.store.authenticate(setup.grant.mcp_token)
 
 
+@pytest.mark.parametrize(
+    "control_setup", [{"message": "解释原任务状态", "kind": "reply"}], indirect=True
+)
 def test_pause_resume_uses_saved_instructions_and_original_xiaox_run(control_setup, monkeypatch):
     setup = control_setup
     seen = []

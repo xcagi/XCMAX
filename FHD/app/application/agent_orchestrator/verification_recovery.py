@@ -491,6 +491,157 @@ def verification_can_finalize(run: AgentRun) -> bool:
     )
 
 
+def checkpoint_readback_source(run: AgentRun) -> str:
+    """Identify an original read checkpoint, never permission to retry an action."""
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.result_verification import _binding_valid
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
+    from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS, budget_exceeded_payload
+    from app.infrastructure.workflow.checkpoint_bridge import run_checkpoint_thread
+
+    plan = plan_from_dict(run.metadata.get("plan"))
+    completed = [step for step in run.steps if step.status == "completed"]
+    pending = [step for step in run.steps if step.status == "pending"]
+    context = run.metadata.get("runtime_context") or {}
+    checkpoint = run.metadata.get("checkpoint") or {}
+    calls = {call.step_id: call for call in run.tool_calls}
+    if (
+        plan is None
+        or validate_plan_graph(plan)
+        or plan.plan_id != run.plan_id
+        or not completed
+        or not pending
+        or len(completed) + len(pending) != len(run.steps)
+        or len(calls) != len(run.tool_calls)
+        or set(calls) != {step.step_id for step in completed}
+        or run.metadata.get("non_retryable")
+        or run.metadata.get("reserved_cost_units")
+        or budget_exceeded_payload(run) is not None
+        or any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
+        or str(run.metadata.get("trace_mode") or "").startswith("legacy_planner_run")
+        or (run.metadata.get("control") or {}).get("state") in {"paused", "cancelled"}
+        or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
+        or plan.metadata.get("approval_required_node_ids")
+        or not isinstance(checkpoint, dict)
+        or checkpoint.get("backend") != "langgraph"
+        or checkpoint.get("schema_version") != 1
+    ):
+        return ""
+    if checkpoint.get("thread_id") not in {
+        run_checkpoint_thread(run, plan, parallel=False),
+        run_checkpoint_thread(run, plan, parallel=True),
+    }:
+        return ""
+    steps = {step.node_id: step for step in run.steps}
+    if len(steps) != len(run.steps) or set(steps) != {node.node_id for node in plan.nodes}:
+        return ""
+    for node in plan.nodes:
+        step = steps[node.node_id]
+        spec = get_tool_action_spec(step.tool_id, step.action)
+        if (
+            (node.tool_id, node.action, node.params, node.depends_on)
+            != (step.tool_id, step.action, step.params, step.depends_on)
+            or spec is None
+            or not (spec.read_only and spec.idempotent and step.idempotent and node.idempotent)
+            or not (spec.risk == step.risk == node.risk == "low")
+        ):
+            return ""
+    if any(
+        step.attempt_count
+        or step.started_at
+        or step.finished_at
+        or step.output
+        or step.error
+        or step.repair_history
+        for step in pending
+    ) or any(
+        calls[step.step_id].status != "completed"
+        or calls[step.step_id].output.get("success") is not True
+        or execution_result_error(calls[step.step_id].output)
+        or execution_result_requires_reconciliation(calls[step.step_id].output)
+        or not _binding_valid(
+            run,
+            step,
+            calls[step.step_id],
+            context,
+            calls[step.step_id].metadata.get("verification_contract"),
+        )
+        for step in completed
+    ):
+        return ""
+    # Observation metadata can advance; original receipts, plan, scope and all
+    # original budget ceilings cannot. This is a fence over SQL, not another store.
+    return canonical_hash(
+        {
+            "run_id": run.run_id,
+            "user_id": run.user_id,
+            "created_at": run.created_at,
+            "message": run.message,
+            "plan_id": run.plan_id,
+            "metadata": {
+                key: run.metadata.get(key)
+                for key in (
+                    "plan",
+                    "checkpoint",
+                    "runtime_context",
+                    "task_context",
+                    "task_request",
+                    "execution_authorization_scope",
+                    "control",
+                    "react_progress",
+                    "cost_units_total",
+                    "ai_cost_units_total",
+                    "ai_cost_budget_invalid_fields",
+                    *AI_COST_BUDGET_KEYS,
+                )
+            },
+            "steps": [
+                {key: value for key, value in step.to_dict().items() if key != "observations"}
+                for step in run.steps
+            ],
+            "calls": [
+                {
+                    **call.to_dict(),
+                    "metadata": {
+                        key: call.metadata.get(key)
+                        for key in (
+                            "verification_contract",
+                            "verification_output_sha256",
+                            "attempt_count",
+                            "idempotency_key",
+                            "billing_status",
+                            "authorization_permission",
+                        )
+                    },
+                }
+                for call in run.tool_calls
+            ],
+            "llm_calls": [call.to_dict() for call in run.llm_calls],
+        }
+    )
+
+
+def verification_can_resume_checkpoint(run: AgentRun) -> bool:
+    """Only a fenced startup checkpoint may execute its never-started remainder."""
+    from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
+
+    interrupted = run.metadata.get("interrupted") or {}
+    source = interrupted.get("checkpoint_readback_sha256")
+    return bool(
+        run.status == "blocked"
+        and (run.metadata.get("execution") or {}).get("state") != "active"
+        and run.metadata.get("verification_queue_state") == "blocked"
+        and source
+        and source == checkpoint_readback_source(run)
+        and verification_report(run).get("accepted") is True
+        and not safe_continuation_error(run)
+    )
+
+
 def _observed(report: dict[str, Any]) -> bool:
     return bool(report.get("steps")) and all(
         item.get("status") in {"verified", "not_required"}
@@ -643,7 +794,14 @@ def recover_stopped_verification(
                 }
                 if _observed(report):
                     result = {"status": "observed", "reason_code": "original_receipts_observed"}
-                if verification_can_finalize(run):
+                resume_checkpoint = verification_can_resume_checkpoint(run)
+                if (
+                    (run.metadata.get("interrupted") or {}).get("checkpoint_readback_sha256")
+                    and report.get("accepted") is True
+                    and not resume_checkpoint
+                ):
+                    result["reason_code"] = "checkpoint_continuation_blocked"
+                if verification_can_finalize(run) or resume_checkpoint:
                     try:
                         finalized = retry_and_enqueue(
                             repository,
@@ -657,7 +815,9 @@ def recover_stopped_verification(
                         if finalized is not None and finalized.status == "queued":
                             return {
                                 "status": "queued",
-                                "reason_code": "verified_completed_receipts",
+                                "reason_code": "verified_checkpoint_receipts"
+                                if resume_checkpoint
+                                else "verified_completed_receipts",
                             }
                     except ApprovalGrantError:
                         # A read may confirm a fact without granting authority to

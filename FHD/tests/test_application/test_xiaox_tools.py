@@ -30,9 +30,12 @@ def _invoke(bridge, token, name, arguments):
 
 
 def _bind_goal(run):
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
+
     run.metadata["runtime_type"] = "xiaox"
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(run, [{"source": run.message, "kind": "write"}])
 
 
 @pytest.fixture
@@ -530,9 +533,13 @@ def test_receipt_identity_mismatch_cannot_release_original_reservation(
     bridge_setup, field, missing
 ):
     setup = bridge_setup
+    # Preserve the settled preflight charge while reserving the original ten
+    # units for this business call; a foreign receipt must release none of it.
     setup.store.update(
         setup.run.run_id,
-        lambda parent, _metadata: parent.metadata.update(ai_cost_budget_units=10),
+        lambda parent, _metadata: parent.metadata.update(
+            ai_cost_budget_units=10 + parent.metadata.get("ai_cost_units_total", 0)
+        ),
     )
     receipt = _invoke(
         setup.bridge,
@@ -546,6 +553,7 @@ def test_receipt_identity_mismatch_cannot_release_original_reservation(
         },
     )
     before = setup.store.get(setup.run.run_id)
+    assert before.run.metadata["reserved_cost_units"] == 10
     foreign = {**receipt, "status": "completed", "ai_cost_units_total": 4}
     if missing:
         foreign.pop(field)
