@@ -124,6 +124,7 @@ jobs:
           if-no-files-found: warn
   agent-postgres-transactions:
     name: Agent PostgreSQL transactions
+    needs: [guard-temp-scripts]
     runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     services:
@@ -145,6 +146,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.release_sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Download the source-bound PostgreSQL control scope
+        if: env.CI_TEST_SCOPE != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-classification-${{ github.run_attempt }}
+          path: FHD
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -176,6 +184,18 @@ jobs:
             tests/test_routes/test_mobile_super_employee_receipts.py \
             tests/test_services/test_mobile_relay_request_identity.py \
             -q -o addopts= --junitxml=agent-postgres-results.xml
+      - name: Verify original mandatory PostgreSQL controls against the candidate
+        if: env.CI_TEST_SCOPE != ''
+        working-directory: FHD
+        env:
+          BACKEND_SOURCE_SHA: ${{ needs.guard-temp-scripts.outputs.source_sha }}
+          BACKEND_SHARD_TOTAL: '1'
+          BACKEND_SHARD_INDEX: '1'
+          BACKEND_SHARD_MODE: full
+          PYTHONPATH: ${{ github.workspace }}/FHD
+        run: |
+          test -n "$XCAGI_TEST_AGENT_POSTGRES_URL"
+          uv run --no-sync python scripts/ci/trusted_backend_controls.py postgresql postgres-control-evidence
       - name: Verify supplier return PostgreSQL and legacy upgrade invariants
         working-directory: FHD
         env:
@@ -281,6 +301,8 @@ jobs:
             FHD/payment-p0-results.xml
             FHD/postgres-backup-snapshot-results.xml
             FHD/legacy-data-migration-postgres-results.xml
+            FHD/postgres-control-evidence/
+          include-hidden-files: true
           if-no-files-found: warn
   # Share one runner checkout for the cheap guard, change classification, and shard plan.
   guard-temp-scripts:
@@ -631,6 +653,7 @@ jobs:
             cp shard-evidence/full.xml shard-evidence/behavior.xml
             python -c 'import json,pathlib; p=pathlib.Path("shard-evidence"); d=json.loads((p/"full.json").read_text()); d["mode"]="behavior"; (p/"behavior.json").write_text(json.dumps(d))'
           fi
+          python scripts/ci/trusted_backend_controls.py run shard-evidence
           python scripts/ci/backend_shards.py seal shard-evidence
       - name: Preserve shard evidence even on failure
         if: always()

@@ -199,7 +199,7 @@ def test_merge_upgrades_either_existing_head_without_losing_data(
     command.upgrade(cfg, "head")
     with engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all() == [
-            "20261124_model_concurrency"
+            "20261130_membership_contracts"
         ]
         assert conn.exec_driver_sql(
             "SELECT limit_value, min_limit, max_limit, success_streak "
