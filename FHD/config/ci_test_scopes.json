@@ -199,6 +199,8 @@
         "FHD/scripts/ci/backend_shard*.py",
         "FHD/scripts/ci/frontend_shard*.mjs",
         "FHD/scripts/ci/pr_test_scope.py",
+        "FHD/scripts/ci/trusted_backend_controls.py",
+        "FHD/scripts/dev/check_business_contract_evidence.py",
         "FHD/scripts/ci/para_pr_integration.py",
         "FHD/config/ci_test_scopes.json",
         "scripts/dev/change_classifier.py",
@@ -220,6 +222,7 @@
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
         "FHD/tests/test_ci/test_pr_test_scope.py",
+        "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_ci/test_para_pr_integration.py",
         "FHD/tests/release_gate/test_para_nightly_release.py",
         "FHD/tests/test_ci/test_business_contract_evidence.py",
@@ -705,7 +708,8 @@
         "FHD/scripts/bootstrap_mod_dbs.py",
         "FHD/scripts/migrate_mod_dbs.py",
         "FHD/XCAGI/xcagi-backend-with-db.cmd",
-        "FHD/.env.example"
+        "FHD/.env.example",
+        "FHD/scripts/migrate_sqlite_to_postgres.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_db_mod_isolation_flag.py",
@@ -727,7 +731,8 @@
         "FHD/tests/test_dev/test_ssot_plugins.py",
         "FHD/tests/test_db/test_init_db_cov.py",
         "FHD/tests/test_db/test_ensure_mod_postgres.py",
-        "FHD/tests/test_security/test_desktop_deployment_authorization.py"
+        "FHD/tests/test_security/test_desktop_deployment_authorization.py",
+        "FHD/tests/test_scripts/test_migrate_sqlite_to_postgres.py"
       ]
     },
     {
@@ -823,7 +828,8 @@
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/LlmWalletServiceIntegrationTest.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/FlywayPostgresMigrationTest.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/UserRepository.java",
-        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/WalletRepository.java"
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/WalletRepository.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/controller/LlmWalletServiceController.java"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_contract.py",
