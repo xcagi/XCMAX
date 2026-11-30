@@ -164,6 +164,9 @@ class StepExecution:
         runtime_context: dict[str, Any],
         node_outputs: dict[str, Any],
     ) -> None:
+        from app.application.agent_orchestrator.plan_revision_execution import check_step_revision
+
+        check_step_revision(self.repository, run, step)
         prior = latest_step_call(run, step)
         continuation: ToolCall | None = None
         if (
@@ -441,6 +444,13 @@ class StepExecution:
                 },
             )
             self.repository.save(run)
+            from app.application.agent_orchestrator.plan_revision_execution import (
+                check_step_revision,
+            )
+
+            original_deadline_at = check_step_revision(
+                self.repository, run, step, call_id=tool_call.call_id
+            )
             execution_scope: dict[str, Any] = {
                 "run_id": run.run_id,
                 "step_id": step.step_id,
@@ -510,24 +520,33 @@ class StepExecution:
                 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
                 try:
+                    from contextlib import nullcontext
+
                     from app.application.agent_orchestrator.tool_executor import (
                         execute_with_tool_deadline,
                     )
                     from app.application.agent_orchestrator.tool_timeouts import (
                         tool_timeout_seconds,
                     )
+                    from app.application.tool_execution_deadline import invocation_deadline
 
-                    output = execute_with_tool_deadline(
-                        self.executor,
-                        step,
-                        runtime_context=ctx,
-                        timeout_seconds=tool_timeout_seconds(
-                            step.tool_id,
-                            step.action,
-                            dict(step.params or {}),
-                            float(getattr(spec, "timeout_seconds", 0) or 0),
-                        ),
+                    original_deadline = (
+                        invocation_deadline(original_deadline_at)
+                        if original_deadline_at is not None
+                        else nullcontext()
                     )
+                    with original_deadline:
+                        output = execute_with_tool_deadline(
+                            self.executor,
+                            step,
+                            runtime_context=ctx,
+                            timeout_seconds=tool_timeout_seconds(
+                                step.tool_id,
+                                step.action,
+                                dict(step.params or {}),
+                                float(getattr(spec, "timeout_seconds", 0) or 0),
+                            ),
+                        )
                 except (EltCheckpointWorkerExited, WorkerLeaseLost):
                     raise
                 except BOUNDARY_ERRORS as exc:

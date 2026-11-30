@@ -30,6 +30,7 @@ from app.application.agent_orchestrator.run_models import (
     RunContextScope,
     RunEvent,
     ToolCall,
+    active_plan_steps,
     utc_now_iso,
 )
 from app.application.agent_orchestrator.run_repair import RunRepair
@@ -343,6 +344,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
         plan = copy.deepcopy(plan)
         self._apply_approval_risk_policy(plan)
+        from app.application.agent_orchestrator.plan_revision_execution import freeze_plan_contracts
+
+        freeze_plan_contracts(plan)
         plan_sha256 = canonical_hash(plan_to_dict(plan))
         idempotency_key = canonical_hash(
             {
@@ -637,7 +641,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return "持久化执行计划缺失或标识不匹配，拒绝续跑"
         if validate_plan_graph(plan):
             return "持久化执行计划图校验失败，拒绝续跑"
-        steps = {step.node_id: step for step in run.steps}
+        steps = {step.node_id: step for step in active_plan_steps(run)}
         if set(steps) != {node.node_id for node in plan.nodes}:
             return "持久化计划与执行步骤不一致，拒绝续跑"
         if any(
@@ -902,6 +906,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
     def _apply_plan(self, run: AgentRun, plan: PlanGraph, *, stable_step_ids: bool = False) -> None:
         self._apply_approval_risk_policy(plan)
+        from app.application.agent_orchestrator.plan_revision_execution import freeze_plan_contracts
+
+        freeze_plan_contracts(plan)
         run.plan_id = plan.plan_id
         run.intent = plan.intent
         plan_metadata = dict(plan.metadata or {})
@@ -978,7 +985,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any],
         approved_step_id: str = "",
     ) -> None:
-        if not run.steps:
+        active_steps = active_plan_steps(run)
+        if not active_steps:
             run.status = "blocked"
             run.error = run.error or "planner returned no executable steps"
             return
@@ -1005,7 +1013,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             return
         node_outputs: dict[str, Any] = {
             step.node_id: verified_step_output(run, step)
-            for step in run.steps
+            for step in active_steps
             if step.status == "completed"
         }
 
@@ -1013,7 +1021,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             run.status, run.error = "blocked", "子任务已受理，尚未独立核验业务结果"
             run.final_output["node_outputs"] = dict(node_outputs)
 
-        if any(verified_enterprise_admission(run, step) for step in run.steps):
+        if any(verified_enterprise_admission(run, step) for step in active_steps):
             pause_for_enterprise_readback()
             self._repo.save(run)
             return
@@ -1022,7 +1030,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
         approved = str(approved_step_id or "").strip()
-        steps_by_node = {step.node_id: step for step in run.steps}
+        steps_by_node = {step.node_id: step for step in active_steps}
         from app.application.workflow.workflow_types import plan_to_dict
 
         plan = plan_from_dict(run.metadata.get("plan"))
@@ -1237,13 +1245,13 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             state = state if isinstance(state, dict) else {}
             node_id = str(state.get("_langgraph_node_id") or "")
             step = next(
-                (item for item in run.steps if item.node_id == node_id),
+                (item for item in active_steps if item.node_id == node_id),
                 None,
             )
             if step is None:
                 candidates = [
                     item
-                    for item in run.steps
+                    for item in active_steps
                     if item.tool_id == tool_id
                     and item.action == action
                     and item.status not in {"completed", "skipped"}
@@ -1262,6 +1270,12 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     "error_code": "plan_node_binding_invalid",
                     "message": run.error,
                 }
+            from app.application.agent_orchestrator.plan_revision_execution import (
+                local_dependency_block,
+            )
+
+            if dependency_block := local_dependency_block(run, plan, step):
+                return dependency_block
             validation = validate_tool_call(
                 tool_id,
                 action,
@@ -1538,6 +1552,20 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                         "requires_confirmation": True,
                         "question": str(decision),
                     }
+                from app.application.agent_orchestrator.plan_revision import (
+                    replacement_effects_safe,
+                )
+
+                local_settled_failure = (
+                    step.status == "failed"
+                    and replacement_effects_safe(run, step)
+                    and (run.metadata.get("recovery") or {}).get("state")
+                    != "manual_reconciliation_required"
+                )
+                if run.metadata.get("non_retryable") and local_settled_failure:
+                    # A no-retry policy is not an unknown effect. Preserve the
+                    # failed receipt and let the original model change the plan.
+                    run.metadata.pop("non_retryable", None)
                 if run.metadata.get("non_retryable"):
                     terminal = _verified_catalog_terminal(run, step)
                     if terminal is None:
@@ -1599,8 +1627,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     runtime_context={
                         **runtime_context,
                         "node_outputs": node_outputs,
-                        "executed": [s.node_id for s in run.steps if s.status == "completed"],
-                        "blocked": [s.node_id for s in run.steps if s.status == "skipped"],
+                        "executed": [s.node_id for s in active_steps if s.status == "completed"],
+                        "blocked": [s.node_id for s in active_steps if s.status == "skipped"],
                     },
                     max_retries=0,
                     parallel=parallel,
@@ -1629,14 +1657,20 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             self._repo.save(run)
             return
         if not graph_result.success:
-            failed = next((item for item in run.steps if item.status == "failed"), None)
+            failed = next((item for item in active_steps if item.status == "failed"), None)
             run.status = "failed"
             run.error = run.error or (
                 failed.error if failed else graph_result.message or "workflow graph failed"
             )
             from app.application.agent_orchestrator.compensation import apply_failure_compensations
+            from app.application.agent_orchestrator.plan_revision_execution import (
+                record_local_failures,
+            )
 
-            apply_failure_compensations(self, run, plan=plan, runtime_context=runtime_context)
+            affected = record_local_failures(run, plan)
+            apply_failure_compensations(
+                self, run, plan=plan, runtime_context=runtime_context, affected_node_ids=affected
+            )
             budget_event = next(
                 (event for event in reversed(run.events) if event.event_type == "budget.exceeded"),
                 None,
@@ -1668,7 +1702,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             self._repo.save(run)
             return
         executed_nodes = set(graph_result.final_context.get("executed") or [])
-        for step in run.steps:
+        for step in active_steps:
             if step.status == "pending" and step.node_id not in executed_nodes:
                 step.status = "skipped"
                 step.error = "条件路由未选中该步骤"
@@ -1683,7 +1717,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             _mark_prior_effects_for_reconciliation(run, "result_verification_required")
             run.final_output["node_outputs"] = {
                 step.node_id: verified_step_output(run, step)
-                for step in run.steps
+                for step in active_steps
                 if step.status == "completed"
             }
             self._repo.save(run)

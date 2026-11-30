@@ -9,7 +9,11 @@ import time
 from typing import Any
 
 from app.application.agent_orchestrator import run_lifecycle
-from app.application.agent_orchestrator.run_models import AgentRun, tool_call_from_dict
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    active_plan_steps,
+    tool_call_from_dict,
+)
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.tool_permission import redact
 from app.domain.task_lifecycle.agent_runtime_results import (
@@ -331,12 +335,21 @@ def read_call_receipt(
     # The executor commits its raw receipt before independent QC. The original
     # active child still owns that verification; an actual unknown outcome below
     # remains blocking, and abandoned workers are settled by lease/restart recovery.
+    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
+    from app.application.agent_orchestrator.result_verification import verified_effect_receipt
+
+    settled_steps = {
+        step.step_id
+        for step in child.steps
+        if verified_effect_receipt(child, step) or replacement_effects_safe(child, step)
+    }
     unverified_effect = (
         child.status not in ACTIVE_STATES
         and not verification["accepted"]
         and any(
             (record.metadata.get("verification_contract") or {}).get("read_only") is not True
             and record.call_id not in pending_calls
+            and record.step_id not in settled_steps
             and (
                 record.output.get("success") is True
                 or (child.status in {"blocked", "failed"} and execution is None)
@@ -364,21 +377,28 @@ def read_call_receipt(
             "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
         }
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
-    if len(nodes) != 1 or len(child.steps) != 1:
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    node, step = nodes[0], child.steps[0]
-    if (
-        canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
-        != call["fingerprint"]
-        or node.get("node_id") != step.node_id
-        or node.get("tool_id") != step.tool_id
-        or node.get("action") != step.action
-        or node.get("params") != step.params
-        or list(node.get("depends_on") or []) != step.depends_on
-    ):
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
+    revision = child.metadata.get("plan_revision") or {}
+    if revision.get("version", 0):
+        from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
+
+        if not revised_receipt_matches(child, call):
+            raise XiaoxBindingError("evidence_mismatch", "修订图不能绑定原调用和当前步骤")
+    else:
+        if len(nodes) != 1 or len(child.steps) != 1:
+            raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
+        node, step = nodes[0], child.steps[0]
+        if (
+            canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
+            != call["fingerprint"]
+            or node.get("node_id") != step.node_id
+            or node.get("tool_id") != step.tool_id
+            or node.get("action") != step.action
+            or node.get("params") != step.params
+            or list(node.get("depends_on") or []) != step.depends_on
+        ):
+            raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
     latest = {record.step_id: record for record in child.tool_calls}
-    completed_steps = [step for step in child.steps if step.status != "skipped"]
+    completed_steps = [step for step in active_plan_steps(child) if step.status != "skipped"]
     verified = (
         child.status == "completed"
         and bool(completed_steps)
@@ -390,7 +410,12 @@ def read_call_receipt(
         status = "running"
     if status == "completed" and not verified:
         status = "failed"
-    execution = _failed_execution_receipt(child, step, latest.get(step.step_id))
+    first_step = next(iter(active_plan_steps(child)), None)
+    execution = (
+        _failed_execution_receipt(child, first_step, latest.get(first_step.step_id))
+        if first_step is not None
+        else None
+    )
     approval_card = None
     clarification = None
     if status == "waiting_user":
@@ -438,9 +463,29 @@ def read_call_receipt(
     message = str(child.error or ("业务回执已核验" if verified else "业务任务尚未完成"))
     if execution is not None:
         message = _failed_step_detail(child) or message
+    recovery = {}
+    if status in {"failed", "blocked"}:
+        from app.application.agent_orchestrator.redecomposition import build_redecomposition_context
+
+        recovery = {"recovery": _safe_output(build_redecomposition_context(child))}
     return {
         "success": verified,
         "verified": verified,
+        **recovery,
+        **(
+            {
+                "plan_revision": {
+                    "version": revision["version"],
+                    "superseded_step_ids": revision.get("superseded_step_ids", []),
+                    "active_operations": [
+                        {"node_id": item.node_id, "tool_id": item.tool_id, "action": item.action}
+                        for item in active_plan_steps(child)
+                    ],
+                }
+            }
+            if revision.get("version", 0)
+            else {}
+        ),
         "status": status,
         "run_id": child.run_id,
         "task_id": call["child_task_id"],

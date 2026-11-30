@@ -99,7 +99,8 @@ def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
         run,
         plan=_plan(),
         execute=lambda tool_id, action, params: (
-            calls.append((tool_id, action, params)) or {"success": True}
+            calls.append((tool_id, action, params))
+            or {"success": True, "independently_verified": True}
         ),
         runtime_context={"tenant_id": "2"},
     )
@@ -311,10 +312,47 @@ def test_safe_compensation_uses_normal_step_boundary_and_stable_identity():
             {"_runtime_context": {"tenant_id": "attacker"}},
             runtime_context={"tenant_id": "owner"},
         )
-        assert result["success"] is True
+        assert result["success"] is False
+        assert result["error_code"] == "compensation_verification_required"
+        assert result["independently_verified"] is False
     assert len(calls) == 1
     assert calls[0][1] == {"tenant_id": "owner"}
     assert calls[0][2] == {}
     assert run.status == "failed"
     assert run.error == "original failure"
     assert len(run.steps) == 1
+
+
+def test_local_compensation_preserves_independent_results_and_requires_readback(monkeypatch):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda tool, action: {"tool_id": tool, "action": "undo"},
+    )
+    run = _run(
+        *[
+            AgentStep(node_id=identity, tool_id="products", action="create", status="completed")
+            for identity in ("affected", "independent")
+        ]
+    )
+    calls = []
+    records = run_compensations(
+        run,
+        plan=_plan(),
+        runtime_context={},
+        affected_node_ids={"affected"},
+        execute=lambda tool, action, params: calls.append(action) or {"success": True},
+    )
+    assert calls == ["undo"]
+    assert records[0]["execution_succeeded"] is True
+    assert records[0]["success"] is False
+    assert run.metadata["compensated_node_ids"] == []
+    assert run.metadata["compensation_pending_node_ids"] == ["affected"]
+    assert run.steps[1].status == "completed"
+    run_compensations(
+        run,
+        plan=_plan(),
+        runtime_context={},
+        affected_node_ids={"affected"},
+        execute=lambda *args: calls.append("duplicate") or {"success": True},
+    )
+    assert calls == ["undo"]

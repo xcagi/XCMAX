@@ -47,6 +47,7 @@ _LOCAL_FAILURE_CODES = (
     | {
         "invalid_params",
         "business_rule",
+        "dependency_failed",
         "tool_bad_request",
         "tool_not_found",
         "tool_unavailable",

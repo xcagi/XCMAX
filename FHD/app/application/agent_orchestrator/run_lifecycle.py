@@ -4,7 +4,12 @@ import copy
 from typing import TYPE_CHECKING, Any, cast
 
 from app.application.agent_orchestrator.execution_lease import DurableExecutionLeaseMixin
-from app.application.agent_orchestrator.run_models import AgentRun, RunStatus, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    RunStatus,
+    active_plan_steps,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.runtime_context import merge_runtime_context
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, legacy_transition_allowed
 from app.domain.task_lifecycle.results import (
@@ -124,8 +129,9 @@ def safe_continuation_error(
     plan = plan_from_dict(run.metadata.get("plan"))
     if plan is None or not plan.nodes or validate_plan_graph(plan) or plan.plan_id != run.plan_id:
         return "持久化计划缺失或无效，不能自动恢复"
-    steps = {step.node_id: step for step in run.steps}
-    if len(steps) != len(run.steps) or set(steps) != {node.node_id for node in plan.nodes}:
+    active_steps = active_plan_steps(run)
+    steps = {step.node_id: step for step in active_steps}
+    if len(steps) != len(active_steps) or set(steps) != {node.node_id for node in plan.nodes}:
         return "计划与执行步骤不一致，不能恢复"
     approval_ids = plan.metadata.get("approval_required_node_ids") or []
     if not isinstance(approval_ids, list) or any(str(value) not in steps for value in approval_ids):

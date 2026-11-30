@@ -23,8 +23,13 @@ def _failing_call(monkeypatch, error):
     step = AgentStep(node_id="read", tool_id="synthetic", action="read", idempotent=True)
     run = AgentRun(user_id="synthetic-owner", message="read a synthetic result", steps=[step])
     call = ToolCall(
-        step_id=step.step_id, node_id=step.node_id, tool_id=step.tool_id, action=step.action
+        step_id=step.step_id,
+        node_id=step.node_id,
+        tool_id=step.tool_id,
+        action=step.action,
+        status="running",
     )
+    run.tool_calls.append(call)
     execution = StepExecution(
         InMemoryAgentRunRepository(),
         object(),

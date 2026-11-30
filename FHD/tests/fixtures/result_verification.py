@@ -214,4 +214,6 @@ def _runtime(tmp_path, monkeypatch):
     run = AgentRun(user_id="9", message="Create A", steps=[step], status="running")
     context = {"tenant_id": "7", "user_id": "9", "actor_id": "9"}
     run.metadata["runtime_context"] = context
+    # Public execution always persists the original run before tool admission.
+    repo.save(run)
     return repo, runner, run, step, context, readback, dispatches, charges

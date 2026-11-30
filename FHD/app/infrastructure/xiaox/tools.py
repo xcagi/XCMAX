@@ -13,6 +13,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -117,6 +118,18 @@ _AUTHORITY_KEYS = frozenset(
         "run_id",
     }
 )
+
+
+@dataclass(frozen=True)
+class NativeActionAdmission:
+    """Validated host policy, without a claimed call or business side effect."""
+
+    spec: ToolActionSpecV2
+    params: dict[str, Any]
+    safe_read: bool
+    isolated_artifact: bool
+    review_context: dict[str, Any]
+    approval_preview: str
 
 
 class XiaoxToolBridge:
@@ -365,6 +378,14 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
+        if name == "task_recovery_context":
+            from app.infrastructure.xiaox.plan_revisions import recovery_context
+
+            return recovery_context(self, binding, str(arguments.get("call_id") or ""))
+        if name == "revise_task_plan":
+            from app.infrastructure.xiaox.plan_revisions import submit_revision
+
+            return submit_revision(self, binding, arguments)
         if name == "execute_action":
             from app.application.tool_execution_deadline import invocation_deadline
 
@@ -432,7 +453,19 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("identity_override", "模型不得提交身份、授权或执行控制字段")
         return params
 
-    def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
+    def preflight_action(
+        self,
+        binding: XiaoxBinding,
+        args: dict[str, Any],
+        *,
+        for_revision: bool = False,
+        allow_references_from: set[str] | None = None,
+    ) -> NativeActionAdmission | dict[str, Any]:
+        """Share native admission between first execution and revised child graphs.
+
+        This boundary claims no task and grants no approval. New graph nodes
+        still pass the executor's concrete-parameter and fresh permission gates.
+        """
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -456,9 +489,20 @@ class XiaoxToolBridge:
                 "message": blocked,
             }
         self._check_schema(spec, args)
-        validation = validate_tool_call(spec.tool_id, spec.action, params)
-        schema_valid, _ = validate_schema_object(spec.input_schema, params)
-        violation = action_schema_violation(spec, params)
+        validation = validate_tool_call(
+            spec.tool_id,
+            spec.action,
+            params,
+            allow_references_from=allow_references_from,
+            resolved_spec=spec,
+        )
+        # The existing reference validator only defers declared input bindings.
+        # All resulting concrete parameters are checked again before execution.
+        if for_revision and allow_references_from is not None:
+            schema_valid, violation = validation.ok, None
+        else:
+            schema_valid, _ = validate_schema_object(spec.input_schema, params)
+            violation = action_schema_violation(spec, params)
         if not validation.ok or not schema_valid or violation:
             error_code = validation.error_code or "schema_validation_failed"
             return {
@@ -473,6 +517,8 @@ class XiaoxToolBridge:
                 ),
                 **({"schema_violation": violation} if violation else {}),
             }
+        if validation.normalized_params is not None:
+            params = copy.deepcopy(validation.normalized_params)
         if spec.tool_id == "aiopen" and not spec.is_read_only_call(params):
             from app.application.aiopen.agent_bridge import inline_verification
 
@@ -486,12 +532,17 @@ class XiaoxToolBridge:
                 }
         self._check_gate(binding, spec, params)
         call_id = args.get("call_id")
-        if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
+        if not for_revision and (
+            not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160
+        ):
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
         safe_read = spec.is_read_only_call(params) and spec.risk == "low"
         review, approval_preview = {}, ""
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):
+            from app.application.agent_orchestrator.param_references import (
+                unresolved_placeholders,
+            )
             from app.application.agent_orchestrator.verification_workbook import (
                 WorkbookFormulaSyntaxError,
                 WorkbookPlanError,
@@ -500,7 +551,29 @@ class XiaoxToolBridge:
                 trusted_workbook_reader,
             )
 
+            if for_revision and any(
+                unresolved_placeholders(params.get(key))
+                for key in ("employee_id", "pack_id", "tool_name", "id")
+            ):
+                return {
+                    "success": False,
+                    "verified": False,
+                    "status": "not_started",
+                    "error_code": "revision_employee_identity_required",
+                    "message": "替代员工身份必须明确，才能在提交前检查工作簿审查与审批条件。",
+                }
             workbook_employee = scoped_workbook_employee(params)
+            if for_revision and workbook_employee == WORKBOOK_WRITER:
+                # The current bundled writer review is bound to one child input
+                # and cannot safely be shared across replacement graph nodes.
+                # Preserve this boundary until StepExecution can bind each review.
+                return {
+                    "success": False,
+                    "verified": False,
+                    "status": "not_started",
+                    "error_code": "revision_workbook_review_required",
+                    "message": "替代工作簿写入需要逐节点绑定原件审查与人工审批预览，当前修订未执行。",
+                }
             if workbook_employee == WORKBOOK_READER:
                 isolated_artifact = trusted_workbook_reader(params)
                 # The signed reader only inspects the caller-owned upload; it
@@ -564,6 +637,25 @@ class XiaoxToolBridge:
                         f"{json.dumps(change['after'][1], ensure_ascii=False, default=str)}"
                         for change in changes
                     )
+        if not safe_read and binding.run.metadata.get("runtime_completion_mode") == "reply":
+            raise XiaoxBindingError("goal_mismatch", "回复任务不能申请业务写入")
+        return NativeActionAdmission(
+            spec=spec,
+            params=copy.deepcopy(params),
+            safe_read=safe_read,
+            isolated_artifact=isolated_artifact,
+            review_context=review,
+            approval_preview=approval_preview,
+        )
+
+    def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
+        admitted = self.preflight_action(binding, args)
+        if isinstance(admitted, dict):
+            return admitted
+        spec, params = admitted.spec, admitted.params
+        safe_read, isolated_artifact = admitted.safe_read, admitted.isolated_artifact
+        review, approval_preview = admitted.review_context, admitted.approval_preview
+        call_id = args["call_id"]
         call, created = self.store.claim_call(
             binding.run_id,
             call_id,

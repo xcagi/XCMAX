@@ -513,6 +513,14 @@ class AgentRun:
         }
 
 
+def active_plan_steps(run: AgentRun) -> list[AgentStep]:
+    """Project executable steps; superseded receipts stay in the same run ledger."""
+    revision = run.metadata.get("plan_revision") or {}
+    superseded = set(revision.get("superseded_step_ids") or [])
+    compensation = set(run.metadata.get("compensation_step_ids") or [])
+    return [step for step in run.steps if step.step_id not in superseded | compensation]
+
+
 def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:
     return AgentRun(
         user_id=str(data.get("user_id") or ""),

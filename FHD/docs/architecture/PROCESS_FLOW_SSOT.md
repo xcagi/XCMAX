@@ -2,7 +2,7 @@
 
 > **本文件为 XCMAX「工作流程 + 交付流程」的唯一真相源（SSOT）**，供 AGI 编排（Agent Orchestrator / Workflow Engine / NeuroBus 事件驱动）消费。
 > 本文件约束跨组件职责与迁移验收；账号授权、事件、版本和发布仍分别服从已登记领域的规范。实现现状以指定提交的源码与实际回执为证，文档不能覆盖运行事实。
-> 最后更新：2026-11-23 · 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
+> 最后更新：2026-11-30 · 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选，§2.5 记录局部失败与动态重拆的分支实现及验收缺口；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
 
 ---
 
@@ -14,7 +14,7 @@
 2. **决策**：下一步有哪些合法动作、各自风险等级、是否需要人签核？
 3. **执行**：动作由谁触发（LLM 编排 / 事件驱动 / 人工），落库何张单据？
 
-范围：**业务域状态、跨域编排、组件权威归属及迁移验收**。CI/CD 与合入顺序见 [CI_SSOT.md](../../../docs/CI_SSOT.md)，自治运营见 [autonomy.md](../../../docs/autonomy.md)。§9 的历史核查仅核对源码与规范，未执行真实业务或重跑候选 PR 的测试；§2.2–2.4 的候选实现与分支回归分列记录，不替代 main 合入或生产验收。
+范围：**业务域状态、跨域编排、组件权威归属及迁移验收**。CI/CD 与合入顺序见 [CI_SSOT.md](../../../docs/CI_SSOT.md)，自治运营见 [autonomy.md](../../../docs/autonomy.md)。§9 的历史核查仅核对源码与规范，未执行真实业务或重跑候选 PR 的测试；§2.2–2.5 的候选实现与分支回归分列记录，不替代 main 合入或生产验收。
 
 ## 2. 基础设施盘点（基线可定位的实现）
 
@@ -187,6 +187,143 @@ HTTP 入口为 `POST /api/enterprise/cognition`，请求体为 `{"action": "…"
 - 通用 MCP 适配不等于所有浏览器或 Para 特性已验收。只有已安装、已授权且有实际实现的动作可发现；没有独立核验器的写入不会因执行器自报成功而完成。
 - 本地自动回归不能代替同提交 CI、受保护主干审查、正式部署和真实账号/设备/供应方联调。T12 的交付关闭仍须这些回执，不能仅凭删除清单宣布完成。
 
+### 2.5 局部失败与动态重新分解：当前实现与 48 项证据
+
+本节以 `main@6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc` 为源码基线，记录本轮实现候选及已取得的定向回归证据，不表示已经合入、发布或在客户环境验收；提交前已同步 `main@6c0e5720fe44bf3094290227d4d2e54ccc67cb6f` 的范围目录治理更新，产品实现基线未变。目标保持不变，修订只改变原任务尚未安全完成的执行方法；无证据的结果保持未知。以下状态中，“已实现且定向验证”只覆盖该行注明的合同与测试场景；“部分实现”表示已有接线但能力或验证范围仍有缺口；“BLOCKED”表示关闭该项所需的业务证据或发布权限尚不存在。建议指标与成熟度不作为实测结论。
+
+#### 复用架构与自动入口
+
+决策继续由原 Codex SDK thread 完成，状态编排使用现有 LangGraph，图及引用沿用 `PlanGraph`。新增模块只为原 AgentOrchestrator 提供失败合同、候选校验与事务接线；原 SQLAlchemy `AgentRun`、任务投影、执行队列和业务动作账本仍是任务事实来源，没有第二套 Runtime、规划器、恢复引擎或调度器。
+
+1. [执行接线][lr-execution]从原步骤和原工具回执生成 `local_failure.v1`，记录根节点、声明依赖影响范围及已核验成果；[LangGraph 执行][lr-langgraph]保留独立读分支继续的通道，未知副作用、人工停止与写入边界仍阻断不安全推进。原 `task_evidence` 回执附恢复上下文，默认原生工具目录提供 `task_recovery_context(call_id)`、`revise_task_plan(call_id, attempt_id, revision, schema_digests)`，不要求用户打开重拆开关。
+2. [原生修订入口][lr-native]只接受当前父任务已登记的 `call_id`，恢复上下文包含原目标、当前计划、节点合同、失败证据、已核验产物、剩余工作与原预算。原 Codex 调用现有能力发现入口生成候选；[决策守卫][lr-decision]不调用第二个模型。合法合同的尝试先以原快照 CAS 持久登记，再执行候选校验，因此后续被拒绝的候选不重置尝试计数。
+3. [共享原生准入][lr-tools]重新检查当前主体、租户、Mod、员工 gate、工具 schema、方案/回复模式和 aiopen 后置核验。图校验保留原目标、验收项、未受影响节点及下游输出合同。原审批不自动批准新增动作；父子剩余预算和期限只允许收紧，不能因计划版本增加而重新发放。
+4. [SQL 修订][lr-storage]与[原 SQL 仓储][lr-sql]在同一事务切换有效 `metadata.plan`、`plan_revision.version/history/superseded_step_ids`、原任务投影、父调用预算预留和原执行队列。完整快照 CAS 拒绝过期进展，旧队列租约失效，旧步骤与回执保留审计；提交后通知既有 [AgentTaskDispatcher][lr-dispatcher]，进程重启继续扫描同一队列。工具入场复查有效版本，不能由旧图启动新的业务效果。
+5. 执行仍经 `AgentToolExecutor` 与原 [StepExecution][lr-step]；有界重试、修复、熔断沿用 [RunRepair][lr-repair]、[resilience][lr-resilience]，业务撤销沿用 [Compensation][lr-compensation]。独立动作核验和[原目标核验器][lr-goal]分别决定动作证据与父任务是否满足原请求。原 [OpenTelemetry 工具跨度][lr-spans]及任务事件保留观测，trace 不充当业务身份。
+6. [学习接线][lr-learning]回读原 SQL 终态及新替代成果的独立核验，通过现有 NeuroBus 记录恢复经历与候选。既有 [OnlineLearner][lr-learner]没有被当作自动生效捷径；缺少独立保留样本和策略发布权限时，候选明确 `BLOCKED`，不修改活动策略或权重。
+
+#### 必须保留的严格边界
+
+- 隐含依赖只来自已声明的输入引用、`reads/writes/exclusive_resources/consistency_group`。缺少可信的完整性声明时保留 `unknown_dependencies`；没有从任意业务语义自动推断全部共享资源。根因是已知图上最早失败祖先，不是已验证的跨系统因果诊断。只有独立、只读、幂等节点满足并行条件；不以此承诺所有未知资源冲突都已排除。
+- 成果冻结保存原输入、输出、回执摘要及原产物关联；结果复用必须仍匹配原独立核验绑定。改变已完成或运行中下游输入会拒绝修订，不能把旧结果重新贴到新输入上。任意外部业务前提的实时失效探测尚未实现；输出兼容性采用冻结 schema 与必需输出路径的保守检查，不做任意业务语义等价证明。
+- 工作簿 writer 的修订暂不支持逐节点原件审查、变更预览及人工审批绑定，返回 `revision_workbook_review_required`；动态员工身份不能隐藏该检查。普通工作簿执行仍走原有审查流程，签名 reader 保留原只读隔离；这不等于 Excel 重拆业务闭环已验收。
+- 修订仅重开符合条件的 `failed/timed_out/blocked` 原任务；`completed/cancelled/paused/unknown` 以及活动或未核对效果不能普通重开。`compensation_pending_node_ids` 未经独立核验清除也阻断修订。已完成节点即使补偿过，也尚无“逆操作已核验 → 重开原必要工作 → 再完成”的完整修订链，当前明确阻断。补偿动作使用独立权限与核验，不能继承原写入批准。
+- 原回执缺失、无法绑定、执行中或效果未知时，先沿原查询/核验入口对账，不重放，不据 `idempotent=true` 推定未产生副作用。迟到冲突回执保留并将当前工作置于待核对，不能直接激活旧下游。外部供应方没有原请求查询和业务去重契约时，不承诺外部写入恰好一次。
+- 当前证据包括合成工具、实际 SQL 仓储、原队列与独立核验接口的定向测试；真实 Codex 选择替代方法、PostgreSQL 多进程故障演练和客户业务须分别验收。G06 自动评估、发布、效果监测、回滚闭环，H05 四类真实业务，以及 H06 原始目标的实业务核验覆盖仍未关闭。
+
+#### A：局部失败自动识别
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| A01 统一局部失败协议 | 已实现且定向验证 | [图协议][lr-graph]的 `FailureResult` 统一活动图步骤的类别、策略、结果、根节点及证据调用；[图合同回归][lr-graph-tests]验证严格字段与失败结果。范围是原任务图，不宣称所有外部服务原生采用同一协议。 |
+| A02 自动识别失败类型 | 部分实现 | 同一协议区分瞬时、永久、权限、参数、资源、未知；已知错误合同有定向用例。未知或无法绑定的效果优先对账；未对真实故障语料测量分类准确率。 |
+| A03 自动识别部分成功 | 部分实现 | `frozen_verified_results` 及[恢复上下文][lr-decision]区分已核验节点与剩余节点，[图合同][lr-graph-tests]、[决策回归][lr-decision-tests]有证据。单个工具内部部分业务提交仍取决于供应方原始回执，不能自动穷尽。 |
+| A04 自动识别未知副作用 | 已实现且定向验证 | `replacement_effects_safe` 检查全部原调用及冻结合同；执行中、缺失回执、错误绑定或不确定写入均拒绝替代。[图合同回归][lr-graph-tests]覆盖幂等声明不足以证明未执行等反例。 |
+| A05 自动定位失败根因 | 部分实现 | `failure_impact` 与分类函数定位已知依赖上的失败祖先，保留连带失败；共享一致性环可能无唯一根。图回归证明拓扑判定，不证明语义根因诊断。 |
+| A06 自动选择恢复策略 | 部分实现 | 分类合同给出 retry/repair/reconcile/redecompose/wait；既有修复、重试、补偿与原 Codex 决策继续复用。所有策略的自动选择效果及跨供应方对账/补偿闭环尚未完整验收。 |
+
+#### B：故障影响范围与成果保护
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| B01 自动计算失败影响子图 | 已实现且定向验证 | [图协议][lr-graph]计算显式依赖、引用及声明资源的传递闭包；[图合同回归][lr-graph-tests]核对直接/间接受影响节点和独立节点。完整性受 B02 边界限制。 |
+| B02 自动识别隐含依赖 | 部分实现 | 合同中的共享读写、排他资源及一致性组参与闭包；缺完整性事实保留未知。没有任意共享数据、外部事务与资源的自动语义发现器。 |
+| B03 自动隔离受影响任务 | 已实现且定向验证 | [执行接线][lr-execution]阻断受影响节点，[LangGraph][lr-langgraph]保留依赖阻断原因；图闭包测试已通过。[独立分支执行回归][lr-parallel-tests]已通过；仅对已知图和已声明资源作此保证。 |
+| B04 独立子任务继续执行 | 部分实现 | 既有 LangGraph 允许满足只读、幂等及调度约束的独立分支继续；控制态、未知效果与写入边界不放行。本轮独立读分支、已声明资源冲突及未知效果负例通过；没有放开任意业务写入并行。 |
+| B05 自动冻结已核验成果 | 已实现且定向验证 | [图协议][lr-graph]绑定原输入、输出、原调用核验及产物，[SQL 修订][lr-storage]保留未替代节点和全部原回执；[图合同][lr-graph-tests]、[SQL 回归][lr-storage-tests]验证篡改拒绝和成果继承。 |
+| B06 自动判断成果有效性 | 部分实现 | 校验原输入/输出绑定；修订影响已完成或运行中下游时拒绝复用。尚未实现所有外部业务前提变化的自动探测与重新核验。 |
+
+#### C：自主重新分解决策
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| C01 自动触发重新分解 | 部分实现 | 失败回执自动带上下文，原生工具默认可见；[原生修订回归][lr-native-tests]通过同一父调用修订原失败子任务。真实 Codex 对各故障与预算自主选择触发时机尚未实业务验收。 |
+| C02 自动构建失败上下文 | 已实现且定向验证 | [决策模块][lr-decision]提供原目标、有效计划/合同、失败、影响、核验成果、剩余节点及原预算；原生出口脱敏。[决策回归][lr-decision-tests]验证上下文及未知效果限制。 |
+| C03 自动发现替代能力 | 部分实现 | 原 Codex 复用当前授权能力目录和 `capability_search/describe`，现有工具、员工与外部 MCP 仍按原注册与授权发现。所有技能、员工和外部能力的替代发现覆盖未单独验收。 |
+| C04 自动生成替代方案 | 部分实现 | 原 SDK 提交严格替代合同，可表达换工具、参数与多节点方案；本轮原生用例验证一节点替换为含数据引用的两个查询节点。真实模型自主换方法/执行者的效果未验收。 |
+| C05 递归重新分解失败任务 | 部分实现 | 协议及 SQL 允许后续有效版本继续替换失败节点，累计尝试不重置。多层真实业务失败下的递归 Codex 决策与终止效果尚未验收。 |
+| C06 自动评估替代方案 | 部分实现 | 准入检查当前权限、宿主风险、实际动作成本、原预算、重复及无进展；原 SDK 指令要求比较代价与收益。没有经过独立验证的成功概率、风险收益排序或模型选优实验。 |
+
+#### D：动态计划与依赖重构
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| D01 统一计划修订协议 | 已实现且定向验证 | [图协议][lr-graph]的 `local_plan_revision.v1` 记录基础版本、目标摘要、替代映射、输出来源、新节点与合同；严格 DTO 和 [SQL 历史][lr-storage-tests]回归覆盖非法字段与版本链。 |
+| D02 自动生成替代执行合同 | 已实现且定向验证 | 替代节点具有输入、输出 schema、原目标引用与验收项；风险/幂等/权限由当前宿主契约核对，模型不能授予权限。[图合同][lr-graph-tests]及[原生准入回归][lr-admission-tests]覆盖合同与权限边界。 |
+| D03 自动重建任务依赖 | 已实现且定向验证 | 图修订重接原下游、输出引用及原条件分支；[图合同][lr-graph-tests]和[原生修订回归][lr-native-tests]验证替代产出传给下游。新增模型条件分支保守拒绝，防止跳过必要工作。 |
+| D04 自动校验任务图 | 已实现且定向验证 | 复用原 PlanGraph 校验，拒绝环、悬空引用、非法来源、重复身份与越界分支；对应负例在[图合同回归][lr-graph-tests]。 |
+| D05 自动检查原目标覆盖率 | 部分实现 | 强制原目标摘要不变、原 `goal_refs/acceptance` 保留及未受影响节点不丢失；图合同负例已验证。形式覆盖不证明原请求的语义业务目标全部完成，H06 仍待验收。 |
+| D06 自动检查输出兼容性 | 已实现且定向验证 | 要求替代输出满足原冻结 schema 和下游必需路径，原生入口再与当前 ToolSpec 对照；[图合同回归][lr-graph-tests]拒绝缺字段/不兼容输出。复杂语义等价采用拒绝，不推定兼容。 |
+
+#### E：计划切换与生命连续性
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| E01 统一原任务身份 | 已实现且定向验证 | [SQL 修订][lr-storage]保留原 run/task、创建时间、父调用、账号、租户、Mod 与目标；[SQL 回归][lr-storage-tests]和原生重开 SQL 用例验证身份不变。 |
+| E02 统一计划版本治理 | 已实现且定向验证 | 原 SQL 账本仅有一个有效 plan，版本逐一递增，历史、已废弃步骤和尝试单调保留；禁止普通保存覆盖版本或缩短历史。[SQL 回归][lr-storage-tests]覆盖旧快照与绕过提交。 |
+| E03 原子提交计划修订 | 已实现且定向验证 | 父预算预留、子有效图、原任务投影及队列在同一事务提交，事务内复查原授权期限；[SQL 回归][lr-storage-tests]注入提交失败、授权到期与进程退出，确认不留下半次切换。事务实测为 SQLite，非 PostgreSQL 生产演练。 |
+| E04 自动处理并发修订 | 已实现且定向验证 | 完整快照 CAS 拒绝过期版本及更新进度；[SQL 回归][lr-storage-tests]覆盖独立 session 的两个候选只有一个赢家、父/子冲突整体回滚。 |
+| E05 自动隔离旧执行者 | 已实现且定向验证 | 旧队列租约不能完成，旧保存不能激活新下游；工具入场重新检查 SQL 有效版本与原父任务停止/期限。[SQL][lr-storage-tests]与[执行器回归][lr-execution-tests]覆盖旧 lease、入场 CAS 竞态及暂停/取消，移除入场复查的负控能触发非法执行。 |
+| E06 自动恢复修订后任务 | 已实现且定向验证 | 提交后复用原 dispatcher 队列；[SQL 回归][lr-storage-tests]包含 flush 后真实子进程退出及重开仓储，[原生回归][lr-native-tests]重开 SQL 后继续替代图。长时间多进程与 PostgreSQL 故障演练未验收。 |
+
+#### F：业务安全与副作用治理
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| F01 跨计划业务身份保持 | 部分实现 | 同工具/action/params 的替代操作映射回原业务步骤身份，原 task/run 不变；[SQL 回归][lr-storage-tests]核对映射。跨工具/方法的语义同一业务操作尚无普适身份判定，不能伪造同一键。 |
+| F02 自动核对未知结果 | 部分实现 | 未知效果拒绝重拆，原 task_evidence 与既有独立核验沿原请求回读；绑定缺失的反例已验证。各外部供应方的查询/读回能力仍须实际接通，不能凭宿主状态自动判定。 |
+| F03 自动处理迟到回执 | 部分实现 | [SQL 回归][lr-storage-tests]验证冲突迟到原 call 被保留、去重审计并阻断当前工作，旧下游不激活。后续业务事实对账和据此自动修订当前计划尚未全面闭环。 |
+| F04 自动选择局部补偿范围 | 部分实现 | [Compensation][lr-compensation]接受影响节点集合，仅使用可信工具注册的补偿能力，保留未受影响成果。已补偿完成节点重开、业务语义补偿范围及实业务撤销闭环尚未完成。 |
+| F05 自动重新校验授权 | 已实现且定向验证 | [共享原生准入][lr-tools]用于普通动作及修订，重新核对权限、员工 gate、schema、执行模式与后置条件；原审批不继承到替代动作。[准入回归][lr-admission-tests]覆盖回复/方案模式、aiopen、工作簿与引用负例；预算沿原账本受限。 |
+| F06 独立核验补偿结果 | 已实现且定向验证 | 补偿经原 StepExecution 保存独立调用，只有 `verified_effect_receipt` 成立才记补偿成功；返回 success 不充分，失败进入待核对。[执行器回归][lr-execution-tests]验证持久补偿身份、单次执行、独立核验及不计前向进展。工具与读回末端为 fixture，真实逆操作仍未验收。 |
+
+#### G：重新分解稳定性与持续学习
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| G01 自动治理重拆次数 | 已实现且定向验证 | [决策守卫][lr-decision]按原 run 跨版本累计尝试及无进展尝试，CAS 后拒绝仍保留记录；[决策回归][lr-decision-tests]覆盖重放、冲突、上限、畸形计数与跨版本不重置。 |
+| G02 自动治理重拆预算 | 已实现且定向验证 | 原创建时间、消费、期限与费用上限保留，父子预留同事务且只收紧；[决策][lr-decision-tests]、[SQL 回归][lr-storage-tests]覆盖耗尽、保留费用、截止时间与禁止重置。不是对实际模型成本预测精度的验收。 |
+| G03 自动检测重复计划 | 部分实现 | 操作结构指纹覆盖工具、参数、依赖和分支，忽略节点改名及模型装饰；当前/历史重复拒绝。[图合同][lr-graph-tests]、[决策回归][lr-decision-tests]已验证；不同结构的任意语义等价未证明可识别。 |
+| G04 自动检测真实进展 | 部分实现 | 只把稳定绑定的新核验成果计为进展，重复核验时间戳或保留原成功不重置停滞；[决策回归][lr-decision-tests]有反例。尚无全部业务验收条件满足程度的统一量化与变化探测。 |
+| G05 自动学习失败经验 | 已实现且定向验证 | [学习接线][lr-learning]回读原 SQL 及核验结果，附失败/修订来源，自动进入现有记忆和 NeuroBus 候选；[决策回归][lr-decision-tests]拒绝伪造终态/评分，并验证发布失败可重试。候选不代表活动策略已改善。 |
+| G06 自动优化恢复策略 | BLOCKED | 恢复候选缺独立保留样本、可信策略发布权限及上线效果/回滚证据；保持 `independent_holdout_and_release_authority_required`。没有自动修改活动 OnlineLearner 权重，也没有验收自动发布与回滚闭环。 |
+
+#### H：独立核验与真实验收
+
+| 编号 / 任务 | 状态 | 当前证据与剩余范围 |
+|---|---|---|
+| H01 局部失败隔离测试 | 已实现且定向验证 | 图影响隔离已有[合同用例][lr-graph-tests]；[LangGraph 独立分支回归][lr-parallel-tests]覆盖普通失败继续、未知/控制态停止，本轮 34 项执行回归通过。真实业务资源冲突范围未验收。 |
+| H02 动态子图替换测试 | 已实现且定向验证 | [原生修订回归][lr-native-tests]通过原失败调用替换为两个含依赖引用的查询节点，重开原 SQL 后经既有执行入口继续，子任务取得独立核验，父任务仍未自动成功。使用合成业务响应，不是客户验收。 |
+| H03 并发与崩溃恢复测试 | 已实现且定向验证 | [SQL 回归][lr-storage-tests]覆盖并发 CAS、事务回滚、flush 后进程退出、旧 worker 结束、初始队列竞争和父子冲突；PostgreSQL 仅检查锁语句编译与忙行拒绝分支，没有数据库服务实测或多机长时间故障演练证据。 |
+| H04 迟到回执与重复执行测试 | 部分实现 | 已有迟到冲突回执留存、旧租约拒绝、未知写入禁止替代及同请求重放的定向负例；真实供应方新旧执行者竞争时的业务写入唯一性尚未验收。 |
+| H05 复杂真实业务验收 | BLOCKED | 未以真实 Excel、ERP、开发与企业任务完成从失败、替代决策、审批、业务效果到独立核验的四类验收。普通工作簿回归不能代替重拆验收，writer 修订当前还受逐节点审查阻断。 |
+| H06 原始目标独立验收 | BLOCKED | [goal_verifier][lr-goal]及原生测试保留“子任务完成不自动成功父目标”的门禁；尚未取得四类实际业务的全部必要原目标核验与覆盖证据，不能宣称原目标核验覆盖率达标。 |
+
+[lr-graph]: ../../app/application/agent_orchestrator/plan_revision.py
+[lr-execution]: ../../app/application/agent_orchestrator/plan_revision_execution.py
+[lr-storage]: ../../app/application/agent_orchestrator/plan_revision_storage.py
+[lr-sql]: ../../app/application/agent_orchestrator/run_sql_repository.py
+[lr-native]: ../../app/infrastructure/xiaox/plan_revisions.py
+[lr-tools]: ../../app/infrastructure/xiaox/tools.py
+[lr-decision]: ../../app/application/agent_orchestrator/redecomposition.py
+[lr-learning]: ../../app/application/agent_orchestrator/run_knowledge.py
+[lr-langgraph]: ../../app/infrastructure/workflow/langgraph_execution.py
+[lr-dispatcher]: ../../app/application/agent_orchestrator/task_dispatcher.py
+[lr-step]: ../../app/application/agent_orchestrator/step_execution.py
+[lr-repair]: ../../app/application/agent_orchestrator/run_repair.py
+[lr-resilience]: ../../app/utils/resilience/__init__.py
+[lr-compensation]: ../../app/application/agent_orchestrator/compensation.py
+[lr-goal]: ../../app/application/agent_runtime/goal_verifier.py
+[lr-spans]: ../../app/infrastructure/observability/genai_spans.py
+[lr-learner]: ../../app/neuro_bus/routing/online_learner.py
+[lr-graph-tests]: ../../tests/test_application/test_plan_revision_contract.py
+[lr-storage-tests]: ../../tests/test_application/test_plan_revision_storage.py
+[lr-native-tests]: ../../tests/test_application/test_xiaox_plan_revisions.py
+[lr-decision-tests]: ../../tests/test_application/test_redecomposition_decisions.py
+[lr-admission-tests]: ../../tests/test_application/test_xiaox_revision_preflight.py
+[lr-execution-tests]: ../../tests/test_application/test_plan_revision_execution.py
+[lr-parallel-tests]: ../../tests/test_application/test_workflow_parallel.py
+
 ## 3. 工作流程（企业内部业务）
 
 | 流程 | 现有业务拥有方 | 编排必须核对的结果 |
@@ -228,7 +365,7 @@ HTTP 入口为 `POST /api/enterprise/cognition`，请求体为 `{"action": "…"
 
 ## 8. 维护约定
 
-- 业务域/状态机变更同步 §3–§6；组件归属或调用方迁移同步 §9，更新精确提交、替代路径、剩余边界和验收结果。
+- 业务域/状态机变更同步 §3–§6；局部失败与重拆证据同步 §2.5；组件归属或调用方迁移同步 §9，更新精确提交、替代路径、剩余边界和验收结果。
 - 本文档为纯文档 SSOT，沿用 [SSOT_INDEX.md](../SSOT_INDEX.md) 的 `docs-ssot` 登记；未新增机器检查器，不虚构 enabled 领域。登记 lint 通过只证明文档一致，不证明业务通过。
 - 来源、权限、事件、价格、发布配置仍在各原领域维护；这里只记录跨域关系，不复制其配置值。新增兼容入口须指向现有实现；退出旧路径须给出删除或纯转发证据。
 
@@ -236,7 +373,7 @@ HTTP 入口为 `POST /api/enterprise/cognition`，请求体为 `{"action": "…"
 
 ### 9.1 判定口径与共同边界
 
-以下是 **14 项统一性核查范围，不是已证实的 14 套重复实现**。状态列保留 2026-11-21 指定基线的源码核查结论，不冒充当前集成提交的验收结果；集成候选契约见 §2.2–2.4，关闭证据按 §9.4 更新。“已定位”仅表示当时已读源码；“候选”指当时未合入的 PR；“待核验”表示证据不足，不等同于缺失。实现、分支回归、main 合入、同 SHA 发布和真实业务验收分别记录，不相互替代。
+以下是 **14 项统一性核查范围，不是已证实的 14 套重复实现**。状态列保留 2026-11-21 指定基线的源码核查结论，不冒充当前集成提交的验收结果；集成候选契约见 §2.2–2.5，关闭证据按 §9.4 更新。“已定位”仅表示当时已读源码；“候选”指当时未合入的 PR；“待核验”表示证据不足，不等同于缺失。实现、分支回归、main 合入、同 SHA 发布和真实业务验收分别记录，不相互替代。
 
 - 按职责确定决策拥有方。宿主沿用 AgentOrchestrator；MODstore、Para、Kellai 保留各自领域记录，通过适配器关联原请求/任务/回执，不强制跨进程共用一张表或直接调用宿主实例。
 - 请求键、task、run、step/call、attempt、外部任务 ID、会话/轮次和 trace 分别表达不同身份。保留其映射及账号/租户/Mod/工作区范围；trace 仅作观测，不作为幂等键或任务主键。

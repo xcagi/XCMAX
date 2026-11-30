@@ -105,14 +105,18 @@ def run_compensations(
     plan: PlanGraph | None,
     execute: ExecuteFn,
     runtime_context: dict[str, Any],
+    affected_node_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """按逆序补偿已完成的非幂等步骤；失败只记录，不改变原始失败结论。"""
     if not compensation_enabled(plan):
         return []
     done = list(run.metadata.get("compensated_node_ids") or [])
+    pending = list(run.metadata.get("compensation_pending_node_ids") or [])
     executed: list[dict[str, Any]] = []
     for step in reversed(run.steps):
-        if step.status != "completed" or step.node_id in done:
+        if affected_node_ids is not None and step.node_id not in affected_node_ids:
+            continue
+        if step.status != "completed" or step.node_id in done or step.node_id in pending:
             continue
         if step.idempotent:
             continue
@@ -132,7 +136,11 @@ def run_compensations(
         }
         try:
             result = execute(tool_id, action, params)
-            record["success"] = (result or {}).get("success") is True
+            record["execution_succeeded"] = (result or {}).get("success") is True
+            record["success"] = bool(
+                record["execution_succeeded"]
+                and (result or {}).get("independently_verified") is True
+            )
             record["error_code"] = str((result or {}).get("error_code") or "")
             record["reconciliation_required"] = bool((result or {}).get("reconciliation_required"))
             record["message"] = str((result or {}).get("message") or "")[:200]
@@ -140,10 +148,14 @@ def run_compensations(
             logger.warning("补偿执行失败：%s.%s %s", tool_id, action, exc)
             record.update(success=False, message=f"补偿执行失败：{exc}")
         executed.append(record)
-        done.append(step.node_id)
+        if record["success"]:
+            done.append(step.node_id)
+        else:
+            pending.append(step.node_id)
         run.add_event("compensation.executed", "执行失败补偿", record)
     if executed:
         run.metadata["compensated_node_ids"] = done
+        run.metadata["compensation_pending_node_ids"] = pending
         run.metadata["compensation_results"] = executed
     return executed
 
@@ -194,7 +206,9 @@ def execute_authorized_compensation(
     )
     # The original step/plan's approval does not approve a compensating delete.
     # Never mint approval or call the unguarded business-dispatch facade here.
-    if not orchestrator._can_auto_execute(step):
+    from app.application.agent_orchestrator.run_repair import RunRepair
+
+    if not RunRepair.can_auto_execute(step, context):
         return {
             "success": False,
             "error_code": "compensation_approval_required",
@@ -209,15 +223,42 @@ def execute_authorized_compensation(
     if budget is not None:
         return {"success": False, "error_code": "budget_exceeded"}
     previous = next((item for item in run.steps if item.node_id == step.node_id), None)
-    if previous is not None:
-        return dict(previous.output or {"success": False, "error_code": "compensation_incomplete"})
-    run.steps.append(step)
+    if previous is None:
+        run.steps.append(step)
+        run.metadata.setdefault("compensation_step_ids", []).append(step.step_id)
+        orchestrator._repo.save(run)
+    else:
+        step = previous
     original_status, original_error = run.status, run.error
     try:
         # Same billing, cancellation, deadline, idempotency and audit path as
         # ordinary steps, using a distinct deterministic execution identity.
-        orchestrator._execute_step(run, step, runtime_context=context, node_outputs={})
-        return dict(step.output or {"success": False, "error_code": "compensation_incomplete"})
+        from app.application.agent_orchestrator.result_verification import (
+            latest_step_call,
+            verified_effect_receipt,
+            verify_step_result,
+        )
+
+        if previous is None:
+            orchestrator._execute_step(run, step, runtime_context=context, node_outputs={})
+        elif (call := latest_step_call(run, step)) is not None:
+            # Re-read the original compensation receipt; never execute undo twice.
+            verify_step_result(run=run, step=step, call=call, context=context)
+
+        verified = verified_effect_receipt(run, step)
+        return {
+            **dict(step.output or {}),
+            "success": verified,
+            "independently_verified": verified,
+            **(
+                {}
+                if verified
+                else {
+                    "reconciliation_required": True,
+                    "error_code": "compensation_verification_required",
+                }
+            ),
+        }
     finally:
         run.status, run.error = original_status, original_error
         orchestrator._repo.save(run)
@@ -229,6 +270,7 @@ def apply_failure_compensations(
     *,
     plan: PlanGraph | None,
     runtime_context: dict[str, Any],
+    affected_node_ids: set[str] | None = None,
 ) -> None:
     try:
         run_compensations(
@@ -238,6 +280,7 @@ def apply_failure_compensations(
                 orchestrator, run, tool_id, action, params, runtime_context=runtime_context
             ),
             runtime_context=runtime_context,
+            affected_node_ids=affected_node_ids,
         )
     except RECOVERABLE_ERRORS:
         logger.warning("失败补偿执行异常", exc_info=True)
