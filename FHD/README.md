@@ -102,6 +102,7 @@ Retort 复用 Git 原生归档与 [GitHub Compare REST 2022-11-28](https://docs.
 | SSE 解析 | [eventsource-parser 4.1.3](https://github.com/rexxars/eventsource-parser)，MIT | 从现有传递依赖提升为直接锁定依赖，代替手写 SSE 分隔解析，支持碎片、CRLF、多行 data。 |
 | 文件下载完整性 | [@noble/hashes 2.4.0](https://github.com/paulmillr/noble-hashes)，MIT，精确版本固定于前端 package 和 lockfile | 复用 SHA-256 核对原文件回执与实际下载字节；HTTPS、桌面和局域网 HTTP 使用同一校验，不依赖安全上下文专属 WebCrypto。 |
 | 员工办公室 | [Pixel Agents v1.6.0](https://github.com/pixel-agents-hq/pixel-agents/tree/4dd14d612fd37d89ffbbc977959f572395c4eec8)，MIT | 固定提交 `4dd14d612fd37d89ffbbc977959f572395c4eec8` 的 Canvas 2D 渲染、工位、精灵与动画核心；仅加 Vue/部门/任务胶水，异步加载，无新增运行时依赖。角色来源为 MetroCity CC0，原许可、源文件校验和可复现导入脚本见 [third_party/pixel-agents](third_party/pixel-agents/README.md)。 |
+| 执行打转检测 | [openhands-sdk 1.64.1](https://pypi.org/project/openhands-sdk/1.64.1/)，MIT | 复用上游 `StuckDetector` 的“动作/观测重复、动作/错误重复、动作/观测交替”判定与默认阈值（4/3/6，20 事件窗口），迁移到 `app/infrastructure/xiaox/stuck_detection.py`；仅把 OpenHands 事件模型替换为本宿主可观测的工具调用/业务观测/工具错误，产品层保留停止原因与回执边界。上游文件校验和、迁移范围与未覆盖项见 [third_party/openhands-stuck](third_party/openhands-stuck/README.md)。 |
 | 员工任务与图谱 | [Vue Flow 1.48.2](https://github.com/bcakmakoglu/vue-flow) / [Element Plus 2.14.8](https://github.com/element-plus/element-plus/tree/2.14.8) / [Element-Plus-X Sender 1.3.98](https://github.com/element-plus-x/Element-Plus-X/tree/ac84d0820afe2ccbc2ce515750bca0a61bb82fb9/packages/core/src/components/Sender) / [noUiSlider 15.8.1](https://github.com/leongersen/noUiSlider/tree/15.8.1)，MIT | Dialog 展示工位详情，ElSelect 选择企业模型，Sender 接入对话，noUiSlider 提供跟手拖动、档位吸附及键盘操作。 |
 | 执行链观测 | [OpenTelemetry Python v1.45.2](https://github.com/open-telemetry/opentelemetry-python/tree/v1.45.2)，Apache-2.0；SDK/API 1.45.2、OTLP exporter 1.45.1 由现有 `uv.lock` 固定 | W3C 身份、工具/NeuroBus span、批处理队列和关闭复用 SDK；排队属性由原生 `BoundedAttributes` 递归冻结，不增加容量或截断策略。既有 GenAI JSONL 只保留属性适配与文件 sink，共用同一 provider 生命周期。 |
 | 审批队列 | [Reka UI 2.11.0](https://github.com/unovue/reka-ui)，MIT，版本由现有前端 lockfile 固定 | Tabs 处理键盘导航与可访问性，审批 Mod 绑定队列、数据和分页。 |
@@ -364,7 +365,7 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 
 | 模型等待与隔离配置 | 默认及范围 |
 | --- | --- |
-| `XCAGI_MODEL_REQUEST_TIMEOUT_SEC` | 单请求绝对预算 180 秒，范围 30–600 秒，受原任务截止时间限制；重试不重置。 |
+| `XCAGI_MODEL_REQUEST_TIMEOUT_SEC` | 单请求绝对预算 300 秒，范围 30–600 秒，受原任务截止时间限制；重试不重置。 |
 | `XCAGI_MODEL_CONNECT_TIMEOUT_SEC` / `POOL_TIMEOUT_SEC` / `WRITE_TIMEOUT_SEC`（均以 `XCAGI_MODEL_` 开头） | 各 15 秒；每项不超过请求剩余预算。 |
 | `XCAGI_MODEL_RESPONSE_TIMEOUT_SEC` | 等待响应头的上限，默认沿用单请求预算。 |
 | `XCAGI_MODEL_INFERENCE_TIMEOUT_SEC` / `READ_TIMEOUT_SEC`（均以 `XCAGI_MODEL_` 开头） | 返回体/推理阶段总时限及读取空闲时限，默认沿用单请求预算；持续吐字节不能延长总时限。 |

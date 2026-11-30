@@ -15,6 +15,7 @@ from app.application.agent_orchestrator.param_references import (
 from app.application.agent_orchestrator.run_models import AgentStep
 from app.application.agent_orchestrator.tool_spec import (
     ToolActionSpecV2,
+    execution_tool_identity,
     get_tool_action_spec,
     validate_schema_object,
     validate_tool_call,
@@ -630,7 +631,7 @@ class AgentToolExecutor:
         runtime_tenant_raw = params["_runtime_context"].get("tenant_id")
         runtime_tenant_id: int | None = query_tenant
         if (
-            step.tool_id in _SQL_TENANT_SCOPED_TOOL_IDS
+            execution_tool_identity(step.tool_id, action, params)[0] in _SQL_TENANT_SCOPED_TOOL_IDS
             or (validation.tool_id, action) == ("products", "batch_delete")
         ) and runtime_tenant_raw not in (None, ""):
             try:
