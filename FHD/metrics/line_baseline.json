@@ -1,5 +1,5 @@
 {
-  "lines": 2849581,
+  "lines": 2849584,
   "updated": "2026-11-30",
-  "note": "修复 PR #3800 伪造权限字段应在循环停止前返回 identity_override (+2 行)"
+  "note": "独立治理 PR：为 #3809 补齐 response_completion.py 与 checkpoint_bridge.py 的可信范围映射（+3 行）"
 }
