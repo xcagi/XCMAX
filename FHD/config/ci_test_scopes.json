@@ -127,7 +127,8 @@
       "paths": [
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
         "FHD/app/infrastructure/workflow/langgraph_execution.py",
-        "FHD/app/application/workflow/planning_graph_policy.py"
+        "FHD/app/application/workflow/planning_graph_policy.py",
+        "FHD/app/application/workflow/workflow_types.py"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
@@ -138,7 +139,15 @@
         "FHD/tests/test_application/test_planner_component_boundaries.py",
         "FHD/tests/test_application/test_tool_schema_execution_contract.py",
         "FHD/tests/test_application/test_goal_review_boundaries.py",
-        "FHD/tests/test_application/test_clarification_schema_inputs.py"
+        "FHD/tests/test_application/test_clarification_schema_inputs.py",
+        "FHD/tests/test_application/test_workflow_conditional_edges.py",
+        "FHD/tests/test_application/test_workflow_parallel.py",
+        "FHD/tests/test_application/test_workflow_plan_store.py",
+        "FHD/tests/test_application/test_workflow_planner_absorb.py",
+        "FHD/tests/test_application/test_workflow_state_schema.py",
+        "FHD/tests/test_application/test_workflow_state_update.py",
+        "FHD/tests/test_application/test_workflow_clarification.py",
+        "FHD/tests/test_application/test_workflow_definition_app_service.py"
       ]
     },
     {
@@ -436,7 +445,8 @@
         "FHD/app/neuro_bus/*",
         "FHD/config/neuro_bus_events.yaml",
         "FHD/.github/workflows/capability-trainer.yml",
-        ".github/workflows/fhd-capability-trainer.yml"
+        ".github/workflows/fhd-capability-trainer.yml",
+        "FHD/scripts/dev/neuro_bus_events_ssot.py"
       ],
       "backend": [
         "FHD/tests/neuro/test_*.py",
@@ -627,6 +637,66 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_register_workflow_employee_catalog.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
+      ]
+    },
+    {
+      "name": "governed-memory-candidates-and-projections",
+      "reason": "Candidate lifecycle and post-commit indexing share ownership, revision and review authority; retain existing memory, relation, projection, employee and learning consumers.",
+      "paths": [
+        "FHD/app/application/user_memory/candidates.py",
+        "FHD/app/application/user_memory/projections.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_memory*.py",
+        "FHD/tests/test_application/test_historical_memory_auto_review.py",
+        "FHD/tests/test_application/test_recallable_memory_ownership.py",
+        "FHD/tests/test_application/test_erp_memory_legacy_recall_fence.py",
+        "FHD/tests/test_application/test_long_term_memory_backend.py",
+        "FHD/tests/test_application/test_rag_retrieval_policy.py",
+        "FHD/tests/test_application/test_persy_memory_app_service.py",
+        "FHD/tests/test_application/test_enterprise_outcomes.py",
+        "FHD/tests/test_application/test_agent_runtime_pipeline.py",
+        "FHD/tests/test_services/test_user_memory*.py",
+        "FHD/tests/test_user_memory*.py",
+        "FHD/tests/test_infrastructure/test_semantic_memory_projection.py",
+        "FHD/tests/test_infrastructure/test_user_memory_vector*.py",
+        "FHD/tests/test_routes/test_persy_memory_routes.py",
+        "FHD/tests/application/test_employee_memory_isolation.py",
+        "FHD/tests/application/test_employee_runtime_memory.py"
+      ]
+    },
+    {
+      "name": "employee-development-tools",
+      "reason": "The original employee dispatcher shares pytest, filesystem and workspace authority; retain existing specialized-tool, process-cleanup, write-preview, approval and executor consumers.",
+      "paths": [
+        "FHD/app/mod_sdk/employee_tools/quality.py",
+        "FHD/app/mod_sdk/employee_tools/workspace.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_employee_specialized_tools.py",
+        "FHD/tests/test_application/test_employee_specialized_tools_ext.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools_cov.py",
+        "FHD/tests/test_mod_sdk/test_employee_tool_component_boundaries.py",
+        "FHD/tests/test_application/test_write_approval_flow.py",
+        "FHD/tests/test_application/test_write_preview.py",
+        "FHD/tests/test_application/test_reviewed_query_executor_boundary.py",
+        "FHD/tests/test_application/test_enterprise_acceptance.py"
+      ]
+    },
+    {
+      "name": "published-openapi-contract",
+      "reason": "The generated public OpenAPI contract includes AgentRunEvent; retain the existing snapshot generator, runtime-route consistency and compatibility consumers.",
+      "paths": [
+        "FHD/assets/contracts/openapi.json"
+      ],
+      "backend": [
+        "FHD/tests/test_dev/test_neuro_bus_events_ssot.py",
+        "FHD/tests/test_openapi_consistency.py",
+        "FHD/tests/test_phase1_p1_domains_routes.py",
+        "FHD/tests/test_routes/test_openapi_enrichment*.py",
+        "FHD/tests/test_routes/test_openapi_route_compat*.py",
+        "FHD/tests/test_utils/test_openapi_path.py"
       ]
     }
   ]
