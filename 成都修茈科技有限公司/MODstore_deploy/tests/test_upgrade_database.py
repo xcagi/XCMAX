@@ -8,6 +8,8 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
+
 from alembic import command
 from alembic.config import Config
 from scripts.upgrade_database import (
@@ -15,7 +17,6 @@ from scripts.upgrade_database import (
     legacy_baseline_gaps,
     upgrade_database,
 )
-from sqlalchemy.dialects import postgresql
 
 
 class _Inspector:
