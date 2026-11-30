@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: repair-pr-3872-ci
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   repair-and-verify:
@@ -178,4 +178,4 @@ jobs:
           git commit -m 'fix(runtime): close browser workers with bounded proof window'
           remote_head="$(git ls-remote origin "refs/heads/$RESULT_BRANCH" | cut -f1)"
           test -z "$remote_head"
-          git push origin "HEAD:$RESULT_BRANCH"
+          git push origin "HEAD:refs/heads/$RESULT_BRANCH"
