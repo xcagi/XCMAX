@@ -56,7 +56,12 @@ def github_now() -> datetime:
 
 
 def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
-    if endpoint != "graphql" and not endpoint.startswith(f"repos/{REPOSITORY}/"):
+    repository_endpoint = f"repos/{REPOSITORY}"
+    if (
+        endpoint != "graphql"
+        and endpoint != repository_endpoint
+        and not endpoint.startswith(repository_endpoint + "/")
+    ):
         raise CoordinationBlocked("repository-bound API endpoint required")
     command = [
         "gh",
@@ -112,7 +117,12 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
 
 def github(path: str, method: str = "GET", body: dict | None = None) -> Any:
     """Shared authenticated adapter; failed reads never become empty state."""
-    return _api(f"repos/{REPOSITORY}/{path}", method, body)
+    repository_endpoint = f"repos/{REPOSITORY}"
+    return _api(
+        repository_endpoint if not path else f"{repository_endpoint}/{path}",
+        method,
+        body,
+    )
 
 
 def github_review_threads(number: int) -> list[dict]:

@@ -21,6 +21,39 @@ MAIN = "b" * 40
 NOW = datetime(2026, 11, 30, 18, 0, tzinfo=UTC)
 
 
+def test_github_repository_root_omits_trailing_slash(monkeypatch):
+    calls = []
+
+    def api(endpoint, method="GET", body=None):
+        calls.append((endpoint, method, body))
+        return {"id": integration.REPOSITORY_ID}
+
+    monkeypatch.setattr(integration, "_api", api)
+    assert integration.github("") == {"id": integration.REPOSITORY_ID}
+    assert calls == [(f"repos/{integration.REPOSITORY}", "GET", None)]
+
+
+def test_api_guard_accepts_exact_repository_root_and_rejects_prefix_attack(monkeypatch):
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        return SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout="HTTP/2 200\nDate: Tue, 01 Dec 2026 00:00:00 GMT\n\n{}",
+        )
+
+    monkeypatch.setattr(integration, "_API_CLOCK", SimpleNamespace())
+    monkeypatch.setattr(integration.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(integration.subprocess, "run", run)
+    endpoint = f"repos/{integration.REPOSITORY}"
+    assert integration._api(endpoint) == {}
+    assert calls[0][-1] == endpoint
+    with pytest.raises(coordination.CoordinationBlocked, match="repository-bound"):
+        integration._api(endpoint + "-shadow")
+
+
 @pytest.fixture
 def queue_lease_adapter(monkeypatch):
     """Only order/business tests replace the shared-state I/O boundary.
