@@ -160,8 +160,6 @@ jobs:
             tests/test_db/test_agent_schema_concurrency.py \
             tests/test_application/test_tool_cross_node_effects.py \
             tests/test_application/test_agent_task_admission.py \
-            tests/test_application/test_agent_state_snapshot.py \
-            tests/test_application/test_xiaox_lifecycle.py \
             tests/test_application/test_task_execution_repository.py \
             tests/test_application/test_task_event_durability.py \
             tests/test_application/test_task_dispatcher.py \

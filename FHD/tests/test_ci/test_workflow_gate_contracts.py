@@ -1,6 +1,7 @@
 """Execute the required aggregate gates against success, skip, and failure states."""
 
 import os
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -69,6 +70,19 @@ def test_backend_gate_requires_joint_transaction_evidence(path, state, irrelevan
     if irrelevant:
         changes.update(SHOULD_RUN="false", SKIP="true", SHARDS="skipped")
     assert (run_gate(prerequisite["run"], **changes) == 0) == (state == "success")
+
+
+@pytest.mark.parametrize(
+    "path", ["FHD/.github/workflows/ci-cd.yml", ".github/workflows/fhd-ci-cd.yml"]
+)
+def test_transaction_suite_paths_exist_in_the_tested_tree(path):
+    jobs = yaml.safe_load((ROOT / path).read_text())["jobs"]
+    commands = "\n".join(
+        step.get("run", "") for step in jobs["agent-postgres-transactions"]["steps"]
+    )
+    paths = set(re.findall(r"(?<![\w/])(tests/[A-Za-z0-9_./-]+\.py)", commands))
+    assert paths
+    assert not [name for name in sorted(paths) if not (ROOT / "FHD" / name).is_file()]
 
 
 @pytest.mark.parametrize(
