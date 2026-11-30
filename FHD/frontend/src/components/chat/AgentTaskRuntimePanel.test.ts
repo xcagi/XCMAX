@@ -3,9 +3,6 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AgentTaskRuntimePanel from './AgentTaskRuntimePanel.vue'
 import agentRunsApi, { type AgentTaskSummary } from '@/api/agentRuns'
-import { downloadBlob } from '@/utils'
-
-vi.mock('@/utils', () => ({ downloadBlob: vi.fn() }))
 
 const task = {
   id: 'agent_task_task-1',
@@ -36,7 +33,7 @@ function artifactResponse(content: string): Response {
 }
 
 describe('AgentTaskRuntimePanel', () => {
-  afterEach(() => { vi.restoreAllMocks(); vi.mocked(downloadBlob).mockClear() })
+  afterEach(() => vi.restoreAllMocks())
 
   const mountTask = (overrides: Record<string, unknown> = {}) =>
     mount(AgentTaskRuntimePanel, {
@@ -76,27 +73,24 @@ describe('AgentTaskRuntimePanel', () => {
     expect(wrapper.find('.agent-result-verification').exists()).toBe(false)
   })
 
-  it('loads child tool artifacts from the task detail and downloads them by their own run', async () => {
+  it('loads child tool artifacts from the task detail and links their own download address', async () => {
     const content = 'spreadsheet bytes'
     const childRun = 'run-child'
     vi.spyOn(agentRunsApi, 'getTask').mockResolvedValue({
       success: true,
       data: { task_id: 'task-1', runs: [], active_run: { run_id: 'run-parent', artifacts: [artifact(childRun, content)] } } as unknown as AgentTaskSummary,
     })
-    const download = vi.spyOn(agentRunsApi, 'downloadArtifact').mockResolvedValue(artifactResponse(content))
     const wrapper = mountTask()
     await vi.waitFor(() => expect(wrapper.findAll('.agent-artifact-file')).toHaveLength(1))
     expect(wrapper.get('.agent-artifact-name').text()).toBe('销售报表.xlsx')
-    const downloadButton = wrapper.findAll('.agent-artifact-file button').find(button => button.text() === '下载')!
-    await downloadButton.trigger('click')
-    await vi.waitFor(() => expect(downloadBlob).toHaveBeenCalledOnce())
-    expect(download).toHaveBeenCalledWith(childRun, 'xlsx-1')
-    expect(vi.mocked(downloadBlob).mock.calls[0]?.[1]).toBe('销售报表.xlsx')
+    const link = wrapper.get('.agent-artifact-download')
+    expect(link.attributes('href')).toBe(`/api/agent/runs/${childRun}/artifacts/xlsx-1`)
+    expect(link.attributes('download')).toBe('销售报表.xlsx')
   })
 
   it('previews a text artifact inline and closes the preview', async () => {
     const content = 'hello preview'
-    vi.spyOn(agentRunsApi, 'downloadArtifact').mockResolvedValue(artifactResponse(content))
+    vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockResolvedValue(artifactResponse(content))
     const wrapper = mountTask({
       payload: {
         taskId: 'task-1',
@@ -108,19 +102,18 @@ describe('AgentTaskRuntimePanel', () => {
     await vi.waitFor(() => expect(wrapper.get('.agent-preview-text').text()).toBe(content))
     await wrapper.get('.agent-preview-close').trigger('click')
     expect(wrapper.find('.agent-preview-mask').exists()).toBe(false)
-    expect(downloadBlob).not.toHaveBeenCalled()
   })
 
-  it('reports a download failure without delivering bytes', async () => {
-    vi.spyOn(agentRunsApi, 'downloadArtifact').mockRejectedValueOnce(new Error('expired session'))
+  it('reports a preview failure without hiding the custom download address', async () => {
+    vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockRejectedValueOnce(new Error('expired session'))
     const content = 'bytes'
     const wrapper = mountTask({
       payload: { taskId: 'task-1', artifacts: [artifact('run-1', content)] },
     })
-    const download = wrapper.findAll('.agent-artifact-file button').find(button => button.text() === '下载')!
-    await download.trigger('click')
+    expect(wrapper.get('.agent-artifact-download').attributes('href')).toContain('/api/agent/runs/run-1/artifacts/xlsx-1')
+    const preview = wrapper.findAll('.agent-artifact-file button').find(button => button.text() === '预览')!
+    await preview.trigger('click')
     await flushPromises()
-    expect(wrapper.get('[role="alert"]').text()).toContain('下载失败')
-    expect(downloadBlob).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toContain('预览失败')
   })
 })

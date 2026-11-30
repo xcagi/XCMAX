@@ -279,6 +279,10 @@ export const agentRunsApi = {
     return api.download(`/api/agent/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`)
   },
 
+  downloadArtifactUrl(uri: string): Promise<Response> {
+    return api.download(uri)
+  },
+
   createRun(payload: CreateAgentRunPayload): Promise<ApiResponse<AgentRun>> {
     return api.post<ApiResponse<AgentRun>>('/api/agent/runs', payload)
   },

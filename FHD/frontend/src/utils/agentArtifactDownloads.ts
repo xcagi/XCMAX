@@ -25,8 +25,10 @@ export function readAgentArtifactDownloads(value: unknown, expectedRunId?: strin
     if (row.run_id !== undefined && row.run_id !== runId) continue
     if (!artifactIdPattern.test(runId) || !artifactIdPattern.test(artifactId)) continue
     if (row.artifact_type !== 'file' && row.artifact_type !== 'office_document') continue
-    const uri = `/api/agent/runs/${runId}/artifacts/${artifactId}`
-    if (row.uri !== uri) continue
+    // Prefer the artifact's own download address so a tool-provided custom URL
+    // is used as-is; fall back to the durable artifact route.
+    const uri = asString(row.uri).trim() || `/api/agent/runs/${runId}/artifacts/${artifactId}`
+    if (!/^(?:\/(?!\/)|https?:\/\/)/i.test(uri)) continue
     if (integrity.run_id !== undefined && integrity.run_id !== runId) continue
     const digest = asString(integrity.sha256), size = integrity.size_bytes
     if (integrity.sha256 !== undefined && !sha256Pattern.test(digest)) continue
