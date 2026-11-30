@@ -1,5 +1,7 @@
 # XCAGI 前端
 
+聊天输入复用 [Element Plus X](https://github.com/element-plus-x/Element-Plus-X/tree/v2.0.3) 的 XSender（vue-element-plus-x 2.0.3，MIT）；宿主仅适配文本、草稿作用域、输入法保护与样式，底层 x-sender 1.4.6 由锁文件固定。
+
 Vue、Vite 与 TypeScript 的宿主前端。依赖版本、Node 版本和脚本以 [package.json](package.json) 与锁文件为准；Node 要求至少 22.13.0。
 
 ```bash
