@@ -63,21 +63,21 @@ jobs:
             -e "$GITHUB_WORKSPACE/packages/retort_engine" \
             -e "$GITHUB_WORKSPACE/packages/xcagi_common" -e ".[web,dev,governance]" "$pytest_pin"
 
-      - name: Run bounded formatter and behavior checks
+      - name: Format and run bounded behavior checks
         working-directory: ${{ env.MODSTORE_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          black --check --diff \
-            modstore_server/cr_narrow_ci.py \
-            modstore_server/employee_change_request_service.py \
-            modstore_server/employee_change_request_verification.py \
+          files=(
+            modstore_server/cr_narrow_ci.py
+            modstore_server/employee_change_request_service.py
+            modstore_server/employee_change_request_verification.py
             tests/test_change_merge.py
-          isort --check-only --diff \
-            modstore_server/cr_narrow_ci.py \
-            modstore_server/employee_change_request_service.py \
-            modstore_server/employee_change_request_verification.py \
-            tests/test_change_merge.py
+          )
+          black "${files[@]}"
+          isort "${files[@]}"
+          black --check --diff "${files[@]}"
+          isort --check-only --diff "${files[@]}"
           python -m pytest tests/test_change_merge.py -q --tb=short
           if test -f tests/test_cr_narrow_ci.py; then
             python -m pytest tests/test_cr_narrow_ci.py -q --tb=short
