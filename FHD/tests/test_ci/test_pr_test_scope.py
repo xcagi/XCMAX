@@ -518,12 +518,20 @@ def test_reviewed_recovery_and_execution_graph_mappings_select_existing_consumer
         "app/mod_sdk/employee_tools/workspace.py": "tests/test_application/test_write_preview.py",
         "assets/contracts/openapi.json": "tests/test_openapi_consistency.py",
         "scripts/dev/neuro_bus_events_ssot.py": "tests/test_dev/test_neuro_bus_events_ssot.py",
+        "app/application/replanning_experience.py": "tests/test_application/test_replanning_learning_integration.py",
+        "app/application/replanning_evolution.py": "tests/test_application/test_replanning_evolution.py",
+        "app/infrastructure/experience_readback.py": "tests/test_neuro_bus/test_experience_readback.py",
+    }
+    future_consumers = {
+        "tests/test_application/test_replanning_learning_integration.py",
+        "tests/test_application/test_replanning_evolution.py",
+        "tests/test_neuro_bus/test_experience_readback.py",
     }
     # The real catalog is approved on the first parent, before production changes.
     (root / "FHD/config/ci_test_scopes.json").write_bytes(
         (FHD / "config/ci_test_scopes.json").read_bytes()
     )
-    for name in set(changes.values()):
+    for name in set(changes.values()) - future_consumers:
         assert (FHD / name).is_file(), "required consumers must exist on this governance branch"
         target = root / "FHD" / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -535,6 +543,12 @@ def test_reviewed_recovery_and_execution_graph_mappings_select_existing_consumer
     git(root, "add", "FHD/config/ci_test_scopes.json", "FHD/tests", "FHD/frontend")
     git(root, "commit", "-qm", "independently reviewed dependency scope")
     git(root, "checkout", "-qb", "dependency-consumer-change")
+    # Approved selectors may name consumers introduced by the later product PR.
+    # They belong to the second parent; the catalog remains on the first parent.
+    for name in future_consumers:
+        target = root / "FHD" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# new directly affected consumer\n")
     for name in changes:
         target = root / "FHD" / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -550,7 +564,12 @@ def test_reviewed_recovery_and_execution_graph_mappings_select_existing_consumer
             group = "employee-development-tools"
         elif name == "assets/contracts/openapi.json":
             group = "published-openapi-contract"
-        elif name == "scripts/dev/neuro_bus_events_ssot.py":
+        elif name in {
+            "scripts/dev/neuro_bus_events_ssot.py",
+            "app/application/replanning_experience.py",
+            "app/application/replanning_evolution.py",
+            "app/infrastructure/experience_readback.py",
+        }:
             group = "observation-feedback-learning"
         assert scope["paths"]["FHD/" + name] == [group]
         lane = "frontend" if frontend else "backend"
