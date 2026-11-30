@@ -40,12 +40,12 @@
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
       "base_blob": "57424a289fdd4ae9775557a52fd854ce2bac2f84",
-      "head_blob": "08bed7cb8164e92842515874ca426623191a3607",
+      "head_blob": "168feac45937212c4d5990ce463b34caa377dc7d",
       "before_lines": 844,
-      "after_lines": 890,
+      "after_lines": 894,
       "reason": "原队列按独立业务回执结算确切完成marker，并在原租约接管及胜者状态切换时保存最后已观测活动时间，避免重启释放未知尾段预算。",
       "boundary": "原队列状态迁移和SessionBook仍拥有业务事实；只在原CAS胜者事务保存同租约观察，按queue到child到parent锁序，不新增调度或副作用账本。",
-      "validation": "原固定队列范围阶段结果96 passed/5 PostgreSQL skip保留为历史；新增活动租约与原生SQL交错回归随当前源码重新进入正式CI，当前仅生产AST/Ruff通过。",
+      "validation": "原固定队列范围阶段结果96 passed/5 PostgreSQL skip保留为历史；新增活动租约与原生SQL交错回归随当前源码重新进入正式CI，当前仅生产AST/Ruff通过。 Current repair quarantines historical child-ownership drift as needs_verification during lease recovery while normal transitions continue to leave unowned activity unsettled.",
       "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
@@ -1252,14 +1252,14 @@
     "FHD/app/application/agent_orchestrator/budget.py": {
       "base_file": "FHD/app/application/agent_orchestrator/budget.py",
       "base_blob": "8da3013c7260175833593c58d332333c5f114109",
-      "head_blob": "e6bde0d9aba49beb80887afc541447e42a636b7a",
+      "head_blob": "d62ef3836c2b9a0674581e40daf3456efd90c4c1",
       "before_lines": 99,
-      "after_lines": 807,
+      "after_lines": 810,
       "follow_up": "以main@c2160469678a6a5dca4eda37ccfce6d53bb0c345及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422",
       "reason": "G02必须在既有预算模块继承原父总额，统一父子活动并集、原租约未知尾段与旧账保守占额，防重拆、重启和普通保存重置原预算；修复无变化观察导致的真实计划CAS冲突。",
       "boundary": "仅复用原SQL账本的预算元数据、原队列租约与完整读集fence；时间观察继续经原store.update，不建立新时钟线程、服务、调度器、恢复引擎或事实源。权限、旧worker和原父修订CAS不放宽。",
-      "validation": "829正式PostgreSQL中5个G02参数全部通过；新增6个SQLite/PostgreSQL no-op及真实父子交错实例进入既有PG作业。纯函数与原13项守门AST独立复核、AST/Ruff通过；修复后运行资格仍待精确新head CI。"
+      "validation": "829正式PostgreSQL中5个G02参数全部通过；新增6个SQLite/PostgreSQL no-op及真实父子交错实例进入既有PG作业。纯函数与原13项守门AST独立复核、AST/Ruff通过；修复后运行资格仍待精确新head CI。 Current repair quarantines historical child-ownership drift as needs_verification during lease recovery while normal transitions continue to leave unowned activity unsettled."
     }
   }
 }

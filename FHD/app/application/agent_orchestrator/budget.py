@@ -599,8 +599,8 @@ def finish_child_time(run, *, now=None) -> None:
         )
 
 
-def observe_queue_time(db, execution, *, now, finished=False) -> None:
-    """Freeze the old lease before a winning original queue transition clears it."""
+def observe_queue_time(db, execution, *, now, finished=False) -> bool:
+    """Freeze the old lease and report ownership drift to the queue caller."""
     from sqlalchemy import inspect
 
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
@@ -610,17 +610,18 @@ def observe_queue_time(db, execution, *, now, finished=False) -> None:
     if not execution.lease_owner or not inspect(db.connection()).has_table(
         AgentRunRecord.__tablename__
     ):
-        return
+        return False
     record = db.get(AgentRunRecord, execution.run_id)
     queued = _record_to_run(record) if record is not None else None
     from app.application.agent_orchestrator.task_models import tenant_id_of_run
 
-    if (
-        queued is None
-        or queued.user_id != execution.user_id
-        or tenant_id_of_run(queued) != str(execution.tenant_id or "")
+    if queued is None:
+        return False
+    if queued.user_id != execution.user_id or tenant_id_of_run(queued) != str(
+        execution.tenant_id or ""
     ):
-        return
+        return True
+    ownership_mismatch = False
     child_ids = [queued.run_id]
     if queued.metadata.get("runtime_type") == "xiaox":
         child_ids += [
@@ -650,7 +651,8 @@ def observe_queue_time(db, execution, *, now, finished=False) -> None:
             _owned_time_child(queued, child, call)
             for call in (queued.metadata.get("xiaox_runtime", {}).get("calls") or {}).values()
         ):
-            raise ValueError("queue activity child ownership changed")
+            ownership_mismatch = True
+            continue
         changed = False
         for segment in activity["segments"]:
             if segment.get("finished_at") is not None or (
@@ -672,6 +674,7 @@ def observe_queue_time(db, execution, *, now, finished=False) -> None:
         if changed:
             with time_budget_write(child.run_id):
                 SQLAlchemyAgentRunRepository(auto_create=False).save_in_session(db, child)
+    return ownership_mismatch
 
 
 def preserve_time_budget(run, previous) -> None:

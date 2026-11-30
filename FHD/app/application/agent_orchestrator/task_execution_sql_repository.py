@@ -275,6 +275,7 @@ class SQLAlchemyTaskExecutionRepository:
                 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 
                 effects: list[Any] = []
+                ownership_mismatch = False
                 if recovered:
                     # Fence the expired observation before either settling receipts
                     # or failing the row. Another worker may already own a new lease.
@@ -296,7 +297,7 @@ class SQLAlchemyTaskExecutionRepository:
                         continue
                     from app.application.agent_orchestrator.budget import observe_queue_time
 
-                    observe_queue_time(db, candidate, now=current)
+                    ownership_mismatch = observe_queue_time(db, candidate, now=current)
                     effects = list(
                         book.get(
                             "agent", str(candidate.tenant_id or ""), str(candidate.run_id)
@@ -330,10 +331,11 @@ class SQLAlchemyTaskExecutionRepository:
                                 # Let only the exact native router reconcile. The
                                 # stored effect remains open until a final receipt.
                                 effects = []
+                needs_verification = bool(effects) or ownership_mismatch
                 exhausted = int(candidate.execution_count or 0) + 1 > DEFAULT_MAX_ATTEMPTS
-                if recovered and (effects or exhausted):
-                    target = "unknown" if effects else "failed"
-                    code = "needs_verification" if effects else "retries_exhausted"
+                if recovered and (needs_verification or exhausted):
+                    target = "unknown" if needs_verification else "failed"
+                    code = "needs_verification" if needs_verification else "retries_exhausted"
                     db.query(AgentTaskExecutionRecord).filter(
                         AgentTaskExecutionRecord.run_id == candidate.run_id,
                         AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
@@ -344,7 +346,9 @@ class SQLAlchemyTaskExecutionRepository:
                             AgentTaskExecutionRecord.lease_expires_at: None,
                             AgentTaskExecutionRecord.heartbeat_at: None,
                             AgentTaskExecutionRecord.last_error_code: code,
-                            AgentTaskExecutionRecord.finished_at: None if effects else current,
+                            AgentTaskExecutionRecord.finished_at: (
+                                None if needs_verification else current
+                            ),
                             AgentTaskExecutionRecord.updated_at: current,
                         },
                         synchronize_session=False,
