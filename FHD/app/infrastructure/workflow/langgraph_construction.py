@@ -43,6 +43,8 @@ class LangGraphConstructionMixin:
         ) -> NodeExecutionResult: ...
         @staticmethod
         def _failure_is_local(node: WorkflowNode, result: NodeExecutionResult) -> bool: ...
+        @staticmethod
+        def _settled_node_success(success: bool, output: dict[str, Any]) -> bool: ...
         def _resolve_successor(self, node: WorkflowNode, output: dict[str, Any]) -> str | None: ...
         @staticmethod
         def _trace_entry(result: NodeExecutionResult) -> dict[str, Any]: ...
@@ -489,10 +491,8 @@ class LangGraphConstructionMixin:
             outputs = state.get("node_outputs") or {}
             if any(
                 isinstance(outputs.get(nid), dict)
-                and (
-                    outputs[nid].get("requires_confirmation")
-                    or outputs[nid].get("requires_approval")
-                )
+                and outputs[nid].get("success") is True
+                and not self._settled_node_success(True, outputs[nid])
                 for nid in executed
             ):
                 return {"next_node": "__end__"}
@@ -535,7 +535,9 @@ class LangGraphConstructionMixin:
                         source.node_id in executed
                         and source.node_id not in blocked
                         and isinstance(outputs.get(source.node_id), dict)
-                        and outputs[source.node_id].get("success") is True
+                        and self._settled_node_success(
+                            outputs[source.node_id].get("success") is True, outputs[source.node_id]
+                        )
                         and self._resolve_successor(source, outputs[source.node_id]) == nid
                         for source in routers
                     )
@@ -640,10 +642,8 @@ class LangGraphConstructionMixin:
             # graph must stop at them; following a normal edge could execute a
             # dependent write before the user has answered or approved it.
             output = (state.get("node_outputs") or {}).get(nid, {})
-            if isinstance(output, dict) and output.get("success") is False:
-                return "__end__"
-            if isinstance(output, dict) and (
-                output.get("requires_confirmation") or output.get("requires_approval")
+            if not isinstance(output, dict) or not self._settled_node_success(
+                output.get("success") is True, output
             ):
                 return "__end__"
             if candidates:
@@ -687,6 +687,8 @@ class LangGraphConstructionMixin:
                 # validated fail-closed via apply_state_schema (raises ValueError
                 # on type/merge mismatch — never silently dropped).
                 for key, sf in schema_fields.items():
+                    if not self._settled_node_success(result.success, result.output):
+                        break
                     if key in _INTERNAL_CHANNELS or key not in result.output:
                         continue
                     value = result.output[key]

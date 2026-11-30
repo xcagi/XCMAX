@@ -452,7 +452,7 @@ class LangGraphExecutionMixin:
                     continue
                 if output.get("requires_approval"):
                     waiting_approval.append(node_id)
-                elif output.get("requires_confirmation"):
+                elif output.get("requires_confirmation") or output.get("requires_user_decision"):
                     waiting_user.append(node_id)
 
         if waiting_approval or waiting_user:
@@ -593,11 +593,15 @@ class LangGraphExecutionMixin:
                     # Persist only verified successful results from that batch so
                     # resume never replays them and never treats the failed node as
                     # complete.
+                    latest = {
+                        str(result.get("node_id") or ""): result
+                        for result in (chunk.get("results") or [])
+                        if isinstance(result, dict) and result.get("node_id")
+                    }
                     successful = [
                         dict(result)
-                        for result in (chunk.get("results") or [])
-                        if isinstance(result, dict)
-                        and isinstance(result.get("output"), dict)
+                        for result in latest.values()
+                        if isinstance(result.get("output"), dict)
                         and self._settled_node_success(
                             result.get("success") is True, result["output"]
                         )

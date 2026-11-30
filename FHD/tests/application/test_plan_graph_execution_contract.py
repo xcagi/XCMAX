@@ -482,3 +482,47 @@ def test_unknown_router_failure_does_not_release_independent_work():
 def test_unsettled_success_never_counts_as_completed(output):
     assert not WorkflowEngine._settled_node_success(True, output)
     assert WorkflowEngine._settled_node_success(True, {"success": True})
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_user_decision_receipt_never_releases_dependent_node(parallel):
+    waiting, dependent = node("waiting"), node("dependent", ["waiting"])
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        calls.append(params["keyword"])
+        if params["keyword"] == "waiting":
+            return {"success": True, "requires_user_decision": True}
+        return {"success": True}
+
+    plan = PlanGraph(plan_id="decision-wait", intent="test", nodes=[waiting, dependent])
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0, parallel=parallel)
+    assert not result.success
+    assert calls == ["waiting"]
+    assert result.final_context["workflow_status"]["state"] == "waiting_user"
+    assert result.final_context["workflow_status"]["waiting_node_ids"] == ["waiting"]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_local_failure_keeps_user_decision_unsettled(parallel):
+    bad, waiting, dependent = node("bad"), node("waiting"), node("dependent", ["waiting"])
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        calls.append(name)
+        if name == "bad":
+            return {"success": False, "error_code": "business_rule"}
+        if name == "waiting":
+            return {"success": True, "requires_user_decision": True}
+        return {"success": True}
+
+    plan = PlanGraph(plan_id="failure-decision", intent="test", nodes=[bad, waiting, dependent])
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0, parallel=parallel)
+    assert not result.success
+    assert set(calls) == {"bad", "waiting"}
+    status = result.final_context["workflow_status"]
+    assert status["completed_nodes"] == []
+    assert status["failed_nodes"] == ["bad"]
+    assert "waiting" in status["remaining_nodes"]
+    assert "dependent" in status["remaining_nodes"]
