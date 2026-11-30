@@ -1,38 +1,24 @@
 #!/usr/bin/env python3
-"""Prune stale / deletable git branches（默认 dry-run，仅输出报告）。
+"""Report stale branches from live GitHub/Git facts.
 
-XCMAX 仓库拥有 886 个远端分支 / 193 个本地分支，大量 ``behind main`` 达
-121–517，合并冲突成本爆炸。本工具在删除前提供安全性护栏：
-
-- 默认 **dry-run**：只枚举、分类、打印报告，绝不动任何分支。
-- 仅加 ``--apply`` 才真正 ``git push origin --delete <branch>`` 删除远端分支。
-- 保护清单永不删除：``main`` / ``develop`` / ``release/*`` / 当前分支 / 有开放 PR 的分支。
-
-分类（``--before`` / ``--stale-days`` / ``--behind`` 共同决定）：
-- ``active``     最近有提交，不处理。
-- ``stale``      超过陈旧阈值无提交（但未合并 / behind 不足 → 仅提示）。
-- ``deletable``  已合并进 main + 超过陈旧阈值无提交 + behind 超过阈值 → 安全可删。
-- ``protected``  保护清单，永不删除。
-
-分类与 git 执行解耦（纯函数便于单测）：``classify`` / ``is_protected_branch`` /
-``resolve_protection`` 只做决策，git 命令集中在 ``run_git`` / 枚举 / 删除函数中。
-
-用法示例：
-  python scripts/dev/prune_stale_branches.py            # dry-run 报告
-  python scripts/dev/prune_stale_branches.py --list-all # 全量清单（dry-run）
-  python scripts/dev/prune_stale_branches.py --apply    # 真正删除可删分支
-  python scripts/dev/prune_stale_branches.py --apply --prune-local
-  python scripts/dev/prune_stale_branches.py --before 2025-01-01 --behind 50 --stale-days 60
+Age alone never authorizes deletion. Open PR heads and bases, protected branches
+and worktrees are retained. --apply is blocked until the shared PR lifecycle can
+provide a current construction lease and verified main receipt. The low-level
+deletion entry points are blocked by the same requirement. Missing or changing
+evidence blocks the report. Reads never fetch or change local or remote refs.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
+import re
 import subprocess
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 # 脚本位于 FHD/scripts/dev/ → 仓库根（FHD）为 parents[2]
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +36,11 @@ _PROTECTED_PREFIXES = ("release/",)
 # 默认阈值
 DEFAULT_STALE_DAYS = 30
 DEFAULT_BEHIND = 0
+MAX_PAGES = 100
+
+
+class PruneBlocked(RuntimeError):
+    """The evidence is incomplete, changed, or cannot authorize this deletion."""
 
 
 @dataclass
@@ -65,6 +56,9 @@ class BranchInfo:
     protected: bool = False
     category: str = ACTIVE
     deletable: bool = False
+    head_sha: str = ""
+    main_sha: str = ""
+    repository: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -150,91 +144,346 @@ def classify(
 
 
 def run_git(args: list[str], *, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "--no-lazy-fetch", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        raise PruneBlocked(f"git {args[0]} unavailable") from exc
+
+
+def _checked_git(args: list[str], cwd: Path) -> str:
+    result = run_git(args, cwd=cwd)
+    if result.returncode:
+        raise PruneBlocked(f"git {args[0]} failed ({result.returncode})")
+    return result.stdout.strip()
+
+
+def _sha(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise PruneBlocked("missing or invalid full commit SHA")
+    return value
+
+
+def _branch_name(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith(("-", "/"))
+        or value.endswith(("/", "."))
+        or value == "@"
+        or any(part.startswith(".") or part.endswith(".lock") for part in value.split("/"))
+        or any(part in value for part in ("..", "//", "@{"))
+        or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", value)
+    ):
+        raise PruneBlocked("missing or invalid branch name")
+    return value
+
+
+def _origin_repository(cwd: Path) -> str:
+    """Pin API reads to the repository that both origin transports address."""
+    repositories = []
+    for mode in ([], ["--push"]):
+        urls = _checked_git(["remote", "get-url", *mode, "--all", "origin"], cwd).splitlines()
+        if len(urls) != 1:
+            raise PruneBlocked("origin must have exactly one fetch and push URL")
+        match = re.fullmatch(
+            r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+            r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?",
+            urls[0],
+        )
+        if not match or any(part in {".", ".."} for part in match[1].split("/")):
+            raise PruneBlocked("origin repository cannot be verified as GitHub")
+        repositories.append(match[1])
+    if repositories[0].casefold() != repositories[1].casefold():
+        raise PruneBlocked("origin fetch and push repositories differ")
+    return repositories[0]
+
+
+def _github_json(args: list[str], cwd: Path):
+    try:
+        result = subprocess.run(
+            ["gh", "api", *args], capture_output=True, text=True, cwd=str(cwd), timeout=60
+        )
+        if result.returncode:
+            raise PruneBlocked(f"GitHub read failed ({result.returncode})")
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PruneBlocked("GitHub read unavailable or invalid") from exc
+    if isinstance(data, dict) and data.get("errors"):
+        raise PruneBlocked("GitHub GraphQL returned errors")
+    return data
 
 
 def current_branch(cwd: Path = REPO_ROOT) -> str:
-    return run_git(["branch", "--show-current"], cwd=cwd).stdout.strip()
+    return _checked_git(["branch", "--show-current"], cwd)
 
 
 def list_open_pr_branches(cwd: Path = REPO_ROOT) -> set[str]:
-    """依赖 gh CLI 获取开放 PR 的 head 分支；不可用时返回空集（不阻断）。"""
+    """Read every open PR (including drafts); incomplete reads never mean empty."""
+    repository = _origin_repository(cwd)
+    owner, name = repository.split("/")
+    query = """query($owner:String!,$name:String!,$after:String) {
+      repository(owner:$owner,name:$name) { nameWithOwner
+        pullRequests(first:100,after:$after,states:OPEN,
+          orderBy:{field:CREATED_AT,direction:ASC}) {
+          totalCount pageInfo { hasNextPage endCursor }
+          nodes { number state isDraft headRefName headRefOid baseRefName baseRefOid
+            headRepository { nameWithOwner } baseRepository { nameWithOwner } }
+        }
+      }
+    }"""
+    cursor, total = "", None
+    seen, cursors, branches = set(), set(), set()
+    for _ in range(MAX_PAGES):
+        args = ["graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        if cursor:
+            args += ["-f", f"after={cursor}"]
+        data = _github_json(args, cwd)
+        try:
+            repo = data["data"]["repository"]
+            connection = repo["pullRequests"]
+            rows, count, page = (
+                connection["nodes"],
+                connection["totalCount"],
+                connection["pageInfo"],
+            )
+            more, cursor = page["hasNextPage"], page["endCursor"]
+            if (
+                repo["nameWithOwner"].casefold() != repository.casefold()
+                or not isinstance(rows, list)
+                or len(rows) > 100
+                or type(count) is not int
+                or count < 0
+                or (total is not None and count != total)
+                or type(more) is not bool
+                or (cursor is not None and not isinstance(cursor, str))
+            ):
+                raise PruneBlocked("PR inventory identity or pagination changed")
+            total = count
+            for row in rows:
+                number = row["number"]
+                if (
+                    type(number) is not int
+                    or number < 1
+                    or number in seen
+                    or row["state"] != "OPEN"
+                    or type(row["isDraft"]) is not bool
+                ):
+                    raise PruneBlocked("invalid or duplicate open PR")
+                seen.add(number)
+                for side in ("head", "base"):
+                    ref = _branch_name(row[f"{side}RefName"])
+                    _sha(row[f"{side}RefOid"])
+                    source = row[f"{side}Repository"]["nameWithOwner"]
+                    if not isinstance(source, str) or not re.fullmatch(r"[^/\s]+/[^/\s]+", source):
+                        raise PruneBlocked("PR repository identity missing")
+                    if side == "base" and source.casefold() != repository.casefold():
+                        raise PruneBlocked("PR base repository differs")
+                    if source.casefold() == repository.casefold():
+                        branches.add(ref)
+            if len(seen) > total:
+                raise PruneBlocked("PR inventory exceeds reported count")
+            if not more:
+                if len(seen) != total:
+                    raise PruneBlocked("PR inventory truncated")
+                return branches
+            if not rows or not cursor or cursor in cursors or len(seen) >= total:
+                raise PruneBlocked("PR pagination did not advance")
+            cursors.add(cursor)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise PruneBlocked("PR inventory fields missing") from exc
+    raise PruneBlocked("PR pagination limit reached")
+
+
+def remote_heads(cwd: Path = REPO_ROOT) -> dict[str, str]:
+    result = {}
+    for line in _checked_git(["ls-remote", "--refs", "origin", "refs/heads/*"], cwd).splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not fields[1].startswith("refs/heads/"):
+            raise PruneBlocked("remote branch inventory malformed")
+        name = _branch_name(fields[1].removeprefix("refs/heads/"))
+        if name in result:
+            raise PruneBlocked("remote branch inventory duplicated")
+        result[name] = _sha(fields[0])
+    return result
+
+
+def _branch_fields(row: dict) -> tuple[str, str, bool]:
     try:
-        r = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--state",
-                "open",
-                "--json",
-                "headRefName",
-                "--jq",
-                ".[].headRefName",
-            ],
-            capture_output=True,
-            text=True,
-            cwd=str(cwd),
-            timeout=30,
+        name, sha, protected = (
+            _branch_name(row["name"]),
+            _sha(row["commit"]["sha"]),
+            row["protected"],
         )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return set()
-    if r.returncode != 0:
-        return set()
-    return {line.strip() for line in r.stdout.splitlines() if line.strip()}
+        if type(protected) is not bool:
+            raise PruneBlocked("branch protection unavailable")
+        return name, sha, protected
+    except (KeyError, TypeError) as exc:
+        raise PruneBlocked("branch fields missing") from exc
+
+
+def _default_branch(repository: str, cwd: Path) -> str:
+    data = _github_json([f"repos/{repository}"], cwd)
+    if (
+        not isinstance(data, dict)
+        or str(data.get("full_name", "")).casefold() != repository.casefold()
+    ):
+        raise PruneBlocked("GitHub repository identity changed")
+    return _branch_name(data.get("default_branch"))
+
+
+def _fresh_branches(cwd: Path) -> tuple[str, str, str, dict[str, tuple[str, bool]]]:
+    repository = _origin_repository(cwd)
+    default = _default_branch(repository, cwd)
+    before = remote_heads(cwd)
+    main = _sha(before.get("main"))
+    branches = {}
+    for page in range(1, MAX_PAGES + 1):
+        rows = _github_json([f"repos/{repository}/branches?per_page=100&page={page}"], cwd)
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise PruneBlocked("branch inventory unavailable")
+        for row in rows:
+            name, sha, protected = _branch_fields(row)
+            if name in branches:
+                raise PruneBlocked("branch pagination repeated a branch")
+            branches[name] = (sha, protected)
+        if len(rows) < 100:
+            break
+    else:
+        raise PruneBlocked("branch pagination limit reached")
+    if (
+        before != remote_heads(cwd)
+        or before != {name: row[0] for name, row in branches.items()}
+        or _origin_repository(cwd).casefold() != repository.casefold()
+    ):
+        raise PruneBlocked("branch inventory changed during read")
+    if _checked_git(["rev-parse", "--is-shallow-repository"], cwd) != "false":
+        raise PruneBlocked("local history is shallow; synchronize separately before reporting")
+    for sha in {row[0] for row in branches.values()}:
+        if run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=cwd).returncode:
+            raise PruneBlocked(
+                f"live commit {sha} unavailable locally; synchronize separately before reporting"
+            )
+    return repository, default, main, branches
 
 
 def list_remote_branches(cwd: Path = REPO_ROOT) -> list[tuple[str, str]]:
-    """返回 [(分支短名, last-commit YYYY-MM-DD), ...]（refs/remotes/origin）。"""
-    r = run_git(
-        ["for-each-ref", "refs/remotes/origin", "--format=%(refname:short) %(committerdate:short)"],
-        cwd=cwd,
-    )
-    out: list[tuple[str, str]] = []
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        ref, date = line.rsplit(" ", 1)
-        ref = ref.removeprefix("origin/")
-        out.append((ref, date.strip()))
-    return out
+    """Retain the report helper without treating old local refs as live facts."""
+    return [
+        (name, _checked_git(["show", "-s", "--format=%cs", sha], cwd))
+        for name, (sha, _) in _fresh_branches(cwd)[3].items()
+    ]
 
 
-def ahead_behind(name: str, main: str = "main", cwd: Path = REPO_ROOT) -> tuple[int, int]:
-    """返回 (ahead, behind)：ahead=分支领先 main，behind=main 领先分支。"""
-    r = run_git(
-        ["rev-list", "--left-right", "--count", f"origin/{main}...origin/{name}"],
-        cwd=cwd,
-    )
-    parts = r.stdout.strip().split()
-    if len(parts) != 2:
-        return 0, 0
+def ahead_behind(head_sha: str, main_sha: str, cwd: Path = REPO_ROOT) -> tuple[int, int]:
+    parts = _checked_git(
+        ["rev-list", "--left-right", "--count", f"{_sha(main_sha)}...{_sha(head_sha)}"], cwd
+    ).split()
+    if len(parts) != 2 or any(not part.isdecimal() for part in parts):
+        raise PruneBlocked("ancestry counts unavailable")
     behind, ahead = int(parts[0]), int(parts[1])
     return ahead, behind
 
 
-def is_merged(name: str, main: str = "main", cwd: Path = REPO_ROOT) -> bool:
-    r = run_git(["merge-base", "--is-ancestor", f"origin/{name}", f"origin/{main}"], cwd=cwd)
+def is_merged(head_sha: str, main_sha: str, cwd: Path = REPO_ROOT) -> bool:
+    r = run_git(["merge-base", "--is-ancestor", _sha(head_sha), _sha(main_sha)], cwd=cwd)
+    if r.returncode not in (0, 1):
+        raise PruneBlocked("ancestry check failed")
     return r.returncode == 0
 
 
 def local_branch_exists(name: str, cwd: Path = REPO_ROOT) -> bool:
-    r = run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{name}"], cwd=cwd)
-    return r.returncode == 0
+    return local_branch_sha(name, cwd) is not None
 
 
-# 删除操作（仅 --apply 时调用）
-def delete_remote(name: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
-    return run_git(["push", "origin", "--delete", name], cwd=cwd)
+def local_branch_sha(name: str, cwd: Path = REPO_ROOT) -> str | None:
+    r = run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{_branch_name(name)}"], cwd=cwd)
+    if r.returncode == 1:
+        return None
+    if r.returncode:
+        raise PruneBlocked("local branch read failed")
+    return _sha(r.stdout.strip())
 
 
-def delete_local(name: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
-    return run_git(["branch", "-D", name], cwd=cwd)
+def checked_out_branches(cwd: Path = REPO_ROOT) -> set[str]:
+    rows = _checked_git(["worktree", "list", "--porcelain", "-z"], cwd).split("\0")
+    if not any(row.startswith("worktree ") for row in rows):
+        raise PruneBlocked("worktree inventory unavailable")
+    return {
+        _branch_name(row.removeprefix("branch refs/heads/"))
+        for row in rows
+        if row.startswith("branch refs/heads/")
+    }
+
+
+# Retain the public entry points, but do not expose an uncoordinated executor.
+def delete_remote(
+    name: str, cwd: Path = REPO_ROOT, *, expected_sha: str
+) -> subprocess.CompletedProcess[str]:
+    raise PruneBlocked(
+        "remote retirement requires the shared lifecycle lease and verified-main receipt"
+    )
+
+
+def delete_local(
+    name: str, cwd: Path = REPO_ROOT, *, expected_sha: str, main_sha: str
+) -> subprocess.CompletedProcess[str] | None:
+    raise PruneBlocked(
+        "local retirement requires the shared lifecycle and exclusive worktree ownership"
+    )
+
+
+def revalidate_candidate(info: BranchInfo, cwd: Path = REPO_ROOT) -> None:
+    """Read-only Git eligibility; this does not grant lifecycle authorization."""
+    name = _branch_name(info.name)
+    head, main = _sha(info.head_sha), _sha(info.main_sha)
+    repository = _origin_repository(cwd)
+    if not info.repository or repository.casefold() != info.repository.casefold():
+        raise PruneBlocked("candidate repository changed")
+    if (
+        info.protected
+        or info.open_pr
+        or is_protected_branch(name, current_branch(cwd))
+        or name in checked_out_branches(cwd)
+        or name == _default_branch(repository, cwd)
+    ):
+        raise PruneBlocked("candidate is a protected branch or worktree")
+    before = remote_heads(cwd)
+    if before.get(name) != head or before.get("main") != main:
+        raise PruneBlocked("candidate HEAD or main changed; create a fresh report")
+    row = _github_json([f"repos/{repository}/branches/{quote(name, safe='')}"], cwd)
+    if _branch_fields(row) != (name, head, False):
+        raise PruneBlocked("candidate branch identity or protection changed")
+    if _checked_git(["rev-parse", "--is-shallow-repository"], cwd) != "false":
+        raise PruneBlocked("local history is shallow; synchronize separately before validation")
+    if not is_merged(head, main, cwd):
+        raise PruneBlocked("candidate is not contained in main")
+    comparison = _github_json([f"repos/{repository}/compare/{head}...{main}"], cwd)
+    try:
+        included = (
+            comparison["status"] in {"ahead", "identical"}
+            and comparison["base_commit"]["sha"] == head
+            and comparison["merge_base_commit"]["sha"] == head
+            and type(comparison["behind_by"]) is int
+            and comparison["behind_by"] == 0
+        )
+    except (KeyError, TypeError) as exc:
+        raise PruneBlocked("server ancestry evidence unavailable") from exc
+    if not included:
+        raise PruneBlocked("server did not confirm the complete HEAD in main")
+    if name in list_open_pr_branches(cwd):
+        raise PruneBlocked("open PR still depends on candidate head or base")
+    after = remote_heads(cwd)
+    if (
+        after.get(name) != head
+        or after.get("main") != main
+        or _origin_repository(cwd).casefold() != repository.casefold()
+    ):
+        raise PruneBlocked("candidate identity changed during validation")
 
 
 # --------------------------------------------------------------------------- #
@@ -250,16 +499,36 @@ def build_report(
     include_open_pr: bool,
     cwd: Path = REPO_ROOT,
 ) -> list[BranchInfo]:
+    repository, default, main_sha, branches = _fresh_branches(cwd)
     cur = current_branch(cwd)
     open_pr_names = list_open_pr_branches(cwd)
+    worktrees = checked_out_branches(cwd)
+    if remote_heads(cwd) != {name: row[0] for name, row in branches.items()}:
+        raise PruneBlocked("branch inventory changed while reading PRs")
     infos: list[BranchInfo] = []
-    for name, date in list_remote_branches(cwd):
-        info = BranchInfo(name=name, last_commit_iso=date)
+    for name, (head_sha, server_protected) in branches.items():
+        date = _checked_git(["show", "-s", "--format=%cs", head_sha], cwd)
+        try:
+            dt.date.fromisoformat(date)
+        except ValueError as exc:
+            raise PruneBlocked("commit date unavailable") from exc
+        info = BranchInfo(
+            name=name,
+            last_commit_iso=date,
+            head_sha=head_sha,
+            main_sha=main_sha,
+            repository=repository,
+        )
         info.open_pr = name in open_pr_names
-        info.protected = resolve_protection(name, cur, info.open_pr, include_open_pr)
+        info.protected = (
+            server_protected
+            or name == default
+            or name in worktrees
+            or resolve_protection(name, cur, info.open_pr, include_open_pr)
+        )
         if not info.protected:
-            info.ahead, info.behind = ahead_behind(name, cwd=cwd)
-            info.merged = is_merged(name, cwd=cwd)
+            info.ahead, info.behind = ahead_behind(head_sha, main_sha, cwd=cwd)
+            info.merged = is_merged(head_sha, main_sha, cwd=cwd)
         classify(
             info,
             today=dt.date.today(),
@@ -273,10 +542,10 @@ def build_report(
 
 def _action_label(info: BranchInfo, apply: bool) -> str:
     if info.category == DELETABLE and info.deletable:
-        return "[deleted]" if apply else "[would delete]"
+        return "[BLOCKED - lifecycle evidence]" if apply else "[candidate - no authorization]"
     if info.category == DELETABLE and info.open_pr:
         return "[skipped - open PR]"
-    return "[deleted]" if apply and info.category == DELETABLE else "[keep]"
+    return "[keep]"
 
 
 def print_report(
@@ -315,34 +584,30 @@ def print_report(
             "but will NOT be deleted"
         )
     print(
-        f"  {'dry-run: would delete' if not apply else 'apply: deleted/deleting'} "
-        f"{len(deletable)} remote branch(es)"
+        f"  {len(deletable)} remote deletion candidate(s); "
+        "shared lifecycle authorization and main verification still required"
     )
 
 
 def apply_deletions(
     infos: list[BranchInfo], *, prune_local: bool, cwd: Path = REPO_ROOT
 ) -> tuple[int, int]:
-    """只删除 deletable（排除 open PR / protected / stale）。"""
-    deleted = 0
-    failed = 0
+    """Deny retirement until the shared lifecycle supplies its original receipt.
+
+    A Git ancestor and a PR-free snapshot do not establish an expired work lease,
+    completed parent integration, or a verified main. Do not invent a parallel
+    receipt format or an override flag while that authoritative contract is absent.
+    """
+    blocked = 0
     for info in infos:
-        if info.category != DELETABLE or not info.deletable:
+        if info.category != DELETABLE or not info.deletable or info.open_pr or info.protected:
             continue
-        r = delete_remote(info.name, cwd=cwd)
-        if r.returncode == 0:
-            deleted += 1
-            print(f"  [deleted] remote {info.name}")
-        else:
-            failed += 1
-            print(f"  !! failed to delete remote {info.name}: {r.stderr.strip()}")
-        if prune_local and local_branch_exists(info.name, cwd=cwd):
-            rl = delete_local(info.name, cwd=cwd)
-            if rl.returncode == 0:
-                print(f"  [deleted] local {info.name}")
-            else:
-                print(f"  !! failed to delete local {info.name}: {rl.stderr.strip()}")
-    return deleted, failed
+        blocked += 1
+        print(
+            f"  BLOCKED retirement {info.name}: shared lifecycle lease and "
+            "verified-main receipt unavailable; remote and local refs retained"
+        )
+    return 0, blocked
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -353,12 +618,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--apply",
         action="store_true",
-        help="真正删除可删（deletable）的远端分支（默认 dry-run 仅报告）",
+        help="请求退役；共享施工租约与主线复验回执尚未接入时拒绝删除",
     )
     p.add_argument(
         "--prune-local",
         action="store_true",
-        help="在 --apply 时追加清理本地对应分支（git branch -D）",
+        help="请求同时清理本地分支；同样受共享生命周期授权阻断",
     )
     p.add_argument(
         "--list-all",
@@ -393,13 +658,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     project_root = args.repo or REPO_ROOT
-    infos = build_report(
-        before=args.before,
-        behind=args.behind,
-        stale_days=args.stale_days,
-        include_open_pr=args.also_open_pr,
-        cwd=project_root,
-    )
+    try:
+        infos = build_report(
+            before=args.before,
+            behind=args.behind,
+            stale_days=args.stale_days,
+            include_open_pr=args.also_open_pr,
+            cwd=project_root,
+        )
+    except PruneBlocked as exc:
+        print(f"BLOCKED: {exc}")
+        return 2
     print_report(
         infos,
         apply=args.apply,
@@ -407,9 +676,10 @@ def main(argv: list[str] | None = None) -> int:
         list_all=args.list_all,
     )
     if args.apply:
-        print("\nRunning deletions...")
+        print("\nChecking retirement authorization...")
         deleted, failed = apply_deletions(infos, prune_local=args.prune_local, cwd=project_root)
-        print(f"Deletion complete: deleted={deleted} failed={failed}")
+        print(f"Retirement result: deleted={deleted} blocked={failed}")
+        return 1 if failed else 0
     return 0
 
 
