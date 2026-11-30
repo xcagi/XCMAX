@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from filelock import FileLock
 
 from app.fastapi_app.sqlite_paths import is_sqlite_url
 
@@ -56,18 +59,35 @@ def _normalize_profile(raw: dict[str, Any] | None) -> dict[str, Any]:
 def load_or_create_profile(data_root: str | os.PathLike[str]) -> tuple[Path, dict[str, Any]]:
     path = profile_path(data_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError(_INVALID_PROFILE) from exc
-        if not isinstance(raw, dict):
-            raise RuntimeError(_INVALID_PROFILE)
-        profile = _normalize_profile(raw)
-        return path, profile
-    profile = dict(DEFAULT_PROFILE)
-    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return path, profile
+    if not os.path.lexists(path):
+        with FileLock(str(path) + ".lock", timeout=10):
+            if not os.path.lexists(path):
+                _write_profile(path, DEFAULT_PROFILE)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(_INVALID_PROFILE) from exc
+    if not isinstance(raw, dict):
+        raise RuntimeError(_INVALID_PROFILE)
+    return path, _normalize_profile(raw)
+
+
+def _write_profile(path: Path, profile: dict[str, Any]) -> None:
+    """Publish complete JSON while preserving the old profile on a failed write."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".database-", delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(profile, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def save_profile(
@@ -77,7 +97,8 @@ def save_profile(
     path = profile_path(data_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     normalized = _normalize_profile(profile)
-    path.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with FileLock(str(path) + ".lock", timeout=10):
+        _write_profile(path, normalized)
     return path, normalized
 
 

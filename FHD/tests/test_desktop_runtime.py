@@ -5,6 +5,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -52,6 +55,96 @@ def test_database_profile_creates_default_json(tmp_path):
     assert path.name == "database.json"
     assert path.parent.name == "config"
     assert profile["mode"] == "local"
+
+
+def test_database_profile_parallel_first_read_keeps_one_complete_profile(tmp_path):
+    ready = Barrier(8)
+
+    def read():
+        ready.wait(timeout=5)
+        return load_or_create_profile(tmp_path)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: read(), range(8)))
+    path, profile = results[0]
+    assert all(item == (path, profile) for item in results)
+    assert json.loads(path.read_text()) == profile
+
+
+def test_database_profile_readers_never_see_an_incomplete_save(tmp_path, monkeypatch):
+    import io
+
+    path, original = load_or_create_profile(tmp_path)
+    original_bytes = path.read_bytes()
+    started, release = Event(), Event()
+    real_open = io.open
+
+    class InterruptedWrite:
+        def __init__(self, stream):
+            self.stream = stream
+            self.first = True
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def write(self, value):
+            if self.first:
+                self.first = False
+                self.stream.write(value[:1])
+                self.stream.flush()
+                started.set()
+                assert release.wait(timeout=5)
+                self.stream.write(value[1:])
+                return len(value)
+            return self.stream.write(value)
+
+    def interrupted_open(file, mode="r", *args, **kwargs):
+        stream = real_open(file, mode, *args, **kwargs)
+        if "w" in mode and isinstance(file, (str, os.PathLike)):
+            target = Path(file)
+            if target == path.parent or target.parent == path.parent:
+                return InterruptedWrite(stream)
+        return stream
+
+    monkeypatch.setattr(io, "open", interrupted_open)
+    remote = {
+        "mode": "remote",
+        "remote": {"enabled": True, "database_url": "postgresql://u:p@h/original"},
+    }
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saving = pool.submit(save_profile, tmp_path, remote)
+        try:
+            assert started.wait(timeout=5)
+            assert path.read_bytes() == original_bytes
+            assert load_or_create_profile(tmp_path) == (path, original)
+        finally:
+            release.set()
+        _, saved = saving.result(timeout=5)
+    assert load_or_create_profile(tmp_path) == (path, saved)
+    assert saved["remote"]["database_url"] == remote["remote"]["database_url"]
+
+
+def test_database_profile_failed_publication_preserves_original_bytes(tmp_path, monkeypatch):
+    from app.desktop_runtime import database_profile
+
+    path, original = load_or_create_profile(tmp_path)
+    original_bytes = path.read_bytes()
+
+    def unavailable(_source, _target):
+        raise OSError("publication unavailable")
+
+    monkeypatch.setattr(database_profile.os, "replace", unavailable)
+    with pytest.raises(OSError, match="publication unavailable"):
+        save_profile(tmp_path, {"mode": "remote"})
+    assert path.read_bytes() == original_bytes
+    assert load_or_create_profile(tmp_path) == (path, original)
+    assert not list(path.parent.glob(".database-*"))
 
 
 def test_resolve_storage_mode_local_sqlite():
