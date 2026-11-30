@@ -1,5 +1,5 @@
 {
-  "lines": 2873166,
-  "updated": "2026-11-30",
-  "note": "用户已授权修复PR阻塞；isort==6.1.0仅将auto_approve_policy.py、employee_change_request_service.py和test_change_merge.py的导入规范化展开，业务语义与测试范围不变，实测维护行数净增21行；能力中心页面同时按现有生成器重建。"
+  "lines": 2873168,
+  "updated": "2026-12-01",
+  "note": "按用户全部修复PR阻塞并合入main及ROOT既有治理分工，保留当前76dde作者同一3文件格式修复、原e6工程历史和实际main d6。原全域isort及3文件Black已通过，导入全集/非导入AST/58个assert不变。在既有chat-ui-input-and-task-stream.paths仅补原capture.ts精确路径，35组全部其他字段、测试选择与mandatory_controls逐字不变；原build_scope真实两父临时Git夹具证明获治理接纳后选择100个原消费者，同推目录自授权仍拒绝。登记须先经本治理PR正式合入，不能替代3731候选测试。完整非稀疏原counter实测2873168（18060跟踪、13059计量、零缺失），较原e6增加23行（21行既定导入展开格式、1行精确映射、1行变更说明），较main2862445增加10723。保留全部权限、独立回执、测试/覆盖/结构门槛；本计量与本地证据不冒称新HEAD正式CI或主线接纳。"
 }
