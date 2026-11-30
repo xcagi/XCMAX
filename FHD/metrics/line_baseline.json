@@ -1,5 +1,5 @@
 {
-  "lines": 2863210,
+  "lines": 2863331,
   "updated": "2026-12-01",
-  "note": "PR #3874 final full tracked tree after merging actual main 71c22c0; 2863210 maintained lines, preserving author cf128 and all main product changes. The increase over main covers management migration consumers and original authority, version, unresolved-receipt, resource and vector-readback regressions. Count taken after resolving and staging both merge conflicts, so each tracked path is counted once."
+  "note": "按用户全部修复 PR 阻塞授权，正常合入可信目录主线 d2704d21 并保留作者 cf128 全部有效迁移及主线 85 项产品变更。完整非稀疏且无未合并索引逐路径计数 2863331 行，较实际 main 2862560 增 771 行，来源为管理包原构建发布及多端消费者适配、原权限/审批/未决回执/向量读回与日志隐私回归；不删除原断言或降低门槛。已跑定向组与原完整计数，正式 CI 和受保护合入仍须通过。"
 }
