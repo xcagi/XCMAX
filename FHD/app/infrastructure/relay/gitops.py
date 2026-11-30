@@ -104,8 +104,10 @@ def _verify_merged(wt: str, base: str) -> tuple[bool, str]:
         except RECOVERABLE_ERRORS as e:
             return False, f"验证命令异常：{str(e)[:300]}"
     # worktree 基于本地 base，故 base..HEAD = 本任务自身的改动（不含本地领先 origin 的历史）。
-    diff = _git(wt, "diff", "--name-only", f"{base}..HEAD", timeout=30).stdout
-    py = [ln.strip() for ln in diff.splitlines() if ln.strip().endswith(".py")]
+    diff = _git(wt, "diff", "--name-only", f"{base}..HEAD", timeout=30)
+    if diff.returncode != 0:
+        return False, f"无法读取合并改动：{(diff.stderr or diff.stdout)[:300]}"
+    py = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip().endswith(".py")]
     errs: list[str] = []
     for f in py:
         p = Path(wt) / f
@@ -284,14 +286,43 @@ def git_discard(payload: dict[str, Any], repo: str | None = None) -> dict[str, A
     branch = _branch_from_payload(payload)
     if not branch:
         return {"ok": False, "_relay_status": "failed", "reply": "缺少分支名"}
-    p = _git(repo, "push", "origin", "--delete", branch, timeout=120)
-    _git(repo, "branch", "-D", branch, timeout=30)
-    if p.returncode != 0 and "remote ref does not exist" not in (p.stderr + p.stdout):
-        return {
-            "ok": False,
-            "_relay_status": "failed",
-            "reply": f"丢弃失败：{(p.stderr or p.stdout)[:200]}",
-        }
+    ref = f"refs/heads/{branch}"
+    remote = _git(repo, "ls-remote", "--exit-code", "--heads", "origin", ref, timeout=30)
+    absent = remote.returncode == 2 and not remote.stdout.strip() and not remote.stderr.strip()
+    if not absent:
+        rows = [line.split() for line in remote.stdout.splitlines()]
+        # Git may interpret even a refs/heads/... argument as shorthand for a
+        # deeper ref. Never authorize a delete from a suffix match or read error.
+        if (
+            remote.returncode != 0
+            or remote.stderr.strip()
+            or len(rows) != 1
+            or len(rows[0]) != 2
+            or rows[0][1] != ref
+            or len(rows[0][0]) not in {40, 64}
+            or any(char not in "0123456789abcdef" for char in rows[0][0])
+        ):
+            return {
+                "ok": False,
+                "_relay_status": "failed",
+                "reply": "丢弃失败，无法核实远端分支，已保留本地分支。",
+            }
+        p = _git(repo, "push", "origin", "--delete", "--", ref, timeout=120)
+        if p.returncode != 0:
+            return {
+                "ok": False,
+                "_relay_status": "failed",
+                "reply": f"丢弃失败，已保留本地分支：{(p.stderr or p.stdout)[:200]}",
+            }
+    local = _git(repo, "branch", "-D", "--", branch, timeout=30)
+    if local.returncode != 0:
+        remaining = _git(repo, "show-ref", "--verify", "--quiet", "--", ref, timeout=30)
+        if remaining.returncode != 1 or remaining.stdout.strip() or remaining.stderr.strip():
+            return {
+                "ok": False,
+                "_relay_status": "failed",
+                "reply": f"远端分支已不存在，本地丢弃失败：{(local.stderr or local.stdout)[:200]}",
+            }
     return {"ok": True, "reply": f"已丢弃分支 {branch}（远端 + 本地）。"}
 
 
@@ -301,7 +332,13 @@ def git_merge(payload: dict[str, Any], repo: str | None = None) -> dict[str, Any
     if not branch:
         return {"ok": False, "_relay_status": "failed", "reply": "缺少分支名"}
     base = _merge_base_branch(repo)
-    _git(repo, "fetch", "origin", timeout=180)
+    fetched = _git(repo, "fetch", "origin", timeout=180)
+    if fetched.returncode != 0:
+        return {
+            "ok": False,
+            "_relay_status": "failed",
+            "reply": f"获取远端分支失败，未执行合并：{(fetched.stderr or fetched.stdout)[:300]}",
+        }
     uniq = f"{os.getpid()}-{int.from_bytes(os.urandom(3), 'big'):x}"
     wt = str(Path(tempfile.gettempdir()) / f"xcagi-merge-{uniq}")
     try:

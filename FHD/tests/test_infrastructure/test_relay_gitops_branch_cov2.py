@@ -280,6 +280,7 @@ class TestGitDiscard:
     def test_discard_success(self) -> None:
         with patch.object(relay_gitops, "_git") as mock_git:
             mock_git.side_effect = [
+                _completed(stdout=f"{'a' * 40}\trefs/heads/feature\n"),
                 _completed(returncode=0),  # push delete
                 _completed(returncode=0),  # branch -D
             ]
@@ -290,21 +291,248 @@ class TestGitDiscard:
     def test_discard_remote_ref_not_exist_is_ok(self) -> None:
         with patch.object(relay_gitops, "_git") as mock_git:
             mock_git.side_effect = [
-                _completed(returncode=1, stderr="error: remote ref does not exist"),
+                _completed(returncode=2),  # precise remote ref readback: absent
                 _completed(returncode=0),
             ]
             result = relay_gitops.git_discard({"branch": "feature"}, repo="/repo")
             assert result["ok"] is True
+            assert all(call.args[1] != "push" for call in mock_git.call_args_list)
 
     def test_discard_push_failure_returns_failed(self) -> None:
         with patch.object(relay_gitops, "_git") as mock_git:
             mock_git.side_effect = [
+                _completed(stdout=f"{'a' * 40}\trefs/heads/feature\n"),
                 _completed(returncode=1, stderr="push failed"),
-                _completed(returncode=0),
             ]
             result = relay_gitops.git_discard({"branch": "feature"}, repo="/repo")
             assert result["ok"] is False
             assert "丢弃失败" in result["reply"]
+            assert all(call.args[1] != "branch" for call in mock_git.call_args_list)
+
+    @pytest.mark.parametrize("stage", ["remote", "local"])
+    def test_discard_unreadable_ref_does_not_report_absent(self, stage) -> None:
+        with patch.object(relay_gitops, "_git") as mock_git:
+            mock_git.side_effect = (
+                [
+                    _completed(stdout=f"{'a' * 40}\trefs/heads/feature\n"),
+                    _completed(),
+                    _completed(returncode=1, stderr="local delete failed"),
+                ]
+                if stage == "local"
+                else []
+            ) + [
+                _completed(returncode=128, stderr="permission denied"),
+            ]
+            result = relay_gitops.git_discard({"branch": "feature"}, repo="/repo")
+            assert result["ok"] is False
+            assert result["_relay_status"] == "failed"
+            if stage == "remote":
+                assert all(call.args[1] != "branch" for call in mock_git.call_args_list)
+
+
+@pytest.fixture
+def discard_repositories(tmp_path):
+    """A real local branch and bare origin; never contacts GitHub."""
+    repo, remote = tmp_path / "local", tmp_path / "origin.git"
+    repo.mkdir()
+
+    def git(*args, cwd=repo, check=True):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=check
+        )
+
+    git("init", "--bare", "--initial-branch=main", str(remote))
+    git("init", "--initial-branch=main")
+    git("config", "user.name", "Relay discard fixture")
+    git("config", "user.email", "relay-fixture@example.invalid")
+    (repo / "source.txt").write_text("base\n", encoding="utf-8")
+    git("add", "source.txt")
+    git("commit", "-m", "base")
+    git("remote", "add", "origin", str(remote))
+    git("push", "origin", "main")
+    git("checkout", "-b", "feature")
+    (repo / "source.txt").write_text("feature\n", encoding="utf-8")
+    git("commit", "-am", "feature")
+    git("push", "origin", "feature")
+    git("checkout", "main")
+    return repo, remote, git
+
+
+def test_discard_rejected_remote_keeps_unpublished_commit(discard_repositories):
+    repo, remote, git = discard_repositories
+    git("checkout", "feature")
+    (repo / "unpublished.txt").write_text("sole local change\n", encoding="utf-8")
+    git("add", "unpublished.txt")
+    git("commit", "-m", "unpublished change")
+    head = git("rev-parse", "HEAD").stdout.strip()
+    git("checkout", "main")
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\necho 'remote ref does not exist' >&2\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o700)
+
+    result = relay_gitops.git_discard({"branch": "feature"}, repo=str(repo))
+
+    assert result["ok"] is False
+    assert result["_relay_status"] == "failed"
+    assert git("rev-parse", "refs/heads/feature").stdout.strip() == head
+    assert git("show", "feature:unpublished.txt").stdout == "sole local change\n"
+    assert git("rev-parse", "refs/heads/feature", cwd=remote).stdout.strip() != head
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_discard_in_use_local_branch_reports_partial_failure(
+    discard_repositories, tmp_path, linked
+):
+    repo, remote, git = discard_repositories
+    if linked:
+        git("worktree", "add", str(tmp_path / "active-worktree"), "feature")
+    else:
+        git("checkout", "feature")
+    head = git("rev-parse", "refs/heads/feature").stdout.strip()
+
+    result = relay_gitops.git_discard({"branch": "feature"}, repo=str(repo))
+
+    assert result["ok"] is False
+    assert result["_relay_status"] == "failed"
+    assert "本地丢弃失败" in result["reply"]
+    assert (
+        git(
+            "show-ref", "--verify", "--quiet", "refs/heads/feature", cwd=remote, check=False
+        ).returncode
+        == 1
+    )
+    assert git("rev-parse", "refs/heads/feature").stdout.strip() == head
+
+
+def test_discard_removes_requested_refs_and_repeats_safely(discard_repositories):
+    repo, remote, git = discard_repositories
+    main = git("rev-parse", "refs/heads/main").stdout
+    for _ in range(2):
+        result = relay_gitops.git_discard({"branch": "feature"}, repo=str(repo))
+        assert result["ok"] is True
+        for cwd in (repo, remote):
+            assert (
+                git(
+                    "show-ref", "--verify", "--quiet", "refs/heads/feature", cwd=cwd, check=False
+                ).returncode
+                == 1
+            )
+            assert git("rev-parse", "refs/heads/main", cwd=cwd).stdout == main
+
+
+def test_discard_keeps_same_named_tag_and_accepts_origin_prefix(discard_repositories):
+    repo, remote, git = discard_repositories
+    git("tag", "feature")
+    git("push", "origin", "refs/tags/feature:refs/tags/feature")
+    tag = git("rev-parse", "refs/tags/feature", cwd=remote).stdout
+
+    result = relay_gitops.git_discard({"branch": "origin/feature"}, repo=str(repo))
+
+    assert result["ok"] is True
+    assert git("rev-parse", "refs/tags/feature", cwd=remote).stdout == tag
+    for cwd in (repo, remote):
+        assert (
+            git(
+                "show-ref", "--verify", "--quiet", "refs/heads/feature", cwd=cwd, check=False
+            ).returncode
+            == 1
+        )
+
+
+@pytest.mark.parametrize("branch", ["refs/tags/feature", "refs/heads/feature"])
+def test_discard_namespace_shaped_name_only_addresses_that_branch(discard_repositories, branch):
+    repo, remote, git = discard_repositories
+    git("tag", "feature")
+    git("push", "origin", "refs/tags/feature:refs/tags/feature")
+    git("branch", branch)  # This explicitly requested local branch has never been pushed.
+    protected = {
+        ref: git("rev-parse", ref, cwd=remote).stdout
+        for ref in ("refs/tags/feature", "refs/heads/feature")
+    }
+
+    result = relay_gitops.git_discard({"branch": branch}, repo=str(repo))
+
+    assert result["ok"] is True
+    for ref, sha in protected.items():
+        assert git("rev-parse", ref, cwd=remote).stdout == sha
+    assert (
+        git("show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 1
+    )
+
+
+def test_discard_ref_suffix_match_preserves_both_branches(discard_repositories):
+    repo, remote, git = discard_repositories
+    head = git("rev-parse", "refs/heads/feature").stdout
+    nested = "refs/heads/refs/heads/feature"
+    git("update-ref", nested, head.strip(), cwd=remote)
+    git("update-ref", "-d", "refs/heads/feature", cwd=remote)
+
+    result = relay_gitops.git_discard({"branch": "feature"}, repo=str(repo))
+
+    assert result["ok"] is False
+    assert result["_relay_status"] == "failed"
+    assert git("rev-parse", nested, cwd=remote).stdout == head
+    assert git("rev-parse", "refs/heads/feature").stdout == head
+
+
+@pytest.mark.parametrize(
+    "scenario", ["fresh", "fetch_failed", "invalid_python", "diff_failed", "diff_failed_partial"]
+)
+def test_merge_reads_fresh_inputs_before_writing(
+    discard_repositories, tmp_path, monkeypatch, scenario
+):
+    repo, remote, git = discard_repositories
+    worker = tmp_path / "worker"
+    git("clone", str(remote), str(worker))
+    git("config", "user.name", "Relay merge fixture", cwd=worker)
+    git("config", "user.email", "relay-fixture@example.invalid", cwd=worker)
+    cached = git("rev-parse", "refs/remotes/origin/feature", cwd=worker).stdout
+    original_main = git("rev-parse", "refs/heads/main", cwd=remote).stdout
+    git("checkout", "feature")
+    content = (
+        "def broken(:\n"
+        if scenario in {"invalid_python", "diff_failed", "diff_failed_partial"}
+        else "LATEST = 2\n"
+    )
+    (repo / "latest.py").write_text(content, encoding="utf-8")
+    git("add", "latest.py")
+    git("commit", "-m", "latest remote source")
+    git("push", "origin", "feature")
+    latest = git("rev-parse", "refs/heads/feature", cwd=remote).stdout.strip()
+    assert cached.strip() != latest
+    calls = []
+    original_git = relay_gitops._git
+
+    def observed_git(cwd, *args, **kwargs):
+        calls.append(args)
+        if (scenario == "fetch_failed" and args[:2] == ("fetch", "origin")) or (
+            scenario.startswith("diff_failed") and args[:2] == ("diff", "--name-only")
+        ):
+            return _completed(
+                returncode=128,
+                stdout="source.txt\n" if scenario == "diff_failed_partial" else "",
+                stderr="injected Git read failure",
+            )
+        return original_git(cwd, *args, **kwargs)
+
+    monkeypatch.delenv("XCMAX_CLAUDE_VERIFY_CMD", raising=False)
+    monkeypatch.delenv("XCMAX_GIT_MERGE_BASE", raising=False)
+    monkeypatch.setattr(relay_gitops, "_git", observed_git)
+
+    result = relay_gitops.git_merge({"branch": "feature"}, repo=str(worker))
+
+    if scenario == "fresh":
+        assert result["ok"] is True
+        assert git("show", "refs/heads/main:latest.py", cwd=remote).stdout == content
+        git("merge-base", "--is-ancestor", latest, "refs/heads/main", cwd=remote)
+    else:
+        assert result["ok"] is False
+        assert result["_relay_status"] == "failed"
+        assert git("rev-parse", "refs/heads/main", cwd=remote).stdout == original_main
+        assert not any(args[0] == "push" for args in calls)
+        if scenario == "fetch_failed":
+            assert not any(args[0] in {"worktree", "merge"} for args in calls)
+    assert git("worktree", "list", "--porcelain", cwd=worker).stdout.count("worktree ") == 1
 
 
 class TestGitMerge:
