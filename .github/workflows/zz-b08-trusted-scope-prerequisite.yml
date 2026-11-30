@@ -84,10 +84,12 @@ jobs:
           git add "$B08_SOURCE"
           git commit -m 'test(ci): probe B08 source selection'
           probe_head="$(git rev-parse HEAD)"
-          env -u GITHUB_OUTPUT python3 scripts/dev/change_classifier.py --all \
-            --base "$trusted_base" --head "$probe_head" --source-sha "$probe_head" \
-            --report "$RUNNER_TEMP/classification.json" \
-            --scope-report "$RUNNER_TEMP/pr-test-scope.json"
+          env -u GITHUB_EVENT_NAME -u GITHUB_EVENT_PATH -u GITHUB_SHA \
+            -u GITHUB_REF -u GITHUB_HEAD_REF -u GITHUB_BASE_REF -u GITHUB_OUTPUT \
+            python3 scripts/dev/change_classifier.py --all \
+              --base "$trusted_base" --head "$probe_head" --source-sha "$probe_head" \
+              --report "$RUNNER_TEMP/classification.json" \
+              --scope-report "$RUNNER_TEMP/pr-test-scope.json"
           python - <<'PY'
           import json
           import os
@@ -135,10 +137,12 @@ jobs:
             esac
           done
           head="$(git rev-parse HEAD)"
-          env -u GITHUB_OUTPUT python3 scripts/dev/change_classifier.py --all \
-            --base "$SOURCE_MAIN" --head "$head" --source-sha "$head" \
-            --report "$RUNNER_TEMP/final-classification.json" \
-            --scope-report "$RUNNER_TEMP/final-pr-test-scope.json"
+          env -u GITHUB_EVENT_NAME -u GITHUB_EVENT_PATH -u GITHUB_SHA \
+            -u GITHUB_REF -u GITHUB_HEAD_REF -u GITHUB_BASE_REF -u GITHUB_OUTPUT \
+            python3 scripts/dev/change_classifier.py --all \
+              --base "$SOURCE_MAIN" --head "$head" --source-sha "$head" \
+              --report "$RUNNER_TEMP/final-classification.json" \
+              --scope-report "$RUNNER_TEMP/final-pr-test-scope.json"
           cd FHD
           python scripts/dev/push_preflight.py --fix --base "$SOURCE_MAIN"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
