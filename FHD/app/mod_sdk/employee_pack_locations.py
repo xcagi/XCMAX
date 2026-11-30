@@ -14,6 +14,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from app.utils.operational_errors import RECOVERABLE_ERRORS
+
 _EMP_DIR = "_employees"
 _ADMIN_MODS_DIR_NAME = "mods_admin"
 
@@ -45,7 +47,8 @@ def admin_employee_pack_root(primary_mods_root: str | Path | None = None) -> Pat
 
         if is_enterprise_client_plane():
             return None
-    except Exception:  # noqa: BLE001 - 平面判定失败时按企业平面保守处理
+    except RECOVERABLE_ERRORS:
+        # 平面判定依赖不可用时按企业平面保守处理，避免泄漏管理端员工包。
         return None
     root = admin_mods_root(primary_mods_root)
     if root is None:

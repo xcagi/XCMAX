@@ -840,9 +840,7 @@ def test_sql_projection_preserves_existing_scope_for_nonfinite_run_data(tmp_path
         engine.dispose()
 
 
-def test_scope_projection_refreshes_a_nonmaximum_row_after_authoritative_change(
-    tmp_path, monkeypatch
-):
+def test_scope_projection_preserves_immutable_authority_for_nonmaximum_rows(tmp_path, monkeypatch):
     from sqlalchemy import func
 
     from app.db.models.agent import AgentRunRecord
@@ -867,13 +865,14 @@ def test_scope_projection_refreshes_a_nonmaximum_row_after_authoritative_change(
             before = db.query(func.max(AgentRunRecord.updated_at), func.count()).one()
         target.metadata["runtime_context"]["_mod_authorization"]["mod_id"] = "b"
         target.updated_at = "2026-01-02T00:00:00"
-        repository.save(target)
+        with pytest.raises(ValueError, match="run identity cannot change"):
+            repository.save(target)
         with factory() as db:
             after = db.query(func.max(AgentRunRecord.updated_at), func.count()).one()
         assert before == after, "global maximum and count do not identify each authorization row"
         for reader in (repository, SQLAlchemyAgentRunRepository(session_factory=factory)):
             assert reader.list_run_scopes(user_id="owner")["original-task"] == [
-                ("owner", "tenant", "b")
+                ("owner", "tenant", "a")
             ]
     finally:
         engine.dispose()

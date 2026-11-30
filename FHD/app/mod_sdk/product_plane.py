@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.mod_sdk.product_skus import resolve_product_sku
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 CONTROL_PLANE_EMPLOYEE_IDS = frozenset(
     {
@@ -30,7 +31,7 @@ def _admin_duty_employee_ids() -> frozenset[str]:
         from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
 
         return all_planned_duty_employee_ids()
-    except Exception:  # noqa: BLE001 - 编制不可读时不授予企业端员工准入
+    except RECOVERABLE_ERRORS:  # 编制不可读时不授予企业端员工准入
         return frozenset()
 
 

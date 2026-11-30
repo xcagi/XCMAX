@@ -346,5 +346,5 @@ def test_configured_management_root_does_not_grant_unsigned_python_trust(
     assert loader.resolve_pack_dir("top-architect") == pack
     assert loader.verify_direct_python_pack_trust(pack) == (
         False,
-        "missing_verified_install_receipt",
+        "missing_or_invalid_install_receipt",
     )

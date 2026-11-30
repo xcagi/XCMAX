@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 from typing import cast
@@ -1116,22 +1116,6 @@ class SQLAlchemyAgentRunRepository:
                 )
         return scopes
 
-    def run_versions(self, run_ids: Sequence[str]) -> dict[str, str]:
-        """Return ``updated_at`` for the requested runs without hydrating payloads."""
-        ids = [str(run_id) for run_id in run_ids if run_id]
-        if not ids:
-            return {}
-        self._ensure_schema()
-        with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentRunRecord
-
-            rows = (
-                db.query(AgentRunRecord.run_id, AgentRunRecord.updated_at)
-                .filter(AgentRunRecord.run_id.in_(ids))
-                .all()
-            )
-        return {str(run_id): str(updated_at or "") for run_id, updated_at in rows}
-
     def recent_task_refs(
         self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
     ) -> list[tuple[str, str, str]]:
@@ -1368,31 +1352,6 @@ class SQLAlchemyAgentRunRepository:
                 .first()
             )
             return self._command_record_to_model(record) if record is not None else None
-
-    def latest_task_controls(self, run_ids: Sequence[str]) -> dict[str, TaskControlCommand]:
-        """One query for a whole task page instead of one roundtrip per task."""
-        ids = [str(run_id) for run_id in run_ids if run_id]
-        if not ids:
-            return {}
-        self._ensure_schema()
-        with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentTaskCommandRecord
-
-            records = (
-                db.query(AgentTaskCommandRecord)
-                .filter(AgentTaskCommandRecord.run_id.in_(ids))
-                .order_by(
-                    AgentTaskCommandRecord.created_at.desc(),
-                    AgentTaskCommandRecord.command_id.desc(),
-                )
-                .all()
-            )
-            latest: dict[str, TaskControlCommand] = {}
-            for record in records:
-                if record.run_id in latest:
-                    continue
-                latest[str(record.run_id)] = self._command_record_to_model(record)
-            return latest
 
     def mark_task_control(
         self, command_id: str, status: str, *, applied_at: str = ""

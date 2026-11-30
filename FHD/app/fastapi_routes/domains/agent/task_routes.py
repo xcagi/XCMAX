@@ -64,8 +64,6 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["agent"])
 
-_UNSET = object()
-
 # 运行写入时会同步建任务记录，这里只需要为历史运行补建一次。
 # 前端每秒轮询列表，若每次都扫描近期载荷会持续占用整核。
 _BACKFILL_TTL_SECONDS = 60.0
@@ -176,7 +174,6 @@ def _task_envelope(
     include_runs: bool = True,
     executions: dict[str, Any] | None = None,
     viewer: AgentPrincipal | None = None,
-    control_command: Any = _UNSET,
 ) -> dict[str, Any]:
     if include_runs:
         runs = [
@@ -222,12 +219,7 @@ def _task_envelope(
         public_run_dict(active, read_run=orchestrator.get_run) if active is not None else None
     )
     payload["capabilities"] = task_capabilities(active) if active is not None else {}
-    if active is None:
-        command = None
-    elif control_command is _UNSET:
-        command = orchestrator.latest_task_control(active.run_id)
-    else:
-        command = control_command
+    command = orchestrator.latest_task_control(active.run_id) if active is not None else None
     payload["control_command"] = command.to_dict() if command is not None else None
     payload["execution"] = execution.to_dict() if execution is not None else None
     return cast("dict[str, Any]", payload)
@@ -295,9 +287,6 @@ def list_agent_tasks(
             include_archived=include_archived,
         )
         executions = _execution_map(tasks)
-        active_run_ids = [str(task.active_run_id) for task in tasks if task.active_run_id]
-        control_reader = getattr(repository, "latest_task_controls", None)
-        controls = control_reader(active_run_ids) if callable(control_reader) else None
         return success(
             [
                 _task_envelope(
@@ -306,9 +295,6 @@ def list_agent_tasks(
                     include_runs=False,
                     executions=executions,
                     viewer=principal,
-                    control_command=(
-                        controls.get(str(task.active_run_id)) if controls is not None else _UNSET
-                    ),
                 )
                 for task in tasks
             ],
