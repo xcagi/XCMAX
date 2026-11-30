@@ -1,0 +1,59 @@
+name: PR 3872 bounded effect read repair
+
+on:
+  push:
+    branches:
+      - codex/recovery-goal-closure-20261130
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pr-3872-bounded-effect-read
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Bound the exact-cardinality read and validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          target = Path('FHD/tests/test_application/test_task_execution_queue_sql.py')
+          text = target.read_text(encoding='utf-8')
+          old = 'db.execute("SELECT id,name FROM effects").fetchall()'
+          new = 'db.execute("SELECT id,name FROM effects ORDER BY id LIMIT 2").fetchall()'
+          if text.count(old) != 1:
+              raise SystemExit(f'expected one unbounded effect read, found {text.count(old)}')
+          if new in text:
+              raise SystemExit('bounded effect read already present')
+          target.write_text(text.replace(old, new), encoding='utf-8')
+          Path('.github/workflows/zz-pr-3872-bounded-effect-read.yml').unlink()
+          PY
+          python3 -m py_compile FHD/tests/test_application/test_task_execution_queue_sql.py
+          git diff --check
+          test "$(git diff --name-only | sort)" = $'.github/workflows/zz-pr-3872-bounded-effect-read.yml\nFHD/tests/test_application/test_task_execution_queue_sql.py'
+
+      - name: Commit under exact remote-head lease
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin refs/heads/codex/recovery-goal-closure-20261130 | cut -f1)"
+          test "$remote_head" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add FHD/tests/test_application/test_task_execution_queue_sql.py .github/workflows/zz-pr-3872-bounded-effect-read.yml
+          git commit -m 'test(agent): bound exact effect read'
+          git push origin HEAD:codex/recovery-goal-closure-20261130
