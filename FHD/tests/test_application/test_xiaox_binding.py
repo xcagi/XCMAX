@@ -610,3 +610,132 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
     with pytest.raises(XiaoxBindingError) as error:
         store.create(run.run_id)
     assert error.value.code == "owner_changed"
+
+
+
+def _binding_with_observed_time(actor, *, legacy=False):
+    """Use the original host callbacks; these records contain no business verdict."""
+    from app.application.agent_orchestrator.budget import record_runtime_time
+    from app.application.agent_runtime.verification_budget import initialize_verification_budget
+
+    store, run, grant = make_binding(actor, runtime_config={"max_active_seconds": 40.0})
+
+    def observed(parent, metadata):
+        initialize_verification_budget(
+            parent, metadata, context_window=32000, max_model_calls=24, total_seconds=40.0
+        )
+        if legacy:
+            # This is the pre-upgrade representation written by the original
+            # runtime; its accumulated use must survive the first new fold.
+            metadata["active_seconds"] = 7.0
+        else:
+            record_runtime_time(metadata, 100.0, 107.0)
+
+    store.update(run.run_id, observed)
+    return store, run, grant
+
+
+@pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "usage",
+        "history",
+        "limit",
+        "verification",
+        "ancestry",
+        "active_start_deleted",
+        "active_start_advanced",
+        "deadline",
+        "execution_deadline",
+    ],
+)
+def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
+    trusted_actor, save_kind, damage
+):
+    store, run, _grant = _binding_with_observed_time(trusted_actor())
+    started = time.time() - 1.0
+    store.update(
+        run.run_id,
+        lambda _run, metadata: metadata.update(
+            active_started_at=started,
+            deadline_at=started + 33.0,
+            execution_deadline_at=started + 23.0,
+        ),
+    )
+    original = store.repository.get(run.run_id)
+    changed = copy.deepcopy(original)
+    metadata = changed.metadata["xiaox_runtime"]
+    if damage == "usage":
+        metadata["active_seconds"] = 0.0
+    elif damage == "history":
+        metadata.pop("active_budget")
+    elif damage == "limit":
+        metadata["runtime_config"]["max_active_seconds"] = 80.0
+    elif damage == "verification":
+        metadata["verification_budget"]["seconds"] = 0.0
+    elif damage == "ancestry":
+        changed.metadata["runtime_context"]["root_run_id"] = "unrelated-original-task"
+    elif damage == "active_start_deleted":
+        metadata.pop("active_started_at")
+    elif damage == "active_start_advanced":
+        metadata["active_started_at"] = started + 1.0
+    elif damage == "deadline":
+        metadata["deadline_at"] += 100.0
+    else:
+        metadata["execution_deadline_at"] += 100.0
+    with pytest.raises(ValueError):
+        if save_kind == "save":
+            store.repository.save(changed)
+        else:
+            store.repository.save_if_unchanged(changed, original)
+    assert store.repository.get(run.run_id).to_dict() == original.to_dict()
+
+
+@pytest.mark.parametrize(
+    "damage", ["usage", "removed_usage", "verification", "removed_verification", "removed_limit"]
+)
+def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
+    trusted_actor, damage
+):
+    from app.application.agent_orchestrator.budget import runtime_time_remaining
+
+    store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
+    original = store.repository.get(run.run_id)
+    assert "active_budget" not in original.metadata["xiaox_runtime"]
+    changed = copy.deepcopy(original)
+    metadata = changed.metadata["xiaox_runtime"]
+    if damage == "usage":
+        metadata["active_seconds"] = 0.0
+    elif damage == "removed_usage":
+        metadata.pop("active_seconds")
+    elif damage == "verification":
+        metadata["verification_budget"]["seconds"] = 0.0
+    elif damage == "removed_verification":
+        metadata.pop("verification_budget")
+    else:
+        metadata["runtime_config"].pop("max_active_seconds")
+    with pytest.raises(ValueError):
+        store.repository.save(changed)
+    assert store.repository.get(run.run_id).to_dict() == original.to_dict()
+
+    # The ordinary host fold can migrate the representation, never the balance.
+    binding = store.reconcile_active_time(run.run_id)
+    assert binding.metadata["active_seconds"] == 7.0
+    assert binding.metadata["active_budget"]["initial_seconds"] == 7.0
+    assert runtime_time_remaining(binding.run, binding.metadata) == 23.0
+    assert runtime_time_remaining(binding.run, binding.metadata, verification=True) == 33.0
+
+
+def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_actor):
+    store, run, grant = _binding_with_observed_time(trusted_actor())
+    narrowed = store.repository.get(run.run_id)
+    narrowed.metadata["xiaox_runtime"]["runtime_config"]["max_active_seconds"] = 0.0
+    store.repository.save(narrowed)
+    before = store.repository.get(run.run_id)
+    with pytest.raises(XiaoxBindingError) as error:
+        store.check_current(run.run_id, generation=grant.binding.metadata["generation"])
+    assert error.value.code == "runtime_budget_exhausted"
+    assert store.repository.get(run.run_id).metadata["xiaox_runtime"]["active_seconds"] == 7.0
+    assert store.repository.get(run.run_id).metadata["xiaox_runtime"]["calls"] == {}
+    assert before.metadata["xiaox_runtime"]["verification_budget"]["seconds"] == 10.0
