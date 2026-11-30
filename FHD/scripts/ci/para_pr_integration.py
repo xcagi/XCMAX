@@ -75,6 +75,7 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
     ]
     if body is not None:
         command.extend(["--input", "-"])
+    request_started = time.monotonic()
     result = subprocess.run(
         command,
         input=json.dumps(body) if body is not None else None,
@@ -108,7 +109,13 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
     if previous is not None:
         elapsed = received - previous[1]
         projected = previous[0] + timedelta(seconds=elapsed)
-        if elapsed < 0 or observed + timedelta(seconds=1) < projected:
+        if (
+            elapsed < 0
+            or received < request_started
+            or observed
+            + timedelta(seconds=received - request_started + 1)
+            < projected
+        ):
             raise CoordinationBlocked("GitHub Date moved backwards")
         observed = max(observed, projected)
     _API_CLOCK.evidence = observed, received
