@@ -68,7 +68,7 @@ describe('native XSender lifecycle', () => {
     const { sender, destroy } = create()
     await sender.reset({ chatNode: [[{ type: 'Write', text: '已选草稿' }]], clearHistory: true })
     sender.getSelection().selectAllChildren(sender.chatElement.richText)
-    const pending = new Promise<void>(resolve => sender.bus.emit(XSender.EventSet.EVENT_EDITOR_LINE_BREAK, resolve))
+    const pending = sender.setLineBreak()
     destroy()
     await expect(pending).resolves.toBeUndefined()
   })

@@ -1059,13 +1059,12 @@ function protectComposerLineBreak(event: InputEvent) {
   if (event.target !== composerInput() || event.isComposing || composerIme.composing
     || !['insertLineBreak', 'insertParagraph'].includes(event.inputType)) return
   const sender = chatSender.value?.getSender()
-  const events = chatSender.value?.getPlugin().EventSet
-  if (!sender || !events) return
+  if (!sender) return
   // Keep the original keydown/IME contract. Let the native editor own the
   // paragraph operation instead of a browser <br> outside its text model.
   event.preventDefault()
   event.stopPropagation()
-  sender.bus.emit(events.EVENT_EDITOR_LINE_BREAK)
+  void sender.setLineBreak()
 }
 
 const { onAutoRefreshToolbarChange: _legacyWechatToolbarChange } = useChatViewHost({
@@ -1132,8 +1131,8 @@ function emitSwitchView(view: string) {
   &::after { content: none; }
 }
 
-.chat-composer :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
-.chat-composer :deep(.elx-x-sender__updown-action-list) {
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__updown-action-list) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
@@ -1147,25 +1146,33 @@ function emitSwitchView(view: string) {
   gap: 6px;
 }
 
-.chat-composer :deep(.elx-x-sender__chat-room) { min-height: 0; }
-.chat-composer :deep(.chat-rich-text) {
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__prefix),
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__action-list) {
+  height: auto;
+  padding-left: 0;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room) { min-height: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__chat.chat-area-wrap) { z-index: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-rich-text) {
   padding: 7px 3px;
   font-size: 16px;
   line-height: 1.55;
   caret-color: var(--xc-color-primary);
+  color: var(--el-text-color-primary);
   min-height: calc(1.55em + 14px);
   max-height: calc(9.3em + 14px);
   overflow-y: auto;
 }
 
-.chat-composer :deep(.chat-placeholder-wrap) {
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-placeholder-wrap) {
   padding: 7px 3px;
   font-size: 16px;
   line-height: 1.55;
   font-weight: normal;
+  font-style: normal;
 }
 
-.chat-composer :deep(.chat-rich-text:focus-visible) {
+.chat-composer.elx-x-sender :deep(.chat-rich-text:focus-within) {
   outline: var(--xc-token-focus-ring-width, 3px) solid var(--xc-color-primary);
   outline-offset: 2px;
   box-shadow: var(--app-focus-ring);

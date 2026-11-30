@@ -528,10 +528,10 @@ function fakeDirectoryEntry(children: any[]) {
   }
 }
 
-async function dropFiles(wrapper: VueWrapper, dataTransfer: unknown) {
+async function dropFiles(wrapper: VueWrapper, dataTransfer: unknown, target = '.input-area') {
   const event = new Event('drop', { bubbles: true, cancelable: true })
   Object.defineProperty(event, 'dataTransfer', { value: dataTransfer })
-  wrapper.get('.input-area').element.dispatchEvent(event)
+  wrapper.get(target).element.dispatchEvent(event)
   await flushPromises()
 }
 
@@ -884,6 +884,15 @@ describe('ChatView interactions', () => {
     expect(mockChatViewApi.onAttachmentFileChange).not.toHaveBeenCalled()
     expect(mockChatViewApi.addAndSaveMessage).toHaveBeenCalledWith(
       '[附件] 不支持的文件类型，请拖入 Excel、Word（.docx）、图片、PDF 或包含它们的文件夹', 'ai')
+  })
+
+  it('直接拖到输入文字区域仍走原附件上传入口', async () => {
+    const wrapper = await mountChatView()
+    const file = new File(['a'], '原附件.xlsx')
+    await dropFiles(wrapper, { items: [], files: [file] }, '#messageInput')
+    expect(mockChatViewApi.onAttachmentFileChange).toHaveBeenCalledTimes(1)
+    expect(mockChatViewApi.onAttachmentFileChange.mock.calls[0][0].target.files).toEqual([file])
+    expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
   })
 
   it('拖入文件夹时递归收集受支持文件', async () => {
@@ -1247,6 +1256,20 @@ describe('ChatView interactions', () => {
     expect(chatComposerText(input.element)).toBe('第一行\n')
     expect((wrapper.vm as any).messageInput).toBe('第一行\n')
     expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('输入后立即回车仍发送最新原文并清空原草稿', async () => {
+    const wrapper = await mountChatView()
+    await fillChatComposer(wrapper, '旧内容')
+    const input = wrapper.get('#messageInput')
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    sender.getCurrentNode().node.textContent = '最新输入'
+    input.element.dispatchEvent(new InputEvent('input', { bubbles: true, data: '入' }))
+    input.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(mockChatViewApi.sendMessage).toHaveBeenCalledWith('最新输入')
+    expect((wrapper.vm as any).messageInput).toBe('')
+    expect(chatComposerText(input.element)).toBe('')
   })
 
   it('Sender 提交与输入内容联动', async () => {
