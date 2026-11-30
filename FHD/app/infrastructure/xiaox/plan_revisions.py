@@ -52,14 +52,17 @@ def bound_revision_child(bridge: Any, binding: Any, call_id: str) -> tuple[Any, 
 
 def recovery_context(bridge: Any, binding: Any, call_id: str) -> dict[str, Any]:
     binding, _call, child = bound_revision_child(bridge, binding, call_id)
+    from app.application.agent_orchestrator.recovery_learning import effective_recovery_strategy
     from app.infrastructure.xiaox.receipts import _safe_output
 
+    recovery = build_redecomposition_context(child)
+    recovery["learned_strategy"] = effective_recovery_strategy(bridge.store.repository, child)
     return {
         "success": True,
         "call_id": call_id,
         "parent_run_id": binding.run_id,
         "original_goal": copy.deepcopy(binding.run.metadata.get("runtime_goal_contract") or {}),
-        "recovery": _safe_output(build_redecomposition_context(child)),
+        "recovery": _safe_output(recovery),
         "revision_schema": PlanRevision.model_json_schema(),
         "submission_tool": "revise_task_plan",
         "capability_tools": ["capability_search", "capability_describe"],
@@ -315,6 +318,9 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
             max(cost, revision.estimated_cost_units),
             duration_ms=revision.estimated_duration_ms,
         )
+        from app.application.agent_orchestrator.recovery_learning import bind_recovery_strategy
+
+        bind_recovery_strategy(bridge.store.repository, candidate, child)
         if not bridge.store.repository.commit_plan_revision(
             candidate,
             child,

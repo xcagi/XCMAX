@@ -1246,6 +1246,7 @@
         "query_transactions": {
           "risk": "low",
           "idempotent": true,
+          "read_only": true,
           "required_params": [],
           "availability": "shared"
         },
