@@ -556,7 +556,8 @@ export function botMergeWatchdogDecision(
 }
 
 export function usesOrderedMainIntegration(repository, base = 'main') {
-  return String(repository || '').toLowerCase() === '42433422/xcmax' && base === 'main';
+  return ['xcagi/xcmax', '42433422/xcmax'].includes(String(repository || '').toLowerCase())
+    && base === 'main';
 }
 
 const integrationClock = new Intl.DateTimeFormat('en-GB', {
