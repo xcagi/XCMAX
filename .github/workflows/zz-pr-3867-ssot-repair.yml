@@ -73,10 +73,7 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A -- \
-            .github/workflows/zz-pr-3867-ssot-repair.yml \
-            FHD/metrics/line_baseline.json \
-            '成都修茈科技有限公司/capabilities/feature/ind-modstore-gateway.html'
+          git add -A
           git diff --cached --check
           git commit -m 'fix(ci): refresh SSOT artifacts after import normalization'
           git push origin HEAD:codex/engineering-state-lifecycle-20261130
