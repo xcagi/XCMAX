@@ -272,6 +272,45 @@ export interface AgentTaskListResponse extends ApiResponse<AgentTaskSummary[]> {
 
 export interface AgentTaskResponse extends ApiResponse<AgentTaskSummary> {}
 
+export interface AgentDeliveryManifest {
+  protocol: 'xcagi.delivery.v1'
+  run_id: string
+  task_id: string
+  scope: { user_id: string; tenant_id: string; mod_id: string }
+  goal_digest: string
+  verification_report_digest: string
+  evidence_digest: string
+  response_digest: string
+  result_digest: string
+  generation: number
+  artifacts: { run_id: string; artifact_id: string; sha256: string; name: string; uri: string }[]
+  manifest_sha256: string
+}
+
+export interface AgentDeliveryAcceptance {
+  decision: 'accept' | 'reject'
+  request_id: string
+  manifest_sha256: string
+  result_digest: string
+  decided_by: string
+  decided_at: string
+  notes: string
+  repair_requested: boolean
+  repair_blocked_reason?: string
+}
+
+export interface AgentDeliveryReview {
+  manifest: AgentDeliveryManifest
+  acceptance: AgentDeliveryAcceptance | null
+}
+
+export interface AgentDeliveryDecision {
+  decision: 'accept' | 'reject'
+  request_id: string
+  manifest_sha256: string
+  notes: string
+}
+
 export interface CreateAgentTaskPayload {
   task_id: string
   title: string
@@ -306,6 +345,16 @@ export const agentRunsApi = {
 
   markTaskRead(taskId: string): Promise<AgentTaskResponse> {
     return api.post<AgentTaskResponse>(`/api/agent/tasks/${encodeURIComponent(taskId)}/read`, {})
+  },
+
+  getTaskDelivery(taskId: string): Promise<ApiResponse<AgentDeliveryReview>> {
+    const url = `/api/agent/tasks/${encodeURIComponent(taskId)}/delivery`
+    return api.get<ApiResponse<AgentDeliveryReview>>(url, {}, { timeoutMs: 30_000, quiet: true, headers: getActiveExtensionModHeaders(url) })
+  },
+
+  decideTaskDelivery(taskId: string, decision: AgentDeliveryDecision): Promise<ApiResponse<AgentDeliveryReview>> {
+    const url = `/api/agent/tasks/${encodeURIComponent(taskId)}/delivery`
+    return api.post<ApiResponse<AgentDeliveryReview>>(url, decision, { timeoutMs: 30_000, quiet: true, headers: getActiveExtensionModHeaders(url) })
   },
 
   getTaskRuntime(): Promise<ApiResponse<AgentTaskRuntime>> {

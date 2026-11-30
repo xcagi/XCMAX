@@ -9,11 +9,11 @@ import threading
 import time
 from concurrent.futures import Future, wait
 from dataclasses import asdict, replace
-from typing import Any, Callable, Generic, TypeVar, cast
+from typing import Any, Callable, Generic, Literal, TypeVar, cast
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.application.agent_orchestrator import AgentOrchestrator, get_agent_run_repository
 from app.application.agent_orchestrator.cross_module_chain import (
@@ -665,6 +665,76 @@ def mark_agent_task_read(
         )
     except RECOVERABLE_ERRORS:
         return internal_error_response("mark agent task read")
+
+
+class DeliveryDecisionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["accept", "reject"]
+    request_id: str = Field(min_length=1, max_length=160)
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    notes: str = Field(default="", max_length=4000)
+
+
+def _task_delivery(
+    task_id: str, principal: AgentPrincipal, body: DeliveryDecisionBody | None = None
+):
+    from app.application.ai_chat.queued_chat_delivery import decide_delivery, delivery_acceptance
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    try:
+        orchestrator = AgentOrchestrator()
+        task = orchestrator.get_task(
+            user_id=principal.user_id, task_id=task_id, tenant_id=principal.tenant_id
+        )
+        if task is None or not task_scope_matches(orchestrator, task, principal):
+            return JSONResponse({"success": False, "message": "任务不存在"}, status_code=404)
+        run = orchestrator.get_run(str(task.active_run_id or ""))
+        if run is None or not _matches_current_task_run(task, run, principal):
+            return JSONResponse(
+                {"success": False, "code": "delivery_changed", "message": "任务成果版本已变化"},
+                status_code=409,
+            )
+        repository = get_agent_run_repository()
+        data = (
+            delivery_acceptance(repository, run)
+            if body is None
+            else decide_delivery(
+                repository,
+                run,
+                context=authenticated_runtime_context({}, principal),
+                **body.model_dump(),
+            )
+        )
+        return success(data)
+    except XiaoxBindingError as exc:
+        return JSONResponse(
+            {"success": False, "code": exc.code, "message": str(exc)},
+            status_code=403 if exc.code == "owner_changed" else 409,
+        )
+    except AgentModAuthorizationError:
+        return JSONResponse(
+            {"success": False, "code": "owner_changed", "message": "原任务权限已失效"},
+            status_code=403,
+        )
+    except RECOVERABLE_ERRORS:
+        return internal_error_response("agent task delivery")
+
+
+@router.get("/api/agent/tasks/{task_id}/delivery", response_model=None)
+def get_agent_task_delivery(
+    task_id: str, principal: AgentPrincipal = Depends(require_agent_principal)
+):
+    return _task_delivery(task_id, principal)
+
+
+@router.post("/api/agent/tasks/{task_id}/delivery", response_model=None)
+def decide_agent_task_delivery(
+    task_id: str,
+    body: DeliveryDecisionBody,
+    principal: AgentPrincipal = Depends(require_agent_principal),
+):
+    return _task_delivery(task_id, principal, body)
 
 
 @router.post("/api/agent/tasks/{task_id}/archive", response_model=None)

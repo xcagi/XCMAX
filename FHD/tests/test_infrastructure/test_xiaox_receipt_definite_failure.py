@@ -90,7 +90,7 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
     monkeypatch.setattr(
         result_verification,
         "summarize_verification",
-        lambda run: {"accepted": False, "status": "inconclusive"},
+        lambda run: {"accepted": False, "status": "inconclusive", "steps": []},
     )
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = child

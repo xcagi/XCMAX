@@ -383,6 +383,81 @@ def verified_closed_loop(trusted_actor, monkeypatch, tmp_path, request):
     return actor, run
 
 
+@pytest.mark.parametrize("change", [None, "summary", "paid_amount", "stock", "permission"])
+def test_closed_loop_read_observation_requires_current_complete_sql_evidence(
+    verified_closed_loop, monkeypatch, change
+):
+    from sqlalchemy import event
+
+    from app.application.agent_orchestrator.result_verification import (
+        bind_execution_receipt,
+        freeze_verification_contract,
+        verify_step_result,
+    )
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.db.models.permission import Role
+    from app.domain.shared_services import tools_workflow_erp
+    from tests.test_application.test_verification_readback import invocation
+
+    actor, original = verified_closed_loop
+    case = invocation(actor, "sales", "verify_closed_loop", deepcopy(original.steps[0].params))
+    freeze_verification_contract(
+        case.run,
+        case.step,
+        case.call,
+        get_tool_action_spec("sales", "verify_closed_loop"),
+        case.context,
+    )
+    with tenant_scope(actor.tenant_id):
+        output = tools_workflow_erp._registered_router_sales(
+            "verify_closed_loop", case.step.params, case.context, "admin", ""
+        )
+    assert output["success"] is True
+    monkeypatch.setattr(
+        tools_workflow_erp,
+        "_registered_router_sales",
+        lambda *_args, **_kwargs: pytest.fail("Verification redispatched its producer"),
+    )
+    if change == "summary":
+        output["summary"] = "The customer has paid the entire invoice"
+    elif change == "paid_amount":
+        output["paid_amount"] = "1000"
+    elif change == "stock":
+        with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
+            db.query(InventoryLedger).one().available_quantity = 999
+    elif change == "permission":
+        with actor.factory.begin() as db:
+            role = db.query(Role).filter_by(name="admin").one()
+            role.permissions = [
+                permission
+                for permission in role.permissions
+                if permission.code != "tool.finance.ledger_query"
+            ]
+    case.step.status = case.call.status = "completed"
+    case.step.output, case.call.output = deepcopy(output), deepcopy(output)
+    bind_execution_receipt(case.call)
+    writes = []
+
+    def observe(_connection, _cursor, statement, _params, _context, _many):
+        if statement.split()[0].upper() in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(statement)
+
+    engine = actor.factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        report = verify_step_result(
+            run=case.run, step=case.step, call=case.call, context=case.context
+        )
+        assert report["accepted"] is (change is None), report
+        if change is None:
+            assert report["status"] == "verified"
+            assert report["checks"][0]["evidence"]["verified_fields"] == sorted(output)
+        assert writes == []
+        assert original.steps[0].output["data"]["postconditions"]["paid_amount"] == 375
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+
+
 @pytest.mark.parametrize(
     "change",
     [

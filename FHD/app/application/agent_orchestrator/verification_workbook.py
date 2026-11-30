@@ -127,6 +127,110 @@ def capture_template(params: dict, context: dict) -> dict:
         return {}
 
 
+def verify_workbook_read(step: Any, output: dict, context: dict) -> dict:
+    """Recompute a deterministic observation of the original authorized workbook.
+
+    This uses the existing bounded reader/calculator directly, with no tool
+    dispatch, model translation or header inference. An executor's chosen
+    natural-language plan or inferred header cannot attest its own semantics.
+    """
+    import logging
+    from math import isclose
+
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+    from app.application.agent_orchestrator.verification_readback import _report
+    from app.application.tools.safe_dataframe_query import safe_filter_dataframe
+    from app.application.tools.workflow_tools.adapters import customer_hint
+    from app.application.tools.workflow_tools.contracts import ExcelIO
+    from app.application.tools.workflow_tools.excel_analysis import (
+        ExcelAnalysis,
+        read_excel_dataframe,
+    )
+    from app.utils.json_safe import json_safe
+
+    params = dict(step.params)
+    header = params.get("header_row")
+    if step.action not in {"read", "structure", "query", "statistics", "aggregate"}:
+        return _report("inconclusive", "result_verifier_unavailable", "owned_workbook_readback")
+    if (
+        step.action == "query"
+        and ("question" in params or not str(params.get("query_expression") or "").strip())
+        or step.action in {"structure", "statistics", "aggregate"}
+        and (type(header) is not int or header < 0)
+    ):
+        return _report(
+            "inconclusive", "workbook_semantic_verification_required", "owned_workbook_readback"
+        )
+    if actor_tool_denial(step.tool_id, step.action, context, params) is not None:
+        return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
+    source = str(params.get("file_path") or "")
+    with _owned_template(source, context) as path:
+        if path.suffix not in {".xlsx", ".xls", ".xlsm", ".csv"}:
+            return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        # Resolve exclusively to the already authorized, pinned snapshot.
+        reader = ExcelAnalysis(
+            ExcelIO(lambda _root, _source: path, read_excel_dataframe, lambda _args: header),
+            safe_filter_dataframe,
+            customer_hint,
+            logging.getLogger(__name__),
+        )
+        expected = reader.analyze({**params, "action": step.action, "file_path": str(path)})
+    if expected.get("success") is not True:
+        return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")
+    expected.update(file_path=source, source_sha256=digest)
+    expected.pop("resolved_path", None)
+    if step.action == "statistics" and (
+        "expected_row_count" in params or "expected_totals" in params
+    ):
+        summary = expected.get("numeric_summary") or {}
+        matches = (
+            "expected_row_count" not in params
+            or expected.get("row_count") == params["expected_row_count"]
+        )
+        for column, total in (params.get("expected_totals") or {}).items():
+            name = "amount" if column == "total_amount" and column not in summary else column
+            actual = summary.get(name, {}).get("sum")
+            matches = (
+                matches
+                and actual is not None
+                and isclose(float(actual), float(total), rel_tol=1e-9, abs_tol=1e-9)
+            )
+        if not matches:
+            return _report("failed", "workbook_expected_totals_mismatch", "owned_workbook_readback")
+        expected["verification"] = {"verified": True, "mismatches": []}
+    if not isinstance(expected.get("data"), dict):
+        expected["data"] = {
+            "records": expected.get("records") or [],
+            "columns": expected.get("columns") or [],
+            "row_count": expected.get("row_count"),
+            "file_path": source,
+            "sheet_name": expected.get("sheet_name"),
+            "header_row": expected.get("header_row"),
+        }
+    expected["data"]["source"] = {
+        "file": source,
+        "sha256": digest,
+        "sheet": expected.get("sheet_name"),
+        "header_row": expected.get("header_row"),
+        **(expected.get("source_rows") or {}),
+    }
+    expected, observed = json_safe(expected), json_safe(output)
+    matched = canonical_digest(expected) == canonical_digest(observed)
+    return _report(
+        "verified" if matched else "inconclusive",
+        "result_verified" if matched else "result_workbook_readback_mismatch",
+        "owned_workbook_readback",
+        verification_scope="complete_returned_result",
+        source_sha256=digest,
+        query_sha256=canonical_digest(params),
+        observed_sha256=canonical_digest(observed),
+        current_sha256=canonical_digest(expected),
+        verified_fields=sorted(expected) if matched else [],
+        business_fact_verified=matched,
+    )
+
+
 class _QcSourceLoader(importlib.machinery.SourceFileLoader):
     def get_code(self, fullname):
         # Default SourceFileLoader can read stale pyc or write new files into a

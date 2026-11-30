@@ -18,13 +18,17 @@ from typing import TYPE_CHECKING, Any, cast
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from app.application.agent_runtime.goal_verification_task import (
-    current_review_inputs as _current_review_inputs,
+from app.application.agent_runtime.goal_verification_batches import (
+    verify_runtime_goal as verify_runtime_goal,
 )
 from app.application.agent_runtime.goal_verification_task import (
+    _verify_plan_capabilities,
     restore_review_repair,
     review_input_identity,
     review_repair_checkpoint,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    current_review_inputs as _current_review_inputs,
 )
 from app.application.agent_runtime.instructions import GOAL_REVIEW_RULES as _RULES
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -49,6 +53,9 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     hierarchy_review_state,
     model_unsettled,
     receipt_state,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    _review_result_manifest as _review_result_manifest,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
@@ -181,87 +188,7 @@ def _resolve_file_citations(
                 )
 
 
-def _verify_plan_capabilities(
-    binding: Any,
-    calls: list[dict[str, Any]],
-    *,
-    require_documented_params: bool = False,
-) -> tuple[list[dict[str, str]], str]:
-    from app.application.agent_orchestrator.param_references import (
-        host_reference_params,
-        unresolved_placeholders,
-        validate_plan_references,
-    )
-    from app.application.agent_orchestrator.tool_spec import validate_tool_call
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, validate_plan_graph
-    from app.infrastructure.xiaox.binding import XiaoxBindingError
-    from app.infrastructure.xiaox.tools import XiaoxToolBridge, action_schema_violation
-
-    if len(calls) > 64:
-        return [], "单次方案最多核对 64 项动作，请保留未核对项目"
-    nodes = [
-        WorkflowNode(
-            **{key: call[key] for key in ("node_id", "tool_id", "action", "params", "depends_on")}
-        )
-        for call in calls
-    ]
-    if error := validate_plan_graph(
-        PlanGraph(binding.run.run_id, binding.run.message, nodes=nodes)
-    ):
-        return [], error
-    proofs: list[dict[str, str]] = []
-    for node, call in zip(nodes, calls, strict=True):
-        identity = f"{node.tool_id}.{node.action}"
-        try:
-            params = XiaoxToolBridge.action_parameters(call)
-            spec = XiaoxToolBridge.authorized_action_spec(binding, call)
-        except XiaoxBindingError as exc:
-            return [], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。"
-        if (node.tool_id, node.action) != (spec.tool_id, spec.action):
-            return [], f"方案动作 {identity} 与真实契约标识不一致"
-        schema = spec.input_schema
-        properties = schema.get("properties")
-        if (
-            require_documented_params
-            and isinstance(properties, dict)
-            and schema.keys().isdisjoint(
-                {
-                    "additionalProperties",
-                    "patternProperties",
-                    "unevaluatedProperties",
-                    "allOf",
-                    "anyOf",
-                    "oneOf",
-                    "$ref",
-                }
-            )
-            and params.keys() - properties.keys()
-        ):
-            return [], f"方案动作 {identity} 包含契约中未登记的参数"
-        host_params, _ = host_reference_params(node.tool_id, node.action, params)
-        dependencies = set(node.depends_on)
-        if error := validate_plan_references(host_params, dependencies):
-            return [], f"方案动作 {identity}：{error}"
-        validation = validate_tool_call(
-            node.tool_id,
-            node.action,
-            params,
-            allow_references_from=dependencies,
-            resolved_spec=spec,
-        )
-        if not validation.ok:
-            return [], f"方案动作 {identity}：{validation.message}"
-        if not unresolved_placeholders(host_params) and (
-            violation := action_schema_violation(spec, params)
-        ):
-            return [], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}"
-        if call["approval_required"] != spec.approval_required:
-            return [], f"方案动作 {identity} 的审批说明与当前契约不符"
-        proofs.append({"call_digest": canonical_digest(call), "schema_digest": spec.schema_digest})
-    return proofs, ""
-
-
-def verify_runtime_goal(
+def _verify_runtime_goal_batch(
     binding: Any,
     config: Any,
     *,
@@ -271,6 +198,7 @@ def verify_runtime_goal(
     plan_delivery: PlanVerdict | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     replay_response: dict[str, Any] | None = None,
+    source_batch: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Tool-free review; one extra format request requires the original task's budget."""
     from openai import APIError, APITimeoutError, DefaultHttpxClient, OpenAI
@@ -322,7 +250,11 @@ def verify_runtime_goal(
         )
         return _finish_report(report)
     try:
-        repair_context = restore_review_repair(binding.run, replay_response, input_identity)
+        repair_context = (
+            restore_review_repair(binding.run, replay_response, input_identity)
+            if source_batch is None
+            else None
+        )
     except ValueError:
         report.update(
             error_code="goal_verification_evidence_changed",
@@ -393,7 +325,9 @@ def verify_runtime_goal(
         file_evidence = {
             key: source for key, source in file_evidence.items() if key not in stale_files
         }
-    previous = binding.run.metadata.get("runtime_goal_verification")
+    previous = (
+        binding.run.metadata.get("runtime_goal_verification") if source_batch is None else None
+    )
     if (
         isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
@@ -530,6 +464,19 @@ def verify_runtime_goal(
         "response": output,
         "output_schema": schema,
     }
+    if source_batch is not None:
+        payload["source_batch"] = source_batch
+        payload["rules"].append(
+            "这是宿主固定原文段的一个核验批次。只报告 source_batch 中的来源段，"
+            "每段至少一个目标，每个目标以 source_span_ids 中唯一精确 span_id 绑定原文段。"
+            "同一段中的不同原子目标仍逐项列出，不能把不同效果合并。全部原始请求仍用于"
+            "核对共同条件与跨段约束；本批之外的段由其它批核验，不列为遗漏。"
+            "一批最多64目标；超过容量时明确保留缺口，禁止静默省略。"
+        )
+        span_schema = schema["$defs"]["GoalAssessment"]["properties"]["source_span_ids"]
+        span_schema.update(minItems=1, maxItems=1)
+        span_schema["items"]["enum"] = [row["span_id"] for row in source_batch]
+        schema["$defs"]["GoalAssessment"]["required"].append("source_span_ids")
     if hierarchy is not None:
         task_hierarchy, hierarchy_rule = hierarchy_review_payload(hierarchy, rows)
         payload["task_hierarchy"] = task_hierarchy
@@ -763,7 +710,12 @@ def verify_runtime_goal(
                         raise ValueError("Invalid goal review references")
                     _resolve_file_citations(decoded, source_blocks, response_blocks)
                 review, errors = validate_goal_review(
-                    decoded, contract, snapshot, output, file_evidence=file_evidence
+                    decoded,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                    source_batch=source_batch,
                 )
             except (ValueError, TypeError, ValidationError):
                 diagnostic["state"] = "invalid_format"
@@ -788,9 +740,12 @@ def verify_runtime_goal(
                     output,
                     file_evidence=file_evidence,
                     require_completion=False,
+                    source_batch=source_batch,
                 )
-                if defects and all(
-                    item.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for item in defects
+                if (
+                    source_batch is None
+                    and defects
+                    and all(item.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for item in defects)
                 ):
                     diagnostic.update(state="invalid_provenance", validation_errors=defects)
                     report.update(
@@ -860,12 +815,16 @@ def verify_runtime_goal(
                 ),
                 error_code="" if complete else "goal_verification_required",
             )
-            if not complete and not valid_compensation_review(
-                review,
-                contract,
-                snapshot,
-                output,
-                file_evidence=file_evidence,
+            if (
+                source_batch is None
+                and not complete
+                and not valid_compensation_review(
+                    review,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                )
             ):
                 # Invalid provenance or evidence is a review defect, never an
                 # instruction to dispatch an invented "missing" operation.

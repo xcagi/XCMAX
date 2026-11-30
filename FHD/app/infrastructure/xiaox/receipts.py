@@ -381,17 +381,30 @@ def read_call_receipt(
         raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
     latest = {record.step_id: record for record in child.tool_calls}
     completed_steps = [step for step in child.steps if step.status != "skipped"]
-    verified = (
+    contract_checked = (
         child.status == "completed"
         and bool(completed_steps)
         and verification["accepted"]
         and all(_verified_step(child, step, latest.get(step.step_id)) for step in completed_steps)
     )
+    # A schema/control-only report may settle its operation, but it cannot
+    # become independent business evidence merely by passing through a parent.
+    verified = contract_checked and all(
+        (latest[step.step_id].metadata.get("verification") or {}).get("status") == "verified"
+        for step in completed_steps
+    )
+    from app.application.agent_orchestrator.run_audit_scope import collect_result_manifest
+
+    manifest = collect_result_manifest(child, store.repository.get)
+    if not manifest["complete"]:
+        verified = False
     status = child.status
     if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
         status = "running"
-    if status == "completed" and not verified:
+    if status == "completed" and not contract_checked:
         status = "failed"
+    if status == "completed" and not manifest["complete"]:
+        status = manifest["state"]
     execution = _failed_execution_receipt(child, step, latest.get(step.step_id))
     approval_card = None
     clarification = None
@@ -444,20 +457,22 @@ def read_call_receipt(
 
     return {
         "state_dimensions": run_state_dimensions(child),
-        "success": verified,
+        "success": contract_checked and manifest["complete"],
         "verified": verified,
+        "contract_checked": contract_checked,
         "status": status,
         "run_id": child.run_id,
         "task_id": call["child_task_id"],
         "child_updated_at": child.updated_at,
         "verification": _safe_output(verification),
+        "result_manifest": manifest,
         "ai_cost_units_total": total_cost,
         "pending_approval": approval_card is not None,
         "approval_card": approval_card,
         "needs_user_input": clarification is not None,
         "clarification": clarification,
         "retryable": False,
-        "reconciliation_required": False,
+        "reconciliation_required": status == "unknown",
         **({"execution": execution} if execution is not None else {}),
         "message": message,
         "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],

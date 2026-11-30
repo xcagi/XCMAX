@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import copy
+import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+GOAL_REVIEW_BATCH_SIZE = 64
+MAX_GOAL_REVIEW_ITEMS = 4096
 
 
 class PlanToolAction(BaseModel):
@@ -46,6 +51,7 @@ class GoalAssessment(BaseModel):
     goal_id: str = Field(min_length=1, max_length=80)
     source_id: str = Field(min_length=1, max_length=200)
     source: str = Field(min_length=1, max_length=4000)
+    source_span_ids: list[str] = Field(default_factory=list, max_length=1)
     kind: Literal["reply", "read", "write", "constraint", "planned_action"]
     status: Literal["satisfied", "unmet", "not_applicable"]
     evidence_ids: list[str] = Field(max_length=256)
@@ -78,10 +84,10 @@ class GoalReview(BaseModel):
     """A non-executing semantic assessment, constrained by host receipt validation."""
 
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-    goals: list[GoalAssessment] = Field(min_length=1, max_length=64)
-    violations: list[str] = Field(max_length=64)
-    uncovered_sources: list[str] = Field(max_length=64)
-    feedback: str = Field(max_length=12000)
+    goals: list[GoalAssessment] = Field(min_length=1, max_length=MAX_GOAL_REVIEW_ITEMS)
+    violations: list[str] = Field(max_length=MAX_GOAL_REVIEW_ITEMS)
+    uncovered_sources: list[str] = Field(max_length=MAX_GOAL_REVIEW_ITEMS)
+    feedback: str = Field(max_length=256000)
     feedback_disposition: Literal["none", "advisory", "blocking"] | None = None
     plan_content: Literal["steps", "narrative"] | None = Field(
         default=None,
@@ -90,6 +96,33 @@ class GoalReview(BaseModel):
             "包括尚未核实的具体声明。narrative 仅用于与产品能力无关的文字方案。"
         ),
     )
+
+
+def _review_result_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Expose original descendants to semantic review without granting fact authority.
+
+    The digest belongs to the full SQL manifest, not to this redacted prompt view.
+    Historical attempts and control acknowledgements retain their references,
+    but only a current independently verified call supplies inline business facts.
+    """
+    projected = copy.deepcopy(manifest)
+    projected["source_manifest_digest"] = projected.pop("digest", None)
+    for source in projected.get("sources") or []:
+        verified_source = (
+            source.get("verification_status") == "verified"
+            and source.get("execution_status") == "completed"
+        )
+        for item in source.get("evidence") or []:
+            verified = (
+                verified_source
+                and item.get("current_attempt") is True
+                and item.get("execution_status") == "completed"
+                and item.get("verification_status") == "verified"
+            )
+            item["independently_verified"] = verified
+            if not verified or item.get("inline_complete") is not True:
+                item.pop("output", None)
+    return projected
 
 
 def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -127,6 +160,11 @@ def review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     )
                 }
                 | {
+                    **(
+                        {"result_manifest": _review_result_manifest(receipt["result_manifest"])}
+                        if isinstance(receipt.get("result_manifest"), dict)
+                        else {}
+                    ),
                     "verification": {
                         "status": verification.get("status"),
                         "accepted": verification.get("accepted"),
@@ -217,6 +255,39 @@ def normalize_review_provenance(raw: Any, contract: dict[str, Any]) -> Any:
     return raw
 
 
+def goal_review_spans(
+    contract: dict[str, Any], answers: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    """Cover frozen source positions, without inventing semantic obligations.
+
+    Line/sentence boundaries and bounded verbatim pieces are transport units only. The
+    independent reviewer still has to identify every obligation within a piece.
+    Empty whitespace carries no obligation; all other original bytes remain.
+    """
+    spans = []
+    for source_id, source in goal_source_catalogue(contract, answers).items():
+        if source_id.startswith("history:"):
+            continue  # Prior tasks are context; only still-relevant conditions carry forward.
+        offset = 0
+        for line in re.split(r"(?<=[\n。！？；;])", source["text"]):
+            for start in range(0, len(line), 4000):
+                text = line[start : start + 4000]
+                if text.strip():
+                    spans.append(
+                        {
+                            "span_id": f"{source_id}@{offset + start}:{offset + start + len(text)}",
+                            "source_id": source_id,
+                            "start": offset + start,
+                            "end": offset + start + len(text),
+                            "text": text,
+                        }
+                    )
+                    if len(spans) > MAX_GOAL_REVIEW_ITEMS:
+                        raise ValueError("Original source exceeds bounded review capacity")
+            offset += len(line)
+    return spans
+
+
 def review_judgments(review: dict[str, Any]) -> dict[str, Any]:
     """Only identifiers and verbatim source bindings may change during repair."""
     return {
@@ -226,6 +297,7 @@ def review_judgments(review: dict[str, Any]) -> dict[str, Any]:
                 key: value
                 for key, value in goal.items()
                 if key not in {"goal_id", "source_id", "source"}
+                and not (key == "source_span_ids" and not value)
             }
             for goal in review["goals"]
         ],
@@ -247,3 +319,121 @@ def preserves_source_bindings(
         ):
             return False
     return True
+
+
+def plan_navigation_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    if contract["scope"].get("requested_deliverable") != "action_plan":
+        return []
+    return next(
+        (
+            evidence["entries"]
+            for evidence in contract["request"].get("context_evidence") or []
+            if evidence.get("source") == "desktop_navigation"
+        ),
+        [],
+    )
+
+
+def review_schema(
+    contract: dict[str, Any],
+    *,
+    action_catalog: dict[str, list[str]] | None = None,
+    file_evidence: dict[str, dict[str, Any]] | None = None,
+    receipt_ids: tuple[str, ...] = (),
+    source_block_ids: tuple[str, ...] = (),
+    response_block_ids: tuple[str, ...] = (),
+    answers: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    schema = GoalReview.model_json_schema()
+    # A stored aggregate may contain many batches; each model response stays bounded.
+    schema["properties"]["goals"]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
+    schema["properties"]["violations"]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
+    schema["properties"]["uncovered_sources"]["maxItems"] = GOAL_REVIEW_BATCH_SIZE
+    schema["properties"]["feedback"]["maxLength"] = 12000
+    assessment = schema["$defs"]["GoalAssessment"]
+    properties = assessment["properties"]
+    properties["evidence_ids"]["items"]["enum"] = ["response", *receipt_ids]
+    assessment["allOf"] = [
+        {
+            "if": {"properties": {"kind": {"enum": ["reply", "planned_action"]}}},
+            "then": {
+                "properties": {"evidence_ids": {"items": {"const": "response"}, "maxItems": 1}}
+            },
+        }
+    ]
+    sources = goal_source_catalogue(contract, answers)
+    properties["source_id"]["enum"] = list(sources)
+    source_kinds: dict[tuple[str, ...], list[str]] = {}
+    for identity, source in sources.items():
+        source_kinds.setdefault(tuple(source["allowed_kinds"]), []).append(identity)
+    for source_types, identities in source_kinds.items():
+        bound: dict[str, Any] = {"properties": {"kind": {"enum": list(source_types)}}}
+        if source_types == ("reply", "constraint"):
+            bound["properties"].update(
+                status={"enum": ["satisfied", "unmet"]},
+                evidence_ids={"items": {"const": "response"}, "maxItems": 1},
+            )
+            bound["if"] = {"properties": {"kind": {"const": "constraint"}}}
+            bound["then"] = {"properties": {"evidence_ids": {"minItems": 1}}}
+        assessment["allOf"].append(
+            {"if": {"properties": {"source_id": {"enum": identities}}}, "then": bound}
+        )
+    plan_content = schema["properties"]["plan_content"]
+    if contract["scope"].get("plan_delivery_version") == 1:
+        plan_content.pop("default")
+        plan_content.pop("anyOf")
+        plan_content["enum"] = ["steps", "narrative"]
+        schema["required"].append("plan_content")
+    else:
+        schema["properties"].pop("plan_content")
+    kinds = properties["kind"]["enum"]
+    if contract["scope"].get("requested_deliverable") == "action_plan":
+        kinds.remove("read")
+        kinds.remove("write")
+        # Use the same tenant-visible business identities as MCP tools/list.
+        # Transport tool names and inaccessible tool/action pairs are not business operations.
+        if action_catalog:
+            schema["$defs"]["PlannedToolCall"]["oneOf"] = [
+                {"properties": {"tool_id": {"const": tool_id}, "action": {"enum": actions}}}
+                for tool_id, actions in action_catalog.items()
+            ]
+        elif action_catalog is not None:
+            properties["planned_calls"]["maxItems"] = 0
+    else:
+        kinds.remove("planned_action")
+    if entries := plan_navigation_entries(contract):
+        ids = schema["$defs"]["PlannedNavigation"]["properties"]["navigation_id"]
+        ids["enum"] = [entry["id"] for entry in entries]
+    else:
+        properties.pop("planned_navigation")
+        schema["$defs"].pop("PlannedNavigation")
+    if file_evidence is None:
+        properties.pop("file_basis")
+        properties.pop("file_citations")
+        schema["$defs"].pop("FileCitation")
+    else:
+        schema["properties"]["feedback_disposition"].pop("default")
+        schema["required"].append("feedback_disposition")
+        properties["file_basis"].pop("anyOf")
+        properties["file_basis"].pop("default")
+        properties["file_basis"]["enum"] = ["independent", "passages", "complete"]
+        assessment["allOf"].append(
+            {
+                "if": {"properties": {"kind": {"enum": ["read", "reply"]}}},
+                "then": {"required": ["file_basis"]},
+            }
+        )
+        if source_block_ids and response_block_ids:
+            schema["$defs"]["FileCitation"] = {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["source_block_id", "response_block_id"],
+                "properties": {
+                    "source_block_id": {"type": "string", "enum": list(source_block_ids)},
+                    "response_block_id": {"type": "string", "enum": list(response_block_ids)},
+                },
+            }
+        else:
+            properties["file_citations"].update(maxItems=0, items=False)
+            schema["$defs"].pop("FileCitation")
+    return schema

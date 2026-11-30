@@ -307,7 +307,7 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 
 持久化任务的 dispatcher 在原结果回流线程中分批发现待核验回执，租约和退避存于原 AgentRun，不建立新队列。后台核验同时检查原队列身份、状态、计数、时间及已释放租约，再与任务 CAS 一起保存观察。仅当全部原步骤已完成或跳过、核验通过、原会话仍有效且没有未结清副作用时，原重试事务才重新核对条件并安排原图完成收尾；不续期授权、不重做未完成步骤。`unknown` 队列和未结清副作用只能更新观察。客来来丢失发送回执时可按原请求 ID 精确读回送达证据，执行未知仍保留，不能据此自动重发或改成成功。
 
-任务详情展示核验状态、独立通过/仅契约检查步数和证据，并提供“重新核验结果”。接口为 `GET /api/agent/runs/{run_id}/verification` 和 `POST /api/agent/runs/{run_id}/verify`。`not_required` 仅用于注册为只读且输出契约通过、未声明待核验文件的动作，表示**只读契约检查**；旧记录为 `not_verified`，混合新旧步骤不能省略未覆盖步骤后宣称整任务已核验。员工结果包检查只拦截显式失败和身份不符，不能代替此独立读回。
+任务详情展示核验状态、独立通过/仅契约检查步数和证据，并提供“重新核验结果”。接口为 `GET /api/agent/runs/{run_id}/verification` 和 `POST /api/agent/runs/{run_id}/verify`。`not_required` 仅用于宿主登记为 `result_semantics=control`、只读且输出契约通过、未声明待核验文件的控制动作；业务事实读取缺少独立适配时返回 `read_only_facts_unverified`，不能仅凭 Schema 放行。旧记录为 `not_verified`，混合新旧步骤不能省略未覆盖步骤后宣称整任务已核验。员工结果包检查只拦截显式失败和身份不符，不能代替此独立读回。
 
 只读资格只接受宿主在 [原工具登记](config/risk_actions.registry.json) 显式登记的 `read_only=True`。核验适配以宿主 `verify_independent_result` 的实际分派为准，不再维护会随合并失效的第二份动作数量清单。旧 `query/list` 等动作若既无此标记也无独立适配器，即使执行及输出契约通过，仍会进入 `inconclusive` 并阻止完成；需逐动作审查实际实现，不能凭名称、低风险或幂等性放行。尚未补齐的范围包括部分报表汇总、库存流水、客户地址和账龄分析。Excel 读取、结构、查询与统计已按实际只读实现登记；自然语言查询只执行经过校验的有界 JSON 计划，与受限筛选表达式互斥，不再执行模型生成的任意代码。这里说明限定链路的实现与核验范围，不能据此认定全系统达到生产 L6。
 
@@ -318,6 +318,7 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 | `reports.export` | 执行前冻结原租户/Mod 查询摘要，执行后用独立会话回读并逐单元格比对真实 XLSX；工作表、列、行数及原任务/调用均需一致，`order_no` 支持只交付原订单 | 来源变化或权限撤销时保持待核对；显式 `data` 只证明批准表格一致，不能冒充 SQL 对账或客户签收 |
 | `excel_analysis.export`、五类文档生成员工 | 运行归属、文件哈希/字节数、格式与可读结构；显式表格输入可逐项对照 | 证据标记 `artifact_integrity`；不证明任意文档的业务语义或客户验收，已有生产者标识不得冲突 |
 | `sales.execute_closed_loop` | 原批准客户、产品、币种、行金额、交付量、原幂等出库流水及后续库存变动链，与实际账簿和原会计凭证独立核对 | 凭据未知、历史收款缺少可验证会计归属或当前账簿不一致时不放行；账内收款不能代替银行原始到账凭据 |
+| `sales.verify_closed_loop` | 复用原授权 SQL 和销售闭环核验，比较订单、库存、履约、发票、收款及交易指纹的完整返回对象 | 缺订单/财务读取权、账内变更或额外声明阻断；当前账内状态不证明原写入因果或银行实际到账 |
 | `sales.confirm/cancel/deliver/invoice/payment/credit_note` | 执行前冻结原订单观察，执行后按原租户/Mod 读取订单状态、出库流水、收款分配及平衡分录；非原幂等键的新动作不能借用旧流水 | 需当前订单/账簿读取权限；缺失记录、并发歧义、金额/数量不符仍待核验；证明请求后置状态，不推断因果 |
 | `enterprise_cognition.bind_goal/plan/evaluate` | 原目标哈希、原父子任务准入及冻结观察对应的 MemoryV2 记录 | 方案准入不等于业务完成，待审批子任务不可被核验终结；记忆仍按原确认、拒绝、纠正流程治理 |
 | `employee.execute` 的已注册连续性计划 | 原 SQL 子 run、首次调用、计划摘要、员工权限门与工作区逐项绑定，再回读每个原工具回执 | 缺少父子关联、权限已撤销、参数或证据变化均不放行；重读与恢复不重派已完成动作 |
@@ -325,7 +326,9 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 | `purchase.create_order/update_order/approve_order/cancel_order/create_inbound` | 原租户和审批订单、价格/数量/供应商范围，以及收货、库存和应付关联按原事务与独立 SQL 读回核验；创建单号绑定原 run/step/tenant | 缺原订单、额度或归属不符时拒绝；受理与材料回执不能替代真实业务记录，结果未知时禁止重放 |
 | `elt_import.execute` 的六类 SQL 目标 | 执行前冻结原预演、审批计划及来源摘要；执行后独立回读原行级账本及 `dynamic_table`、客户、产品、客户产品、采购单、发货记录的真实字段、归属与关联 | 同内容去重仍须核对真实目标；计划、来源、租户或数据不符时不放行。考勤、导出、知识库、Webhook 等其他目标尚无本适配器，保持待核验；未知执行不能因读回成功而重放 |
 | `browser.observe/execute`、`computer_execute`、具备后置条件的 AIOPEN/MCP 写动作 | 原调用冻结断言；原制品/效果记录的实际观察与文件字节，或同一屏幕/浏览器代次的新只读观察 | 明确 DOM、像素、页面或文件范围及 `business_effect_verified=false`；历史记录不证明当前状态，缺条件、丢失会话或权限不足仍待核对 |
-| 注册只读动作 | 原输出契约检查，明确标为 `not_required` | 不宣称已证明外部业务副作用；声明文件却没有适配器仍阻断 |
+| `business_db.read/query/list` 的客户、产品、物料、发货记录及对应领域读取，`sales.query` | 原租户授权下的独立只读服务/SQL；完整返回对象、分页、计数与真实数据一致才通过 | 未观察的额外事实、虚构摘要、数据变化与越权均阻断；不通过重放工具执行器获得证明 |
+| `excel_analysis.read/query/structure/statistics/aggregate` 的确定性参数路径 | 原授权文件快照、实际工作簿、来源哈希及完整返回对象；复用既有读取、筛选和计算端口 | 自然语言 question 或需要自动识别表头时保持待核验，不在核验器内再调用模型；计算一致不代表任意分析语义正确 |
+| 宿主登记的纯目录控制动作 | 原输出契约检查，明确标为 `not_required`、`business_fact_verified=false` | 控制确认不能证明业务事实；其他只读动作缺独立适配仍阻断 |
 | 其他销售/出库/会计、未覆盖的 ELT 目标及尚未接入适配器的外部动作 | 保留已有专用执行回执与门禁 | 尚未全部接通本引擎的可信原回执和独立适配器；未覆盖的副作用返回 `inconclusive` |
 | 旧任务、legacy 管理端路径 | 保留历史原回执；员工台账的新 `verified` 为 false，旧值只作为 `legacy_result_valid` 展示 | 执行包检查明确标为 `execution_envelope`；无冻结契约不能补造独立通过，仍需逐入口迁移和真实业务验收 |
 
@@ -352,6 +355,16 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 | [Promptfoo 0.126.0 快照](https://github.com/promptfoo/promptfoo/tree/1b7e4e54ae5a35587babf705000c2a034eb5091f)、[Temporal Python 1.36.1 快照](https://github.com/temporalio/sdk-python/tree/5c925a41b36b34d9ce32d03f1d1f07faa35b348a) | MIT | 分别参考[确定性断言](https://www.promptfoo.dev/docs/configuration/expected-outputs/deterministic/)与[Activity 幂等恢复](https://docs.temporal.io/activity-definition)，不新增运行时依赖或第二套任务引擎 |
 
 本轮针对成功包装掩盖失败、旧证据/身份漂移、读取故障、回执保存前后崩溃、重复核验、CAS 冲突和产物恢复增加回归。代码与本地测试通过只证明这些路径已实现；生产成熟度仍须同一主线 SHA 的 CI/安全扫描、实际部署身份、真实业务对账及长时故障恢复证据，不据此给 Codex 或 XCMax 虚构评分。
+
+### 008：递归成果、分批核验与版本签收
+
+成果沿原 SQL Run/Step/Call 和 `child_results` 自动归并为 Pydantic `ResultManifest`，绑定原任务、执行代次、来源、版本及摘要。原 `receipt_snapshot` 一次 CAS 保存并发收集结果，别名与重复回执不重复计费；缺失、跨域、循环、旧版本及来源改变均保留为冲突。后代索引按固定顺序自底向上归并，模型通过原 Codex SDK 接收当前独立核验的叶子事实和授权文件引用，执行与恢复继续沿现有 LangGraph/PlanGraph、VerificationEngine、RunRepair 和补偿链。超过 16 KiB 的叶子事实保留 SQL 身份与摘要，不把省略正文冒充完整证据。
+
+原 `goal_verifier` 每次最多核对 64 项，自动按冻结原文边界分批，合计支持至多 4,096 项；1,000 项来源在定向测试中分为 16 批。批次报告、模型请求身份和结算断点保存在原 SQL 核验任务，恢复复用已结算的有效批次。最后仍核对全部原目标、来源覆盖和跨批重复写入；源片段覆盖不等于隐含语义目标识别率，未分段的大目标、证据超出上下文、原预算不足或输入变化不能虚报完成。
+
+任务详情通过 `GET/POST /api/agent/tasks/{task_id}/delivery` 显式核对、签收或拒收具体成果版本，已读状态不替代签收。确认前重新读取全部后代业务事实和文件字节；在原 SQL 事务内核对任务当前尝试、成果版本及当前授权后保存决定。已完成任务的自主修复准入当前未接通；拒收仅按原交付版本保存问题和待修复标记，不创建或入队修复任务。本地 SQL 围栏不宣称跨外部系统的分布式原子性。
+
+此增量只补产品身份、证据投影和事务围栏；通用组件继续使用[原服务端锁文件](ops/deploy/requirements-server-api.lock.txt)中的 Codex SDK/CLI 0.171.0（Apache-2.0）、Pydantic 2.13.5 / SQLAlchemy 2.0.52（MIT）、JSON Schema 4.26.0（MIT）及 OpenTelemetry（Apache-2.0），LangGraph 使用上表现有固定版本，不新增依赖、运行时、调度器或任务账本。[48 项实施与验收边界](docs/architecture/PROCESS_FLOW_SSOT.md#12-008结果汇总与独立核验)逐项记录候选工程证据；真实客户原件、供应商模型准确率、主线部署及 8h/72h/30d 运行证据须独立验收。
 
 ## 固定本地 Agent 执行器
 

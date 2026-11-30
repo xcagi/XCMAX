@@ -20,7 +20,13 @@ from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, ToolV
 
 
 def _receipt(
-    *, read_only=False, output=None, tool_id="custom_business", action="create", params=None
+    *,
+    read_only=False,
+    output=None,
+    tool_id="custom_business",
+    action="create",
+    params=None,
+    result_semantics="factual",
 ):
     context = {"tenant_id": "7", "actor_id": "9", "user_id": "9", "task_id": "task-original"}
     step = AgentStep(
@@ -48,6 +54,7 @@ def _receipt(
         tool_id=step.tool_id,
         action=step.action,
         read_only=read_only,
+        policy={"result_semantics": result_semantics},
         output_schema={
             "type": "object",
             "required": ["success"],

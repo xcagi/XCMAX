@@ -172,13 +172,13 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "615f93a0e48978cee99cef35a3006f8aff3eaf04",
-      "head_blob": "fe669fde8b7cba74e76d86f8658e2a05ac6eac57",
+      "head_blob": "0fc6c346643a7dade3c32117d395e8202dbbdcfe",
       "before_lines": 1524,
-      "after_lines": 1562,
-      "reason": "在现有Codex SDK有界轮次、补答与补偿执行中，将未完成层级目标反馈给原线程并绑定当前核验身份；不重置预算或把最终JSON转成另一工具循环。 本登记为精确源码增长评审请求，不代表人工架构批准。",
-      "boundary": "只延伸现役SDK与SQL检查点接缝，树反馈分页且不重复整树正文，终态仍要求原始目标独立核验。",
-      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
-      "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
+      "after_lines": 1568,
+      "reason": "在原独立核验恢复入口保留分批断点及宿主 batch_id，继续绑定原任务、层级摘要与已结算请求，恢复时不能换证据或重做业务。 本登记仅为精确源码增长评审请求，不代表人工架构批准。",
+      "boundary": "继续原Codex SDK/LangGraph执行和SQL核验任务，仅在既有恢复回执中携带批次身份；不新增执行器、调度器或账本。",
+      "validation": "008与最新5668883b层级授权和连续性修正精确合解，静态及AST核对通过。原Calc单例已跨过owner授权并生成真实XLSX，字节哈希与QC前置通过；LibreOffice退出137使独立数值核验保持inconclusive，该例未通过。65c21及先前定向结果只证明其原提交；最终组合仍须记录当前受影响范围的JUnit、命令与源码摘要，SIGKILL或无完整结果的组不计通过，真实企业任务和持续运行另验。",
+      "follow_up": "请原负责人按当前base/head blob复核008与既有层级/预算/SQL职责边界；沿原主序列完成独立架构评审、可信范围CI与同主线SHA部署，登记不构成批准或真实客户验收。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_tool_lifecycle.py": {
@@ -640,25 +640,25 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "048500ef0d2e82322ba1daa4679e8794adb11343",
-      "head_blob": "2cb1112bf2b085e09a063a41071ccb752626fd2c",
+      "head_blob": "9ef9c28863bfe2c98dac694e0f53b14cd7af3c85",
       "before_lines": 828,
-      "after_lines": 1274,
-      "reason": "在原native生命周期、调用幂等、根预算及发布授权事务中，接入根范围唯一计划、局部版本CAS、真实SQL依赖回执和全祖先预算额度。 本登记为精确源码增长评审请求，不代表人工架构批准。",
-      "boundary": "继续复用原AgentRun/call/业务子task及单活跃调用；已提交叶、祖先和已消费依赖不可重解释，未知效果不重发，不增加运行时或资金账本。",
-      "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
-      "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
+      "after_lines": 1407,
+      "reason": "在原层级准入和调用账本中批量回收成果，一次CAS归并、原任务别名只回读和结算一次，并保护执行代次、目标节点、授权与上下文身份；重复或迟到回执不能覆盖有效新证据。 本登记仅为精确源码增长评审请求，不代表人工架构批准。",
+      "boundary": "原SQL调用仍为唯一事实源；10000条登记保护与原工具/费用/时长预算分别生效，层级规划8层/128节点上限未放宽，不增加调度循环。",
+      "validation": "008与最新5668883b层级授权和连续性修正精确合解，静态及AST核对通过。原Calc单例已跨过owner授权并生成真实XLSX，字节哈希与QC前置通过；LibreOffice退出137使独立数值核验保持inconclusive，该例未通过。65c21及先前定向结果只证明其原提交；最终组合仍须记录当前受影响范围的JUnit、命令与源码摘要，SIGKILL或无完整结果的组不计通过，真实企业任务和持续运行另验。",
+      "follow_up": "请原负责人按当前base/head blob复核008与既有层级/预算/SQL职责边界；沿原主序列完成独立架构评审、可信范围CI与同主线SHA部署，登记不构成批准或真实客户验收。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/model_gateway.py": {
       "base_file": "FHD/app/infrastructure/xiaox/model_gateway.py",
       "base_blob": "53898f8fb5bba15e6bbf6ee3a644b7ac0d07da7a",
-      "head_blob": "7ba3340481546a6567466ee6fc54ab9c3145f56b",
+      "head_blob": "6c961e37e81a83f70f5921612c3200e4cd07f129",
       "before_lines": 1513,
-      "after_lines": 1560,
-      "reason": "合并原模型请求对账和迟到计量保留，并将纯费用规则改为领域层的同一实现。 本记录是本次必要源码增长的评审请求，不代表架构批准。 旧对话合同审计复现输入预算漏保，复用现有token估算与ModelLimits在原_prepare_body拦截可见文本超限；包含prompt.variables且保留opaque请求原文，不新增运行时或压缩器。",
-      "boundary": "原请求、原结算与原账号路径不变；未知模型费用不授权下一次调用。 仅已知文本的启发式预算；远端模板、媒体及密文的真实token成本仍UNVERIFIED。",
-      "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。 本轮四原测试路径恢复，JSON/SSE、选中容量与实际输出余量、原样透传、SQL用量读回及prompt负控有实际日志；最终联合验证与逐71旧函数矩阵见PROCESS_FLOW_SSOT第10节及同提交原始证据。",
-      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
+      "after_lines": 1563,
+      "reason": "原模型请求账本补充宿主核验批次身份，使已结算响应可与原SQL断点匹配恢复，避免跨批误用或重复结算。 本登记仅为精确源码增长评审请求，不代表人工架构批准。",
+      "boundary": "batch_id仅来自原goal_verification_task，不接受模型自报；继续既有请求、权限、预算、计量和provider通道。",
+      "validation": "008与最新5668883b层级授权和连续性修正精确合解，静态及AST核对通过。原Calc单例已跨过owner授权并生成真实XLSX，字节哈希与QC前置通过；LibreOffice退出137使独立数值核验保持inconclusive，该例未通过。65c21及先前定向结果只证明其原提交；最终组合仍须记录当前受影响范围的JUnit、命令与源码摘要，SIGKILL或无完整结果的组不计通过，真实企业任务和持续运行另验。",
+      "follow_up": "请原负责人按当前base/head blob复核008与既有层级/预算/SQL职责边界；沿原主序列完成独立架构评审、可信范围CI与同主线SHA部署，登记不构成批准或真实客户验收。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/tools.py": {
@@ -1211,6 +1211,18 @@
       "boundary": "沿用原queue/run/task和执行租约事务；恢复仍只读原已结算响应，不重放已完成业务或创建第二恢复调度器。",
       "validation": "本轮按002实际改动运行33个去重业务/协议模块，包含层级领域、真实SQLite业务读回、原SQL事务、权限收敛、恢复、补偿和根目标核验；精确命令、统计、源码一致性及环境边界见PROCESS_FLOW_SSOT第11节与本PR冻结记录。新增SQL合同已接入原PostgreSQL CI作业，实际PG、真实模型及企业样本验收分别核对。 初版CI发现的SQL类型窄化与canonical子任务默认会话兼容已修复，工作簿写入/恢复及原结构门禁加入最终验证。",
       "follow_up": "请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/application/ai_chat/queued_chat_delivery.py": {
+      "base_file": "FHD/app/application/ai_chat/queued_chat_delivery.py",
+      "base_blob": "8f88c6d3736edcea108bee9734c07e105becfa98",
+      "head_blob": "373fbc2e0f0ce89c512c43db9a6de22a220b9897",
+      "before_lines": 150,
+      "after_lines": 909,
+      "reason": "增加显式交付版本验收及原SQL内的签收决定，确认前重新核对原目标、当前层级、全部后代、权限与实际业务事实；拒收只记录待修复，未伪造终态重新准入。 本登记仅为精确源码增长评审请求，不代表人工架构批准。",
+      "boundary": "复用原任务、核验报告、制品读取及SQL事务；文件匹配归已有artifact_files，聊天投递和客户签收仍分开记录。外部系统读回不宣称分布式原子性。",
+      "validation": "008与最新5668883b层级授权和连续性修正精确合解，静态及AST核对通过。原Calc单例已跨过owner授权并生成真实XLSX，字节哈希与QC前置通过；LibreOffice退出137使独立数值核验保持inconclusive，该例未通过。65c21及先前定向结果只证明其原提交；最终组合仍须记录当前受影响范围的JUnit、命令与源码摘要，SIGKILL或无完整结果的组不计通过，真实企业任务和持续运行另验。",
+      "follow_up": "请原负责人按当前base/head blob复核008与既有层级/预算/SQL职责边界；沿原主序列完成独立架构评审、可信范围CI与同主线SHA部署，登记不构成批准或真实客户验收。",
       "review_owner": "@42433422"
     }
   }

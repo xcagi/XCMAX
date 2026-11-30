@@ -501,6 +501,9 @@ def _claim(
                             "input_digest"
                         ),
                         "verification_version": (run.metadata.get(JOB_KEY) or {}).get("version"),
+                        "verification_batch_id": (
+                            (run.metadata.get(JOB_KEY) or {}).get("progress") or {}
+                        ).get("batch_id"),
                     }
                     if verification_job
                     else {}

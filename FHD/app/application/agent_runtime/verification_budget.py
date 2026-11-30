@@ -23,6 +23,11 @@ def initialize_verification_budget(
     total_seconds: float,
 ) -> dict[str, Any]:
     """Freeze an envelope once; a retry cannot replenish it or raise total limits."""
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract, goal_answers
+    from app.domain.task_lifecycle.goal_review_models import (
+        GOAL_REVIEW_BATCH_SIZE,
+        goal_review_spans,
+    )
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
     from app.infrastructure.xiaox.binding import XiaoxBindingError
 
@@ -44,8 +49,19 @@ def initialize_verification_budget(
         raise XiaoxBindingError(
             "verification_budget_insufficient", "原任务剩余调用次数不足以同时执行和独立核验"
         )
+    contract = run.metadata.get("runtime_goal_contract") or build_goal_contract(run)
+    batches = math.ceil(
+        len(goal_review_spans(contract, goal_answers(run))) / GOAL_REVIEW_BATCH_SIZE
+    )
     calls = min(3, max(1, max_model_calls // 4), remaining_calls - 1)
     call_limit = min(3, remaining_calls - 1)
+    if batches > 1:
+        if remaining_calls <= batches:
+            raise XiaoxBindingError(
+                "verification_budget_insufficient", "原任务调用预算不足以覆盖全部核验批次和执行"
+            )
+        calls = batches
+        call_limit = min(batches + 1, remaining_calls - 1)
     per_call = estimate_llm_cost_units(total_tokens=context_window)
     if (cost_limit := run.metadata.get("ai_cost_budget_units")) is not None:
         remaining = max(
@@ -62,6 +78,12 @@ def initialize_verification_budget(
             )
         calls = min(calls, max(1, remaining // (4 * per_call)))
         call_limit = min(call_limit, remaining // per_call - 1)
+        if batches > 1:
+            if remaining < (batches + 1) * per_call:
+                raise XiaoxBindingError(
+                    "verification_budget_insufficient", "原任务费用预算不足以覆盖全部核验批次和执行"
+                )
+            calls = batches
     budget = {
         "version": 1,
         "model_calls": calls,
@@ -70,6 +92,11 @@ def initialize_verification_budget(
         "cost_units": calls * per_call,
         "seconds": min(90.0, float(total_seconds) / 4),
     }
+    if batches > 1:
+        budget.update(
+            source_batches=batches,
+            seconds=min(float(total_seconds) * 0.75, max(90.0, batches * 15.0)),
+        )
     metadata["verification_budget"] = budget
     return dict(budget)
 

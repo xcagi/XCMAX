@@ -245,7 +245,11 @@ def test_wire_plan_schema_exposes_only_complete_step_variants(plan, monkeypatch)
     ]
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(specs))
     route = SimpleNamespace(
-        model="fixture", max_output_tokens=400, gateway_kind="market", upstream_vendor="fixture"
+        model="fixture",
+        context_window=32000,
+        max_output_tokens=400,
+        gateway_kind="market",
+        upstream_vendor="fixture",
     )
     schema = plan_delivery_schema(plan.binding)
     envelope = {"type": "json_schema", "name": "plan", "strict": True, "schema": schema}

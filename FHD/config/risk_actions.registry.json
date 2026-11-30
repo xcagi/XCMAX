@@ -464,6 +464,7 @@
         "catalog": {
           "risk": "low",
           "read_only": true,
+          "result_semantics": "control",
           "idempotent": true,
           "required_params": []
         },
@@ -2901,6 +2902,7 @@
           "risk": "low",
           "idempotent": true,
           "read_only": true,
+          "result_semantics": "control",
           "required_params": [],
           "availability": "shared"
         },

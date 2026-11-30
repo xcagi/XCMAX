@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,10 +13,11 @@ from app.application.agent_runtime import goal_verification_task as checkpoint
 from app.application.agent_runtime.goal_verifier import verify_runtime_goal
 from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
 from app.domain.task_lifecycle.agent_runtime_contract import (
+    build_goal_contract,
     canonical_digest,
     goal_evidence_snapshot,
 )
-from app.domain.task_lifecycle.goal_review_models import GoalReview
+from app.domain.task_lifecycle.goal_review_models import GoalReview, goal_review_spans
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import review_task as review_task
@@ -24,6 +27,238 @@ from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 class ProcessLost(RuntimeError):
     pass
+
+
+def _large_sql_review(review_task, verifier=None, *, hierarchy=False):
+    from app.application.agent_orchestrator.run_models import AgentRun
+
+    actor, repository = review_task.actor, review_task.repository
+    run = AgentRun(
+        str(actor.user_id),
+        "\n".join(f"解释术语{i}" for i in range(130)),
+        status="running",
+        intent="xiaox.runtime",
+    )
+    run.metadata.update(runtime_type="xiaox", runtime_context=copy.deepcopy(actor.context))
+    run.metadata["runtime_goal_contract"] = build_goal_contract(run)
+    repository.save(run)
+    store = XiaoxBindingStore(repository)
+    grant = store.create(
+        run.run_id, runtime_config={"provider_id": "fixture", "route_identity": "fixed"}
+    )
+    generation = grant.binding.metadata["generation"]
+    store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 90))
+    rows = []
+    if hierarchy:
+        from app.application.agent_orchestrator import AgentOrchestrator
+        from app.infrastructure.xiaox.tools import XiaoxToolBridge
+
+        bridge = XiaoxToolBridge(store, AgentOrchestrator(repository=repository))
+        capability = bridge.invoke(
+            grant.mcp_token, "capability_describe", {"tool_id": "customers", "action": "query"}
+        )["capability"]
+        identity = {key: capability[key] for key in ("tool_id", "action", "schema_digest")}
+        bridge.invoke(
+            grant.mcp_token,
+            "task_plan_revise",
+            {
+                "expected_version": 0,
+                "reason": "核验原任务补充查询与分批报告共享原 SQL 身份",
+                "nodes": [
+                    {
+                        "node_id": "supporting-read",
+                        "goal": "核对说明引用的客户列表",
+                        "kind": "atomic",
+                        "covers": ["original"],
+                        "capability": identity,
+                    }
+                ],
+            },
+        )
+        observed = bridge.invoke(
+            grant.mcp_token,
+            "execute_action",
+            {
+                **identity,
+                "call_id": "supporting-read",
+                "goal_node_id": "supporting-read",
+                "params": {},
+            },
+        )
+        assert observed["verified"] is True, observed
+        rows = store.receipt_snapshot(run.run_id)
+    output = "已逐项解释130个术语。"
+    job = checkpoint.begin_verification(
+        store, run.run_id, generation=generation, rows=rows, output=output
+    )
+    spans = goal_review_spans(run.metadata["runtime_goal_contract"])
+    assessments = [
+        {
+            **goal(span["text"].strip(), goal_id=str(i), kind="reply", evidence_ids=["response"]),
+            "source_span_ids": [span["span_id"]],
+        }
+        for i, span in enumerate(spans)
+    ]
+    replies = [
+        response(review(*assessments[start : start + 64])) for start in range(0, len(spans), 64)
+    ]
+    if verifier is not None:
+        verifier.replies = replies
+    return SimpleNamespace(
+        actor=actor,
+        repository=repository,
+        store=store,
+        run_id=run.run_id,
+        generation=generation,
+        output=output,
+        job=job,
+        rows=rows,
+        replies=replies,
+    )
+
+
+@pytest.mark.parametrize("crash_at", ["batch_completed", "response_received"])
+@pytest.mark.parametrize("hierarchy", [False, True])
+def test_source_batches_resume_after_real_sql_reopen_without_repeating_settled_calls(
+    review_task, local_tools, monkeypatch, request, crash_at, hierarchy
+):
+    if hierarchy:
+        from app.db.models.purchase_unit import PurchaseUnit
+
+        monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+        monkeypatch.setattr(
+            "app.application.customer_app_service.get_customers_session", review_task.actor.factory
+        )
+        with review_task.actor.factory.begin() as db:
+            PurchaseUnit.__table__.create(db.get_bind(), checkfirst=True)
+    state = _large_sql_review(review_task, hierarchy=hierarchy)
+    # Create the real read receipt before the reviewer fixture prohibits tools.
+    verifier = request.getfixturevalue("verifier")
+    verifier.replies = state.replies
+
+    def progress(value):
+        checkpoint.save_verification_progress(
+            state.store,
+            state.run_id,
+            job_id=state.job["job_id"],
+            generation=state.generation,
+            progress=value,
+        )
+        if value["state"] == crash_at and value["batch_id"] == (
+            "batch-0" if crash_at == "batch_completed" else "batch-1"
+        ):
+            raise ProcessLost("lost coordinator at a persisted batch boundary")
+
+    with pytest.raises(ProcessLost):
+        verify_runtime_goal(
+            state.store.get(state.run_id),
+            verifier.config,
+            rows=state.rows,
+            output=state.output,
+            on_progress=progress,
+        )
+    calls_before = len(verifier.requests)
+    assert calls_before == (1 if crash_at == "batch_completed" else 2)
+    state.store.update(
+        state.run_id,
+        lambda run, metadata: checkpoint.interrupted_verification(run, metadata, cancelled=False),
+    )
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
+    job = checkpoint.begin_verification(
+        reopened, state.run_id, generation=state.generation, rows=state.rows, output=state.output
+    )
+    assert len(job["batch_checkpoint"]["reports"]) == 1
+    assert job["batch_checkpoint"]["input"] == checkpoint.review_input_identity(job)
+    if hierarchy:
+        assert job["hierarchy_digest"]
+        assert (
+            job["batch_checkpoint"]["reports"][0]["report"]["hierarchy_digest"]
+            == job["hierarchy_digest"]
+        )
+    replay = job["progress"] if crash_at == "response_received" else None
+    report = verify_runtime_goal(
+        reopened.get(state.run_id),
+        verifier.config,
+        rows=state.rows,
+        output=state.output,
+        replay_response=replay,
+        on_progress=lambda value: checkpoint.save_verification_progress(
+            reopened,
+            state.run_id,
+            job_id=job["job_id"],
+            generation=state.generation,
+            progress=value,
+        ),
+    )
+    assert report["accepted"] and len(report["review"]["goals"]) == 130
+    assert len(verifier.requests) == 3
+    checkpoint.finish_verification(
+        reopened, state.run_id, job_id=job["job_id"], generation=state.generation, review=report
+    )
+    saved = reopened.get(state.run_id).run
+    assert saved.metadata[JOB_KEY]["state"] == "verified"
+    assert saved.tool_calls == []
+    if hierarchy:
+        assert report["hierarchy_digest"] == job["hierarchy_digest"]
+        assert len(reopened.repository.get(state.rows[0]["child_run_id"]).tool_calls) == 1
+
+
+@pytest.mark.parametrize("changed", ["output", "goal", "receipt", "tenant", "revoke_actor"])
+def test_persisted_source_batches_reject_changed_input_or_revoked_authority(
+    review_task, verifier, changed
+):
+    from app.db.models.user import User
+
+    state = _large_sql_review(review_task, verifier)
+
+    def progress(value):
+        checkpoint.save_verification_progress(
+            state.store,
+            state.run_id,
+            job_id=state.job["job_id"],
+            generation=state.generation,
+            progress=value,
+        )
+        if value["state"] == "batch_completed":
+            raise ProcessLost("persisted first batch")
+
+    with pytest.raises(ProcessLost):
+        verify_runtime_goal(
+            state.store.get(state.run_id),
+            verifier.config,
+            rows=[],
+            output=state.output,
+            on_progress=progress,
+        )
+    assert len(verifier.requests) == 1
+    binding = state.store.get(state.run_id)
+    rows, output = [], state.output
+    if changed == "output":
+        output += "changed"
+    elif changed == "receipt":
+        rows = [receipt("new-fact")]
+    elif changed == "goal":
+        binding.run.message += "\n额外目标"
+    elif changed == "tenant":
+        binding.run.metadata["runtime_context"]["tenant_id"] = "different-tenant"
+    else:
+        with state.actor.factory.begin() as db:
+            db.get(User, state.actor.user_id).is_active = False
+        with pytest.raises(XiaoxBindingError):
+            checkpoint.begin_verification(
+                state.store, state.run_id, generation=state.generation, rows=[], output=state.output
+            )
+        assert len(verifier.requests) == 1
+        return
+    if changed in {"goal", "tenant"}:
+        with pytest.raises(ValueError):
+            verify_runtime_goal(binding, verifier.config, rows=rows, output=output)
+    else:
+        report = verify_runtime_goal(binding, verifier.config, rows=rows, output=output)
+        assert (
+            not report["accepted"] and report["error_code"] == "goal_verification_evidence_changed"
+        )
+    assert len(verifier.requests) == 1
 
 
 @pytest.mark.parametrize("changed_verdict", [False, True])
@@ -224,6 +459,18 @@ def test_repair_context_sources_must_agree_and_restore_is_detached(verifier):
     )
     with pytest.raises(ValueError):
         checkpoint.restore_review_repair(verifier.run, replay, identity)
+
+
+def test_pre_batch_repair_checkpoint_retains_exact_old_schema_and_judgment(verifier):
+    identity, context = _repair_context(verifier)
+    for assessment in context["review"]["goals"]:
+        assessment.pop("source_span_ids")
+    context["digest"] = canonical_digest(
+        {key: value for key, value in context.items() if key != "digest"}
+    )
+    verifier.run.metadata[JOB_KEY] = {"review_repair": context}
+    assert checkpoint.restore_review_repair(verifier.run, None, identity) == context
+    assert all("source_span_ids" not in goal for goal in context["review"]["goals"])
 
 
 def test_changed_input_starts_a_new_job_without_the_old_repair(review_task, verifier):

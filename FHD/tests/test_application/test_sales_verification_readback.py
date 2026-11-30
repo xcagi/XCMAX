@@ -182,7 +182,9 @@ def test_sales_query_is_a_read_contract_and_write_actions_still_need_evidence(sa
         with tenant_scope(actor.tenant_id):
             output = service.query()
         assert output["data"][0]["id"] == sales[2]["order_id"]
-        assert verify(case, output)["status"] == "not_required"
+        assert verify(case, output)["status"] == "verified"
+        assert verify(case, {**output, "summary": "All orders have been paid"})["accepted"] is False
+        assert verify(case, {**output, "data": []})["accepted"] is False
         assert not {"INSERT", "UPDATE", "DELETE"}.intersection(statements)
     finally:
         event.remove(engine, "before_cursor_execute", observe)

@@ -12,8 +12,12 @@ from typing import Any, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
-from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
+from app.domain.task_lifecycle.agent_runtime_results import (
+    receipt_verified,
+    verified_receipt_artifacts,
+)
 from app.domain.task_lifecycle.goal_review_models import GoalReview
+from app.domain.task_lifecycle.results import goal_receipt_evidence
 
 CONTROL_KEY = "react_progress"
 STRATEGIES = ("native_repair", "tool_constraint", "context_repair")
@@ -72,6 +76,14 @@ class RepairTask(BaseModel):
     evidence: Literal["host_receipt", "reply"]
     completed: bool = False
     steps: list[RepairStep] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    missing_evidence_ids: list[str] = Field(default_factory=list)
+    evidence_versions: dict[str, str] = Field(default_factory=dict)
+    affected_run_ids: list[str] = Field(default_factory=list)
+    reason: str = ""
+    failure_kind: Literal["none", "business_requirement", "evidence_missing", "source_conflict"] = (
+        "none"
+    )
 
 
 class RepairContract(BaseModel):
@@ -115,21 +127,41 @@ def output_channel(text: str) -> str:
 def receipt_facts(rows: list[dict[str, Any]]) -> list[str]:
     """Deduplicate verified effects, not call ids, timestamps or tool invocations."""
     facts = set()
+    excluded_tools = {"memory_v2", "user_memory", "user_memory_rag", "planner", "task_planner"}
     for row in rows:
-        if row.get("tool_id") in {
-            "memory_v2",
-            "user_memory",
-            "user_memory_rag",
-            "planner",
-            "task_planner",
-        } or not receipt_verified(row):
+        if row.get("tool_id") in excluded_tools or not receipt_verified(row):
             continue
         receipt = row.get("receipt") or {}
+        # A repaired leaf can change while its employee's summary stays the
+        # same. Only current independent facts count; refreshing the manifest
+        # or replaying a call must not manufacture another repair opportunity.
+        for source in (receipt.get("result_manifest") or {}).get("sources", []):
+            if (
+                source.get("verification_status") != "verified"
+                or source.get("execution_status") != "completed"
+            ):
+                continue
+            for item in source.get("evidence", []):
+                if (
+                    item.get("current_attempt") is True
+                    and item.get("verification_status") == "verified"
+                    and item.get("execution_status") == "completed"
+                    and item.get("tool_id") not in excluded_tools
+                    and item.get("output_sha256")
+                ):
+                    facts.add(
+                        canonical_digest(
+                            {key: item.get(key) for key in ("tool_id", "action", "output_sha256")}
+                        )
+                    )
+            # These references were matched to the original run_artifact
+            # readback by the host collector, before entering the manifest.
+            for artifact in source.get("artifacts", []):
+                if artifact.get("sha256"):
+                    facts.add(canonical_digest({"artifact_sha256": artifact["sha256"]}))
         calls = receipt.get("tool_calls") or []
         outputs = [call.get("output") for call in calls if call.get("status") == "completed"]
-        artifacts = [
-            (item.get("metadata") or {}).get("sha256") for item in receipt.get("artifacts") or []
-        ]
+        artifacts = [item["metadata"]["sha256"] for item in verified_receipt_artifacts([row])]
         if not outputs and not any(artifacts):
             continue
         facts.add(
@@ -215,6 +247,43 @@ def bind_repair(
     report = run.metadata.get("runtime_goal_verification") or {}
     review = grounded_review or GoalReview.model_validate(report["review"])
     state = metadata[CONTROL_KEY]
+    # This is diagnostic input to the existing Codex repair, never a dispatch
+    # permit. Preserve the exact receipts cited by the independent assessment;
+    # a changed output/version must be reviewed before it can authorize repair.
+    evidence_rows = {str(row["child_run_id"]): row for row in rows if row.get("child_run_id")}
+
+    def diagnostics(goal: Any) -> dict[str, Any]:
+        linked = {key: evidence_rows[key] for key in goal.evidence_ids if key in evidence_rows}
+        missing = (
+            sorted(set(goal.evidence_ids) - linked.keys()) if goal.kind in {"read", "write"} else []
+        )
+        affected: set[str] = set()
+        conflicts = False
+        for row in linked.values():
+            manifest = (row.get("receipt") or {}).get("result_manifest") or {}
+            conflicts = conflicts or bool(manifest.get("conflicts"))
+            affected.update(
+                item for item in manifest.get("affected_run_ids", []) if isinstance(item, str)
+            )
+        return {
+            "evidence_ids": list(goal.evidence_ids),
+            "missing_evidence_ids": missing,
+            "evidence_versions": {
+                key: canonical_digest(goal_receipt_evidence(row)) for key, row in linked.items()
+            },
+            "affected_run_ids": sorted(affected),
+            "reason": goal.reason,
+            "failure_kind": (
+                "none"
+                if goal.status != "unmet"
+                else "source_conflict"
+                if conflicts
+                else "evidence_missing"
+                if goal.kind in {"read", "write"} and (not linked or missing)
+                else "business_requirement"
+            ),
+        }
+
     tasks = [
         RepairTask(
             goal_id=goal.goal_id,
@@ -223,16 +292,13 @@ def bind_repair(
             kind=goal.kind,
             completed=goal.status != "unmet",
             evidence="host_receipt" if goal.kind in {"read", "write"} else "reply",
+            **diagnostics(goal),
             steps=(
                 [
                     RepairStep(operation="discover_authorized_capability"),
                     RepairStep(operation="execute_with_schema", depends_on=[0]),
                 ]
-                + (
-                    [RepairStep(operation="independent_readback", depends_on=[1])]
-                    if goal.kind == "write"
-                    else []
-                )
+                + [RepairStep(operation="independent_readback", depends_on=[1])]
                 if goal.kind in {"read", "write"}
                 else [RepairStep(operation="deliver_reply")]
             ),
