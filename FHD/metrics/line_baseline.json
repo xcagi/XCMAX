@@ -1,5 +1,5 @@
 {
   "lines": 2849564,
   "updated": "2026-11-30",
-  "note": "同步 main 并修复 PR #3800 ruff UP037 阻塞"
+  "note": "更新 PR #3800 source-growth-review 精确 blob"
 }
