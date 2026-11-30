@@ -12,6 +12,7 @@ from functools import lru_cache
 from typing import Any
 
 from app.mod_sdk.product_skus import resolve_product_sku
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 CONTROL_PLANE_EMPLOYEE_IDS = frozenset(
     {
@@ -32,7 +33,8 @@ def _admin_duty_employee_ids() -> frozenset[str]:
         from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
 
         return all_planned_duty_employee_ids()
-    except Exception:  # noqa: BLE001 - 配置缺失时退化为原有静态判定
+    except RECOVERABLE_ERRORS:
+        # 编制数据暂不可读时退化为原有静态判定，不放宽企业端准入。
         return frozenset()
 
 

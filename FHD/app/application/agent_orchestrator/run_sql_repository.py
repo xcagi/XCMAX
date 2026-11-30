@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import sqlite3
 import threading
-import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
 from typing import cast
@@ -247,6 +244,7 @@ def preserve_run_evidence(
     allow_planning_replacement: bool = False,
     allow_verified_xiaox_recovery: bool = False,
     allow_checkpoint_recovery: bool = False,
+    allow_plan_revision: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     _validate_run_status(run.status)
@@ -298,6 +296,14 @@ def preserve_run_evidence(
         raise ValueError("run identity cannot change")
     if (task_id := _explicit_task_id(previous)) and _explicit_task_id(run) != task_id:
         raise LegacyTransitionError("run task identity cannot change")
+    from app.application.agent_orchestrator.plan_revision_storage import preserve_revision_evidence
+
+    preserve_revision_evidence(
+        run,
+        previous,
+        allow_revision=allow_plan_revision,
+        allow_cas=allow_planning_replacement,
+    )
     generation, prior_generation = _planning_generation(run), _planning_generation(previous)
     if generation or prior_generation:
         if generation != prior_generation:
@@ -308,7 +314,7 @@ def preserve_run_evidence(
             assert_legacy_transition("agent", previous.status, run.status)
             return
     settled_pending = allow_planning_replacement and verified_pending_settlement(run, previous)
-    if old.get("non_retryable") and not (settled_pending or settled_xiaox):
+    if old.get("non_retryable") and not (settled_pending or settled_xiaox or allow_plan_revision):
         run.metadata["non_retryable"] = True
     recovery = {
         **({} if settled_pending or settled_xiaox else copy.deepcopy(old.get("recovery") or {})),
@@ -398,6 +404,7 @@ def preserve_run_evidence(
             elif (
                 (
                     item.status == "failed"
+                    and not allow_plan_revision
                     and (
                         old.get("non_retryable")
                         or (old.get("recovery") or {}).get("state")
@@ -433,7 +440,7 @@ def preserve_run_evidence(
     for event in run.events:
         events.setdefault(event.event_id, event)
     run.events = list(events.values())
-    if not (allow_safe_retry or settled_xiaox) and (
+    if not (allow_safe_retry or settled_xiaox or allow_plan_revision) and (
         (previous.status in terminal and run.status != previous.status)
         or (previous.status == "unknown" and run.status != previous.status)
         or (
@@ -470,7 +477,9 @@ def preserve_run_evidence(
             and canonicalize("agent", run.status) == "succeeded"
         )
     ):
-        assert_legacy_transition("agent", previous.status, run.status, retryable=allow_safe_retry)
+        assert_legacy_transition(
+            "agent", previous.status, run.status, retryable=allow_safe_retry or allow_plan_revision
+        )
 
 
 def valid_stream_interruption_update(run: AgentRun, previous: AgentRun) -> bool:
@@ -599,17 +608,6 @@ class SQLAlchemyAgentRunRepository:
         self._schema_ready = False
         self._schema_bind: object | None = None
         self._schema_lock = threading.RLock()
-        # 归属投影（task_id/tenant/mod）要从 payload_json 里 json_extract 出来，
-        # 每 1 秒重建一次会反复解析整库。按（绑定, 用户, max(updated_at), 行数）
-        # 做版本缓存，数据未变化时直接复用。
-        self._scope_cache_lock = threading.Lock()
-        self._scope_cache: (
-            tuple[tuple[object, str, str, int], dict[str, list[tuple[str, str, str]]]] | None
-        ) = None
-        # 版本未变时连进程重启也不必重扫：归属投影按 (库, 用户, 版本) 落盘。
-        self._scope_disk_lock = threading.RLock()
-        self._scope_disk: sqlite3.Connection | None = None
-        self._scope_disk_disabled = False
 
     @property
     def allows_schema_setup(self) -> bool:
@@ -684,6 +682,140 @@ class SQLAlchemyAgentRunRepository:
                 db, run, previous, allow_safe_retry=allow_safe_retry
             )
 
+    def commit_plan_revision(
+        self,
+        run: AgentRun,
+        previous: AgentRun,
+        *,
+        parent: AgentRun | None = None,
+        parent_previous: AgentRun | None = None,
+    ) -> bool:
+        """Publish original parent/child/queue together, fencing the old worker."""
+        from app.application.agent_orchestrator.plan_revision_storage import (
+            RevisionConflict,
+            settle_revision_no_effects,
+            validate_revision_parent,
+            validate_revision_update,
+        )
+        from app.application.agent_orchestrator.resume_transaction import unresolved_effects
+        from app.application.agent_orchestrator.task_execution_sql_repository import (
+            SQLAlchemyTaskExecutionRepository,
+        )
+        from app.db.models.agent import AgentTaskCommandRecord, AgentTaskExecutionRecord
+        from app.domain.task_lifecycle.adapters import execution_requeue_allowed
+        from app.domain.task_lifecycle.control import SessionBook, TaskLifecycleError, remember
+
+        validate_revision_parent(previous, parent, parent_previous)
+        validate_revision_update(run, previous)
+        queue = SQLAlchemyTaskExecutionRepository(
+            session_factory=self._session_factory, auto_create=self._auto_create
+        )
+        queue._ensure_schema()
+        try:
+            with self.transaction() as db:
+                # Workers/recovery always lock the queue before run snapshots.
+                # Child evidence precedes the parent snapshot, matching original
+                # receipt reconciliation and avoiding opposite lock order.
+                record = (
+                    db.query(AgentTaskExecutionRecord)
+                    .filter_by(run_id=previous.run_id)
+                    .with_for_update()
+                    .one_or_none()
+                )
+                if record is None:
+                    # Arbitrate the absent row before locking either run. A
+                    # racing enqueue must reject this complete transaction.
+                    try:
+                        queue.enqueue_in_session(
+                            db, run, requested_by=run.user_id, require_new=True
+                        )
+                    except TaskLifecycleError as exc:
+                        raise RevisionConflict(
+                            "original execution queue was created concurrently"
+                        ) from exc
+                else:
+                    no_effect_reconciliation = (
+                        record.state == "unknown" and record.last_error_code == "needs_verification"
+                    )
+                    if (
+                        not (
+                            execution_requeue_allowed(str(record.state), retryable=True)
+                            or no_effect_reconciliation
+                        )
+                        or record.lease_owner
+                        or record.lease_expires_at
+                    ):
+                        raise RevisionConflict("original queue is not stopped and replay-safe")
+                    matched = (
+                        db.query(AgentTaskExecutionRecord)
+                        .filter(
+                            AgentTaskExecutionRecord.run_id == previous.run_id,
+                            AgentTaskExecutionRecord.state == record.state,
+                            AgentTaskExecutionRecord.execution_count == record.execution_count,
+                            AgentTaskExecutionRecord.lease_owner == record.lease_owner,
+                            AgentTaskExecutionRecord.lease_expires_at == record.lease_expires_at,
+                        )
+                        .update(
+                            {AgentTaskExecutionRecord.updated_at: record.updated_at},
+                            synchronize_session=False,
+                        )
+                    )
+                    if matched != 1:
+                        raise RevisionConflict("original execution lease changed")
+                settled = settle_revision_no_effects(db, previous, run)
+                if record is not None and record.state == "unknown" and not settled:
+                    raise RevisionConflict("unknown queue requires original no-effect proof")
+                if unresolved_effects(db, previous):
+                    raise RevisionConflict("original effects have not been independently settled")
+                validate_revision_parent(previous, parent, parent_previous)
+                if not self.save_if_unchanged_in_session(
+                    db, run, previous, allow_plan_revision=True
+                ):
+                    raise RevisionConflict("original plan or progress changed")
+                if parent is not None and parent_previous is not None:
+                    if not self.save_if_unchanged_in_session(db, parent, parent_previous):
+                        raise RevisionConflict("parent changed before plan publication")
+                run_ids = [previous.run_id]
+                if parent_previous is not None:
+                    run_ids.append(parent_previous.run_id)
+                # Control requests use the same run-row lock. Check after the
+                # CAS acquired it so a pre-existing human stop always wins.
+                if (
+                    db.query(AgentTaskCommandRecord)
+                    .filter(
+                        AgentTaskCommandRecord.run_id.in_(run_ids),
+                        AgentTaskCommandRecord.status == "requested",
+                        AgentTaskCommandRecord.action.in_(("pause", "cancel")),
+                    )
+                    .first()
+                    is not None
+                ):
+                    raise RevisionConflict("original task has a pending human stop")
+                now = utc_now_iso()
+                if record is not None:
+                    book = SessionBook(db)
+                    body = book.get("agent", tenant_id_of_run(run), run.run_id)
+                    remember(
+                        body,
+                        at=now,
+                        source=str(record.state),
+                        target="queued",
+                        code="plan_revision_committed",
+                        actor=run.user_id,
+                    )
+                    book.put("agent", tenant_id_of_run(run), run.run_id, body)
+                    record.state = "queued"
+                    record.lease_owner = None
+                    record.lease_expires_at = None
+                    record.heartbeat_at = None
+                    record.finished_at = None
+                    record.last_error_code = None
+                    record.available_at = now
+                    record.updated_at = now
+        except (RevisionConflict, IntegrityError):
+            return False
+        return True
+
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         return valid_control_update(run, previous) and self.save_if_unchanged(run, previous)
 
@@ -701,6 +833,7 @@ class SQLAlchemyAgentRunRepository:
         allow_safe_retry: bool = False,
         allow_verified_xiaox_recovery: bool = False,
         checkpoint_recovery_at: str | None = None,
+        allow_plan_revision: bool = False,
     ) -> bool:
         from app.db.models.agent import AgentRunRecord
 
@@ -730,6 +863,7 @@ class SQLAlchemyAgentRunRepository:
                 allow_planning_replacement=True,
                 allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
                 checkpoint_recovery_at=checkpoint_recovery_at,
+                allow_plan_revision=allow_plan_revision,
                 require_requested_status=True,
             )
         except LegacyTransitionError:
@@ -746,6 +880,7 @@ class SQLAlchemyAgentRunRepository:
         allow_verified_xiaox_recovery: bool = False,
         checkpoint_recovery_at: str | None = None,
         require_requested_status: bool = False,
+        allow_plan_revision: bool = False,
     ) -> None:
         """Lock then persist in the caller's transaction, preserving concurrent receipts."""
         from app.application.agent_orchestrator.business_harness import (
@@ -793,6 +928,7 @@ class SQLAlchemyAgentRunRepository:
             allow_planning_replacement=allow_planning_replacement,
             allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
             allow_checkpoint_recovery=checkpoint_recovery_at is not None,
+            allow_plan_revision=allow_plan_revision,
         )
         if catalog_fenced:
             # A signed permanent dispatch fence supersedes a previous failure;
@@ -941,35 +1077,10 @@ class SQLAlchemyAgentRunRepository:
         """Read current authorization scopes without hydrating unrelated payload fields."""
         user_id = str(user_id or "")
         self._ensure_schema()
+        scopes: dict[str, list[tuple[str, str, str]]] = {}
         with self._session_scope(read_only=True) as db:
             from app.db.models.agent import AgentRunRecord
 
-            version_row = (
-                db.query(func.max(AgentRunRecord.updated_at), func.count())
-                .filter(AgentRunRecord.user_id == user_id)
-                .one()
-            )
-            cache_key = (
-                db.get_bind(),
-                user_id,
-                str(version_row[0] or ""),
-                int(version_row[1] or 0),
-            )
-            with self._scope_cache_lock:
-                cached = self._scope_cache
-            if cached is not None and cached[0] == cache_key:
-                return cached[1]
-            try:
-                storage = str(db.get_bind().url.render_as_string(hide_password=True))
-            except RECOVERABLE_ERRORS:
-                storage = ""
-            version = f"{cache_key[2]}|{cache_key[3]}"
-            if storage:
-                disk = self._scope_disk_read(storage, user_id, version)
-                if disk is not None:
-                    self._set_scope_cache(cache_key, disk)
-                    return disk
-            scopes: dict[str, list[tuple[str, str, str]]] = {}
             if db.get_bind().dialect.name == "sqlite":
                 # 只解析任务归属字段，避免构建每条运行的完整对象。
                 rows = (
@@ -997,125 +1108,13 @@ class SQLAlchemyAgentRunRepository:
                         scope = (str(raw_user or ""), str(raw_tenant or ""), str(raw_mod or ""))
                     if task_id:
                         scopes.setdefault(task_id, []).append(scope)
-                self._set_scope_cache(cache_key, scopes)
-                if storage:
-                    self._scope_disk_write(storage, user_id, version, scopes)
                 return scopes
         for run in self.list_task_runs_for_user(user_id=user_id):
             if task_id := _explicit_task_id(run):
                 scopes.setdefault(task_id, []).append(
                     (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
                 )
-        self._set_scope_cache(cache_key, scopes)
-        if storage:
-            self._scope_disk_write(storage, user_id, version, scopes)
         return scopes
-
-    def _set_scope_cache(
-        self,
-        key: tuple[object, str, str, int],
-        scopes: dict[str, list[tuple[str, str, str]]],
-    ) -> None:
-        with self._scope_cache_lock:
-            self._scope_cache = (key, scopes)
-
-    def _scope_disk_conn(self) -> sqlite3.Connection | None:
-        if self._scope_disk is not None or self._scope_disk_disabled:
-            return self._scope_disk
-        with self._scope_disk_lock:
-            if self._scope_disk is not None or self._scope_disk_disabled:
-                return self._scope_disk
-            try:
-                from app.utils.path_io.path_utils import get_app_data_dir
-
-                path = os.path.join(get_app_data_dir(), "agent_scope_cache.sqlite3")
-                conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA busy_timeout=5000")
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS scope_cache ("
-                    "storage TEXT NOT NULL, user_id TEXT NOT NULL, version TEXT NOT NULL, "
-                    "payload TEXT NOT NULL, updated_at REAL NOT NULL, "
-                    "PRIMARY KEY (storage, user_id, version))"
-                )
-                conn.execute(
-                    "DELETE FROM scope_cache WHERE updated_at < ?", (time.time() - 86400,)
-                )
-                conn.commit()
-            except RECOVERABLE_ERRORS:
-                self._scope_disk_disabled = True
-                return None
-            self._scope_disk = conn
-            return self._scope_disk
-
-    def _scope_disk_read(
-        self, storage: str, user_id: str, version: str
-    ) -> dict[str, list[tuple[str, str, str]]] | None:
-        conn = self._scope_disk_conn()
-        if conn is None:
-            return None
-        try:
-            with self._scope_disk_lock:
-                row = conn.execute(
-                    "SELECT payload FROM scope_cache WHERE storage=? AND user_id=? AND version=?",
-                    (storage, user_id, version),
-                ).fetchone()
-        except RECOVERABLE_ERRORS:
-            return None
-        if not row:
-            return None
-        try:
-            raw = json.loads(row[0])
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(raw, dict):
-            return None
-        return {
-            str(task_id): [tuple(scope) for scope in rows]
-            for task_id, rows in raw.items()
-            if isinstance(rows, list)
-        }
-
-    def _scope_disk_write(
-        self,
-        storage: str,
-        user_id: str,
-        version: str,
-        scopes: dict[str, list[tuple[str, str, str]]],
-    ) -> None:
-        conn = self._scope_disk_conn()
-        if conn is None:
-            return
-        try:
-            payload = json.dumps(
-                {task_id: [list(scope) for scope in rows] for task_id, rows in scopes.items()},
-                ensure_ascii=False,
-            )
-            with self._scope_disk_lock:
-                conn.execute(
-                    "INSERT OR REPLACE INTO scope_cache "
-                    "(storage, user_id, version, payload, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (storage, user_id, version, payload, time.time()),
-                )
-                conn.commit()
-        except RECOVERABLE_ERRORS:
-            _ = None
-
-    def run_versions(self, run_ids: Sequence[str]) -> dict[str, str]:
-        """Return ``updated_at`` for the requested runs without hydrating payloads."""
-        ids = [str(run_id) for run_id in run_ids if run_id]
-        if not ids:
-            return {}
-        self._ensure_schema()
-        with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentRunRecord
-
-            rows = (
-                db.query(AgentRunRecord.run_id, AgentRunRecord.updated_at)
-                .filter(AgentRunRecord.run_id.in_(ids))
-                .all()
-            )
-        return {str(run_id): str(updated_at or "") for run_id, updated_at in rows}
 
     def recent_task_refs(
         self, *, user_id: str | None = None, tenant_id: str | None = None, limit: int = 200
@@ -1353,31 +1352,6 @@ class SQLAlchemyAgentRunRepository:
                 .first()
             )
             return self._command_record_to_model(record) if record is not None else None
-
-    def latest_task_controls(self, run_ids: Sequence[str]) -> dict[str, TaskControlCommand]:
-        """One query for a whole task page instead of one roundtrip per task."""
-        ids = [str(run_id) for run_id in run_ids if run_id]
-        if not ids:
-            return {}
-        self._ensure_schema()
-        with self._session_scope(read_only=True) as db:
-            from app.db.models.agent import AgentTaskCommandRecord
-
-            records = (
-                db.query(AgentTaskCommandRecord)
-                .filter(AgentTaskCommandRecord.run_id.in_(ids))
-                .order_by(
-                    AgentTaskCommandRecord.created_at.desc(),
-                    AgentTaskCommandRecord.command_id.desc(),
-                )
-                .all()
-            )
-            latest: dict[str, TaskControlCommand] = {}
-            for record in records:
-                if record.run_id in latest:
-                    continue
-                latest[str(record.run_id)] = self._command_record_to_model(record)
-            return latest
 
     def mark_task_control(
         self, command_id: str, status: str, *, applied_at: str = ""
