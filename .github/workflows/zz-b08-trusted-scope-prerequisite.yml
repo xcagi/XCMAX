@@ -127,6 +127,14 @@ jobs:
           PY
           git reset --hard "$trusted_base"
 
+      - name: Regenerate capability outputs after catalog update
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 '成都修茈科技有限公司/scripts/build_capability_center.py'
+          python3 '成都修茈科技有限公司/scripts/build_capability_center.py' --check
+          git diff --check
+
       - name: Record exact maintenance growth and run preflight
         working-directory: FHD
         shell: bash
@@ -152,7 +160,7 @@ jobs:
           test "${#changed[@]}" -ge 2
           for path in "${changed[@]}"; do
             case "$path" in
-              FHD/config/ci_test_scopes.json|FHD/metrics/line_baseline.json|FHD/CHANGELOG.md|FHD/capabilities/*|成都修茈科技有限公司/capabilities/*|成都修茈科技有限公司/data/capabilities.json)
+              FHD/config/ci_test_scopes.json|FHD/metrics/line_baseline.json|FHD/CHANGELOG.md|FHD/capabilities/*|成都修茈科技有限公司/capabilities/*|成都修茈科技有限公司/data/capabilities.json|成都修茈科技有限公司/data/capabilities/*)
                 ;;
               *)
                 echo "::error::Unexpected prerequisite path: $path"
