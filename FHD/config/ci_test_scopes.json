@@ -117,8 +117,28 @@
         "FHD/tests/test_application/test_loop_observation.py",
         "FHD/tests/test_application/test_observation_*.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
-        "FHD/tests/domain/test_hierarchical_plan.py",
-        "FHD/tests/test_agent_runtime_hierarchy_integration.py"
+        "FHD/tests/test_application/test_plan_revision*.py",
+        "FHD/tests/test_application/test_redecomposition_decisions.py"
+      ]
+    },
+    {
+      "name": "plan-graph-failure-continuity",
+      "reason": "PlanGraph admission, LangGraph failure isolation, routing and checkpoints share authoritative tool policies and settled results; verify schema admission, preserved progress and suspended or unknown outcomes.",
+      "paths": [
+        "FHD/app/infrastructure/workflow/langgraph_construction.py",
+        "FHD/app/infrastructure/workflow/langgraph_execution.py",
+        "FHD/app/application/workflow/planning_graph_policy.py"
+      ],
+      "backend": [
+        "FHD/tests/application/test_plan_graph_execution_contract.py",
+        "FHD/tests/test_application/test_workflow_checkpoint.py",
+        "FHD/tests/test_application/test_workflow_checkpoint_db.py",
+        "FHD/tests/langgraph_absorption/test_langgraph_runtime_contract.py",
+        "FHD/tests/test_workflow_langgraph_dependency.py",
+        "FHD/tests/test_application/test_planner_component_boundaries.py",
+        "FHD/tests/test_application/test_tool_schema_execution_contract.py",
+        "FHD/tests/test_application/test_goal_review_boundaries.py",
+        "FHD/tests/test_application/test_clarification_schema_inputs.py"
       ]
     },
     {
@@ -326,7 +346,11 @@
         "FHD/mods/_employees/*-full-read-employee/*",
         "FHD/mods/_employees/excel-generate-employee/*",
         "FHD/mods/_employees/excel-qc-employee/*",
-        "FHD/mods/_employees/excel-template-write-employee/*"
+        "FHD/mods/_employees/excel-template-write-employee/*",
+        "FHD/app/application/shipment_excel_elt_app_service.py",
+        "FHD/app/application/shipment_excel_elt_fingerprint_store.py",
+        "FHD/app/fastapi_routes/domains/excel/excel_extract_shipment.py",
+        "FHD/app/infrastructure/auth/shipment_elt_access_gate.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_elt*.py",
@@ -367,7 +391,10 @@
         "FHD/tests/test_mods/test_excel_qc_preservation.py",
         "FHD/tests/test_mods/test_office_reader_model_egress.py",
         "FHD/tests/test_routes/test_employee_application_boundary.py",
-        "FHD/tests/test_routes/test_mobile_employee_authority.py"
+        "FHD/tests/test_routes/test_mobile_employee_authority.py",
+        "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
+        "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
+        "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py"
       ]
     },
     {

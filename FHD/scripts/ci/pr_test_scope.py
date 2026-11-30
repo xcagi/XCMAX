@@ -1,4 +1,4 @@
-"""Bind PR test scopes to the actual merge trees; unknown paths fail closed."""
+"""Bind affected tests to actual PR merges or push events; unknown paths fail closed."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 CATALOG = "FHD/config/ci_test_scopes.json"
 FLOOR = "FHD/config/business_contract_floor.json"
+CONTRACTS = "FHD/config/business_contracts.json"
 EVIDENCE_SOURCE = [
     "scripts/dev/change_classifier.py",
     "FHD/scripts/ci/pr_test_scope.py",
@@ -38,13 +40,64 @@ def matches(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
-def build_scope(root: Path, source: str, head: str) -> dict:
+def scope_required() -> bool:
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    return event == "pull_request" or (
+        event == "push" and not os.environ.get("GITHUB_REF", "").startswith("refs/tags/")
+    )
+
+
+def push_identity(root: Path, source: str) -> dict:
+    """Use the delivered before/after facts, never a caller-selected narrower base."""
+    event_file = os.environ.get("GITHUB_EVENT_PATH", "")
+    if not event_file or not Path(event_file).is_file() or Path(event_file).is_symlink():
+        raise ValueError("push scope requires the original GitHub event file")
+    event = json.loads(Path(event_file).read_text())
+    before, after, ref = (event.get(key, "") for key in ("before", "after", "ref"))
+    if any(
+        not isinstance(value, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", value)
+        or int(value, 16) == 0
+        for value in (before, after)
+    ):
+        raise ValueError("push scope requires nonzero original before/after commits")
+    if any(event.get(key) is not False for key in ("created", "deleted", "forced")):
+        raise ValueError("push scope requires an existing branch and a non-forced update")
+    if after != source or os.environ.get("GITHUB_SHA") != source:
+        raise ValueError("push after differs from the tested source")
+    if (
+        not isinstance(ref, str)
+        or not ref.startswith("refs/heads/")
+        or ref != os.environ.get("GITHUB_REF")
+    ):
+        raise ValueError("push ref differs from the delivered branch")
+    repository = event.get("repository", {}).get("full_name")
+    if not repository or repository != os.environ.get("GITHUB_REPOSITORY"):
+        raise ValueError("push repository differs from the delivered repository")
+    try:
+        git(root, "cat-file", "-e", f"{before}^{{commit}}")
+        git(root, "merge-base", "--is-ancestor", before, source)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            "push before is missing or is not an ancestor of the tested source"
+        ) from exc
+    return {"before": before, "after": after, "ref": ref, "repository": repository}
+
+
+def build_scope(root: Path, source: str, head: str = "") -> dict:
     if git(root, "rev-parse", "HEAD").decode().strip() != source:
         raise ValueError("scope source differs from the tested checkout")
-    parents = git(root, "show", "-s", "--format=%P", source).decode().split()
-    if len(parents) != 2 or parents[1] != head:
-        raise ValueError("PR scope requires the actual two-parent merge and original head")
-    base = parents[0]
+    push = None
+    if os.environ.get("GITHUB_EVENT_NAME") == "push":
+        if head:
+            raise ValueError("push scope must not use a PR head or caller-selected base")
+        push = push_identity(root, source)
+        base, head = push["before"], source
+    else:
+        parents = git(root, "show", "-s", "--format=%P", source).decode().split()
+        if len(parents) != 2 or parents[1] != head:
+            raise ValueError("PR scope requires the actual two-parent merge and original head")
+        base = parents[0]
     tracked = set(git(root, "ls-tree", "-rz", "--name-only", source).decode().split("\0")) - {""}
     base_tracked = set(git(root, "ls-tree", "-rz", "--name-only", base).decode().split("\0")) - {""}
     changed = sorted(
@@ -57,13 +110,13 @@ def build_scope(root: Path, source: str, head: str) -> dict:
     )
     if CATALOG not in base_tracked:
         raise ValueError(
-            f"trusted scope catalog absent from first parent {base}: {CATALOG}; "
+            f"trusted scope catalog absent from base {base}: {CATALOG}; "
             "independent mainline approval is required"
         )
     catalog_bytes = git(root, "show", f"{base}:{CATALOG}")
     catalog = json.loads(catalog_bytes)
     if catalog.get("schema") != 1 or not changed:
-        raise ValueError("invalid scope catalog or empty merge change")
+        raise ValueError("invalid scope catalog or empty source change")
     if len({group["name"] for group in catalog["groups"]}) != len(catalog["groups"]):
         raise ValueError("duplicate scope group")
     tests: dict[str, set[str]] = {"backend": set(), "frontend": set(), "mobile": set()}
@@ -77,8 +130,8 @@ def build_scope(root: Path, source: str, head: str) -> dict:
             and Path(name).name.startswith("test_")
             and name.endswith(".py")
             else "frontend"
-            if name.startswith("FHD/frontend/")
-            and any(ending in name for ending in (".test.", ".spec."))
+            if name.startswith(("FHD/frontend/src/", "FHD/frontend/tests/"))
+            and name.endswith((".test.js", ".test.ts"))
             else "mobile"
             if name.startswith("FHD/mobile-flutter-poc/test/") and name.endswith("_test.dart")
             else ""
@@ -91,7 +144,7 @@ def build_scope(root: Path, source: str, head: str) -> dict:
         if not reasons[name]:
             uncovered.append(name)
     if uncovered:
-        raise ValueError("unmapped PR paths: " + ", ".join(uncovered))
+        raise ValueError("unmapped changed paths: " + ", ".join(uncovered))
     for group in catalog["groups"]:
         if group["name"] in active_groups:
             for lane in tests:
@@ -104,10 +157,18 @@ def build_scope(root: Path, source: str, head: str) -> dict:
                     tests[lane].update(path for path in tracked if matches(path, patterns))
     required_backend_nodes = set()
     if tests["backend"]:
-        # A PR cannot delete or narrow a merge-required business negative control.
+        # Neither a PR nor a push can narrow an original required business scenario.
         for revision in (base, source):
             floor = json.loads(git(root, "show", f"{revision}:{FLOOR}"))
-            for node in floor["required_tests"].values():
+            contracts = json.loads(git(root, "show", f"{revision}:{CONTRACTS}"))
+            nodes = set(floor["required_tests"].values())
+            nodes.update(
+                node
+                for item in contracts["contracts"]
+                if item["scenario_id"] in floor["required_tests"]
+                for node in item["tests"]
+            )
+            for node in nodes:
                 required_backend_nodes.add(node)
                 filename = "FHD/" + node.split("::", 1)[0]
                 if filename not in tracked:
@@ -125,6 +186,7 @@ def build_scope(root: Path, source: str, head: str) -> dict:
                 if lane == "backend"
                 else name.startswith("FHD/frontend/src/")
                 and name not in tests[lane]
+                and not name.endswith(".d.ts")
                 and name.endswith((".js", ".jsx", ".ts", ".tsx", ".vue"))
                 if lane == "frontend"
                 else name.startswith("FHD/mobile-flutter-poc/lib/") and name.endswith(".dart")
@@ -139,6 +201,8 @@ def build_scope(root: Path, source: str, head: str) -> dict:
     files = {name for names in tests.values() for name in names}
     files.add(CATALOG)
     files.add(FLOOR)
+    if tests["backend"]:
+        files.add(CONTRACTS)
     files.update(name for name in tracked if matches(name, EVIDENCE_SOURCE))
     files.update("FHD/" + name for name in lanes["backend"]["coverage"])
     files.update("FHD/frontend/" + name for name in lanes["frontend"]["coverage"])
@@ -171,7 +235,8 @@ def build_scope(root: Path, source: str, head: str) -> dict:
     }
     return {
         "schema": 1,
-        "measurement": "pr-scope",
+        "measurement": "push-scope" if push else "pr-scope",
+        **({"push": push} if push else {}),
         "source_sha": source,
         "head_sha": head,
         "base_sha": base,
@@ -188,16 +253,20 @@ def build_scope(root: Path, source: str, head: str) -> dict:
 def read_scope(root: Path) -> dict | None:
     filename = os.environ.get("CI_TEST_SCOPE", "")
     if not filename:
-        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
-            raise ValueError("PR test scope is required; full-suite fallback is forbidden")
+        if scope_required():
+            raise ValueError("affected test scope is required; full-suite fallback is forbidden")
         return None
     path = Path(filename)
     if path.is_symlink():
-        raise ValueError("indirect PR test scope")
+        raise ValueError("indirect test scope")
     data = json.loads(path.read_text())
-    expected = build_scope(root, data["source_sha"], data["head_sha"])
+    expected = build_scope(
+        root,
+        data["source_sha"],
+        "" if data.get("measurement") == "push-scope" else data["head_sha"],
+    )
     if data != expected:
-        raise ValueError("PR test scope differs from the actual source/base mapping")
+        raise ValueError("test scope differs from the actual source/base mapping")
     for name, expected_hash in data["source_files"].items():
         source = root / name
         if source.is_symlink() or hashlib.sha256(source.read_bytes()).hexdigest() != expected_hash:
@@ -209,7 +278,7 @@ def scoped_coverage(root: Path, data: dict, lane: str, report: Path) -> dict:
     """Check the existing numeric floors, without claiming or recording global coverage."""
     files = data["lanes"][lane]["coverage"]
     result = {
-        "measurement": "pr-scope",
+        "measurement": data["measurement"],
         "scope_sha256": fingerprint(data),
         "source_sha": data["source_sha"],
         "files": files,
@@ -267,7 +336,7 @@ def scoped_coverage(root: Path, data: dict, lane: str, report: Path) -> dict:
     for key, (covered, total) in counts.items():
         measured[key] = 100.0 * covered / total if total else None
         if total and measured[key] < floors[key]:
-            raise ValueError(f"PR scope {lane} {key} coverage {measured[key]:.2f} < {floors[key]}")
+            raise ValueError(f"scope {lane} {key} coverage {measured[key]:.2f} < {floors[key]}")
     return {**result, "status": "passed", "floors": floors, "measured": measured}
 
 
@@ -385,7 +454,7 @@ def run_mobile(root: Path, scope: dict | None, output: Path) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     (output / "pr-test-scope.json").write_text(json.dumps(scope, sort_keys=True) + "\n")
     result = {
-        "measurement": "pr-scope",
+        "measurement": scope["measurement"],
         "scope_sha256": fingerprint(scope),
         "source_sha": scope["source_sha"],
         "run_id": os.environ.get("GITHUB_RUN_ID"),
@@ -447,14 +516,18 @@ def main() -> None:
             data = outputs
         elif args.command == "coverage":
             if data is None:
-                raise ValueError("scoped coverage requires a verified PR scope")
+                raise ValueError("scoped coverage requires a verified test scope")
             data = scoped_coverage(args.root, data, args.lane, args.report)
             if args.output:
                 args.output.write_text(json.dumps(data, indent=2) + "\n")
         elif args.command == "run-mobile":
             data = run_mobile(args.root, data, args.output)
         elif args.lane and data:
-            data = {**data["lanes"][args.lane], "sha256": fingerprint(data)}
+            data = {
+                **data["lanes"][args.lane],
+                "sha256": fingerprint(data),
+                "measurement": data["measurement"],
+            }
     print(json.dumps(data, sort_keys=True))
 
 
