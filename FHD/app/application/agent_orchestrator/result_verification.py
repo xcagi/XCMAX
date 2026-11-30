@@ -452,7 +452,18 @@ def _accepted_report_valid(run: AgentRun, step: AgentStep, call: ToolCall) -> bo
         return bool(
             report.get("status") in ACCEPTED_STATUSES
             and report.get("accepted") is True
-            and _binding_valid(
+            and verification_report_bound(run, step, call)
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def verification_report_bound(run: AgentRun, step: AgentStep, call: ToolCall) -> bool:
+    """Validate the original report's binding without asserting goal acceptance."""
+    report = call.metadata.get("verification") or {}
+    try:
+        return bool(
+            _binding_valid(
                 run,
                 step,
                 call,

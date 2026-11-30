@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -140,3 +141,38 @@ def test_frontend_useAgentRunEvents_strings_exist_in_ssot():
 
     missing = event_strings - ar_types
     assert not missing, f"useAgentRunEvents.ts 中以下字符串未登记在 agent_run 流: {sorted(missing)}"
+
+
+def test_dependency_producers_are_registered_in_agent_run_stream():
+    """Check actual literal/conditional dependency emit sites against the shared contract."""
+    import runpy
+
+    registered = runpy.run_path(str(DERIVED_PY))["AGENT_RUN_EVENT_TYPES"]
+    producers = (
+        "orchestrator.py",
+        "dependency_runtime.py",
+        "dependency_recovery.py",
+        "plan_revision.py",
+        "resource_claims.py",
+        "step_execution.py",
+        "compensation.py",
+    )
+    emitted: set[str] = set()
+    for name in producers:
+        source = FHD / "app" / "application" / "agent_orchestrator" / name
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_event"
+                and node.args
+            ):
+                emitted.update(
+                    value.value
+                    for value in ast.walk(node.args[0])
+                    if isinstance(value, ast.Constant)
+                    and isinstance(value.value, str)
+                    and value.value.startswith(("workflow.", "resource.", "compensation."))
+                )
+    assert emitted, "No dependency event producers were scanned"
+    assert emitted <= registered, sorted(emitted - registered)

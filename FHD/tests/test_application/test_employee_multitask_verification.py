@@ -120,6 +120,8 @@ def actual_children(tmp_path, monkeypatch, customers_db, signed_handoff_actor):
 
 
 def _host_case(env, task_id, operation, **payload):
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.resource_claims import admit_resources
     from app.application.agent_orchestrator.result_verification import freeze_verification_contract
     from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
@@ -141,15 +143,24 @@ def _host_case(env, task_id, operation, **payload):
         task_id=task_id,
         employee_id=env.employees[0],
         node_id=case.step.node_id,
+        call_id=case.call.call_id,
+        input_sha256=canonical_hash(case.call.params),
         workspace_root=str(env.workspace),
         workspace_path=str(env.workspace),
     )
     case.run.metadata["runtime_context"] = copy.deepcopy(case.context)
     apply_task_context(case.run, case.context)
-    freeze_verification_contract(
-        case.run, case.step, case.call, get_tool_action_spec("employee", "execute"), case.context
+    case.run.status = case.step.status = "running"
+    case.step.started_at = case.call.started_at
+    case.step.attempt_count = case.call.metadata["attempt_count"] = 1
+    spec = get_tool_action_spec("employee", "execute")
+    freeze_verification_contract(case.run, case.step, case.call, spec, case.context)
+    case.repository = env.repository()
+    case.repository.save(case.run)
+    admission = admit_resources(
+        case.repository, case.run, case.call, spec, runtime_context=case.context
     )
-    env.repository().save(case.run)
+    assert admission["admitted"], admission
     return case
 
 
@@ -164,19 +175,118 @@ def _native_request(target="employee-b", key="original-delegated-read"):
     }
 
 
+def _split_original_children(env, task_id):
+    split = env.original(
+        "split",
+        task_id=task_id,
+        children=[
+            {
+                "employee_id": "clerk",
+                "tool": "handoff_commit",
+                "params": _native_request(target, f"split-child-{index}"),
+            }
+            for index, target in enumerate(env.employees[1:])
+        ],
+    )
+    return split["task"]["child_task_ids"]
+
+
 def _execute_case(case):
+    from app.application.agent_orchestrator.result_verification import bind_execution_receipt
+    from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
     output = AgentToolExecutor().execute(case.step, runtime_context=case.context)
     assert output["success"] and output["data"]["business_success"], output
+    # The original host has admitted this call and the real child has returned.
+    # Persist its raw receipt before the separate tests invoke read-only verification.
+    stored = case.repository.get(case.run.run_id)
+    assert stored is not None
+    case.run = stored
+    case.step = next(step for step in stored.steps if step.step_id == case.call.step_id)
+    case.call = next(call for call in stored.tool_calls if call.call_id == case.call.call_id)
+    case.step.status = case.call.status = "completed"
+    case.step.output = copy.deepcopy(output)
+    case.call.output = copy.deepcopy(output)
+    case.step.finished_at = case.call.finished_at = utc_now_iso()
+    bind_execution_receipt(case.call)
+    case.repository.save(case.run)
     return output
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing", "run_id", "call_id", "step_id", "node_id", "input_sha256"]
+)
+def test_handoff_entry_retains_only_original_host_call_identity(monkeypatch, fault):
+    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.resource_claims import register_resource_child
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.workflow.workflow_types import PlanGraph
+    from tests.application.test_dependency_resource_delegation import _context, _wrapper
+
+    repository = InMemoryAgentRunRepository()
+    parent, call = _wrapper(repository)
+    context = {
+        **_context(parent, call, task_id=parent.run_id),
+        "run_id": parent.run_id,
+        "tenant_id": "model-tenant",
+        "_actor_authorization": {"model": "claim"},
+        "ai_cost_budget_units": 10**9,
+    }
+    if fault == "missing":
+        context = None
+    elif fault:
+        context[fault] = "unbound-original"
+    observed = []
+
+    def register_without_tool_io(*, user_id, message, plan, runtime_context):
+        child = AgentRun(user_id, message, status="running")
+        child.metadata.update(
+            runtime_context=runtime_context,
+            task_context={"task_id": runtime_context["task_id"]},
+        )
+        repository.save(child)
+        register_resource_child(repository, child)
+        observed.append(child)
+        return child
+
+    orchestrator = object.__new__(AgentOrchestrator)
+    orchestrator._repo = repository
+    monkeypatch.setattr(orchestrator, "start_run_from_plan", register_without_tool_io)
+    arguments = {
+        "employee_id": "child-employee",
+        "allowlist": ["business_db.read"],
+        "message": "Read the authorized original",
+        "plan": PlanGraph("handoff-contract", "Read the authorized original", nodes=[]),
+        "execution_context": context,
+    }
+    if fault:
+        with pytest.raises(PermissionError):
+            orchestrator.start_employee_handoff(parent, **arguments)
+        assert not observed
+        assert not repository.get(parent.run_id).tool_calls[0].metadata.get("resource_children")
+        return
+    child = orchestrator.start_employee_handoff(parent, **arguments)
+    saved = child.metadata["runtime_context"]
+    assert child.metadata["resource_parent"]["parent_call_id"] == call.call_id
+    assert saved["tenant_id"] == parent.metadata["runtime_context"]["tenant_id"]
+    assert saved["_actor_authorization"] is None
+    assert "ai_cost_budget_units" not in saved
+    assert saved["employee_tool_allowlist"] == ["business_db.read"]
 
 
 @pytest.mark.parametrize("operation", ["run_tools", "child_return", "chain"])
 def test_original_host_employee_results_verify_from_child_runs_without_replay(
     actual_children, monkeypatch, operation
 ):
+    from app.application.agent_orchestrator.orchestrator import (
+        _mark_prior_effects_for_reconciliation,
+    )
     from app.application.agent_orchestrator.result_verification import verify_step_result
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_call_effects,
+    )
     from tests.test_application.test_sales_verification_readback import verify
 
     env = actual_children
@@ -213,24 +323,25 @@ def test_original_host_employee_results_verify_from_child_runs_without_replay(
         }
     elif operation == "child_return":
         # Parent completion is determined by the original split's complete child set.
-        split = env.original(
-            "split",
-            task_id=task_id,
-            children=[
-                {
-                    "employee_id": "clerk",
-                    "tool": "handoff_commit",
-                    "params": _native_request(target, f"split-child-{index}"),
-                }
-                for index, target in enumerate(env.employees[1:])
-            ],
-        )
-        for child_id in split["task"]["child_task_ids"][:-1]:
+        child_ids = _split_original_children(env, task_id)
+        for child_id in child_ids[:-1]:
             previous = _host_case(env, child_id, operation)
             returned = _execute_case(previous)
-            assert verify(previous, returned)["accepted"] is False
+            report = verify(previous, returned)
+            assert report["accepted"] is False
+            assert report["code"] == "employee_parent_goal_pending"
+            assert verified_employee_call_effects(
+                previous.run, previous.call, set(previous.call.metadata["resource_children"])
+            )
+            # The original host stop remains intact. Settling this call's
+            # observed effects does not accept or restart the unfinished goal.
+            previous.run.status = "blocked"
+            assert _mark_prior_effects_for_reconciliation(
+                previous.run, "result_verification_required"
+            ) == [previous.step.step_id]
+            previous.repository.save(previous.run)
             early.append((previous, returned))
-        task_id = split["task"]["child_task_ids"][-1]
+        task_id = child_ids[-1]
     case = _host_case(env, task_id, operation, **arguments)
     output = _execute_case(case)
     original_ledger = ledger_path(env.workspace).read_bytes()
@@ -264,6 +375,90 @@ def test_original_host_employee_results_verify_from_child_runs_without_replay(
     assert {
         row.run_id: row.to_dict() for row in env.repository().list_recent(user_id="11", limit=100)
     } == runs
+
+
+def test_child_return_effect_proof_rejects_unknown_foreign_and_changed_originals(actual_children):
+    from app.application.agent_orchestrator.verification_multitask import (
+        verified_employee_call_effects,
+    )
+    from app.db.models.agent import AgentRunRecord
+    from tests.test_application.test_sales_verification_readback import verify
+
+    env = actual_children
+    parent_id = env.original("start", completion_condition="all_children_success")["task_id"]
+    task_id = _split_original_children(env, parent_id)[0]
+    case = _host_case(env, task_id, "child_return")
+    output = _execute_case(case)
+    report = verify(case, output)
+    assert report["accepted"] is False and report["code"] == "employee_parent_goal_pending"
+    child_ids = set(case.call.metadata["resource_children"])
+    assert verified_employee_call_effects(case.run, case.call, child_ids)
+    original_params, original_output = (
+        copy.deepcopy(case.call.params),
+        copy.deepcopy(case.call.output),
+    )
+
+    for fault in ("unknown", "input", "report", "registered_children", "scope", "model_flag"):
+        changed = copy.deepcopy(case.run)
+        call = next(item for item in changed.tool_calls if item.call_id == case.call.call_id)
+        if fault == "unknown":
+            call.output["execution"] = {"outcome": "unknown"}
+        elif fault == "input":
+            call.params["task_id"] = "another-original-task"
+        elif fault == "report":
+            call.metadata["verification"]["checks"][-1]["evidence"]["changed"] = True
+        elif fault == "registered_children":
+            call.metadata["resource_children"]["unobserved-child"] = {}
+        elif fault == "scope":
+            changed.metadata["runtime_context"]["tenant_id"] = "foreign"
+        else:
+            call.metadata.pop("verification")
+            call.output["effects_verified"] = True
+        assert not verified_employee_call_effects(
+            changed, call, set(call.metadata["resource_children"])
+        ), fault
+
+    ledger_bytes = ledger_path(env.workspace).read_bytes()
+    child_id = next(iter(child_ids))
+    with case.repository.transaction() as db:
+        row = db.get(AgentRunRecord, child_id)
+        saved_payload, saved_status = row.payload_json, row.status
+    for fault in ("parent_unknown", "parent_foreign", "hidden_attempt", "child_unknown"):
+        ledger = json.loads(ledger_bytes)
+        if fault == "parent_unknown":
+            ledger["tasks"][parent_id].update(
+                status="recovering", error_code="tool_outcome_unknown"
+            )
+        elif fault == "parent_foreign":
+            ledger["tasks"][parent_id]["tenant_id"] = "foreign"
+        elif fault == "hidden_attempt":
+            ledger["tool_calls"]["original-unsettled-attempt"] = {
+                "task_id": task_id,
+                "status": "recovering",
+                "outcome_unknown": True,
+            }
+        else:
+            with case.repository.transaction() as db:
+                row = db.get(AgentRunRecord, child_id)
+                payload = json.loads(row.payload_json)
+                payload["tool_calls"][0]["output"]["execution"] = {"outcome": "unknown"}
+                row.payload_json = json.dumps(payload)
+        ledger_path(env.workspace).write_text(json.dumps(ledger))
+        try:
+            observed = verify(case, output)
+            assert observed["accepted"] is False
+            assert observed["code"] != "employee_parent_goal_pending", fault
+            assert not verified_employee_call_effects(case.run, case.call, child_ids), fault
+        finally:
+            ledger_path(env.workspace).write_bytes(ledger_bytes)
+            with case.repository.transaction() as db:
+                row = db.get(AgentRunRecord, child_id)
+                row.payload_json, row.status = saved_payload, saved_status
+    restored = verify(case, output)
+    assert restored["accepted"] is False and restored["code"] == "employee_parent_goal_pending"
+    assert verified_employee_call_effects(case.run, case.call, child_ids)
+    assert case.call.params == original_params and case.call.output == original_output
+    assert ledger_path(env.workspace).read_bytes() == ledger_bytes
 
 
 @pytest.mark.parametrize(

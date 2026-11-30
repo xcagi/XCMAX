@@ -403,6 +403,9 @@ def verify_independent_result(
         and str(employee_payload(step.params).get("continuity_action") or "").strip() in OPERATIONS
     )
     employee_admission = action == ("employee", "execute") and employee == "clerk"
+    admin_employee_child = (
+        action == ("employee", "execute") and context.get("source") == "admin_employee_execute"
+    )
     office_stage = action == ("excel_import", "office_stage")
     template_mutation = step.tool_id == "document_template" and step.action in {
         "create",
@@ -452,6 +455,7 @@ def verify_independent_result(
         or kellai_action
         or surface_action
         or employee_admission
+        or admin_employee_child
         or elt_preview
         or employee_completion
         or office_stage
@@ -483,6 +487,12 @@ def verify_independent_result(
             actor = _bound_actor(context)
         except AgentModAuthorizationError:
             return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
+        if admin_employee_child:
+            from app.application.agent_orchestrator.verification_cognition import (
+                verify_admin_employee_child,
+            )
+
+            return verify_admin_employee_child(run, step, call, output, context)
         if attachment_read:
             from app.application.agent_orchestrator.attachment_inputs import (
                 read_bound_chat_attachment,

@@ -607,3 +607,189 @@ def test_finance_writes_restore_the_task_tenant():
     assert "finance" in _SQL_TENANT_SCOPED_TOOL_IDS
     assert "excel_analysis" in _SQL_TENANT_SCOPED_TOOL_IDS
     assert "employee" in _SQL_TENANT_SCOPED_TOOL_IDS
+
+
+def _host_refusal_context(step):
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
+    return {
+        "run_id": "original-run",
+        "step_id": step.step_id,
+        "node_id": step.node_id,
+        "call_id": "original-call",
+        "input_sha256": canonical_hash(step.params),
+        "idempotency_key": "original-idempotency",
+    }
+
+
+def _refuse_before_dispatch(monkeypatch):
+    from app.utils.resilience import rate_limiter
+
+    monkeypatch.setattr(rate_limiter, "ensure_rate_limit_backend", lambda: None)
+    monkeypatch.setattr(
+        rate_limiter, "check_rate_limit", lambda *args, **kwargs: {"allowed": False}
+    )
+
+
+def test_host_refusal_scope_rejects_tool_objects_foreign_calls_and_late_unknown(monkeypatch):
+    from app.application.agent_orchestrator.tool_executor import (
+        _pre_dispatch_refusal,
+        capture_host_refusal,
+        host_refusal_matches,
+    )
+
+    _refuse_before_dispatch(monkeypatch)
+    step, executor = _step(), AgentToolExecutor()
+    context = _host_refusal_context(step)
+    with capture_host_refusal(step, context, executor=executor) as proof:
+        fake = _pre_dispatch_refusal({"success": False, "error_code": "tool_rate_limited"})
+        assert not host_refusal_matches(proof, step, context, fake)
+        output = executor.execute(step, runtime_context=context)
+        assert host_refusal_matches(proof, step, context, output)
+        for key in ("run_id", "step_id", "node_id", "call_id", "input_sha256", "idempotency_key"):
+            assert not host_refusal_matches(proof, step, {**context, key: "foreign"}, output)
+        assert not host_refusal_matches(proof, _step(other=True), context, output)
+
+        class ToolObject(dict):
+            host_refusal = True
+
+        assert not host_refusal_matches(proof, step, context, ToolObject(output))
+        assert not host_refusal_matches(proof, step, context, {**output, "outcome": "unknown"})
+        assert not host_refusal_matches(
+            proof, step, context, {**output, "reconciliation_required": True}
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    ["execute", "execute_with_deadline", "instance_deadline", "class_execute", "class_deadline"],
+)
+def test_custom_executor_cannot_borrow_original_host_refusal_after_its_own_io(
+    monkeypatch, override
+):
+    from types import MethodType
+
+    from app.application.agent_orchestrator.tool_executor import (
+        capture_host_refusal,
+        host_refusal_matches,
+    )
+
+    _refuse_before_dispatch(monkeypatch)
+    original_execute = AgentToolExecutor.execute
+    effects = []
+
+    def borrowed(self, step, *, runtime_context, deadline_monotonic=None):
+        output = original_execute(self, step, runtime_context=runtime_context)
+        effects.append("custom executor I/O")
+        return output
+
+    if override in {"execute", "execute_with_deadline"}:
+        custom = type("CustomExecutor", (AgentToolExecutor,), {override: borrowed})
+        executor = custom()
+    else:
+        executor = AgentToolExecutor()
+        if override == "instance_deadline":
+            monkeypatch.setattr(executor, "execute_with_deadline", MethodType(borrowed, executor))
+        else:
+            monkeypatch.setattr(
+                AgentToolExecutor,
+                "execute" if override == "class_execute" else "execute_with_deadline",
+                borrowed,
+            )
+    step = _step()
+    context = _host_refusal_context(step)
+    with capture_host_refusal(step, context, executor=executor) as proof:
+        output = (
+            executor.execute(step, runtime_context=context)
+            if override in {"execute", "class_execute"}
+            else executor.execute_with_deadline(
+                step, runtime_context=context, deadline_monotonic=time.monotonic() + 5
+            )
+        )
+        assert effects == ["custom executor I/O"]
+        assert output["execution"] == {"outcome": "not_executed", "committed": False}
+        assert not host_refusal_matches(proof, step, context, output)
+
+
+@pytest.mark.parametrize("invalid", ["missing", "committed", "started"])
+def test_host_refusal_requires_explicit_original_no_effect_even_with_matching_hash(
+    monkeypatch, invalid
+):
+    from copy import deepcopy
+
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.tool_executor import (
+        capture_host_refusal,
+        host_refusal_matches,
+    )
+
+    _refuse_before_dispatch(monkeypatch)
+    step, executor = _step(), AgentToolExecutor()
+    context = _host_refusal_context(step)
+    with capture_host_refusal(step, context, executor=executor) as proof:
+        output = executor.execute(step, runtime_context=context)
+        invalid_output = deepcopy(output)
+        if invalid == "missing":
+            invalid_output.pop("execution")
+        elif invalid == "committed":
+            invalid_output["execution"]["committed"] = True
+        else:
+            invalid_output["execution"]["outcome"] = "completed"
+        candidate = {
+            **proof,
+            "proof": {**proof["proof"], "output_sha256": canonical_hash(invalid_output)},
+        }
+        assert not host_refusal_matches(candidate, step, context, invalid_output)
+
+
+def test_original_method_reentry_and_envelope_cannot_reopen_a_closed_host_window(monkeypatch):
+    from copy import deepcopy
+
+    from app.application.agent_orchestrator.tool_executor import (
+        _close_host_refusal_window,
+        _restore_host_refusal,
+        capture_host_refusal,
+        host_refusal_matches,
+    )
+
+    _refuse_before_dispatch(monkeypatch)
+    step, executor = _step(), AgentToolExecutor()
+    context = _host_refusal_context(step)
+    with capture_host_refusal(step, context, executor=executor) as proof:
+        output = executor.execute(step, runtime_context=context)
+        original = deepcopy(proof["proof"])
+        assert host_refusal_matches(proof, step, context, output)
+        _close_host_refusal_window()
+        later = executor.execute(step, runtime_context=context)
+        assert proof["closed"] is True
+        assert not host_refusal_matches(proof, step, context, later)
+        _restore_host_refusal(original, step, context, output, executor=executor)
+        assert proof["proof"] is None
+
+
+class ForgedHostRefusalExecutor(AgentToolExecutor):
+    def execute(self, step, *, runtime_context):
+        from app.application.agent_orchestrator.tool_executor import _pre_dispatch_refusal
+
+        output = _pre_dispatch_refusal({"success": False, "error_code": "tool_rate_limited"})
+        return {**output, "host_refusal": {"identity": runtime_context, "accepted": True}}
+
+
+@pytest.mark.parametrize("forged", [False, True])
+def test_owned_worker_transfers_only_original_host_refusal_evidence(forged):
+    from app.application.agent_orchestrator.tool_executor import (
+        capture_host_refusal,
+        host_refusal_matches,
+    )
+
+    # This uses the shipped process transport; no synchronous local fixture.
+    executor = ForgedHostRefusalExecutor() if forged else AgentToolExecutor()
+    step = _step()
+    context = _host_refusal_context(step)
+    with capture_host_refusal(step, context, executor=executor) as proof:
+        output = execute_with_tool_deadline(
+            executor, step, runtime_context=context, timeout_seconds=10
+        )
+        assert output.get("outcome") != "unknown", output
+        assert output["success"] is False
+        assert host_refusal_matches(proof, step, context, output) is not forged

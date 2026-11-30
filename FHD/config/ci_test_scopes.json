@@ -125,6 +125,7 @@
       "name": "plan-graph-failure-continuity",
       "reason": "PlanGraph admission, dependency data contracts, resource-constrained scheduling and LangGraph routing/checkpoints share authoritative tool policies and settled results; verify typed state, concurrency, preserved progress and unknown outcomes.",
       "paths": [
+        "FHD/app/infrastructure/workflow/checkpoint_bridge.py",
         "FHD/app/infrastructure/workflow/langgraph_construction.py",
         "FHD/app/infrastructure/workflow/langgraph_execution.py",
         "FHD/app/application/workflow/planning_graph_policy.py",
@@ -152,7 +153,9 @@
         "FHD/tests/test_application/test_workflow_plan_store.py",
         "FHD/tests/test_di/test_workflow_composition.py",
         "FHD/tests/application/test_dependency_*.py",
-        "FHD/tests/application/test_ready_batch_optimizer.py"
+        "FHD/tests/application/test_ready_batch_optimizer.py",
+        "FHD/tests/test_infrastructure/test_checkpoint_bridge.py",
+        "FHD/tests/test_application/test_native_task_recovery.py"
       ]
     },
     {
@@ -198,6 +201,8 @@
         "FHD/scripts/ci/backend_shard*.py",
         "FHD/scripts/ci/frontend_shard*.mjs",
         "FHD/scripts/ci/pr_test_scope.py",
+        "FHD/scripts/ci/trusted_backend_controls.py",
+        "FHD/scripts/dev/check_business_contract_evidence.py",
         "FHD/scripts/ci/para_pr_integration.py",
         "FHD/config/ci_test_scopes.json",
         "scripts/dev/change_classifier.py",
@@ -219,6 +224,7 @@
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
         "FHD/tests/test_ci/test_pr_test_scope.py",
+        "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_ci/test_para_pr_integration.py",
         "FHD/tests/release_gate/test_para_nightly_release.py",
         "FHD/tests/test_ci/test_business_contract_evidence.py",
@@ -428,6 +434,7 @@
         "FHD/app/infrastructure/llm/client.py",
         "FHD/app/infrastructure/llm/invoke.py",
         "FHD/app/infrastructure/llm/model_*.py",
+        "FHD/app/infrastructure/llm/response_completion.py",
         "FHD/app/infrastructure/llm/structured_output.py",
         "FHD/app/infrastructure/llm/token_estimator.py"
       ],
@@ -649,6 +656,29 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_register_workflow_employee_catalog.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
+      ]
+    },
+{
+      "name": "xiaox-goal-review-shared-fixture",
+      "reason": "The shared goal-review fixture feeds the original verifier, repair, loop-observation and forward-recovery consumers; scope them from the trusted mainline catalog before any candidate reuses it, keeping every existing assertion.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_goal_review.py"
+      ],
+      "backend": [
+        "FHD/tests/test_agent_runtime_hierarchy_integration.py",
+        "FHD/tests/test_application/test_goal_review_repair.py",
+        "FHD/tests/test_application/test_goal_review_repair_recovery.py",
+        "FHD/tests/test_application/test_goal_review_segments.py",
+        "FHD/tests/test_application/test_loop_observation.py",
+        "FHD/tests/test_application/test_model_quality_feedback.py",
+        "FHD/tests/test_application/test_react_progress_contract.py",
+        "FHD/tests/test_application/test_run_trace_quality.py",
+        "FHD/tests/test_application/test_xiaox_forward_repair.py",
+        "FHD/tests/test_application/test_xiaox_goal_source_evidence.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
+        "FHD/tests/test_application/test_xiaox_runtime.py",
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
       ]
     }
   ]

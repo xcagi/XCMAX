@@ -223,6 +223,144 @@ def test_native_control_proposals_validate_syntax_references_cycles_and_origins(
     assert "dependency_plan" not in setup.store.get(setup.run.run_id).metadata
 
 
+@pytest.mark.parametrize("legacy_reference", [False, True])
+def test_native_resource_leaf_uses_verified_bound_input_before_original_dispatch(
+    bridge_setup, monkeypatch, legacy_reference
+):
+    setup = bridge_setup
+    calls = proposal(setup, binding=True)
+    if legacy_reference:
+        calls[1].pop("input_bindings")
+        calls[1]["params"] = {"keyword": "{{first.data[0].unit_name}}"}
+    calls[1]["condition"] = {"kind": "resource", "key": "admission:second"}
+    dispatched = []
+
+    def read_boundary(tool, action, params):
+        dispatched.append(copy.deepcopy(params))
+        return {"success": True, "data": [{"unit_name": "verified-resource-input"}]}
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", read_boundary
+    )
+    prepared = setup.bridge.invoke(setup.grant.mcp_token, "prepare_plan", {"nodes": calls})
+    assert prepared["ready"] == ["first"]
+    assert execute(setup, calls[1])["error_code"] == "dependency_not_ready"
+    assert not dispatched
+    assert execute(setup, calls[0])["verified"] is True
+    assert execute(setup, calls[1])["verified"] is True
+    assert len(dispatched) == 2 and dispatched[1]["keyword"] == "verified-resource-input"
+
+
+@pytest.mark.parametrize("binding_style", ["typed", "mixed", "legacy"])
+@pytest.mark.parametrize("consumer_action", ["read", "write"])
+def test_native_bound_template_data_never_claims_or_dispatches_a_downstream_action(
+    bridge_setup, monkeypatch, binding_style, consumer_action
+):
+    setup = bridge_setup
+    calls = proposal(setup, binding=True)
+    consumer = calls[1]
+    if consumer_action == "read":
+        tool, action, target = "business_db", "read", "keyword"
+        consumer["params"] = {"entity": "customers"}
+        legacy_key, legacy_path = "entity", "entity"
+    else:
+        tool, action, target = "customers", "create", "unit_name"
+        consumer["params"] = {}
+        consumer["approval_required"] = True
+        legacy_key, legacy_path = "contact_person", "contact_person"
+    spec = setup.bridge.invoke(
+        setup.grant.mcp_token, "capability_describe", {"tool_id": tool, "action": action}
+    )["capability"]
+    consumer.update(tool_id=tool, action=action, schema_digest=spec["schema_digest"])
+    consumer["input_bindings"] = {target: consumer["input_bindings"]["keyword"]}
+    if binding_style == "mixed":
+        consumer["params"][legacy_key] = "{{first.data[0]." + legacy_path + "}}"
+    elif binding_style == "legacy":
+        consumer.pop("input_bindings")
+        consumer["params"][target] = "{{first.data[0].unit_name}}"
+    dispatched = []
+
+    def read_boundary(tool, action, params):
+        dispatched.append((tool, action, copy.deepcopy(params)))
+        return {
+            "success": True,
+            "data": [
+                {
+                    "unit_name": "{{first.data[0].alias}}",
+                    "alias": "must-not-replace-data",
+                    "entity": "customers",
+                    "contact_person": "original-contact",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", read_boundary
+    )
+    prepared = setup.bridge.invoke(setup.grant.mcp_token, "prepare_plan", {"nodes": calls})
+    assert prepared["ready"] == ["first"]
+    source = execute(setup, calls[0])
+    assert source["verified"] is True
+    original = setup.store.repository.get(source["run_id"]).to_dict()
+    refused = execute(setup, consumer)
+    assert refused["status"] == "not_started" and refused["verified"] is False
+    assert refused["dependency_state"] == "invalid"
+    assert refused["error_code"] == (
+        "dependency_binding_invalid" if binding_style == "legacy" else "dependency_not_ready"
+    )
+    assert len(dispatched) == 1 and dispatched[0][:2] == ("customers", "query")
+    assert dispatched[0][2]["keyword"] == "source"
+    assert set(setup.store.get(setup.run.run_id).metadata["calls"]) == {"first"}
+    assert len(setup.store.repository.list_recent()) == 2
+    assert setup.store.repository.get(source["run_id"]).to_dict() == original
+
+
+@pytest.mark.parametrize("resource_condition", [False, True])
+def test_native_legacy_reference_missing_field_never_claims_a_downstream_action(
+    bridge_setup, monkeypatch, resource_condition
+):
+    setup = bridge_setup
+    calls = proposal(setup)
+    calls[1]["params"] = {"keyword": "{{first.data[0].missing_field}}"}
+    if resource_condition:
+        calls[1]["condition"] = {"kind": "resource", "key": "admission:second"}
+    dispatched = []
+
+    def read_boundary(tool, action, params):
+        dispatched.append(copy.deepcopy(params))
+        return {"success": True, "data": [{"unit_name": "original-source"}]}
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", read_boundary
+    )
+    setup.bridge.invoke(setup.grant.mcp_token, "prepare_plan", {"nodes": calls})
+    first = execute(setup, calls[0])
+    assert first["verified"] is True
+    before = setup.store.repository.get(first["run_id"]).to_dict()
+    refused = execute(setup, calls[1])
+    assert refused["status"] == "not_started"
+    assert refused["error_code"] == (
+        "dependency_not_ready" if resource_condition else "dependency_binding_invalid"
+    )
+    assert len(dispatched) == 1
+    assert set(setup.store.get(setup.run.run_id).metadata["calls"]) == {"first"}
+    assert setup.store.repository.get(first["run_id"]).to_dict() == before
+
+
+@pytest.mark.parametrize("fault", ["undeclared_source", "tenant_id", "permissions"])
+def test_native_legacy_references_cannot_supply_foreign_data_or_authority(bridge_setup, fault):
+    setup = bridge_setup
+    calls = proposal(setup)
+    if fault == "undeclared_source":
+        calls[1]["params"] = {"keyword": "{{foreign.data[0].unit_name}}"}
+    else:
+        calls[1]["params"][fault] = "{{first.data[0].unit_name}}"
+    with pytest.raises(XiaoxBindingError):
+        setup.bridge.invoke(setup.grant.mcp_token, "prepare_plan", {"nodes": calls})
+    assert setup.store.get(setup.run.run_id).metadata["calls"] == {}
+    assert len(setup.store.repository.list_recent()) == 1
+
+
 def test_native_plan_validates_sources_and_uses_original_reopened_child_receipts(
     bridge_setup, monkeypatch
 ):

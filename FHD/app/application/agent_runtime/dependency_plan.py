@@ -15,7 +15,6 @@ from pydantic import ValidationError
 from app.application.workflow.dependency_contracts import (
     DependencyEvidence,
     DependencyVerdict,
-    bind_inputs,
     control_predecessors,
     dependency_evidence_key,
     evaluate_control_dependencies,
@@ -256,7 +255,10 @@ def prepare_dependency_plan(bridge: Any, binding: Any, arguments: dict[str, Any]
 
 
 def dependency_plan_observations(bridge: Any, binding: Any) -> dict[str, Any]:
-    from app.application.agent_orchestrator.dependency_runtime import dependency_context
+    from app.application.agent_orchestrator.dependency_runtime import (
+        dependency_context,
+        resource_dependency_evidence,
+    )
     from app.application.agent_orchestrator.result_verification import verified_step_output
     from app.infrastructure.xiaox.binding import XiaoxBindingError, canonical_digest
     from app.infrastructure.xiaox.receipts import read_call_receipt
@@ -272,7 +274,7 @@ def dependency_plan_observations(bridge: Any, binding: Any) -> dict[str, Any]:
     # the graph. Child action verification remains owned by the original child.
     observed = copy.deepcopy(binding.run)
     observed.metadata["plan"] = plan_to_dict(plan)
-    facts = dependency_context(observed, bridge.store.repository)
+    facts = dependency_context(observed, bridge.store.repository, include_resources=False)
     facts["statuses"] = {node.node_id: "pending" for node in plan.nodes}
     facts["outputs"], facts["output_versions"] = {}, {}
     receipts = {}
@@ -300,7 +302,7 @@ def dependency_plan_observations(bridge: Any, binding: Any) -> dict[str, Any]:
             continue
         if child.status == "completed" and receipt.get("verified") is not True:
             state = facts["statuses"][node.node_id] = "unknown"
-        child_facts = dependency_context(child, bridge.store.repository)
+        child_facts = dependency_context(child, bridge.store.repository, include_resources=False)
         for record in child_facts["evidence"].values():
             if record.kind in {"approval", "artifact"} and record.source == child.steps[0].node_id:
                 key = dependency_evidence_key(record.kind, node.node_id, record.key)
@@ -328,6 +330,9 @@ def dependency_plan_observations(bridge: Any, binding: Any) -> dict[str, Any]:
         facts["evidence"][key] = DependencyEvidence(
             "verification", "result", facts["scope"], child.run_id, node.node_id, version
         )
+    facts["evidence"].update(
+        resource_dependency_evidence(binding.run, bridge.store.repository, plan, facts)
+    )
     decisions, control_evidence = {}, {}
     # This is the same bounded predicate propagation as the graph scheduler;
     # it performs no execution and never creates a call for a skipped node.
@@ -498,5 +503,24 @@ def guard_prepared_action(
             },
             digest,
         )
-    params = bind_inputs(node, facts["outputs"], output_versions=facts["output_versions"])
+    from app.application.agent_orchestrator.dependency_runtime import bind_dependency_inputs
+    from app.application.workflow.dependency_contracts import DependencyBindingError
+
+    try:
+        params = bind_dependency_inputs(
+            node, facts, bridge.authorized_action_spec(binding, arguments)
+        )
+    except DependencyBindingError as exc:
+        return (
+            arguments,
+            {
+                "success": False,
+                "verified": False,
+                "status": "not_started",
+                "error_code": "dependency_binding_invalid",
+                "dependency_state": "invalid",
+                "message": str(exc),
+            },
+            digest,
+        )
     return {**arguments, "params": params}, None, digest

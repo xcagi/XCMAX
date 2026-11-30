@@ -565,23 +565,28 @@ class StepExecution:
 
                 try:
                     from app.application.agent_orchestrator.tool_executor import (
+                        capture_host_refusal,
                         execute_with_tool_deadline,
+                        host_refusal_matches,
                     )
                     from app.application.agent_orchestrator.tool_timeouts import (
                         tool_timeout_seconds,
                     )
 
-                    output = execute_with_tool_deadline(
-                        self.executor,
-                        step,
-                        runtime_context=ctx,
-                        timeout_seconds=tool_timeout_seconds(
-                            step.tool_id,
-                            step.action,
-                            dict(step.params or {}),
-                            float(getattr(spec, "timeout_seconds", 0) or 0),
-                        ),
-                    )
+                    with capture_host_refusal(step, ctx, executor=self.executor) as refusal:
+                        output = execute_with_tool_deadline(
+                            self.executor,
+                            step,
+                            runtime_context=ctx,
+                            timeout_seconds=tool_timeout_seconds(
+                                step.tool_id,
+                                step.action,
+                                dict(step.params or {}),
+                                float(getattr(spec, "timeout_seconds", 0) or 0),
+                            ),
+                        )
+                        if host_refusal_matches(refusal, step, ctx, output):
+                            not_dispatched = "host_guard"
                 except (EltCheckpointWorkerExited, WorkerLeaseLost):
                     raise
                 except BOUNDARY_ERRORS as exc:

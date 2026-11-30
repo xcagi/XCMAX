@@ -20,8 +20,19 @@ from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.workflow.resource_policy import (
     ResourceDemand,
+    _delegation_control_active,
+    _delegation_scope_identity,
     resolve_resources,
     resources_conflict,
+)
+from app.application.workflow.resource_policy import (
+    _child_origin as _child_origin,
+)
+from app.application.workflow.resource_policy import (
+    _resource_scope as _resource_scope,
+)
+from app.application.workflow.resource_policy import (
+    _same_delegation_scope as _same_delegation_scope,
 )
 from app.application.workflow.workflow_types import WorkflowNode
 from app.domain.task_lifecycle.results import (
@@ -100,7 +111,7 @@ def _settled(run: AgentRun, call: ToolCall, claim: dict[str, Any]) -> bool:
     proof = call.metadata.get("resource_not_dispatched")
     if (
         isinstance(proof, dict)
-        and proof.get("reason") in {"validation", "billing"}
+        and proof.get("reason") in {"validation", "billing", "host_guard"}
         and proof.get("call_id") == call.call_id
         and proof.get("claim_sha256") == claim.get("claim_sha256")
         and proof.get("output_sha256") == canonical_hash(call.output)
@@ -133,58 +144,6 @@ def _settled(run: AgentRun, call: ToolCall, claim: dict[str, Any]) -> bool:
             view, original
         )
     return _accepted_report_valid(run, original, call) or compensated_call(run, call) is not None
-
-
-def _resource_scope(run: AgentRun) -> tuple[str, str, str]:
-    return run.user_id, tenant_id_of_run(run), mod_id_of_run(run)
-
-
-def _child_origin(child: AgentRun) -> str:
-    context = child.metadata.get("runtime_context") or {}
-    return canonical_hash(
-        {
-            "run_id": child.run_id,
-            "task_id": (child.metadata.get("task_context") or {}).get("task_id"),
-            "scope": _resource_scope(child),
-            "origin": {
-                key: context.get(key)
-                for key in (
-                    "parent_run_id",
-                    "parent_task_id",
-                    "call_id",
-                    "step_id",
-                    "node_id",
-                    "input_sha256",
-                    "_actor_authorization",
-                    "_mod_authorization",
-                    "_credential_authorization",
-                )
-            },
-        }
-    )
-
-
-def _same_delegation_scope(parent: AgentRun, child: AgentRun) -> bool:
-    original, context = (
-        parent.metadata.get("runtime_context") or {},
-        child.metadata.get("runtime_context") or {},
-    )
-    return bool(
-        parent.run_id != child.run_id
-        and all(_resource_scope(parent)[:2])
-        and _resource_scope(parent) == _resource_scope(child)
-        and context.get("parent_run_id") == parent.run_id
-        and context.get("parent_task_id")
-        and context.get("parent_task_id")
-        == (parent.metadata.get("task_context") or {}).get("task_id")
-        and (child.metadata.get("task_context") or {}).get("task_id")
-        and all(
-            original.get(key) == context.get(key)
-            for key in ("_actor_authorization", "_mod_authorization", "_credential_authorization")
-        )
-        and parent.status not in {"cancelled", "rejected", "failed", "unknown", "paused"}
-        and (parent.metadata.get("recovery") or {}).get("state") != "manual_reconciliation_required"
-    )
 
 
 def register_resource_child(repository: Any, child: AgentRun, *, session: Any = None) -> None:
@@ -329,11 +288,12 @@ def register_resource_child(repository: Any, child: AgentRun, *, session: Any = 
             persist(db)
 
 
-def _registered_child(parent: AgentRun, call: ToolCall, child: AgentRun) -> bool:
+def _registered_child_identity(parent: AgentRun, call: ToolCall, child: AgentRun) -> bool:
+    """Read the immutable bilateral binding; this alone never authorizes inheritance."""
     receipt = child.metadata.get("resource_parent") or {}
     claim = call.metadata.get(CLAIM_KEY) or {}
     return bool(
-        _same_delegation_scope(parent, child)
+        _delegation_scope_identity(parent, child)
         and (call.tool_id, call.action) in _DELEGATORS
         and claim.get("protocol") == _PROTOCOL
         and claim.get("claim_sha256")
@@ -362,6 +322,10 @@ def _registered_child(parent: AgentRun, call: ToolCall, child: AgentRun) -> bool
         )
         and not execution_result_outcome_unknown(call.output, include_execution=True)
     )
+
+
+def _registered_child(parent: AgentRun, call: ToolCall, child: AgentRun) -> bool:
+    return _delegation_control_active(parent) and _registered_child_identity(parent, call, child)
 
 
 def resource_delegation_wait(parent: AgentRun, child: AgentRun) -> bool:
@@ -409,6 +373,8 @@ def _inherited_claims(runs: list[AgentRun], child: AgentRun) -> set[tuple[str, s
     inherited: set[tuple[str, str]] = set()
     visited: set[str] = set()
     current = indexed.get(child.run_id, child)
+    if not _delegation_control_active(current):
+        return set()
     for _ in range(32):
         context = current.metadata.get("runtime_context") or {}
         parent_id = str(context.get("parent_run_id") or "")
@@ -441,6 +407,11 @@ def _inherited_claims(runs: list[AgentRun], child: AgentRun) -> set[tuple[str, s
             if claim.get("resources") == [ResourceDemand("host", "*", "*", "write").to_dict()]:
                 inherited.add((parent.run_id, call.call_id))
         else:
+            from app.application.employee_runtime.handoff_commit import verified_handoff_chain_hop
+
+            if verified_handoff_chain_hop(indexed, parent, current):
+                current = parent
+                continue
             from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
             from app.infrastructure.xiaox.binding import XiaoxBindingStore
 
@@ -501,13 +472,24 @@ def _delegation_settled(
     original.attempt_count = int(call.metadata.get("attempt_count") or original.attempt_count)
     view = copy.copy(parent)
     view.tool_calls = [call]
+    registered = _registered_child
     if not verified_effect_receipt(view, original):
-        return False
+        if (call.tool_id, call.action) != ("employee", "execute"):
+            return False
+        from app.application.agent_orchestrator.verification_multitask import (
+            verified_employee_call_effects,
+        )
+
+        if not verified_employee_call_effects(view, call, set(children)):
+            return False
+        # A goal-only stop still prevents inheritance and replay. This one
+        # invocation may release occupation after its full effects are proved.
+        registered = _registered_child_identity
     for identity in children:
         child = indexed.get(identity)
         if (
             child is None
-            or not _registered_child(parent, call, child)
+            or not registered(parent, call, child)
             or not _completed_resource_subtree(indexed, child, visiting)
         ):
             return False
@@ -679,11 +661,7 @@ def _blockers(
                     resources = [ResourceDemand("host", "*", "*", "write")]
                 expired = str(claim.get("expires_at") or "") <= now
             if any(resources_conflict(left, right) for left in demands for right in resources):
-                same_scope = (
-                    tenant_id_of_run(other) == tenant_id_of_run(run)
-                    and other.user_id == run.user_id
-                    and mod_id_of_run(other) == mod_id_of_run(run)
-                )
+                same_scope = _resource_scope(other) == _resource_scope(run)
                 blockers.append(
                     {
                         "code": "resource_reconciliation_required"
@@ -755,18 +733,19 @@ def _candidate_runs(db: Any, repository: Any, run_id: str) -> list[AgentRun]:
 
 def _scope_matches(current: AgentRun, requested: AgentRun) -> bool:
     return (
-        current.run_id,
-        current.user_id,
-        tenant_id_of_run(current),
-        mod_id_of_run(current),
-        (current.metadata.get("task_context") or {}).get("task_id"),
-    ) == (
-        requested.run_id,
-        requested.user_id,
-        tenant_id_of_run(requested),
-        mod_id_of_run(requested),
-        (requested.metadata.get("task_context") or {}).get("task_id"),
-    ) and current.status not in {"cancelled", "completed", "failed", "unknown"}
+        (
+            current.run_id,
+            *_resource_scope(current),
+            (current.metadata.get("task_context") or {}).get("task_id"),
+        )
+        == (
+            requested.run_id,
+            *_resource_scope(requested),
+            (requested.metadata.get("task_context") or {}).get("task_id"),
+        )
+        and current.status not in {"cancelled", "completed", "failed", "unknown"}
+        and _delegation_control_active(current)
+    )
 
 
 def admit_resources(
@@ -877,45 +856,50 @@ def admit_resources(
         )
 
 
-def resource_wait_ready(repository: Any, run: AgentRun) -> dict[str, Any]:
+def read_resource_snapshot(
+    repository: Any, run: AgentRun, *, session: Any = None
+) -> list[AgentRun]:
+    """Reuse the admission ledger selection; an unreadable row fails the whole observation."""
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+
+    if isinstance(repository, InMemoryAgentRunRepository):
+        with repository._lock:
+            return copy.deepcopy(list(repository._runs.values()))
+    base = repository._repository if isinstance(repository, ClaimedRunRepository) else repository
+    if session is not None:
+        return _candidate_runs(session, base, run.run_id)
+    with base.transaction(read_only=True) as db:
+        return _candidate_runs(db, base, run.run_id)
+
+
+def resource_wait_ready(
+    repository: Any,
+    run: AgentRun,
+    *,
+    snapshot: list[AgentRun] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """Read original occupation receipts without generating another tool call.
 
     This is only a wake-up hint: actual admission repeats the atomic conflict
     check and current queue/permission gates before effects are permitted.
     """
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from app.application.workflow.resource_policy import waiting_resource_node
 
     wait = run.metadata.get("resource_wait") or {}
-    step = next(
-        (
-            item
-            for item in run.steps
-            if item.step_id == wait.get("step_id") and item.node_id == wait.get("node_id")
-        ),
-        None,
-    )
-    if step is None:
+    node = waiting_resource_node(run.steps, wait)
+    if node is None:
         return {"ready": False, "blockers": [{"code": "resource_wait_identity_missing"}]}
-    spec = get_tool_action_spec(step.tool_id, step.action)
+    spec = get_tool_action_spec(node.tool_id, node.action)
     if spec is None:
         return {"ready": False, "blockers": [{"code": "resource_tool_unavailable"}]}
-    node = WorkflowNode(step.node_id, step.tool_id, step.action, params=step.params)
     resources = resolve_resources(node, spec, tenant_id=tenant_id_of_run(run))
     call_id = str(wait.get("call_id") or "")
-    current_time = datetime.now(UTC).isoformat()
-
-    def inspect(runs: list[AgentRun]) -> dict[str, Any]:
-        original = next((item for item in runs if item.run_id == run.run_id), None)
-        if original is None or not _scope_matches(original, run):
-            return {"ready": False, "blockers": [{"code": "resource_run_changed"}]}
-        blockers = _blockers(runs, run, call_id, resources, current_time)
-        return {"ready": not blockers, "blockers": blockers}
-
-    if isinstance(repository, InMemoryAgentRunRepository):
-        with repository._lock:
-            return inspect(list(repository._runs.values()))
-    base = repository._repository if isinstance(repository, ClaimedRunRepository) else repository
-    with base.transaction(read_only=True) as db:
-        return inspect(_candidate_runs(db, base, run.run_id))
+    runs = read_resource_snapshot(repository, run) if snapshot is None else snapshot
+    original = next((item for item in runs if item.run_id == run.run_id), None)
+    if original is None or not _scope_matches(original, run):
+        return {"ready": False, "blockers": [{"code": "resource_run_changed"}]}
+    blockers = _blockers(runs, run, call_id, resources, (now or datetime.now(UTC)).isoformat())
+    return {"ready": not blockers, "blockers": blockers}

@@ -106,6 +106,7 @@ _PUBLIC_CODES = frozenset(
         "dependency_invalidated",
         "dependency_wait_stalled",
         "resource_outcome_unknown",
+        "resource_wait_cycle",
     ]
 )
 _CONTROL_CODES = _PUBLIC_CODES | {"goal_verification_required", "runtime_failed"}
@@ -136,6 +137,7 @@ _DEPENDENCY_KINDS = frozenset(
     {"status", "data", "artifact", "approval", "verification", "event", "resource"}
 )
 DEPENDENCY_RECOVERY = {
+    "inspect_resource_wait_cycle": "核对原资源等待环中的调用和租约；通过原任务控制与已授权恢复入口处理，保留未知副作用和原占用。",
     "inspect_current_graph": "重新读取原任务的当前图版本，校验依赖引用、输入合同及作用域；通过原改图入口修订尚未执行的节点。",
     "refresh_dependency_decisions": "通过原任务恢复入口重新读取当前图和原始回执，重新判定等待节点；保留既有派发身份。",
     "reconcile_original_receipt": "按原调用身份查询并核对业务结果与原始回执；在结果明确前保留占用，不重放未知副作用。",
@@ -227,6 +229,11 @@ def _safe_dependencies(value: dict[str, Any]) -> dict[str, Any]:
         ),
         "projection_at": _clock(value.get("projection_at")),
         "waiting": value.get("waiting") is True,
+        **(
+            {"resource_wait": _safe_resource_wait(_dict(value.get("resource_wait")))}
+            if "resource_wait" in value
+            else {}
+        ),
         "future_wake_at": _clock(value.get("future_wake_at")),
         "wait_kinds": sorted(
             {_enum(kind, _DEPENDENCY_KINDS) for kind in value.get("wait_kinds") or []}
@@ -280,7 +287,135 @@ def _time_condition(condition: dict[str, Any]) -> float | None:
     return None
 
 
-def dependency_observation(run: Any) -> dict[str, Any] | None:
+def _safe_resource_wait(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "cycle_refs": [_reference(ref) for ref in value.get("cycle_refs") or []],
+        "observed_run_refs": sorted(
+            {_reference(ref) for ref in value.get("observed_run_refs") or []}
+        ),
+        "truncated": value.get("truncated") is True,
+        "unavailable": value.get("unavailable") is True,
+    }
+
+
+def trusted_resource_wait(run: Any) -> dict[str, Any] | None:
+    """Require the original latest, non-executed admission receipt and event."""
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.result_verification import latest_step_call
+    from app.domain.task_lifecycle.results import execution_result_outcome_unknown
+
+    wait = _dict(run.metadata.get("resource_wait"))
+    step = next(
+        (
+            item
+            for item in run.steps
+            if (item.step_id, item.node_id) == (wait.get("step_id"), wait.get("node_id"))
+        ),
+        None,
+    )
+    if run.status != "blocked" or step is None or step.status != "pending":
+        return None
+    call = latest_step_call(run, step)
+    if (
+        call is None
+        or call.call_id != wait.get("call_id")
+        or call.status != "failed"
+        or not call.finished_at
+        or (call.node_id, call.tool_id, call.action, call.params)
+        != (step.node_id, step.tool_id, step.action, step.params)
+        or step.output != call.output
+        or call.output.get("success") is not False
+        or call.output.get("error_code") != "dependency_resource_wait"
+        or call.output.get("execution_state") != "not_executed"
+        or _dict(call.output.get("execution")) != {"outcome": "not_executed", "committed": False}
+        or execution_result_outcome_unknown(call.output, include_execution=True)
+        or call.metadata.get("verification_output_sha256") != canonical_hash(call.output)
+        or not any(
+            event.event_type == "resource.waiting"
+            and all(
+                event.data.get(key) == wait.get(key) for key in ("step_id", "node_id", "call_id")
+            )
+            for event in reversed(run.events)
+        )
+    ):
+        return None
+    return wait
+
+
+def observe_resource_wait_cycle(
+    repository: Any,
+    run: Any,
+    *,
+    snapshot: list[Any] | None = None,
+    now: datetime | None = None,
+    limit: int = 64,
+) -> dict[str, Any]:
+    """Re-read bounded same-scope wait edges; a partial view never proves no deadlock.
+
+    Admission's original snapshot is shared with the scanner transaction. Cached
+    blocker arrays do not establish edges, anonymous contention never discloses
+    another account, and no lease or call is changed by this observation.
+    """
+    from app.application.agent_orchestrator.resource_claims import (
+        read_resource_snapshot,
+        resource_wait_ready,
+    )
+    from app.application.workflow.resource_policy import _resource_scope, resource_wait_cycle
+    from app.utils.operational_errors import BOUNDARY_ERRORS
+
+    result: dict[str, Any] = {
+        "cycle_refs": [],
+        "observed_run_refs": [],
+        "truncated": False,
+        "unavailable": False,
+        "blockers": [],
+    }
+    scope = _resource_scope(run)
+    if not all(scope[:2]):
+        result["unavailable"] = True
+        return result
+    try:
+        runs = read_resource_snapshot(repository, run) if snapshot is None else snapshot
+        indexed = {item.run_id: item for item in runs}
+        original = indexed.get(run.run_id)
+        if original is None or _resource_scope(original) != scope:
+            result["unavailable"] = True
+            return result
+        pending, discovered = [run.run_id], {run.run_id}
+        edges: dict[str, set[str]] = {}
+        maximum = max(1, min(int(limit), 64))
+        while pending:
+            identity = pending.pop()
+            current = indexed[identity]
+            if trusted_resource_wait(current) is None:
+                continue
+            observed = resource_wait_ready(repository, current, snapshot=runs, now=now)
+            blockers = observed["blockers"]
+            if identity == run.run_id:
+                result["blockers"] = blockers
+            edges[identity] = set()
+            for blocker in blockers:
+                target = str(blocker.get("run_id") or "")
+                if target not in indexed or _resource_scope(indexed[target]) != scope:
+                    result["unavailable"] = True
+                    continue
+                if target not in discovered:
+                    if len(discovered) >= maximum:
+                        result["truncated"] = True
+                        continue
+                    discovered.add(target)
+                    pending.append(target)
+                edges[identity].add(target)
+        result["cycle_refs"] = resource_wait_cycle(edges)
+        result["observed_run_refs"] = sorted(edges)
+    except BOUNDARY_ERRORS:
+        result["unavailable"] = True
+    return result
+
+
+def dependency_observation(
+    run: Any, *, resource_observation: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
     """Project original SQL facts without querying a business tool or changing a run."""
     if isinstance(run, SimpleNamespace) and hasattr(run, "_diagnostic_dependencies"):
         return _safe_dependencies(run._diagnostic_dependencies)
@@ -309,6 +444,7 @@ def dependency_observation(run: Any) -> dict[str, Any] | None:
         "projection_state": "missing",
         "waiting": bool(metadata.get("dependency_wait")),
         "resources": [],
+        "resource_wait": _safe_resource_wait(resource_observation or {}),
     }
     try:
         plan = plan_from_dict(raw)
@@ -440,7 +576,9 @@ def dependency_observation(run: Any) -> dict[str, Any] | None:
                     "source": "original_call",
                 }
             )
-    for blocker in _dict(metadata.get("resource_wait")).get("blockers") or []:
+    if trusted_resource_wait(run) is not None:
+        value["waiting"] = True
+    for blocker in (resource_observation or {}).get("blockers") or []:
         if isinstance(blocker, dict):
             value["resources"].append(
                 {
@@ -452,7 +590,9 @@ def dependency_observation(run: Any) -> dict[str, Any] | None:
     return _safe_dependencies(value)
 
 
-def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
+def _inputs(
+    run, execution, *, now, stale_after_seconds, missing_child_refs, resource_observation=None
+):
     metadata = run.metadata
     runtime = _dict(metadata.get("xiaox_runtime"))
     result = _dict(run.final_output.get("xiaox_result")) or run.final_output
@@ -465,7 +605,7 @@ def _inputs(run, execution, *, now, stale_after_seconds, missing_child_refs):
         )
         for call in run.tool_calls
     }
-    dependencies = dependency_observation(run)
+    dependencies = dependency_observation(run, resource_observation=resource_observation)
     return {
         "now": _number(now),
         "stale_after_seconds": _number(stale_after_seconds),
@@ -591,7 +731,13 @@ def _finding(value: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def build_reproduction(
-    run, execution=None, *, now, stale_after_seconds=300.0, missing_child_refs=()
+    run,
+    execution=None,
+    *,
+    now,
+    stale_after_seconds=300.0,
+    missing_child_refs=(),
+    resource_observation=None,
 ):
     """Freeze only the allowlisted classifier input; unknown error prose is lost."""
     from app.application.agent_orchestrator.run_diagnostics import diagnose_run
@@ -602,6 +748,7 @@ def build_reproduction(
         now=now,
         stale_after_seconds=stale_after_seconds,
         missing_child_refs=missing_child_refs,
+        resource_observation=resource_observation,
     )
     expected = _finding(
         diagnose_run(
@@ -610,6 +757,7 @@ def build_reproduction(
             now=now,
             stale_after_seconds=stale_after_seconds,
             missing_child_refs=missing_child_refs,
+            resource_observation=resource_observation,
         )
     )
     snapshot = {"protocol": _PROTOCOL, "scope": _SCOPE, "inputs": inputs, "expected": expected}
@@ -674,6 +822,7 @@ def build_diagnostic_evidence(
     payload_sha,
     stale_after_seconds=300.0,
     missing_child_refs=(),
+    resource_observation=None,
 ):
     from app.application.agent_orchestrator.task_context import ensure_run_trace
 
@@ -698,6 +847,7 @@ def build_diagnostic_evidence(
         now=now,
         stale_after_seconds=stale_after_seconds,
         missing_child_refs=missing_child_refs or finding.get("missing_child_refs", ()),
+        resource_observation=resource_observation,
     )
     if _finding(finding) != reproduction["expected"]:
         raise ValueError("diagnostic finding changed before evidence capture")
@@ -744,6 +894,7 @@ def build_diagnostic_evidence(
             "dependency_evidence_missing",
             "dependency_wait_stalled",
             "resource_outcome_unknown",
+            "resource_wait_cycle",
         }
         else "reported_failure",
     }

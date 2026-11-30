@@ -86,8 +86,9 @@ def test_injected_validation_rejects_before_dispatch_or_billing(missing_spec):
         attach_artifacts=lambda *args, **kwargs: None,
         observe=lambda *args, **kwargs: {},
     )
-    run = AgentRun(user_id="owner", message="query")
     step = AgentStep(node_id="read", tool_id="products", action="query")
+    run = AgentRun(user_id="owner", message="query", steps=[step])
+    repository.save(run)
 
     execute.execute_step(run, step, runtime_context={}, node_outputs={})
 

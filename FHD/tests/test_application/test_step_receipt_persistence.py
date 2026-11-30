@@ -37,6 +37,7 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
     run = AgentRun(user_id="synthetic", message="persist original receipt", steps=[step])
     context = {"tenant_id": "7", "user_id": run.user_id, "actor_id": run.user_id}
     run.metadata["runtime_context"] = dict(context)
+    repo.save(run)
     unknown = result_state == "unknown"
     receipt = {"success": not unknown, "receipt_id": "original-committed-effect"}
     if unknown:
@@ -56,16 +57,20 @@ def test_receipt_is_durable_before_optional_sinks(tmp_path, monkeypatch, failed_
         audits = [event for event in events if event["event_type"] == "run.state_changed"]
         assert [
             event["event_type"] for event in events if event["event_type"] != "run.state_changed"
-        ] == expected_business_events
-        expected_transitions = [(None, "running")]
+        ] == ["resource.admitted", *expected_business_events]
+        expected_transitions = [(None, "queued"), ("queued", "running")]
         if result_state == "waiting_user":
             expected_transitions.append(("running", "waiting_user"))
         assert [
             (event["data"]["from_status"], event["data"]["to_status"]) for event in audits
         ] == expected_transitions
         assert [event["data"]["sequence"] for event in audits] == list(range(1, len(audits) + 1))
-        assert events[0]["event_type"] == "tool.started"
-        assert events[1 : 1 + len(audits)] == audits
+        assert events[:3] == [audits[0], events[1], audits[1]]
+        assert events[1]["event_type"] == "resource.admitted"
+        assert events[1]["data"]["call_id"] == payload["tool_calls"][0]["call_id"]
+        assert events[3]["event_type"] == "tool.started"
+        if result_state == "waiting_user":
+            assert events[4] == audits[2]
 
     def readback():
         with sqlite3.connect(path) as reopened:

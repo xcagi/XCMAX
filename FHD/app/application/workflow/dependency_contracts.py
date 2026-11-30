@@ -258,7 +258,7 @@ def _schema_matches(schema: dict[str, Any], value: Any) -> bool:
         return False
 
 
-def _condition_error(condition: Any) -> str | None:
+def _condition_error(condition: Any, *, node_id: str) -> str | None:
     if condition == {}:
         return None
     pending = [(condition, 0)]
@@ -312,6 +312,12 @@ def _condition_error(condition: Any) -> str | None:
             allowed.update({"key", "version"})
             if not isinstance(item.get("key"), str) or not item["key"] or len(item["key"]) > 512:
                 return "证据依赖必须指定有效 key"
+            if (
+                kind == "resource"
+                and item["key"].startswith("admission:")
+                and (item["key"] != f"admission:{node_id}" or item.get("source"))
+            ):
+                return "资源准入条件只能引用当前节点，且不允许另设来源节点"
         if set(item) - allowed:
             return "依赖条件含未定义字段"
         if kind in {"status", "data", "artifact"} and not item.get("source"):
@@ -385,7 +391,7 @@ def validate_dependency_contracts(plan: PlanGraph) -> str | None:
             return prefix + "汇聚数量阈值无效"
         if node.join != "quorum" and node.join_threshold != 1:
             return prefix + "仅 quorum 汇聚允许设置数量阈值"
-        if error := _condition_error(node.condition):
+        if error := _condition_error(node.condition, node_id=node.node_id):
             return prefix + error
         if not isinstance(node.parent_node_id, str) or (
             node.parent_node_id
@@ -431,6 +437,16 @@ def validate_dependency_contracts(plan: PlanGraph) -> str | None:
     return None
 
 
+def _contains_reference_template(value: Any) -> bool:
+    if isinstance(value, str):
+        return "{{" in value
+    if isinstance(value, Mapping):
+        return any(_contains_reference_template(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_reference_template(item) for item in value)
+    return False
+
+
 def bind_inputs(
     node: WorkflowNode,
     outputs: Mapping[str, Any],
@@ -457,6 +473,13 @@ def bind_inputs(
             raise DependencyBindingError(f"输入 {target} 缺少来源字段 {binding['path']}")
         if _schema_error(binding["schema"]) or not _schema_matches(binding["schema"], value):
             raise DependencyBindingError(f"输入 {target} 不符合数据类型合同")
+        # Existing downstream execution boundaries still recognize template syntax.
+        # Until they can transport it literally, refuse it before any legacy resolver
+        # can reinterpret an upstream data field as a different source reference.
+        if _contains_reference_template(value):
+            raise DependencyBindingError(
+                f"输入 {target} 含模板形状数据，当前执行链不能安全保留字面值"
+            )
         params[target] = copy.deepcopy(value)
     return params
 

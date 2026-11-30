@@ -3,8 +3,9 @@ from __future__ import annotations
 import math
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from typing import Any, cast
 
 from app.application.agent_orchestrator.param_references import (
@@ -345,12 +346,124 @@ def _validate_local_mutation_input(
     return None
 
 
+_HOST_REFUSAL: ContextVar[dict[str, Any] | None] = ContextVar("host_refusal", default=None)
+
+
+def _host_refusal_identity(step: AgentStep, context: dict[str, Any]) -> dict[str, Any]:
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
+    keys = ("run_id", "step_id", "node_id", "call_id", "input_sha256", "idempotency_key")
+    identity = {key: context.get(key) for key in keys}
+    if (
+        not all(isinstance(value, str) and value for value in identity.values())
+        or identity["step_id"] != step.step_id
+        or identity["node_id"] != step.node_id
+        or identity["input_sha256"] != canonical_hash(step.params)
+    ):
+        return {}
+    return {**identity, "tool_id": step.tool_id, "action": step.action}
+
+
+@contextmanager
+def capture_host_refusal(step: AgentStep, context: dict[str, Any], *, executor: Any):
+    """Capture host provenance separately from any tool-supplied output fields."""
+    original = type(executor) is _ORIGINAL_TOOL_EXECUTOR and all(
+        getattr(getattr(executor, name, None), "__func__", None) is method
+        for name, method in _ORIGINAL_EXECUTOR_METHODS.items()
+    )
+    state: dict[str, Any] = {
+        "identity": _host_refusal_identity(step, context) if original else {},
+        "executor": executor,
+        "active": False,
+        "closed": False,
+        "proof": None,
+    }
+    token = _HOST_REFUSAL.set(state)
+    try:
+        yield state
+    finally:
+        state["active"] = False
+        state["closed"] = True
+        _HOST_REFUSAL.reset(token)
+
+
+def host_refusal_matches(state, step: AgentStep, context: dict[str, Any], output) -> bool:
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
+    proof = state.get("proof") if isinstance(state, dict) else None
+    execution = output.get("execution") if type(output) is dict else None
+    return bool(
+        type(execution) is dict
+        and execution.get("outcome") == "not_executed"
+        and execution.get("committed") is False
+        and isinstance(proof, dict)
+        and proof.get("identity")
+        and proof["identity"] == state.get("identity") == _host_refusal_identity(step, context)
+        and not execution_result_outcome_unknown(output, include_execution=True)
+        and not execution_result_requires_reconciliation(output)
+        and proof.get("output_sha256") == canonical_hash(output)
+    )
+
+
+def _restore_host_refusal(proof, step, context, output, *, executor) -> None:
+    """Only the clean original OwnedWorker envelope calls this parent-side adapter."""
+    state = _HOST_REFUSAL.get()
+    if (
+        state is None
+        or state.get("executor") is not executor
+        or not state.get("identity")
+        or state.get("closed")
+    ):
+        return
+    candidate = {**state, "proof": proof}
+    if host_refusal_matches(candidate, step, context, output):
+        state["proof"] = dict(proof)
+        state["closed"] = True
+
+
+def _close_host_refusal_window() -> None:
+    state = _HOST_REFUSAL.get()
+    if state is not None:
+        state["active"], state["proof"], state["closed"] = False, None, True
+
+
+def _host_guarded_execute(function):
+    @wraps(function)
+    def guarded(self, step, *, runtime_context):
+        state = _HOST_REFUSAL.get()
+        if state is not None:
+            state["active"] = bool(
+                state.get("identity")
+                and not state.get("closed")
+                and state.get("executor") is self
+                and type(self) is _ORIGINAL_TOOL_EXECUTOR
+                and getattr(self.execute, "__func__", None) is guarded
+                and state["identity"] == _host_refusal_identity(step, runtime_context)
+            )
+        try:
+            return function(self, step, runtime_context=runtime_context)
+        finally:
+            if state is not None:
+                state["active"] = False
+
+    return guarded
+
+
 def _pre_dispatch_refusal(result: dict[str, Any]) -> dict[str, Any]:
     """Only host guards before claims/dispatch may attest this original no-effect result."""
-    return {
+    output = {
         **result,
         "execution": {"outcome": "not_executed", "committed": False},
     }
+    state = _HOST_REFUSAL.get()
+    if state is not None and state.get("active") and not state.get("closed"):
+        from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
+        state["proof"] = {
+            "identity": dict(state["identity"]),
+            "output_sha256": canonical_hash(output),
+        }
+    return output
 
 
 class AgentToolExecutor:
@@ -379,6 +492,7 @@ class AgentToolExecutor:
             ensure_host_worker()
         return execute_isolated(self, step, runtime_context, deadline_monotonic)
 
+    @_host_guarded_execute
     def execute(
         self,
         step: AgentStep,
@@ -598,6 +712,7 @@ class AgentToolExecutor:
         if refusal is not None:
             return _pre_dispatch_refusal(refusal)
         if validation.tool_id == "catalog_products_v1":
+            _close_host_refusal_window()
             return _execute_catalog(step, params, dict(runtime_context or {}))
         business_db_read = (validation.tool_id, validation.action) == (
             "business_db",
@@ -698,6 +813,7 @@ class AgentToolExecutor:
                             "message": "写操作缺少稳定的业务调用标识，本次未执行。",
                         }
                     )
+                _close_host_refusal_window()
                 idem_key, replay = (
                     begin_idempotent_replay(
                         params["_runtime_context"], validation.tool_id, action, params
@@ -941,6 +1057,13 @@ class AgentToolExecutor:
         return cast("dict[str, Any]", result)
 
 
+_ORIGINAL_TOOL_EXECUTOR = AgentToolExecutor
+_ORIGINAL_EXECUTOR_METHODS = {
+    "execute": AgentToolExecutor.execute,
+    "execute_with_deadline": AgentToolExecutor.execute_with_deadline,
+}
+
+
 def _normalize_timely_tool_receipt(
     step: AgentStep, result: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1149,7 +1272,14 @@ def execute_with_tool_deadline(
                     "retryable": False,
                     "reconciliation_required": True,
                 }
-            return _normalize_timely_tool_receipt(step, result, context)
+            normalized = _normalize_timely_tool_receipt(step, result, context)
+            state = _HOST_REFUSAL.get()
+            if host_refusal_matches(state, step, context, result):
+                from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
+                assert state is not None
+                state["proof"]["output_sha256"] = canonical_hash(normalized)
+            return normalized
     worker_exited = isinstance(result, dict) and result.get("error_code") == "tool_worker_exited"
     timed_out = not completed_in_time or any(
         marker.get("kind") == "http_timeout" for marker in invocation.uncertain

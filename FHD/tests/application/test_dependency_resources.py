@@ -26,7 +26,7 @@ from app.application.workflow.resource_policy import (
     resources_conflict,
     select_ready_batch,
 )
-from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 
 
 def spec(*, read=False, kind="record", param="id", collection="products"):
@@ -691,3 +691,128 @@ def test_native_langgraph_resource_waves_use_original_sql_claims(
         assert [call.params["id"] for call in stored.tool_calls] == [1, 1 if same_record else 2]
     finally:
         engine.dispose()
+
+
+def _admission_leaf(repo, monkeypatch, *, key="admission:consumer", params=None):
+    run, call, tool = candidate(repo, "consumer")
+    run.tool_calls.clear()
+    run.steps[0].status = "pending"
+    if params is not None:
+        run.steps[0].params = call.params = params
+    node = WorkflowNode(
+        "consumer",
+        tool.tool_id,
+        tool.action,
+        params=copy.deepcopy(call.params),
+        condition={"kind": "resource", "key": key},
+    )
+    plan = PlanGraph("admission-leaf", "observe resources", nodes=[node])
+    run.metadata["plan"] = plan_to_dict(plan)
+    repo.save(run)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.tool_spec.get_tool_action_spec", lambda *_: tool
+    )
+    return run, call, tool, plan, node
+
+
+def _admission_verdict(repo, run, plan, node):
+    from app.application.agent_orchestrator.dependency_runtime import dependency_context
+    from app.application.workflow.dependency_contracts import evaluate_node_dependencies
+
+    facts = dependency_context(run, repo)
+    return evaluate_node_dependencies(
+        plan,
+        node,
+        facts["statuses"],
+        facts["outputs"],
+        facts["evidence"],
+        scope=facts["scope"],
+        output_versions=facts["output_versions"],
+    ), facts
+
+
+def test_resource_leaf_is_read_only_and_racing_admission_remains_authoritative(
+    repositories, monkeypatch
+):
+    repo, fresh, _ = repositories
+    run, call, tool, plan, node = _admission_leaf(repo, monkeypatch)
+    before = repo.get(run.run_id).to_dict()
+    verdict, facts = _admission_verdict(repo, run, plan, node)
+    assert verdict.ready and next(iter(facts["evidence"].values())).kind == "resource"
+    assert fresh().get(run.run_id).to_dict() == before
+    foreign, foreign_call, foreign_tool = candidate(repo, "foreign", tenant="other")
+    assert acquire(repo, foreign, foreign_call, foreign_tool)["admitted"]
+    assert _admission_verdict(repo, run, plan, node)[0].ready
+    holder, held, held_tool = candidate(repo, "holder")
+    assert acquire(repo, holder, held, held_tool)["admitted"]
+    assert _admission_verdict(fresh(), run, plan, node)[0].state == "waiting"
+    run.tool_calls.append(call)
+    assert not acquire(repo, run, call, tool)["admitted"]  # The earlier ready hint grants no claim.
+    assert "resource_claim" not in call.metadata
+    assert fresh().get(run.run_id).to_dict() == before
+
+
+@pytest.mark.parametrize("case", ["external_key", "unbound", "unknown_holder", "unreadable"])
+def test_resource_leaf_does_not_guess_missing_or_unknown_facts(repositories, monkeypatch, case):
+    repo, _, _ = repositories
+    run, _, _, plan, node = _admission_leaf(
+        repo,
+        monkeypatch,
+        key="inventory:ready" if case == "external_key" else "admission:consumer",
+        params={"id": "{{missing.id}}"} if case == "unbound" else None,
+    )
+    run.metadata["resource_evidence"] = {"satisfied": True}
+    if case == "unknown_holder":
+        holder, held, tool = candidate(repo, "unknown")
+        assert acquire(repo, holder, held, tool)["admitted"]
+        held.output = {"execution": {"outcome": "unknown"}}
+        repo.save(holder)
+    if case == "unreadable":
+
+        def unavailable(*_args, **_kwargs):
+            raise ValueError("original ledger cannot be read")
+
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.resource_claims.read_resource_snapshot",
+            unavailable,
+        )
+    verdict, facts = _admission_verdict(repo, run, plan, node)
+    assert not verdict.ready
+    assert all(record.state == "unknown" for record in facts["evidence"].values())
+    node.condition = {"not": node.condition}
+    assert _admission_verdict(repo, run, plan, node)[0].state == "waiting"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_resource_adapter_never_overwrites_a_foreign_admission_reference(
+    repositories, monkeypatch, reverse
+):
+    from app.application.agent_orchestrator.dependency_runtime import resource_dependency_evidence
+    from app.application.workflow.dependency_contracts import (
+        DependencyScope,
+        evaluate_node_dependencies,
+    )
+
+    repo, _, _ = repositories
+    run, _, tool, plan, owner = _admission_leaf(repo, monkeypatch)
+    borrower = WorkflowNode(
+        "borrower",
+        tool.tool_id,
+        tool.action,
+        params={"id": 99},
+        condition=copy.deepcopy(owner.condition),
+    )
+    plan.nodes = [owner, borrower] if reverse else [borrower, owner]
+    facts = {
+        "scope": DependencyScope(run.user_id, "tenant", run.run_id),
+        "outputs": {},
+        "output_versions": {},
+    }
+    evidence = resource_dependency_evidence(run, repo, plan, facts)
+    assert evidence and all(record.state == "unknown" for record in evidence.values())
+    assert (
+        evaluate_node_dependencies(
+            plan, borrower, {}, {}, evidence, scope=facts["scope"], validate=False
+        ).state
+        == "waiting"
+    )

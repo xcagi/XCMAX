@@ -196,7 +196,7 @@ def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime):
     ],
 )
 def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
-    goal_runtime, local_tools, monkeypatch, failure
+    goal_runtime, local_host_tool_transport, monkeypatch, failure
 ):
     from sqlalchemy import select
 

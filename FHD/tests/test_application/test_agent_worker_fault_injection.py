@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
@@ -195,7 +196,15 @@ def test_sqlite_write_lock_retries_in_dispatcher_without_losing_task(tmp_path):
         assert queue.get(run.run_id).execution_count == 0
         holder.rollback()
         deadline = time.monotonic() + 10
-        while queue.get(run.run_id).state != "cancelled" and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            try:
+                if queue.get(run.run_id).state == "cancelled":
+                    break
+            except OperationalError as error:
+                # This observer shares the deliberately short SQLite timeout;
+                # only actual writer contention may delay its next read.
+                if getattr(error.orig, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY:
+                    raise
             time.sleep(0.02)
         assert queue.get(run.run_id).state == "cancelled"
         assert queue.get(run.run_id).execution_count == 1

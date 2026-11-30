@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -121,6 +122,7 @@ def test_sql_approval_cannot_forget_its_original_enterprise_binding(
     trusted_actor, tmp_path, monkeypatch, phase, dynamic_chat_runtime
 ):
     from app.application.agent_orchestrator.approval_grant import validate_approval_grant
+    from app.application.agent_orchestrator.plan_revision import PlanRevisionError
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
@@ -190,10 +192,17 @@ def test_sql_approval_cannot_forget_its_original_enterprise_binding(
             )
         # Persist a downgraded snapshot without changing the approved action or
         # actor. Recomputing its plan hash must not erase the original consent.
+        original = repository.get(run.run_id).to_dict()
         run.metadata["runtime_context"].pop("enterprise_cognition")
         run.metadata["plan"]["metadata"].pop("enterprise_cognition")
         run.metadata["plan_sha256"] = canonical_hash(run.metadata["plan"])
-        repository.save(run)
+        with pytest.raises(PlanRevisionError):
+            repository.save(run)
+        assert repository.get(run.run_id).to_dict() == original
+        # Simulate a historical corrupted row independently of the guarded save.
+        # Approval and dispatch must still reject that persisted downgrade.
+        with actor.factory.begin() as db:
+            db.get(AgentRunRecord, run.run_id).payload_json = json.dumps(run.to_dict())
         repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
         recovered = repository.get(run.run_id)
         assert "enterprise_cognition" not in recovered.metadata["runtime_context"]

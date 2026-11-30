@@ -160,8 +160,7 @@ class EmployeeRunner:
         from app.application.employee_runtime.run_ledger import employee_result_validation
 
         response.update(employee_result_validation(status=status))
-        if not success:
-            response["message"] = error
+        response["message"] = error
         return response
 
 
@@ -209,6 +208,157 @@ def _assert_employee_identity(
     )
 
 
+def _record_uncertain_receipt(
+    service: AgentOrchestrator, original: AgentRun, result: dict[str, Any]
+) -> AgentRun | None:
+    """Retain a returned receipt without lending completion to a changed call identity."""
+    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
+
+    run = service.get_run(original.run_id)
+    if (
+        run is None
+        or run.user_id != original.user_id
+        or run.metadata.get("admin_employee_scope") != original.metadata.get("admin_employee_scope")
+    ):
+        return None
+    previous = copy.deepcopy(run)
+    observed = {
+        **copy.deepcopy(result),
+        "success": False,
+        "execution_state": "unknown",
+        "requires_reconciliation": True,
+    }
+    child_ids = {
+        str(row["agent_run_id"])
+        for row in execution_result_envelopes(result)
+        if row.get("agent_run_id") and str(row["agent_run_id"]) != run.run_id
+    }
+    if len(child_ids) == 1:
+        child_id = next(iter(child_ids))
+        observed["agent_run_id"] = child_id
+        child = service.get_run(child_id)
+        if child is not None and attach_child_result(run, child):
+            run.metadata["admin_employee_child_run_id"] = child_id
+    _settle_receipt(run, observed)
+    run.add_event("employee.receipt", "原员工回执身份待核对，未重新执行员工")
+    try:
+        if service._repo.save_if_unchanged(run, previous):
+            return run
+    except RECOVERABLE_ERRORS:
+        pass
+    return None
+
+
+def _record_execution_receipt(
+    service: AgentOrchestrator, original: AgentRun, result: dict[str, Any]
+) -> AgentRun | None:
+    """Bind the returned invocation once; business readback uses a separate projection."""
+    from app.application.agent_orchestrator.resource_claims import _registered_child
+    from app.application.agent_orchestrator.result_verification import bind_execution_receipt
+    from app.application.agent_orchestrator.run_audit_scope import attach_child_result
+
+    run = service.get_run(original.run_id)
+    if run is None or len(run.steps) != len(run.tool_calls) or len(run.steps) != 1:
+        return _record_uncertain_receipt(service, original, result)
+    step, call = run.steps[0], run.tool_calls[0]
+    original_step, original_call = original.steps[0], original.tool_calls[0]
+    if (step.step_id, step.node_id, step.tool_id, step.action, step.params) != (
+        original_step.step_id,
+        original_step.node_id,
+        original_step.tool_id,
+        original_step.action,
+        original_step.params,
+    ) or (call.call_id, call.step_id, call.node_id, call.params) != (
+        original_call.call_id,
+        original_call.step_id,
+        original_call.node_id,
+        original_call.params,
+    ):
+        return _record_uncertain_receipt(service, original, result)
+    if call.metadata.get("verification_output_sha256"):
+        return (
+            run if call.output == result else _record_uncertain_receipt(service, original, result)
+        )
+    previous = copy.deepcopy(run)
+    raw = copy.deepcopy(result)
+    call.output = copy.deepcopy(raw)
+    step.output = copy.deepcopy(raw)
+    child_ids = {
+        str(row["agent_run_id"])
+        for row in execution_result_envelopes(raw)
+        if row.get("agent_run_id") and str(row["agent_run_id"]) != run.run_id
+    }
+    child_id = next(iter(child_ids)) if len(child_ids) == 1 else ""
+    child = service.get_run(child_id) if child_id else None
+    linked_child = bool(child is not None and attach_child_result(run, child))
+    if linked_child:
+        run.metadata["admin_employee_child_run_id"] = child_id
+        result = {**raw, "agent_run_id": child_id}
+    known_child = bool(
+        child is not None
+        and linked_child
+        and (child.metadata.get("runtime_context") or {}).get("employee_id")
+        == run.metadata.get("admin_employee_id")
+        and _registered_child(run, call, child)
+    )
+    if linked_child and not execution_result_outcome_unknown(raw, include_execution=True):
+        # A contextual child can explain a wait, but only the bilateral binding
+        # below completes the invocation or later supplies business evidence.
+        result = {**result, "execution_state": "pending"}
+    elif child_ids or (
+        raw.get("independent_verified") is False
+        and (
+            raw.get("result_valid") is True
+            or execution_result_pending_state(raw) in {"queued", "blocked"}
+        )
+    ):
+        result = {
+            **result,
+            "success": False,
+            "execution_state": "unknown",
+            "requires_reconciliation": True,
+        }
+    state = execution_result_pending_state(raw) or _payload_status(raw)
+    acknowledged = known_child and not execution_result_outcome_unknown(raw, include_execution=True)
+    call.status = "completed" if acknowledged or state == "completed" else "failed"
+    call.finished_at = utc_now_iso()
+    bind_execution_receipt(call)
+    _settle_receipt(run, result)
+    run.add_event("employee.receipt", "原员工调用回执已返回", {"execution_state": state})
+    try:
+        if service._repo.save_if_unchanged(run, previous):
+            return run
+    except RECOVERABLE_ERRORS:
+        pass
+    return None
+
+
+def _verified_child_projection(run: AgentRun, result: dict[str, Any]) -> dict[str, Any]:
+    """Accept business completion only through the original independent verifier."""
+    if result.get("execution_state") != "completed":
+        return result
+    from app.application.agent_orchestrator.result_verification import verify_step_result
+    from app.application.agent_orchestrator.task_background import task_execution_context
+
+    step, call = run.steps[0], run.tool_calls[0]
+    context = {
+        **(run.metadata.get("runtime_context") or {}),
+        **task_execution_context(run, step),
+        "run_id": run.run_id,
+        "step_id": step.step_id,
+        "node_id": step.node_id,
+    }
+    report = verify_step_result(run=run, step=step, call=call, context=context)
+    if report.get("accepted") is True and report.get("status") == "verified":
+        return result
+    return {
+        **result,
+        "success": False,
+        "execution_state": "unknown",
+        "requires_reconciliation": True,
+    }
+
+
 def _settle_receipt(run: AgentRun, result: dict[str, Any]) -> None:
     state = execution_result_pending_state(result) or _payload_status(result)
     terminal = state in {"completed", "failed", "cancelled", "rejected"}
@@ -222,19 +372,12 @@ def _settle_receipt(run: AgentRun, result: dict[str, Any]) -> None:
         status = "running"
     run.status = status
     step = run.steps[0] if len(run.steps) == 1 else None
-    call = run.tool_calls[0] if len(run.tool_calls) == 1 else None
     if step is not None:
         step.status = (
             "completed" if state == "completed" else "failed" if terminal else "waiting_user"
         )
-        step.output = result
         if terminal:
             step.finished_at = utc_now_iso()
-    if call is not None:
-        call.status = "completed" if state == "completed" else "failed" if terminal else "running"
-        call.output = result
-        if terminal:
-            call.finished_at = step.finished_at if step is not None else utc_now_iso()
     if state == "unknown":
         run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
     run.final_output["admin_employee_receipt"] = result
@@ -269,6 +412,7 @@ def _refresh_receipt(service: AgentOrchestrator, run: AgentRun) -> AgentRun:
         return run
     result: dict[str, Any] | None = None
     if child_id:
+        from app.application.agent_orchestrator.result_verification import summarize_verification
         from app.application.agent_orchestrator.run_audit_scope import project_child_results
 
         child = project_child_results(run, service.get_run, require_verified_completion=True).get(
@@ -283,8 +427,12 @@ def _refresh_receipt(service: AgentOrchestrator, run: AgentRun) -> AgentRun:
             and len(run.steps) == len(run.tool_calls) == 1
             and (run.steps[0].tool_id, run.steps[0].action) == ("employee", "execute")
             and run.tool_calls[0].step_id == run.steps[0].step_id
-            and run.steps[0].output == run.tool_calls[0].output == stored
-            and set(run.final_output) <= {"admin_employee_receipt", "node_outputs"}
+            and run.steps[0].output == run.tool_calls[0].output
+            and set(run.final_output) <= {"admin_employee_receipt", "node_outputs", "verification"}
+            and (
+                "verification" not in run.final_output
+                or run.final_output["verification"] == summarize_verification(run)
+            )
             and set(run.final_output.get("node_outputs") or {}) == {run.steps[0].node_id}
             and not run.metadata.get("stream_interruption")
             and (run.metadata.get("recovery") or {}).get("state")
@@ -316,6 +464,7 @@ def _refresh_receipt(service: AgentOrchestrator, run: AgentRun) -> AgentRun:
     if result is None or result == stored or not run.steps or not run.tool_calls:
         return run
     previous = copy.deepcopy(run)
+    result = _verified_child_projection(run, result)
     _settle_receipt(run, result)
     run.add_event("employee.receipt_reconciled", "已核对原员工回执，未重新执行员工")
     try:
@@ -461,6 +610,8 @@ def _receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
         deadline = str(run.metadata.get("admin_employee_receipt_deadline") or "")
         if not deadline or deadline <= utc_now_iso():
             state = "unknown"
+        else:
+            state = "running"
     original_child = result.get("agent_run_id")
     result.update(
         run_id=run.run_id,
@@ -482,9 +633,18 @@ def _receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:
         )
     from app.application.employee_runtime.run_ledger import employee_result_validation
 
-    # Execution and child reconciliation have finished. This wrapper has no
-    # independent business proof; preserve all original nested child evidence.
+    # Keep the original local envelope unverified unless the host has independently
+    # verified the exact registered child against this frozen invocation.
     result.update(employee_result_validation(status="success" if state == "completed" else state))
+    from app.application.agent_orchestrator.result_verification import verified_effect_receipt
+
+    if state == "completed" and len(run.steps) == 1 and verified_effect_receipt(run, run.steps[0]):
+        result.update(
+            verified=True,
+            independent_verified=True,
+            result_valid=True,
+            verification=copy.deepcopy(run.tool_calls[0].metadata["verification"]),
+        )
     return result
 
 
@@ -574,6 +734,9 @@ def execute_admitted_employee(
         return {**denial, "execution_state": "blocked", "execution_status": "not_started"}
     call = ToolCall(step.step_id, step.node_id, step.tool_id, step.action, params=params)
     run.steps, run.tool_calls = [step], [call]
+    from app.application.agent_orchestrator.result_verification import freeze_verification_contract
+
+    freeze_verification_contract(run, step, call, spec, context)
     run.add_event("run.created", "管理端员工任务已登记，等待原调用回执")
     publication = publish_task_run(
         orchestrator=service,
@@ -589,7 +752,31 @@ def execute_admitted_employee(
         _assert_employee_identity(publication.run, work.employee_id, work.idempotency_key, context)
         return _receipt(_refresh_receipt(service, publication.run), replay=True)
     run = publication.run
-    work.runtime_context.update(context, run_id=run.run_id, agent_run_id=run.run_id)
+    step, call = run.steps[0], run.tool_calls[0]
+    from app.application.agent_orchestrator.resource_claims import admit_resources
+
+    resources = admit_resources(service._repo, run, call, spec, runtime_context=context)
+    if not resources["admitted"]:
+        denied = {
+            "success": False,
+            "message": "执行资源尚未就绪",
+            "execution_state": "failed",
+            "execution_status": "not_started",
+            "error_code": "dependency_resource_wait",
+            "retryable": False,
+            "execution": {"outcome": "not_executed", "committed": False},
+        }
+        recorded = _record_execution_receipt(service, run, denied)
+        return _receipt(recorded or service.get_run(run.run_id) or run, replay=False)
+    work.runtime_context.update(
+        context,
+        run_id=run.run_id,
+        agent_run_id=run.run_id,
+        call_id=call.call_id,
+        step_id=step.step_id,
+        node_id=step.node_id,
+        input_sha256=canonical_hash(call.params),
+    )
     try:
         result = execute(work)
         result = copy.deepcopy(result)
@@ -604,84 +791,10 @@ def execute_admitted_employee(
             "requires_reconciliation": True,
             "retryable": False,
         }
-    current = service.get_run(run.run_id)
-    if current is None:
-        result = _receipt(run, replay=False)
-        result.update(success=False, execution_state="unknown", requires_reconciliation=True)
-        return result
-    original_call = run.tool_calls[0]
-    original_step = run.steps[0]
-    original_admission = (
-        len(current.tool_calls) == len(current.steps) == 1
-        and (
-            current.steps[0].step_id,
-            current.steps[0].tool_id,
-            current.steps[0].action,
-            current.steps[0].params,
-        )
-        == (
-            original_step.step_id,
-            original_step.tool_id,
-            original_step.action,
-            original_step.params,
-        )
-        and (
-            current.tool_calls[0].call_id,
-            current.tool_calls[0].step_id,
-            current.tool_calls[0].params,
-        )
-        == (original_call.call_id, original_call.step_id, original_call.params)
-    )
-    run = current
-    previous = copy.deepcopy(current)
-    if not original_admission:
-        result.update(success=False, execution_state="unknown", requires_reconciliation=True)
-    child_ids = {
-        str(receipt["agent_run_id"])
-        for receipt in execution_result_envelopes(result)
-        if receipt.get("agent_run_id") and str(receipt["agent_run_id"]) != run.run_id
-    }
-    child_id = next(iter(child_ids), "") if len(child_ids) == 1 else ""
-    if len(child_ids) > 1:
-        result.update(success=False, execution_state="unknown", requires_reconciliation=True)
-    if child_id and child_id != run.run_id:
-        from app.application.agent_orchestrator.run_audit_scope import (
-            attach_child_result,
-            project_child_results,
-        )
-
-        run.metadata["admin_employee_child_run_id"] = child_id
-        result["agent_run_id"] = child_id
-        child = service.get_run(child_id)
-        if not (
-            child is not None
-            and (child.metadata.get("runtime_context") or {}).get("parent_run_id") == run.run_id
-            and attach_child_result(run, child)
-        ):
-            result.update(success=False, execution_state="unknown", requires_reconciliation=True)
-        elif not execution_result_outcome_unknown(result) and _payload_status(
-            result.get("data", result)
-        ) not in {"failed", "cancelled", "rejected"}:
-            # Even the first response must read the exact child: a claimed success
-            # cannot complete a missing, foreign, waiting or uncertain child.
-            projected = project_child_results(
-                run, service.get_run, require_verified_completion=True
-            ).get(child_id) or {"execution_state": "unknown"}
-            result = _delegated_result(result, child_id, projected)
-    elif result.get("independent_verified") is False and (
-        result.get("result_valid") is True
-        or execution_result_pending_state(result) in {"queued", "blocked"}
-    ):
-        # A local envelope cannot prove completion or a queue without a bound child.
-        result.update(success=False, execution_state="unknown", requires_reconciliation=True)
-    state = execution_result_pending_state(result) or _payload_status(result)
-    _settle_receipt(run, result)
-    run.add_event("employee.receipt", "原员工调用回执已返回", {"execution_state": state})
-    try:
-        if service._repo.save_if_unchanged(run, previous):
-            return _receipt(_refresh_receipt(service, run), replay=False)
-    except RECOVERABLE_ERRORS:
-        pass
-    result = _receipt(service.get_run(run.run_id) or previous, replay=False)
-    result.update(success=False, execution_state="unknown", requires_reconciliation=True)
-    return result
+    recorded = _record_execution_receipt(service, run, result)
+    if recorded is not None:
+        return _receipt(_refresh_receipt(service, recorded), replay=False)
+    current = service.get_run(run.run_id) or run
+    receipt = _receipt(current, replay=False)
+    receipt.update(success=False, execution_state="unknown", requires_reconciliation=True)
+    return receipt

@@ -18,6 +18,7 @@ from typing import Any
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
     DEPENDENCY_RECOVERY,
     dependency_observation,
+    observe_resource_wait_cycle,
 )
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
     build_diagnostic_evidence as _evidence,
@@ -123,6 +124,8 @@ def _dependency_diagnosis(
         for row in observation["resources"]
     ):
         kind, recovery = "resource_outcome_unknown", "reconcile_original_receipt"
+    elif observation.get("resource_wait", {}).get("cycle_refs"):
+        kind, recovery = "resource_wait_cycle", "inspect_resource_wait_cycle"
     elif observation["invalidated_node_refs"]:
         layer, kind, recovery = (
             "verification",
@@ -165,6 +168,7 @@ def diagnose_run(
     now: float,
     stale_after_seconds: float = 300.0,
     missing_child_refs: tuple[str, ...] = (),
+    resource_observation: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Classify structured evidence; a timeout finding is suspicion, not a verdict."""
     if run.status in {"completed", "succeeded", "cancelled", "rejected"}:
@@ -176,7 +180,7 @@ def diagnose_run(
     recovery = _dict(run.metadata.get("verification_recovery"))
     diagnostics = failure_diagnostics(run, result)
     stage, code = diagnostics["failure_stage"], diagnostics["failure_kind"]
-    observation = dependency_observation(run)
+    observation = dependency_observation(run, resource_observation=resource_observation)
     dependency = _dependency_diagnosis(
         run, observation, now=now, stale_after_seconds=stale_after_seconds
     )
@@ -350,6 +354,22 @@ def scan_agent_diagnostics(
                         hashlib.sha256(record.payload_json.encode()).hexdigest(),
                     )
                 )
+            resource_observations: dict[str, dict[str, Any]] = {}
+            for run, *_ in rows:
+                if run is not None and run.metadata.get("resource_wait"):
+                    from app.application.agent_orchestrator.resource_claims import (
+                        read_resource_snapshot,
+                    )
+
+                    try:
+                        resource_observations[run.run_id] = observe_resource_wait_cycle(
+                            repository,
+                            run,
+                            snapshot=read_resource_snapshot(repository, run, session=db),
+                            now=datetime.fromtimestamp(current, UTC),
+                        )
+                    except BOUNDARY_ERRORS:
+                        resource_observations[run.run_id] = {"unavailable": True}
             child_scopes: dict[str, tuple[Any, ...] | None] = {}
             child_ids = sorted(
                 {identity for run, *_ in rows if run is not None for identity in _child_refs(run)}
@@ -391,6 +411,7 @@ def scan_agent_diagnostics(
                     execution,
                     now=current,
                     stale_after_seconds=stale_after_seconds,
+                    resource_observation=resource_observations.get(run.run_id),
                     missing_child_refs=tuple(
                         sorted(
                             identity
@@ -434,6 +455,7 @@ def scan_agent_diagnostics(
                     payload_sha=payload_sha,
                     stale_after_seconds=stale_after_seconds,
                     missing_child_refs=finding.get("missing_child_refs", ()),
+                    resource_observation=resource_observations.get(run.run_id),
                 )
                 task = _dict(run.metadata.get("task_context"))
                 runtime = _dict(run.metadata.get("xiaox_runtime"))

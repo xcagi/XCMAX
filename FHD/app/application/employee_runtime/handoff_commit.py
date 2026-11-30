@@ -179,6 +179,7 @@ def _persistent_handoff(
             allowlist=request["permissions"],
             message=request["goal"],
             plan=plan,
+            execution_context=context,
         )
         receipt = _read_handoff(repository, run.run_id, request, fingerprint)
         # Generic claims cannot retain a known failure: settle a readback gate,
@@ -278,6 +279,184 @@ def _same_parent(run: AgentRun, identity: dict[str, str], bindings: dict[str, An
         and str((run.metadata.get("runtime_context") or {}).get("employee_id") or "")
         == identity["employee_id"]
     )
+
+
+def verified_handoff_chain_hop(
+    indexed: dict[str, AgentRun], predecessor: AgentRun, child: AgentRun
+) -> bool:
+    """Validate one original four-employee continuation from a single SQL snapshot.
+
+    This supplies no claim or authorization. The resource caller must still
+    follow the first child's original bilateral registration to its live
+    wrapper claim. A contextual parent or a completed label is insufficient.
+    """
+    from app.application.agent_orchestrator.param_references import resolve_references
+    from app.application.agent_orchestrator.result_verification import (
+        _accepted_report_valid,
+        pending_execution_receipt,
+        verified_effect_receipt,
+        verified_step_output,
+    )
+    from app.application.agent_orchestrator.verification_multitask import employee_payload
+
+    try:
+        prefix = [child]
+        while not prefix[-1].metadata.get("resource_parent"):
+            parent_id = (prefix[-1].metadata.get("runtime_context") or {}).get("parent_run_id")
+            parent = indexed.get(str(parent_id or ""))
+            if (
+                parent is None
+                or any(item.run_id == parent.run_id for item in prefix)
+                or len(prefix) >= 4
+            ):
+                return False
+            prefix.append(parent)
+        prefix.reverse()
+        if len(prefix) < 2 or prefix[-2].run_id != predecessor.run_id:
+            return False
+        first = prefix[0]
+        registration = first.metadata["resource_parent"]
+        wrapper = indexed.get(str(registration.get("parent_run_id") or ""))
+        if wrapper is None:
+            return False
+        call = next(
+            (
+                item
+                for item in wrapper.tool_calls
+                if item.call_id == registration.get("parent_call_id")
+            ),
+            None,
+        )
+        if (
+            call is None
+            or (call.tool_id, call.action) != ("employee", "execute")
+            or call.status != "running"
+            or call.finished_at
+            or execution_result_outcome_unknown(call.output)
+        ):
+            return False
+        payload = employee_payload(call.params)
+        employees, steps = payload.get("employees"), payload.get("steps")
+        task_id = str(payload.get("task_id") or "")
+        permissions = sorted(set(payload.get("permissions") or []))
+        if (
+            payload.get("continuity_action") != "chain"
+            or not isinstance(employees, list)
+            or len(employees) != 4
+            or len(set(employees)) != 4
+            or not isinstance(steps, list)
+            or len(steps) != 4
+            or len(
+                {str(item.get("step_id") or f"s{index + 1}") for index, item in enumerate(steps)}
+            )
+            != 4
+            or not task_id
+            or not permissions
+        ):
+            return False
+        origin = {
+            "call_id": call.call_id,
+            "step_id": call.step_id,
+            "node_id": call.node_id,
+            "input_sha256": canonical_hash(call.params),
+        }
+        outputs: dict[str, Any] = {}
+        parent = wrapper
+        for index, current in enumerate(prefix):
+            context = current.metadata.get("runtime_context") or {}
+            source = employees[max(index - 1, 0)]
+            saved = parent.metadata.get("runtime_context") or {}
+            identity = {
+                "user_id": wrapper.user_id,
+                "tenant_id": str(saved.get("tenant_id") or ""),
+                "task_id": task_id,
+                "employee_id": source,
+            }
+            bindings = {
+                "workspace_path": str(Path(str(saved.get("workspace_path") or "")).resolve()),
+                **{
+                    key: saved[key]
+                    for key in ("_actor_authorization", "_mod_authorization", "workspace_id")
+                    if saved.get(key) is not None
+                },
+            }
+            specification = steps[index]
+            errors: list[str] = []
+            params = resolve_references(copy.deepcopy(specification["params"]), outputs, errors)
+            step = current.steps[0] if len(current.steps) == 1 else None
+            step_id = str(specification.get("step_id") or f"s{index + 1}")
+            request = {
+                "idempotency_key": f"{task_id}:chain:{step_id}",
+                "identity": identity,
+                "bindings": bindings,
+                "parent_run_id": parent.run_id,
+                "target": employees[index],
+                "permissions": permissions,
+                "tool_id": specification["tool"],
+                "action": specification["action"],
+                "params": params,
+                "goal": current.message,
+            }
+            plan = current.metadata.get("plan") or {}
+            if (
+                errors
+                or step is None
+                or not _same_parent(parent, identity, bindings)
+                or not _same_task_scope(current, identity, bindings)
+                or context.get("parent_run_id") != parent.run_id
+                or context.get("parent_task_id") != task_id
+                or context.get("employee_id") != employees[index]
+                or context.get("employee_tool_allowlist") != permissions
+                or any(context.get(key) != value for key, value in origin.items())
+                or (step.node_id, step.tool_id, step.action, step.params)
+                != ("handoff-work", specification["tool"], specification["action"], params)
+                or plan.get("plan_id") != f"handoff-{task_id}"
+                or (plan.get("metadata") or {}).get("handoff_request") != canonical_hash(request)
+                or current.message != first.message
+            ):
+                return False
+            if current.run_id != child.run_id:
+                if len(current.tool_calls) != 1:
+                    return False
+                original_call = current.tool_calls[0]
+                read_settled = (
+                    (original_call.metadata.get("verification_contract") or {}).get("read_only")
+                    is True
+                    and original_call.status == "completed"
+                    and bool(original_call.finished_at)
+                    and original_call.output.get("success") is True
+                    and not pending_execution_receipt(original_call.output)
+                    and _accepted_report_valid(current, step, original_call)
+                )
+                output = verified_step_output(current, step)
+                if (
+                    not (read_settled or verified_effect_receipt(current, step))
+                    or execution_result_outcome_unknown(
+                        original_call.output, include_execution=True
+                    )
+                    or execution_result_outcome_unknown(current.final_output)
+                    or current.final_output.get("node_outputs", {}).get("handoff-work") != output
+                ):
+                    return False
+                receipt = _child_receipt(
+                    parent,
+                    current,
+                    task_id=task_id,
+                    tenant_id=identity["tenant_id"],
+                    user_id=wrapper.user_id,
+                    target=employees[index],
+                    delegated=permissions,
+                    tool_id=step.tool_id,
+                    action=step.action,
+                    params=params,
+                )
+                if receipt.get("success") is not True:
+                    return False
+                outputs[step_id] = output
+            parent = current
+        return True
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _same_task_scope(run: AgentRun, identity: dict[str, str], bindings: dict[str, Any]) -> bool:

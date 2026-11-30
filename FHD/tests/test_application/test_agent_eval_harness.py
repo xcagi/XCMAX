@@ -132,6 +132,7 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
     original_queue = queues._task_execution_repository
     original_open = queues._OPEN_REPOSITORIES
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    observed_queues = []
 
     def run_task(_task):
         assert tool_permission._IDEMPOTENCY is not original_claims
@@ -142,8 +143,14 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
         repository = queues.get_task_execution_repository()
         assert isinstance(repository, queues.SQLAlchemyTaskExecutionRepository)
         assert repository is not original_queue
+        assert repository not in observed_queues
+        observed_queues.append(repository)
+        runs = eval_module._fixture_run_repository()
+        assert runs.list_recent(user_id="7", limit=100) == []
         run = AgentRun(user_id="7", message="requires approval")
         run.metadata["runtime_context"] = {"tenant_id": "7", "task_id": run.run_id}
+        runs.save(run)
+        assert runs.get(run.run_id).to_dict() == run.to_dict()
         repository.enqueue(run)
         assert repository.claim("fixture-worker", lease_seconds=30) is not None
         repository.request_approval(run.run_id, "fixture-manager")
@@ -162,13 +169,14 @@ def test_eval_owns_real_approval_queue_and_restores_it(monkeypatch, fail_task) -
             raise RuntimeError("evaluation failure")
         return {"passed": True}
 
-    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [{}])
+    monkeypatch.setattr(eval_module, "load_tasks", lambda _path: [{}, {}])
     monkeypatch.setattr(eval_module, "run_task", run_task)
     if fail_task:
         with pytest.raises(RuntimeError, match="evaluation failure"):
             run_eval()
     else:
-        assert run_eval()["passed"] == 1
+        assert run_eval()["passed"] == 2
+    assert len(observed_queues) == (1 if fail_task else 2)
     assert queues._task_execution_repository is original_queue
     assert queues._OPEN_REPOSITORIES is original_open
     assert tool_permission._IDEMPOTENCY is original_claims

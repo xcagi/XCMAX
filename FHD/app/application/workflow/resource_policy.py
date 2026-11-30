@@ -11,11 +11,14 @@ import math
 import os
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+
+if TYPE_CHECKING:
+    from app.application.agent_orchestrator.run_models import AgentRun
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,99 @@ class ResourceDemand:
 
     def to_dict(self) -> dict[str, str]:
         return asdict(self)
+
+
+def _resource_scope(run: AgentRun) -> tuple[str, str, str]:
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+
+    return run.user_id, tenant_id_of_run(run), mod_id_of_run(run)
+
+
+def _child_origin(child: AgentRun) -> str:
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+
+    context = child.metadata.get("runtime_context") or {}
+    return canonical_hash(
+        {
+            "run_id": child.run_id,
+            "task_id": (child.metadata.get("task_context") or {}).get("task_id"),
+            "scope": _resource_scope(child),
+            "origin": {
+                key: context.get(key)
+                for key in (
+                    "parent_run_id",
+                    "parent_task_id",
+                    "call_id",
+                    "step_id",
+                    "node_id",
+                    "input_sha256",
+                    "_actor_authorization",
+                    "_mod_authorization",
+                    "_credential_authorization",
+                )
+            },
+        }
+    )
+
+
+def _delegation_scope_identity(parent: AgentRun, child: AgentRun) -> bool:
+    """Compare original lineage and authorization seals without granting execution."""
+    original, context = (
+        parent.metadata.get("runtime_context") or {},
+        child.metadata.get("runtime_context") or {},
+    )
+    return bool(
+        parent.run_id != child.run_id
+        and all(_resource_scope(parent)[:2])
+        and _resource_scope(parent) == _resource_scope(child)
+        and context.get("parent_run_id") == parent.run_id
+        and context.get("parent_task_id")
+        and context.get("parent_task_id")
+        == (parent.metadata.get("task_context") or {}).get("task_id")
+        and (child.metadata.get("task_context") or {}).get("task_id")
+        and all(
+            original.get(key) == context.get(key)
+            for key in ("_actor_authorization", "_mod_authorization", "_credential_authorization")
+        )
+    )
+
+
+def _delegation_control_active(parent: AgentRun) -> bool:
+    """An unresolved or stopped parent cannot lend occupation to new work."""
+    return bool(
+        parent.status not in {"cancelled", "rejected", "failed", "unknown", "paused"}
+        and (parent.metadata.get("recovery") or {}).get("state") != "manual_reconciliation_required"
+    )
+
+
+def _same_delegation_scope(parent: AgentRun, child: AgentRun) -> bool:
+    return _delegation_scope_identity(parent, child) and _delegation_control_active(parent)
+
+
+def waiting_resource_node(steps: Sequence[Any], wait: Mapping[str, Any]) -> WorkflowNode | None:
+    """Resolve the original waiting step, never a resource identity from a hint."""
+    step = next(
+        (
+            item
+            for item in steps
+            if item.step_id == wait.get("step_id") and item.node_id == wait.get("node_id")
+        ),
+        None,
+    )
+    return (
+        WorkflowNode(step.node_id, step.tool_id, step.action, params=step.params)
+        if step is not None
+        else None
+    )
+
+
+def resource_wait_cycle(edges: Mapping[str, set[str]]) -> list[str]:
+    """Return one observed closed cycle; it does not prove permanent deadlock."""
+    try:
+        TopologicalSorter({key: sorted(value) for key, value in sorted(edges.items())}).prepare()
+    except CycleError as exc:
+        return list(reversed(exc.args[1]))  # graphlib reports successor, not wait-for, order.
+    return []
 
 
 def _lookup(params: dict[str, Any], path: str) -> Any:

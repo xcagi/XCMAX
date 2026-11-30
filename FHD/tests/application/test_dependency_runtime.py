@@ -85,6 +85,39 @@ def test_typed_binding_reaches_actual_tool_and_retains_source_receipt(local_tool
     assert run.metadata["plan"]["nodes"][0]["input_bindings"] == second.input_bindings
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("template_data", [False, True])
+def test_original_agent_keeps_bound_data_separate_from_plan_templates(
+    local_tools, monkeypatch, mixed, template_data
+):
+    first, second = node("source"), node("consumer")
+    second.params.pop("keyword")
+    second.input_bindings = {
+        "keyword": {"source": "source", "path": "data.0.model_number", "schema": {"type": "string"}}
+    }
+    if mixed:
+        second.params["entity"] = "{{source.data[0].entity}}"
+    value = "{{source.data[0].alias}}" if template_data else "5003"
+    original_row = {"model_number": value, "entity": "products", "alias": "must-not-replace-data"}
+
+    def read_boundary(self, step, *, runtime_context, deadline_monotonic):
+        self.calls.append((step.node_id, copy.deepcopy(step.params)))
+        return {"success": True, "data": [copy.deepcopy(original_row)]}
+
+    monkeypatch.setattr(Executor, "execute_with_deadline", read_boundary)
+    run, _, executor, repository = execute(PlanGraph("bound-data", "read", nodes=[second, first]))
+    if template_data:
+        assert run.status == "blocked", run.error
+        assert [identity for identity, _ in executor.calls] == ["source"]
+        assert len(run.tool_calls) == 1
+        assert next(step for step in run.steps if step.node_id == "consumer").attempt_count == 0
+    else:
+        assert run.status == "completed", run.error
+        assert [identity for identity, _ in executor.calls] == ["source", "consumer"]
+        assert executor.calls[1][1] == {"entity": "products", "keyword": "5003"}
+    assert repository.get(run.run_id).tool_calls[0].output["data"][0] == original_row
+
+
 def test_any_success_join_runs_after_only_selected_branch(local_tools):
     first = node(
         "router", branches=[Branch("yes", {"key": "available", "equals": True})], next="no"
@@ -322,6 +355,28 @@ def test_resource_conflict_blocks_real_agent_before_executor_and_preserves_recei
     assert run.tool_calls[-1].cost_units == 0
     assert repository.get(holder.run_id).tool_calls[0].to_dict() == original
     assert not ready_after_wait(run, repository)
+
+
+@pytest.mark.parametrize("legacy_reference", [False, True])
+def test_registered_resource_leaf_releases_the_original_agent_step(local_tools, legacy_reference):
+    reader = node("reader", condition={"kind": "resource", "key": "admission:reader"})
+    nodes = [reader]
+    if legacy_reference:
+        reader.depends_on = ["source"]
+        reader.params["keyword"] = "{{source.data[0].model_number}}"
+        nodes.insert(0, node("source"))
+    run, _, executor, _ = execute(
+        PlanGraph(
+            "resource-leaf",
+            "read",
+            nodes=nodes,
+        )
+    )
+    assert run.status == "completed", run.error
+    assert [identity for identity, _ in executor.calls] == [item.node_id for item in nodes]
+    assert len(run.tool_calls) == len(nodes) and run.tool_calls[-1].metadata["resource_claim"]
+    if legacy_reference:
+        assert executor.calls[-1][1]["keyword"] == "5003"
 
 
 def test_optimizer_is_used_by_original_langgraph_ready_scheduler(local_tools, monkeypatch):

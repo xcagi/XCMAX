@@ -416,6 +416,33 @@ def test_stale_parent_and_child_saves_preserve_delegation_and_unknown_parent_sta
     assert not acquire(fresh(), child, child_call, tool)["admitted"]
 
 
+@pytest.mark.parametrize("state", ["cancelled", "paused", "unknown", "manual"])
+@pytest.mark.parametrize("stopped", ["parent", "child"])
+def test_static_binding_cannot_lend_occupation_to_a_stopped_run(repositories, state, stopped):
+    from app.application.agent_orchestrator.resource_claims import _inherited_claims
+
+    repo, fresh, _ = repositories
+    parent, call = _wrapper(repo)
+    child, child_call, tool = _child(repo, parent, call, "registered")
+    original_claim = copy.deepcopy(call.metadata["resource_claim"])
+    current = fresh().get(parent.run_id if stopped == "parent" else child.run_id)
+    if state == "manual":
+        current.status = "blocked"
+        current.metadata["recovery"] = {
+            "state": "manual_reconciliation_required",
+            "error_code": "result_verification_required",
+        }
+    else:
+        current.status = state
+    repo.save(current)
+    snapshot = [fresh().get(parent.run_id), fresh().get(child.run_id)]
+    assert not _inherited_claims(snapshot, child)
+    denied = acquire(fresh(), child, child_call, tool)
+    assert not denied["admitted"]
+    assert fresh().get(parent.run_id).tool_calls[0].metadata["resource_claim"] == original_claim
+    assert not fresh().get(child.run_id).tool_calls
+
+
 def test_xiaox_original_action_binding_inherits_registered_ancestor_without_trusting_parent_id(
     repositories,
 ):

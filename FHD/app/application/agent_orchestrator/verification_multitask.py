@@ -11,16 +11,20 @@ from pathlib import Path
 from typing import Any
 
 from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+from app.application.agent_orchestrator.run_models import AgentRun, ToolCall
 from app.application.agent_orchestrator.verification_readback import _report
 from app.application.employee_runtime.task_continuity import (
     SOURCE,
     _public_task,
     bound_task_children,
+    bound_task_parent,
     load_employee_task_ledger,
     task_admission_origin,
 )
 
 OPERATIONS = frozenset({"run_tools", "child_return", "chain"})
+_CALL_EFFECTS = "employee_call_effects"
+_PARENT_PENDING = "employee_parent_goal_pending"
 
 
 def employee_payload(params: dict[str, Any]) -> dict[str, Any]:
@@ -270,6 +274,162 @@ def _chain_receipts(ledger, task, context, workspace):
         yield child_id, checks
 
 
+def _subtree_receipts(ledger, root, origin, context, workspace):
+    pending, visited, proofs, projections, checks = [root], set(), {}, [], []
+    while pending:
+        node = pending.pop()
+        _scope(node, origin["user_id"], origin["tenant_id"])
+        if node["task_id"] in visited or ledger["tasks"].get(node["task_id"]) is not node:
+            raise Unavailable("employee_original_child_set_changed")
+        visited.add(node["task_id"])
+        children, unavailable = bound_task_children(ledger, node)
+        if unavailable:
+            raise Unavailable("employee_original_child_set_changed")
+        pending.extend(children)
+        receipts = list(_step_receipts(ledger, node, context, workspace))
+        receipts.extend(_chain_receipts(ledger, node, context, workspace))
+        for child_id, observed in receipts:
+            if child_id in proofs:
+                raise Unavailable("employee_original_child_reused")
+            proofs[child_id] = node["task_id"]
+            checks.extend(observed)
+        if not receipts and not children:
+            projections.append(node)
+    for node in projections:
+        if (
+            proofs.get(node["task_id"]) != node.get("parent_task_id")
+            or (node.get("result_payload") or {}).get("child_run_id") != node["task_id"]
+        ):
+            raise Unavailable("employee_original_run_unavailable")
+    if not proofs:
+        raise Unavailable("result_verifier_unavailable")
+    return visited, proofs, checks
+
+
+def _call_effect_identity(run: AgentRun, call: ToolCall, task_id: str, child_ids: set[str]) -> dict:
+    return {
+        "scope": _CALL_EFFECTS,
+        "run_id": run.run_id,
+        "call_id": call.call_id,
+        "step_id": call.step_id,
+        "input_sha256": canonical_hash(call.params),
+        "output_sha256": canonical_hash(call.output),
+        "contract_sha256": (call.metadata.get("verification_contract") or {}).get(
+            "contract_sha256"
+        ),
+        "task_id": task_id,
+        "child_run_ids": sorted(child_ids),
+        "registered_children_sha256": canonical_hash(call.metadata.get("resource_children") or {}),
+    }
+
+
+def _pending_parent_effects(run, call, ledger, task, root, origin, context, workspace):
+    """Prove this invocation's whole subtree while retaining the unfinished group goal."""
+    if (
+        root.get("status") != "running"
+        or root.get("completion_condition") != "all_children_success"
+        or root.get("error_code")
+        or root.get("user_id") != origin["user_id"]
+        or root.get("tenant_id") != origin["tenant_id"]
+    ):
+        raise Unavailable("employee_original_task_incomplete")
+    siblings, unavailable = bound_task_children(ledger, root)
+    if (
+        unavailable
+        or task not in siblings
+        or not any(item.get("status") != "completed" for item in siblings)
+        or any(
+            item.get("status") not in {"pending", "running", "completed"} or item.get("error_code")
+            for item in siblings
+        )
+    ):
+        raise Unavailable("employee_original_child_set_changed")
+    visited, proofs, checks = _subtree_receipts(ledger, task, origin, context, workspace)
+    children = call.metadata.get("resource_children")
+    if not isinstance(children, dict) or not children or set(children) != set(proofs):
+        raise Unavailable("employee_original_child_set_changed")
+    expected_calls, expected_effects = set(), set()
+    for identity in visited:
+        node = ledger["tasks"][identity]
+        if node.get("chain") or node.get("handoff_ids"):
+            raise Unavailable("employee_original_receipt_changed")
+        for step in node.get("steps") or []:
+            expected_calls.add(step.get("tool_call_id"))
+            expected_effects.add(step.get("idempotency_key"))
+    if expected_calls != {
+        key for key, value in ledger["tool_calls"].items() if value.get("task_id") in visited
+    } or expected_effects != {
+        key for key, value in ledger["side_effects"].items() if value.get("task_id") in visited
+    }:
+        raise Unavailable("employee_original_receipt_changed")
+    evidence = {
+        **_call_effect_identity(run, call, task["task_id"], set(proofs)),
+        "task_sha256": canonical_hash(task),
+        "parent_task_id": root["task_id"],
+    }
+    report = _report("inconclusive", _PARENT_PENDING, "employee_task_ledger")
+    report["checks"].append(
+        {
+            "check_id": _CALL_EFFECTS,
+            "source": _CALL_EFFECTS,
+            "status": "passed",
+            "evidence": evidence,
+        }
+    )
+    report["checks"].extend(checks)
+    return report
+
+
+def verified_employee_call_effects(parent: AgentRun, call: ToolCall, child_ids: set[str]) -> bool:
+    """Read a host-bound local-effect proof; this never accepts the group goal."""
+    from app.application.agent_orchestrator.result_verification import verification_report_bound
+    from app.domain.task_lifecycle.results import (
+        execution_result_outcome_unknown,
+        execution_result_requires_reconciliation,
+    )
+
+    try:
+        step = next((item for item in parent.steps if item.step_id == call.step_id), None)
+        payload = employee_payload(call.params)
+        report = call.metadata.get("verification") or {}
+        if (
+            (call.tool_id, call.action) != ("employee", "execute")
+            or payload.get("continuity_action") != "child_return"
+            or not payload.get("task_id")
+            or step is None
+            or call.status != "completed"
+            or not call.finished_at
+            or call.output.get("success") is not True
+            or execution_result_outcome_unknown(call.output, include_execution=True)
+            or execution_result_requires_reconciliation(call.output)
+            or report.get("status") != "inconclusive"
+            or report.get("accepted") is not False
+            or report.get("code") != _PARENT_PENDING
+            or not child_ids
+            or set(call.metadata.get("resource_children") or {}) != child_ids
+        ):
+            return False
+        original = copy.deepcopy(step)
+        original.params, original.output = copy.deepcopy(call.params), copy.deepcopy(call.output)
+        original.attempt_count = int(call.metadata.get("attempt_count") or original.attempt_count)
+        if not verification_report_bound(parent, original, call):
+            return False
+        checks = [item for item in report.get("checks", []) if item.get("source") == _CALL_EFFECTS]
+        expected = _call_effect_identity(parent, call, payload["task_id"], child_ids)
+        return bool(
+            len(checks) == 1
+            and checks[0].get("check_id") == _CALL_EFFECTS
+            and checks[0].get("status") == "passed"
+            and all(
+                checks[0].get("evidence", {}).get(key) == value for key, value in expected.items()
+            )
+            and checks[0]["evidence"].get("task_sha256")
+            and checks[0]["evidence"].get("parent_task_id")
+        )
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def verify_employee_completion(run, step, call, output, context, employee) -> dict[str, Any]:
     from app.infrastructure.workspace import workspace_root
 
@@ -317,37 +477,14 @@ def verify_employee_completion(run, step, call, output, context, employee) -> di
                 raise Unavailable("employee_original_chain_changed")
         root = task
         if operation == "child_return":
-            root = ledger["tasks"].get(task.get("parent_task_id"))
-            if not isinstance(root, dict) or task_id not in root.get("child_task_ids", []):
+            root = bound_task_parent(ledger, task)
+            if root is None:
                 raise Unavailable("employee_original_parent_unavailable")
-        pending, visited, proofs, projections, checks = [root], set(), {}, [], []
-        while pending:
-            node = pending.pop()
-            _scope(node, origin["user_id"], origin["tenant_id"])
-            if node["task_id"] in visited or ledger["tasks"].get(node["task_id"]) is not node:
-                raise Unavailable("employee_original_child_set_changed")
-            visited.add(node["task_id"])
-            children, unavailable = bound_task_children(ledger, node)
-            if unavailable:
-                raise Unavailable("employee_original_child_set_changed")
-            pending.extend(children)
-            receipts = list(_step_receipts(ledger, node, context, workspace))
-            receipts.extend(_chain_receipts(ledger, node, context, workspace))
-            for child_id, observed in receipts:
-                if child_id in proofs:
-                    raise Unavailable("employee_original_child_reused")
-                proofs[child_id] = node["task_id"]
-                checks.extend(observed)
-            if not receipts and not children:
-                projections.append(node)
-        for node in projections:
-            if (
-                proofs.get(node["task_id"]) != node.get("parent_task_id")
-                or (node.get("result_payload") or {}).get("child_run_id") != node["task_id"]
-            ):
-                raise Unavailable("employee_original_run_unavailable")
-        if not proofs:
-            raise Unavailable("result_verifier_unavailable")
+            if root.get("status") != "completed":
+                return _pending_parent_effects(
+                    run, call, ledger, task, root, origin, context, workspace
+                )
+        visited, proofs, checks = _subtree_receipts(ledger, root, origin, context, workspace)
         report = _report(
             "verified",
             "result_verified",

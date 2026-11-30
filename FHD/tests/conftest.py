@@ -527,6 +527,16 @@ def assert_response():
 
 
 @pytest.fixture
+def local_host_tool_transport(monkeypatch):
+    """Opt-in synchronous transport; retain original host guards, not spawn acceptance."""
+
+    def execute(executor, step, context, deadline):
+        return executor.execute(step, runtime_context=context)
+
+    monkeypatch.setattr("app.application.agent_orchestrator.tool_process.execute_isolated", execute)
+
+
+@pytest.fixture
 def local_tools(monkeypatch):
     """Opt-in parent mocks only; persistence/process acceptance keeps the real executor."""
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor

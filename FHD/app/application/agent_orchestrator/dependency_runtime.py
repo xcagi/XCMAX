@@ -97,7 +97,167 @@ def dependency_scheduling(run: Any, plan: Any, *, now: datetime | None = None) -
     }
 
 
-def dependency_context(run: Any, repository: Any, *, now: datetime | None = None) -> dict[str, Any]:
+def bind_dependency_inputs(node: Any, facts: dict[str, Any], spec: Any) -> dict[str, Any]:
+    """Resolve declared references from host-verified facts using the original binder."""
+    from app.application.agent_orchestrator.param_references import (
+        host_reference_params,
+        resolve_references,
+        unresolved_placeholders,
+        validate_plan_references,
+    )
+    from app.application.agent_orchestrator.tool_spec import validate_tool_call
+    from app.application.workflow.dependency_contracts import (
+        _AUTHORITY_FIELDS,
+        DependencyBindingError,
+        bind_inputs,
+    )
+
+    params = bind_inputs(node, facts["outputs"], output_versions=facts["output_versions"])
+    protected = _AUTHORITY_FIELDS | {"permission", "permissions"}
+    if any(
+        (str(key).startswith("_") or key in protected)
+        and (key in node.input_bindings or unresolved_placeholders(value))
+        for key, value in params.items()
+    ):
+        raise DependencyBindingError("输入引用不能改变原任务身份或权限")
+    # Only original plan templates are executable syntax. Typed upstream values
+    # are overlaid afterwards and must never be fed through the legacy resolver.
+    legacy = {key: value for key, value in node.params.items() if key not in node.input_bindings}
+    host, deferred = host_reference_params(node.tool_id, node.action, legacy)
+    sources = node_dependency_sources(node)
+    if error := validate_plan_references(host, sources):
+        raise DependencyBindingError(error)
+    problems: list[str] = []
+    resolved: dict[str, Any] = resolve_references(
+        host, facts["outputs"], problems, spec.input_schema
+    )
+    if problems or unresolved_placeholders(resolved):
+        raise DependencyBindingError("缺少合法且完整的原始上游输入")
+    for path, original in deferred:
+        target = resolved
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = original
+    resolved.update({target: params[target] for target in node.input_bindings})
+    validation = validate_tool_call(
+        node.tool_id, node.action, resolved, allow_references_from=sources, resolved_spec=spec
+    )
+    if not validation.ok:
+        raise DependencyBindingError(validation.message)
+    return resolved
+
+
+def resource_dependency_evidence(
+    run: Any,
+    repository: Any,
+    plan: Any,
+    facts: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, DependencyEvidence]:
+    """Observe a node's own trusted admission requirements without reserving them.
+
+    ``admission:<node_id>`` is a host observation, never an allocation or a
+    business receipt. Actual dispatch must repeat the existing atomic admission
+    under its current permission, approval, budget and queue fences. Missing
+    inputs, unreadable occupation or unknown effects remain unknown under NOT.
+    """
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.resource_claims import (
+        _blockers,
+        _scope_matches,
+        read_resource_snapshot,
+    )
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.application.workflow.resource_policy import resolve_resources
+    from app.utils.operational_errors import BOUNDARY_ERRORS
+
+    leaves: list[tuple[Any, dict[str, Any]]] = []
+    for node in plan.nodes if plan is not None else []:
+        pending = [node.condition]
+        while pending:
+            condition = pending.pop()
+            if isinstance(condition, list):
+                pending.extend(condition)
+            elif isinstance(condition, dict):
+                for operator in ("all", "any", "not"):
+                    if operator in condition:
+                        pending.append(condition[operator])
+                if isinstance(condition.get("at_least"), dict):
+                    pending.append(condition["at_least"].get("of"))
+                if condition.get("kind") == "resource":
+                    leaves.append((node, condition))
+    if not leaves:
+        return {}
+    scope = facts["scope"]
+    clock = (now or datetime.now(UTC)).isoformat()
+    try:
+        snapshot = read_resource_snapshot(repository, run)
+        original = next((item for item in snapshot if item.run_id == run.run_id), None)
+        valid_origin = bool(
+            validate_plan_graph(plan) is None
+            and original is not None
+            and _scope_matches(original, run)
+            and scope
+            == DependencyScope(
+                original.user_id,
+                tenant_id_of_run(original),
+                str(
+                    (original.metadata.get("task_context") or {}).get("task_id") or original.run_id
+                ),
+                mod_id_of_run(original),
+                str((original.metadata.get("runtime_context") or {}).get("parent_task_id") or ""),
+            )
+            and scope.tenant_id
+        )
+    except BOUNDARY_ERRORS:
+        snapshot, valid_origin = [], False
+    evidence: dict[str, DependencyEvidence] = {}
+    for node, condition in leaves:
+        key, source = str(condition.get("key") or ""), str(condition.get("source") or "")
+        state = "unknown"
+        observation: dict[str, Any] = {"code": "resource_observation_unavailable"}
+        if valid_origin and not source and key == f"admission:{node.node_id}":
+            try:
+                spec = get_tool_action_spec(node.tool_id, node.action)
+                if spec is not None:
+                    observed = copy.deepcopy(node)
+                    observed.params = bind_dependency_inputs(node, facts, spec)
+                    demands = resolve_resources(observed, spec, tenant_id=scope.tenant_id)
+                    blockers = _blockers(snapshot, run, "", demands, clock)
+                    state = (
+                        "satisfied"
+                        if not blockers
+                        else "waiting"
+                        if all(item.get("code") == "resource_busy" for item in blockers)
+                        else "unknown"
+                    )
+                    observation = {
+                        "run_id": run.run_id,
+                        "node_id": node.node_id,
+                        "input_sha256": canonical_hash(observed.params),
+                        "resources": [item.to_dict() for item in demands],
+                        "blockers": blockers,
+                        "observed_at": clock,
+                    }
+            except BOUNDARY_ERRORS:
+                # An observation is optional evidence, never permission to bypass
+                # the authoritative admission if the ledger or binding is unreadable.
+                state = "unknown"
+        evidence[dependency_evidence_key("resource", source, key)] = DependencyEvidence(
+            "resource", key, scope, canonical_hash(observation), source, "", state
+        )
+    return evidence
+
+
+def dependency_context(
+    run: Any,
+    repository: Any,
+    *,
+    now: datetime | None = None,
+    include_resources: bool = True,
+) -> dict[str, Any]:
     """Bind current original receipts to this owner, tenant, task and Mod.
 
     Stable keys: verification/approval ``result``; artifact ``artifact_id``;
@@ -273,7 +433,7 @@ def dependency_context(run: Any, repository: Any, *, now: datetime | None = None
         if recovery := remaining_dependency_recovery(run):
             invalidated = set(recovery["historical_node_ids"])
         invalidated = affected_node_ids(plan, invalidated)
-    return {
+    facts: dict[str, Any] = {
         "scope": scope,
         "evidence": evidence,
         "output_versions": versions,
@@ -283,6 +443,9 @@ def dependency_context(run: Any, repository: Any, *, now: datetime | None = None
         "invalidated": invalidated,
         "scheduling": dependency_scheduling(run, plan, now=now) if plan else {},
     }
+    if include_resources:
+        evidence.update(resource_dependency_evidence(run, repository, plan, facts, now=now))
+    return facts
 
 
 def dependency_projection(run: Any, decisions: dict[str, Any] | None = None) -> dict[str, Any]:

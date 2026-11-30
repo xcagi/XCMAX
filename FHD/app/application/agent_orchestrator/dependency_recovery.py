@@ -407,8 +407,8 @@ def dependency_compensation_checkpoint(
             ):
                 continue
             spec = _spec_for(step.tool_id, step.action)
-            call = latest_step_call(run, step)
-            if not spec or not spec.get("action") or call is None:
+            latest_call = latest_step_call(run, step)
+            if not spec or not spec.get("action") or latest_call is None:
                 continue
             undo_params = _compensation_params(spec, step.params, step.output)
             if (
@@ -425,9 +425,9 @@ def dependency_compensation_checkpoint(
                 {
                     "step_id": step.step_id,
                     "node_id": step.node_id,
-                    "call_id": call.call_id,
-                    "input_sha256": canonical_hash(call.params),
-                    "output_sha256": canonical_hash(call.output),
+                    "call_id": latest_call.call_id,
+                    "input_sha256": canonical_hash(latest_call.params),
+                    "output_sha256": canonical_hash(latest_call.output),
                     "tool_id": str(spec.get("tool_id") or step.tool_id),
                     "action": str(spec["action"]),
                     "params_sha256": canonical_hash(undo_params),

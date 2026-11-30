@@ -144,10 +144,12 @@
     "plan_id": "p_rt",
     "runtime_context_keys": [
       "blocked",
+      "dependency_decisions",
       "executed",
       "failure",
       "next_node",
       "node_outputs",
+      "node_statuses",
       "plan_audit",
       "results",
       "workflow_status",

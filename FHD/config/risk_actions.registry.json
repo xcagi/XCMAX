@@ -1804,7 +1804,10 @@
             "request_id",
             "image_url"
           ],
-          "availability": "shared"
+          "availability": "shared",
+          "resources": [
+            {"kind": "business_object", "collection": "ocr.request", "param": "request_id", "mode": "write", "scope": "host"}
+          ]
         },
         "extract": {
           "read_only": true,

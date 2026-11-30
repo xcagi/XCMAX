@@ -361,7 +361,7 @@ def test_original_sql_queue_admits_only_current_unmet_goal_compensation_once(
     "failure", ["read", "write", "write_without_proof", "write_changed_binding"]
 )
 def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_failed_child(
-    dynamic_chat_runtime, local_tools, monkeypatch, failure
+    dynamic_chat_runtime, local_host_tool_transport, monkeypatch, failure
 ):
     from sqlalchemy import select
 

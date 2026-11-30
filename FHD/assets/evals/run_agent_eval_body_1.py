@@ -92,7 +92,6 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
             patch.object(tool_permission, "_IDEMPOTENCY", {}),
             patch.object(tool_permission, "_LIVE_OWNERS", set()),
             patch.object(pickup, "_CACHED_BASE", None),
-            _isolated_task_execution_queue(tmp_path),
             patch(
                 "app.application.agent_orchestrator.orchestrator.AgentToolExecutor",
                 FixtureToolExecutor,
@@ -100,7 +99,10 @@ def run_eval(path: Path = DEFAULT_TASKS_PATH) -> dict[str, Any]:
             ExitStack() as cleanup,
         ):
             cleanup.callback(trace_store.reset_trace_store)
-            results = [run_task(task) for task in load_tasks(path)]
+            results = []
+            for index, task in enumerate(load_tasks(path)):
+                with _isolated_task_execution_queue(tmp_path / f"task-{index:04d}"):
+                    results.append(run_task(task))
     passed = sum(1 for result in results if result["passed"])
     total = len(results)
     coverage = {
@@ -138,6 +140,7 @@ def _isolated_task_execution_queue(root: Path):
     from app.application.agent_orchestrator import task_execution_repository as queues
     from app.db.models.agent_approval import AgentApprovalConsumption
 
+    root.mkdir(parents=True, exist_ok=True)
     engine = create_engine("sqlite:///" + str(root / "task-execution.sqlite"))
     AgentApprovalConsumption.__table__.create(engine)
     try:

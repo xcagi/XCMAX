@@ -269,6 +269,29 @@ def test_malformed_or_undeclared_conditions_fail_closed(condition):
     assert evaluate_node_dependencies(plan, target, {}, {}).state == "invalid"
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_admission_leaf_cannot_borrow_another_nodes_resource_observation(reverse):
+    owner = node("owner", condition={"kind": "resource", "key": "admission:owner"})
+    borrower = node("borrower", condition={"not": copy.deepcopy(owner.condition)})
+    plan = plan_for(owner, borrower) if reverse else plan_for(borrower, owner)
+    scope = DependencyScope("user", "tenant", "task")
+    evidence = {
+        dependency_evidence_key("resource", "", "admission:owner"): DependencyEvidence(
+            "resource", "admission:owner", scope, "host-observation"
+        )
+    }
+    assert "资源准入条件" in validate_plan_graph(plan)
+    assert (
+        evaluate_node_dependencies(plan, borrower, {}, {}, evidence, scope=scope).state == "invalid"
+    )
+    borrower.condition = {"kind": "resource", "key": "admission:borrower"}
+    assert validate_plan_graph(plan) is None
+    assert (
+        evaluate_node_dependencies(plan, borrower, {}, {}, evidence, scope=scope).state == "waiting"
+    )
+    assert evaluate_node_dependencies(plan, owner, {}, {}, evidence, scope=scope).ready
+
+
 def test_condition_size_and_depth_are_bounded_before_evaluation():
     condition = status("a")
     for _ in range(18):
@@ -342,6 +365,29 @@ def test_binding_preserves_types_versions_and_original_outputs():
     for versions in ({}, {"a": "v1"}):
         with pytest.raises(DependencyBindingError, match="版本"):
             bind_inputs(target, outputs, output_versions=versions)
+
+
+@pytest.mark.parametrize(
+    "value,schema",
+    [
+        ("{{a.data[0].alias}}", {"type": "string"}),
+        ("prefix {{a.data[0].alias}} suffix", {"type": "string"}),
+        ({"nested": ["{{a.data[0].alias}}"]}, {"type": "object"}),
+        ([{"nested": "{{a.data[0].alias}}"}], {"type": "array"}),
+        ({"_runtime_context": "{{a.data[0].alias}}"}, {"type": "object"}),
+    ],
+)
+def test_bound_template_shaped_data_is_refused_without_reading_another_field(value, schema):
+    target = node("b", input_bindings={"record": binding(path="data.0.value", schema=schema)})
+    outputs = {"a": {"data": [{"value": value, "alias": "must-not-replace-data"}]}}
+    original = copy.deepcopy(outputs)
+    with pytest.raises(DependencyBindingError, match="模板形状"):
+        bind_inputs(target, outputs)
+    verdict = evaluate_node_dependencies(
+        plan_for(target, node("a")), target, {"a": "completed"}, outputs
+    )
+    assert verdict.state == "invalid" and not verdict.ready
+    assert outputs == original and target.params == {}
 
 
 @pytest.mark.parametrize(

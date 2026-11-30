@@ -499,6 +499,12 @@ def _worker(
         )
 
         restore_catalog_worker_profile(catalog_profile)
+        from app.application.agent_orchestrator.tool_executor import (
+            capture_host_refusal,
+            host_refusal_matches,
+        )
+
+        worker_executor = executor_type()
         with (
             TraceContext(
                 context.get("trace_id"),
@@ -513,6 +519,7 @@ def _worker(
             invocation_deadline(min(deadline, invocation_ceiling)) as budget,
             llm_client_factory_scope(restore_llm_scope) if llm_scope is not None else nullcontext(),
             _worker_stream(stream_connection) as finish_stream,
+            capture_host_refusal(step, context, executor=worker_executor) as refusal,
         ):
             if uses_elt_file_deadlines(step.tool_id, step.action, step.params or {}):
 
@@ -528,12 +535,21 @@ def _worker(
                 context["_renew_elt_file_deadline"] = renew_file_deadline
             failure_stage = "tool_execution"
             try:
-                output = executor_type().execute(step, runtime_context=context)
+                output = worker_executor.execute(step, runtime_context=context)
             finally:
                 route_metadata = scoped_route_metadata(worker_client[0] if worker_client else None)
         failure_stage = "result_encoding"
         encoded = json.dumps(
-            {"output": output, "uncertain": budget.uncertain, "llm_route_metadata": route_metadata},
+            {
+                "output": output,
+                "uncertain": budget.uncertain,
+                "llm_route_metadata": route_metadata,
+                "host_refusal": (
+                    refusal["proof"]
+                    if not budget.uncertain and host_refusal_matches(refusal, step, context, output)
+                    else None
+                ),
+            },
             allow_nan=False,
             default=_json_scalar,
         )
@@ -999,6 +1015,12 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
     if result:
         from app.application.tool_execution_deadline import invocation_deadline
 
+        if clean and not result["uncertain"]:
+            from app.application.agent_orchestrator.tool_executor import _restore_host_refusal
+
+            _restore_host_refusal(
+                result.get("host_refusal"), step, context, result["output"], executor=executor
+            )
         with invocation_deadline(deadline) as budget:
             budget.uncertain.extend(result["uncertain"])
         return cast(dict[str, Any], result["output"])

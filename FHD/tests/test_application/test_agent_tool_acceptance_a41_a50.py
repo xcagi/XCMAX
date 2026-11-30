@@ -374,6 +374,61 @@ def test_thirty_real_calls_match_sqlite_and_do_not_replay_side_effects(
     assert "real-0,1" in reread and report.stat().st_size > 0
 
 
+@pytest.mark.parametrize("cross_tenant", [False, True])
+def test_pending_ocr_request_keeps_its_global_identity_for_other_tasks(
+    tmp_path, monkeypatch, local_tools, trusted_actor, cross_tenant
+):
+    _wallet(monkeypatch, tmp_path)
+    repo = InMemoryAgentRunRepository()
+    actor = trusted_actor(user_id=60, tenant_id=60, role="ocr", permissions=["tool.ocr.request"])
+    other = (
+        trusted_actor(user_id=61, tenant_id=61, role="ocr", permissions=["tool.ocr.request"])
+        if cross_tenant
+        else actor
+    )
+    ocr, effects = _ocr_effect_probe(tmp_path)
+    params = {
+        "request_id": "held-global-ocr",
+        "image_url": "https://example.invalid/pending.png",
+        "ocr_type": "invoice",
+    }
+    with (
+        patch(
+            "app.application.agent_orchestrator.orchestrator.get_agent_run_repository",
+            return_value=repo,
+        ),
+        patch("app.neuro_bus.domains.ocr_domain.get_ocr_domain", return_value=ocr),
+    ):
+        original = _assert_ocr_publication_pending(
+            _client(actor).post(
+                "/api/tools/execute",
+                json={
+                    "tool_id": "ocr",
+                    "action": "request",
+                    "request_id": "first",
+                    "params": params,
+                },
+            ),
+            repo,
+            params["request_id"],
+        )
+        receipt = original.tool_calls[0].to_dict()
+        response = _client(other).post(
+            "/api/tools/execute",
+            json={"tool_id": "ocr", "action": "request", "request_id": "second", "params": params},
+        )
+    assert response.status_code == 202, response.text
+    waiting = repo.get(response.json()["run_id"])
+    assert waiting is not None and waiting.run_id != original.run_id
+    assert waiting.status == "blocked" and waiting.metadata["resource_wait"]
+    assert waiting.tool_calls == []
+    assert repo.get(original.run_id).tool_calls[0].to_dict() == receipt
+    if cross_tenant:
+        assert original.run_id not in json.dumps(waiting.metadata["resource_wait"])
+    assert effects() == [("held-global-ocr",)]
+    assert ocr.emit_ocr_requested.call_count == 1
+
+
 def _ocr_plan(request_id: str):
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 

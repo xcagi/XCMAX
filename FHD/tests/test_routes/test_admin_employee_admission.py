@@ -876,6 +876,7 @@ def test_admin_read_is_owner_tenant_mod_scoped_and_runtime_input_is_untrusted(
         "unverified",
         "changed_business",
         "unknown_io",
+        "unknown_before_child",
         "waiting_completed",
         "waiting_rollback",
         "waiting_control",
@@ -939,6 +940,20 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
             auto_execute=False,
         )
         assert child.status == "queued"
+        if outcome == "unknown_io":
+            # The child effect predates the uncertain parent transport result.
+            # A later read must not use that success to erase the parent's unknown.
+            original_context = child.metadata["runtime_context"]
+            service._execute_with_durable_lease(child, runtime_context=original_context)
+            assert child.status == "waiting_user", child.to_dict()
+            child = service.continue_run(
+                child.run_id,
+                approved_by="17",
+                approved_step_id="create",
+                runtime_context=original_context,
+            )
+            assert child.status == "completed", child.to_dict()
+            assert child.tool_calls[-1].metadata["verification"]["accepted"] is True
         if outcome == "missing_parent_call":
             with entry.factory.begin() as db:
                 row = db.get(AgentRunRecord, context["parent_run_id"])
@@ -950,7 +965,11 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
             "summary": "accepted",
             "execution_state": "queued",
             "agent_run_id": child.run_id,
-            **({"reconciliation_required": True} if outcome == "unknown_io" else {}),
+            **(
+                {"reconciliation_required": True}
+                if outcome in {"unknown_io", "unknown_before_child"}
+                else {}
+            ),
         }
 
     entry.invocation.side_effect = delegate
@@ -959,9 +978,28 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
         assert "child_run_id" in first, first
         child = entry.repository.get(first["child_run_id"])
         assert first["success"] is False
-        if outcome not in {"missing_parent_call", "unknown_io"}:
+        if outcome not in {"missing_parent_call", "unknown_io", "unknown_before_child"}:
             assert first["execution_state"] == "queued"
             assert entry.repository.get(first["run_id"]).status == "running"
+        if outcome == "completed":
+            import copy
+            from datetime import UTC, datetime, timedelta
+
+            from app.application.agent_orchestrator import resource_claims
+            from tests.application.test_dependency_resources import acquire, candidate
+
+            original_call = copy.deepcopy(entry.repository.get(first["run_id"]).tool_calls[0])
+            assert original_call.status == "completed" and original_call.finished_at
+            outsider = candidate(entry.repository, "outside-original-delegation")
+            assert not acquire(entry.repository, *outsider)["admitted"]
+            later = datetime.now(UTC) + timedelta(days=1)
+
+            class ResourceClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return later.astimezone(tz) if tz is not None else later.replace(tzinfo=None)
+
+            monkeypatch.setattr(resource_claims, "datetime", ResourceClock)
         if outcome == "missing":
             with entry.factory.begin() as db:
                 db.query(AgentRunRecord).filter_by(run_id=child.run_id).delete()
@@ -976,10 +1014,26 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                     "success": outcome != "failed",
                     "response": "original child envelope without independent proof",
                 }
-            else:
+            elif outcome == "unknown_before_child":
                 context = child.metadata["runtime_context"]
                 service._execute_with_durable_lease(child, runtime_context=context)
                 assert child.status == "waiting_user", child.to_dict()
+                child = service.continue_run(
+                    child.run_id,
+                    approved_by="17",
+                    approved_step_id="create",
+                    runtime_context=context,
+                )
+                assert child.status == "blocked", child.to_dict()
+                assert child.tool_calls[-1].output["execution"]["outcome"] == "not_executed"
+                assert child.tool_calls[-1].output["execution"]["committed"] is False
+                with tenant_scope(7), entry.factory() as db:
+                    assert db.query(PurchaseUnit).filter_by(tenant_id=7).count() == 0
+            else:
+                context = child.metadata["runtime_context"]
+                if outcome != "unknown_io":
+                    service._execute_with_durable_lease(child, runtime_context=context)
+                    assert child.status == "waiting_user", child.to_dict()
                 if outcome.startswith("waiting_"):
                     waiting = client.get(
                         "/employees/clerk/runs", params={"idempotency_key": "stable-request"}
@@ -1012,12 +1066,13 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                             SessionBook(db).put(
                                 "agent", "7", waiting_parent.run_id, {"effects": ["parent-effect"]}
                             )
-                child = service.continue_run(
-                    child.run_id,
-                    approved_by="17",
-                    approved_step_id="create",
-                    runtime_context=context,
-                )
+                if outcome != "unknown_io":
+                    child = service.continue_run(
+                        child.run_id,
+                        approved_by="17",
+                        approved_step_id="create",
+                        runtime_context=context,
+                    )
                 assert child.status == "completed", child.to_dict()
                 assert child.tool_calls[-1].metadata["verification"]["accepted"] is True
                 with tenant_scope(7), entry.factory() as db:
@@ -1028,6 +1083,7 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                 if outcome == "changed_business":
                     with tenant_scope(7), entry.factory.begin() as db:
                         db.query(PurchaseUnit).filter_by(tenant_id=7).delete()
+            original_child = entry.repository.get(child.run_id).to_dict()
             if outcome == "foreign_parent":
                 child.metadata["runtime_context"]["parent_run_id"] = "unrelated"
             if outcome == "foreign_mod":
@@ -1036,7 +1092,18 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                 child.metadata["runtime_context"]["parent_task_id"] = "unrelated"
             if outcome == "foreign_employee":
                 child.metadata["runtime_context"]["employee_id"] = "unrelated"
-            entry.repository.save(child)
+            if outcome in {"foreign_parent", "foreign_mod", "foreign_task"}:
+                with pytest.raises(ValueError, match="resource delegation identity cannot change"):
+                    entry.repository.save(child)
+                assert entry.repository.get(child.run_id).to_dict() == original_child
+                # Inject historical corruption only after normal writes prove immutable.
+                with entry.factory.begin() as db:
+                    row = db.get(AgentRunRecord, child.run_id)
+                    damaged = json.loads(row.payload_json)
+                    damaged["metadata"]["runtime_context"] = child.metadata["runtime_context"]
+                    row.payload_json = json.dumps(damaged)
+            else:
+                entry.repository.save(child)
         if outcome in {"manual", "interrupted", "extra_effect", "other_child"}:
             parent = entry.repository.get(first["run_id"])
             if outcome == "manual":
@@ -1138,6 +1205,20 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     assert read["success"] is (expected == "completed")
     assert entry.invocation.call_count == 1
     parent = entry.repository.get(first["run_id"])
+    if outcome == "completed":
+        retained = parent.tool_calls[0]
+        assert retained.params == original_call.params
+        assert retained.output == original_call.output
+        assert retained.status == original_call.status
+        assert retained.finished_at == original_call.finished_at
+        assert retained.metadata["resource_claim"] == original_call.metadata["resource_claim"]
+        assert (
+            retained.metadata["verification_output_sha256"]
+            == original_call.metadata["verification_output_sha256"]
+        )
+        assert read["verified"] is True and read["independent_verified"] is True
+        assert read["verification"]["accepted"] is True
+        assert acquire(entry.repository, *outsider)["admitted"]
     task = entry.repository.get_task(user_id="17", tenant_id="7", task_id=first["task_id"])
     parent_state = (
         "waiting_user"

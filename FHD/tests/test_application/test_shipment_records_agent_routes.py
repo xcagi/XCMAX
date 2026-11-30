@@ -34,8 +34,9 @@ from tests.fixtures.approved_capability_client import ApprovedCapabilityClient
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
+@pytest.mark.parametrize("foreign_method", ["PATCH", "DELETE"])
 def test_shipment_record_mutation_routes_execute_through_agent_orchestrator(
-    tmp_path, monkeypatch, trusted_actor
+    tmp_path, monkeypatch, trusted_actor, foreign_method
 ):
     from app import db as host_db
 
@@ -170,20 +171,22 @@ def test_shipment_record_mutation_routes_execute_through_agent_orchestrator(
         client.headers.update(actor8.headers)
         client.actor = actor8
         assert client.get(path + "s").json()["data"] == []
-        for refused in (
-            client.patch(path, json={"id": record_id, "status": "cancelled"}),
-            client.request("DELETE", path, json={"id": record_id}),
-        ):
-            assert refused.status_code == 202, refused.text
-            receipt = refused.json()
-            assert receipt["success"] is False and receipt["retryable"] is False
-            failed = repo.get(receipt["run_id"])
-            assert failed.metadata["runtime_context"]["tenant_id"] == "8"
-            assert len(failed.tool_calls) == 1
-            assert all(call.output.get("success") is False for call in failed.tool_calls)
-            with tenant_scope(7):
-                original = service._record_query.get_shipment_by_id(str(record_id))
-                assert original is not None and original["status"] == "printed"
+        # Independent route refusals retain their unknown effects in separate ledgers.
+        refused = (
+            client.patch(path, json={"id": record_id, "status": "cancelled"})
+            if foreign_method == "PATCH"
+            else client.request("DELETE", path, json={"id": record_id})
+        )
+        assert refused.status_code == 202, refused.text
+        receipt = refused.json()
+        assert receipt["success"] is False and receipt["retryable"] is False
+        failed = repo.get(receipt["run_id"])
+        assert failed.metadata["runtime_context"]["tenant_id"] == "8"
+        assert len(failed.tool_calls) == 1
+        assert all(call.output.get("success") is False for call in failed.tool_calls)
+        with tenant_scope(7):
+            original = service._record_query.get_shipment_by_id(str(record_id))
+            assert original is not None and original["status"] == "printed"
         missing = client.post(path, json={"unit_name": "同名客户", "products": []})
         assert missing.status_code == 400
         assert missing.json()["message"] == "工具执行尚未完成，请查看任务状态"

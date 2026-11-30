@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,7 @@ from app.application.agent_orchestrator.result_verification import bind_executio
 from app.application.agent_orchestrator.run_diagnostic_evidence import (
     build_reproduction,
     diagnostic_digest,
+    observe_resource_wait_cycle,
     replay_reproduction,
 )
 from app.application.agent_orchestrator.run_diagnostics import diagnose_run, scan_agent_diagnostics
@@ -197,6 +199,139 @@ def test_expired_original_claim_creates_read_only_ssot_diagnostic_without_releas
     assert "private-" not in json.dumps(evidence)
     assert scan_agent_diagnostics(repository=repository, cursor={}, now=NOW + 1) == 1
     assert len(ssot.list_work_orders()) == 1
+
+
+def _resource_cycle(ledger, monkeypatch):
+    from app.application.agent_orchestrator.step_execution import StepExecution
+
+    repository = ledger[0]
+    tool = ToolActionSpecV2(
+        "private-resource",
+        "write",
+        risk="high",
+        timeout_seconds=3600,
+        policy={
+            "resources": [
+                {"kind": "record", "collection": "private-records", "param": "id", "mode": "write"}
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.tool_spec.get_tool_action_spec", lambda *_: tool
+    )
+    runs = []
+    for index in (1, 2):
+        held = AgentStep("held", tool.tool_id, tool.action, params={"id": index}, status="running")
+        waiting = AgentStep("waiting", tool.tool_id, tool.action, params={"id": 3 - index})
+        run = AgentRun("private-owner", "private-goal", status="running", steps=[held, waiting])
+        run.metadata.update(
+            runtime_context={"tenant_id": "private-tenant"},
+            task_context={"task_id": run.run_id},
+        )
+        repository.save(run)
+        call = ToolCall(held.step_id, held.node_id, held.tool_id, held.action, params=held.params)
+        run.tool_calls.append(call)
+        assert admit_resources(
+            repository,
+            run,
+            call,
+            tool,
+            runtime_context=run.metadata["runtime_context"],
+            now=datetime.fromtimestamp(NOW, UTC),
+        )["admitted"]
+        runs.append(run)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("resource wait must precede tool execution")
+
+    usage = SimpleNamespace(refresh_run_cost_metadata=lambda run: None)
+    executor = StepExecution(
+        repository,
+        SimpleNamespace(execute=forbidden, execute_with_deadline=forbidden),
+        usage,
+        SimpleNamespace(action_spec=lambda *_: tool),
+        attach_artifacts=forbidden,
+        observe=forbidden,
+    )
+    for run in runs:
+        executor.execute_step(
+            run, run.steps[1], runtime_context=run.metadata["runtime_context"], node_outputs={}
+        )
+        assert run.status == "blocked" and run.steps[1].status == "pending"
+        assert run.tool_calls[-1].output["execution_state"] == "not_executed"
+    return [repository.get(run.run_id) for run in runs]
+
+
+def test_current_sql_wait_cycle_is_bounded_replayable_and_never_mutates_calls(ledger, monkeypatch):
+    repository, queue, _, _, ssot = ledger
+    first, second = _resource_cycle(ledger, monkeypatch)
+    before = {run.run_id: repository.get(run.run_id).to_dict() for run in (first, second)}
+    observation = observe_resource_wait_cycle(
+        repository, first, now=datetime.fromtimestamp(NOW, UTC)
+    )
+    cycle = observation["cycle_refs"]
+    assert cycle[0] == cycle[-1] and set(cycle) == {first.run_id, second.run_id}
+    assert not observation["truncated"] and not observation["unavailable"]
+    bounded = observe_resource_wait_cycle(
+        repository, first, now=datetime.fromtimestamp(NOW, UTC), limit=1
+    )
+    assert bounded["truncated"] and not bounded["cycle_refs"]
+    finding = diagnose_run(first, now=NOW, resource_observation=observation)
+    assert finding["kind"] == "resource_wait_cycle"
+    assert finding["recovery"][0]["code"] == "inspect_resource_wait_cycle"
+    reproduction = build_reproduction(first, now=NOW, resource_observation=observation)
+    assert replay_reproduction(reproduction) == finding
+    assert "private-" not in json.dumps(reproduction)
+    assert scan_agent_diagnostics(repository=repository, cursor={}, now=NOW) == 2
+    assert all(
+        order["history"][0]["context"]["diagnostic"]["kind"] == "resource_wait_cycle"
+        for order in ssot.list_work_orders()
+    )
+    assert {run_id: repository.get(run_id).to_dict() for run_id in before} == before
+    assert all(queue.get(run_id) is None for run_id in before)
+
+
+@pytest.mark.parametrize("fault", ["foreign", "stale_attempt", "step_finished", "missing_scope"])
+def test_resource_cycle_does_not_follow_anonymous_or_stale_waits(ledger, monkeypatch, fault):
+    from app.db.models.agent import AgentRunRecord
+
+    repository, _, factory, _, _ = ledger
+    first, second = _resource_cycle(ledger, monkeypatch)
+    changed = first if fault == "missing_scope" else second
+    if fault == "foreign":
+        changed.metadata["runtime_context"]["tenant_id"] = "private-other-tenant"
+    elif fault == "missing_scope":
+        changed.metadata["runtime_context"].pop("tenant_id")
+    elif fault == "stale_attempt":
+        step = changed.steps[1]
+        changed.tool_calls.append(
+            ToolCall(step.step_id, step.node_id, step.tool_id, step.action, status="failed")
+        )
+    else:
+        changed.steps[1].status = "completed"
+    # Direct SQL corruption exercises the reader independently of ordinary-save guards.
+    with factory.begin() as db:
+        db.get(AgentRunRecord, changed.run_id).payload_json = json.dumps(changed.to_dict())
+    first = repository.get(first.run_id)
+    first.metadata["resource_wait"]["blockers"] = [
+        {"code": "resource_busy", "run_id": second.run_id, "call_id": second.tool_calls[0].call_id}
+    ]
+    observed = observe_resource_wait_cycle(repository, first, now=datetime.fromtimestamp(NOW, UTC))
+    assert observed["cycle_refs"] == []
+    if fault in {"foreign", "missing_scope"}:
+        assert observed["unavailable"]
+        assert second.run_id not in observed["observed_run_refs"]
+    assert len(repository.get(first.run_id).tool_calls) == 2
+
+
+def test_older_dependency_reproduction_without_resource_cycle_fields_remains_readable():
+    snapshot = build_reproduction(_run(receipt=True), now=NOW)
+    snapshot["inputs"]["run"]["dependencies"].pop("resource_wait")
+    snapshot["expected"]["dependency"].pop("resource_wait")
+    snapshot["sha256"] = diagnostic_digest(
+        {key: value for key, value in snapshot.items() if key != "sha256"}
+    )
+    assert replay_reproduction(snapshot)["kind"] == "dependency_wait_stalled"
 
 
 @pytest.mark.parametrize("field", ["dependencies", "resource", "guidance"])

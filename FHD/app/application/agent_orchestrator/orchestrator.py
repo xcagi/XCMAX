@@ -825,6 +825,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         allowlist: list[str],
         message: str,
         plan: PlanGraph,
+        execution_context: dict[str, Any] | None = None,
     ) -> AgentRun:
         """Start a child run that keeps the parent tenant and task, with the child's own tools."""
         from app.application.agent_orchestrator.tool_permission import (
@@ -843,6 +844,17 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             parent_task_id=parent_task_id,
             parent_run_id=parent.run_id,
         )
+        if execution_context and execution_context.get("call_id"):
+            if execution_context.get("run_id") != parent.run_id:
+                raise PermissionError("employee handoff must retain its original executing run")
+            # Forward only host call identity. Child creation re-reads and checks
+            # the frozen call/claim through register_resource_child before I/O.
+            context.update(
+                {
+                    key: execution_context.get(key)
+                    for key in ("call_id", "step_id", "node_id", "input_sha256")
+                }
+            )
         child = self.start_run_from_plan(
             user_id=parent.user_id,
             message=message,
@@ -1702,6 +1714,15 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 runtime.configure_dependencies(
                     lambda: dependency_context(run, self._repo),
                     parallel_writers=parallel_writers,
+                    budget_refusal=lambda node_id: (
+                        node_id in steps_by_node
+                        and budget_exceeded_payload(
+                            run,
+                            additional_cost_units=self._step_cost_units(steps_by_node[node_id]),
+                            scope=f"{steps_by_node[node_id].tool_id}.{steps_by_node[node_id].action}",
+                        )
+                        is not None
+                    ),
                 )
                 graph_result = runtime.run(
                     plan,
@@ -1736,7 +1757,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 projected_step.status, projected_step.error = "skipped", "条件路由未选中该步骤"
         decisions = graph_result.final_context.get("dependency_decisions") or {}
         record_dependency_decisions(run, decisions)
-        if (graph_result.final_context.get("workflow_status") or {}).get("dependency_wait"):
+        if (graph_result.final_context.get("workflow_status") or {}).get(
+            "dependency_wait"
+        ) and run.status not in {"failed", "cancelled", "waiting_user"}:
             run.metadata["dependency_wait"] = True
             run.status, run.error = "blocked", graph_result.message
         elif graph_result.success:

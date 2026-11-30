@@ -147,4 +147,71 @@ def test_graph_resume_cannot_enlarge_the_original_cost_budget(interaction):
     assert resumed.tool_calls == []
     assert resumed.error == "AI cost budget exceeded"
     assert repo.get(run.run_id).metadata["ai_cost_budget_units"] == 0
+    assert resumed.metadata.get("tool_usage_entry_count", 0) == 0
+    assert resumed.metadata.get("tool_usage_cost_units_total", 0) == 0
+    assert resumed.metadata.get("ai_cost_units_total", 0) == 0
     dispatch.assert_not_called()
+
+
+def test_generic_graph_cannot_spend_budget_without_an_original_host_refusal_callback():
+    from unittest.mock import Mock
+
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+    from app.infrastructure.workflow.langgraph_runtime import XCAGILangGraphRuntime
+
+    dispatch = Mock(return_value={"success": True})
+    runtime = XCAGILangGraphRuntime(tool_dispatcher=dispatch)
+    runtime.configure_dependencies(lambda: {"scheduling": {"budget_units": 0}})
+    result = runtime.run(
+        PlanGraph(
+            "closed-budget",
+            "budget",
+            [WorkflowNode("read", "business_db", "read", {"entity": "products"}, idempotent=True)],
+        ),
+        max_retries=0,
+    )
+    assert not result.success
+    assert result.final_context["workflow_status"]["dependency_wait"] is True
+    dispatch.assert_not_called()
+
+
+def test_parallel_ready_wave_reserves_the_original_total_budget():
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+    from app.infrastructure.workflow.langgraph_runtime import XCAGILangGraphRuntime
+
+    spec = get_tool_action_spec("business_db", "read")
+    assert spec is not None and spec.cost_units > 0
+    cost, calls = spec.cost_units, []
+
+    def dispatch(tool_id, action, params):
+        calls.append(dict(params))
+        return {"success": True, "data": []}
+
+    runtime = XCAGILangGraphRuntime(tool_dispatcher=dispatch)
+    runtime.configure_dependencies(
+        lambda: {
+            "scheduling": {
+                "budget_units": max(0, cost - cost * len(calls)),
+                "max_parallel": 2,
+            }
+        }
+    )
+    result = runtime.run(
+        PlanGraph(
+            "one-funded-read",
+            "budget",
+            [
+                WorkflowNode(
+                    node_id, "business_db", "read", {"entity": "products"}, idempotent=True
+                )
+                for node_id in ("a", "b")
+            ],
+        ),
+        max_retries=0,
+        parallel=True,
+    )
+    assert len(calls) == 1
+    assert len(result.executed_nodes) == 1
+    assert not result.success
+    assert result.final_context["workflow_status"]["dependency_wait"] is True

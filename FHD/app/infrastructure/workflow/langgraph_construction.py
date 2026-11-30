@@ -654,6 +654,17 @@ class LangGraphConstructionMixin:
                     now=settings.get("now"),
                     enabled=settings.get("optimizer_enabled") is True,
                 )
+                # A trusted host may re-enter its existing approval/refusal
+                # path for one unaffordable node. This grants no tool budget.
+                refuse = getattr(self, "_budget_refusal", None)
+                if not batch["ready"] and callable(refuse):
+                    for node in ready:
+                        if batch["blocked"].get(node.node_id) == "budget" and refuse(node.node_id):
+                            batch["ready"] = [node.node_id]
+                            batch["blocked"].pop(node.node_id)
+                            batch["admission_only"] = [node.node_id]
+                            batch["reserved_cost_units"] = 0
+                            break
                 for node_id, reason in batch["blocked"].items():
                     decisions[node_id] = {
                         **decisions[node_id],

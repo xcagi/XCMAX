@@ -178,6 +178,95 @@ def _original_employee_delegation(step, output: dict, context: dict) -> bool:
         return False
 
 
+def verify_admin_employee_child(run, step, call, output: dict, context: dict) -> dict:
+    """Verify the frozen admin acknowledgement against its original business child."""
+    from app.application.agent_orchestrator.resource_claims import _registered_child
+    from app.application.agent_orchestrator.run_audit_scope import project_child_results
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.verification_readback import _report
+    from app.domain.task_lifecycle.results import (
+        execution_result_envelopes,
+        execution_result_outcome_unknown,
+    )
+    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+
+    source = "admin_employee_child"
+    unavailable = _report("inconclusive", "employee_child_unavailable", source)
+    if (
+        (step.tool_id, step.action) != ("employee", "execute")
+        or context.get("source") != "admin_employee_execute"
+        or execution_result_outcome_unknown(output, include_execution=True)
+        or any(
+            row.get("error") or row.get("error_code") for row in execution_result_envelopes(output)
+        )
+    ):
+        return unavailable
+    try:
+        _bound_actor(context)
+        repository = get_agent_run_repository()
+        if not isinstance(repository, SQLAlchemyAgentRunRepository):
+            return unavailable
+        parent = repository.get(run.run_id)
+        child_ids = {
+            str(row["agent_run_id"])
+            for row in execution_result_envelopes(output)
+            if row.get("agent_run_id") and str(row["agent_run_id"]) != run.run_id
+        }
+        if parent is None or len(child_ids) != 1:
+            return unavailable
+        child_id = next(iter(child_ids))
+        child = repository.get(child_id)
+        if (
+            child is None
+            or _result_scope(parent) != _result_scope(run)
+            or parent.user_id != str(context.get("user_id") or "")
+            or (parent.metadata.get("runtime_context") or {}).get("tenant_id")
+            != context.get("tenant_id")
+            or (parent.metadata.get("task_context") or {}).get("task_id") != context.get("task_id")
+            or len(parent.steps) != len(parent.tool_calls)
+            or len(parent.steps) != 1
+            or parent.metadata.get("admin_employee_child_run_id") != child_id
+            or not parent.metadata.get("admin_employee_key")
+            or parent.metadata.get("admin_employee_id") != step.params.get("employee_id")
+            or set(parent.metadata.get("child_results") or {}) != {child_id}
+            or set(parent.tool_calls[0].metadata.get("resource_children") or {}) != {child_id}
+            or parent.steps[0].step_id != step.step_id
+            or parent.steps[0].params != step.params
+            or parent.tool_calls[0].call_id != call.call_id
+            or parent.tool_calls[0].status != "completed"
+            or not parent.tool_calls[0].finished_at
+            or parent.tool_calls[0].params != call.params
+            or parent.tool_calls[0].output != output
+            or call.output != output
+            or parent.steps[0].output != output
+            or parent.tool_calls[0].metadata.get("verification_contract")
+            != call.metadata.get("verification_contract")
+            or parent.tool_calls[0].metadata.get("verification_output_sha256")
+            != canonical_hash(output)
+            or not _registered_child(parent, parent.tool_calls[0], child)
+        ):
+            return unavailable
+        projected = project_child_results(
+            parent, repository.get, require_verified_completion=True
+        ).get(child_id)
+        if not projected or projected.get("execution_state") != "completed":
+            return unavailable
+        return _report(
+            "verified",
+            "result_verified",
+            source,
+            scope="task_completion",
+            parent_run_id=parent.run_id,
+            child_run_id=child_id,
+            call_id=call.call_id,
+            child_receipt_sha256=canonical_hash(projected),
+            business_effect_verified=True,
+        )
+    except (PermissionError,) + RECOVERABLE_ERRORS:
+        return unavailable
+
+
 @contextmanager
 def _scope(context):
     from app.infrastructure.auth.agent_mod_scope import agent_mod_execution_scope

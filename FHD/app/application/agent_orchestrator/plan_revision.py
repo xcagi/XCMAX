@@ -208,20 +208,20 @@ def _remaining_recovery_record(previous: AgentRun, plan: PlanGraph) -> dict[str,
     settlements = {}
     for node_id in historical:
         step = next(item for item in previous.steps if item.node_id == node_id)
-        call = latest_step_call(previous, step)
+        latest_call = latest_step_call(previous, step)
         spec = get_tool_action_spec(step.tool_id, step.action)
-        if step.status != "completed" or call is None:
+        if step.status != "completed" or latest_call is None:
             raise PlanRevisionError("历史失效动作尚未形成确定回执")
         if (
-            (call.metadata.get("verification_contract") or {}).get("read_only") is True
+            (latest_call.metadata.get("verification_contract") or {}).get("read_only") is True
             and spec is not None
-            and spec.is_read_only_call(call.params)
+            and spec.is_read_only_call(latest_call.params)
         ):
             continue
-        undo = compensated_call(previous, call)
+        undo = compensated_call(previous, latest_call)
         if undo is None:
             raise PlanRevisionError("受影响写入必须先有原补偿动作的独立成功回执")
-        settlements[call.call_id] = undo.call_id
+        settlements[latest_call.call_id] = undo.call_id
     proof = {
         "protocol": "xcagi.remaining-recovery.v1",
         "run_id": previous.run_id,
@@ -249,7 +249,7 @@ def remaining_dependency_recovery(run: AgentRun) -> dict[str, Any] | None:
     try:
         history = run.metadata.get("plan_revisions") or []
         proof = history[-1].get("remaining_recovery") if history else None
-        if not proof:
+        if not isinstance(proof, dict) or not proof:
             return None
         plan = _saved_plan(run)
         calls = {call.call_id: call for call in run.tool_calls}

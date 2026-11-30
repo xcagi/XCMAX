@@ -220,9 +220,11 @@ class XCAGILangGraphRuntime(LangGraphConstructionMixin, LangGraphExecutionMixin,
         provider: Callable[[], dict[str, Any]],
         *,
         parallel_writers: frozenset[str] = frozenset(),
+        budget_refusal: Callable[[str], bool] | None = None,
     ) -> None:
         self._dependency_provider = provider
         self._resource_parallel_node_ids = parallel_writers
+        self._budget_refusal = budget_refusal
 
     # -- StateGraph construction -----------------------------------------------
 

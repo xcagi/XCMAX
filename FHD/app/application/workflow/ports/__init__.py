@@ -58,6 +58,7 @@ class WorkflowRuntime(Protocol):
         provider: Callable[[], dict[str, Any]],
         *,
         parallel_writers: frozenset[str] = frozenset(),
+        budget_refusal: Callable[[str], bool] | None = None,
     ) -> None:
         """Bind host-owned evidence and admitted parallel slots before graph construction."""
         ...

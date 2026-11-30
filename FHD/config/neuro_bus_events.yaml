@@ -74,6 +74,23 @@ streams:
         - { type: "workflow.plan_policy_rejected", const: WORKFLOW_PLAN_POLICY_REJECTED }
         - { type: "workflow.plan_reference_resolved", const: WORKFLOW_PLAN_REFERENCE_RESOLVED }
         - { type: "workflow.resume_params_rejected", const: WORKFLOW_RESUME_PARAMS_REJECTED, payload_fields: [step_id, execution_started] }
+      dependency:
+        - { type: "compensation.executed", const: COMPENSATION_EXECUTED }
+        - { type: "compensation.started", const: COMPENSATION_STARTED }
+        - { type: "resource.admitted", const: RESOURCE_ADMITTED }
+        - { type: "resource.delegated", const: RESOURCE_DELEGATED }
+        - { type: "resource.waiting", const: RESOURCE_WAITING }
+        - { type: "workflow.compensation_checkpoint_rejected", const: WORKFLOW_COMPENSATION_CHECKPOINT_REJECTED }
+        - { type: "workflow.compensation_dispatched", const: WORKFLOW_COMPENSATION_DISPATCHED }
+        - { type: "workflow.compensation_queued", const: WORKFLOW_COMPENSATION_QUEUED }
+        - { type: "workflow.compensation_settled", const: WORKFLOW_COMPENSATION_SETTLED }
+        - { type: "workflow.dependencies", const: WORKFLOW_DEPENDENCIES }
+        - { type: "workflow.dependencies_invalidated", const: WORKFLOW_DEPENDENCIES_INVALIDATED }
+        - { type: "workflow.dependencies_released", const: WORKFLOW_DEPENDENCIES_RELEASED }
+        - { type: "workflow.dependencies_restored", const: WORKFLOW_DEPENDENCIES_RESTORED }
+        - { type: "workflow.dependency_deadline_reached", const: WORKFLOW_DEPENDENCY_DEADLINE_REACHED }
+        - { type: "workflow.dependency_wait_timed_out", const: WORKFLOW_DEPENDENCY_WAIT_TIMED_OUT }
+        - { type: "workflow.graph_revised", const: WORKFLOW_GRAPH_REVISED }
       planner:
         - { type: "planner.started",        const: PLANNER_STARTED }
         - { type: "planner.completed",      const: PLANNER_COMPLETED }
