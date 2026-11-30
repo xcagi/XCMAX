@@ -17,15 +17,16 @@ from .desktop_runtime_paths import (
     is_desktop_mode,
 )
 
-_DATABASE_NAMES = (
-    "is_valid_remote_database_url load_or_create_profile profile_path "
-    "redact_database_url resolve_storage_mode save_profile"
-).split()
-_DEPLOYMENT_NAMES = (
-    "build_sqlite_to_postgres_sync_plan default_mode_id load_database_storage_catalog "
-    "load_deployment_catalog load_or_create_deployment_profile mode_by_id "
-    "resolve_effective_mode_id save_deployment_profile"
-).split()
+_DATABASE_NAMES = [
+    "is_valid_remote_database_url", "load_or_create_profile", "profile_path",
+    "redact_database_url", "resolve_storage_mode", "save_profile",
+]
+_DEPLOYMENT_NAMES = [
+    "build_sqlite_to_postgres_sync_plan", "default_mode_id",
+    "load_database_storage_catalog", "load_deployment_catalog",
+    "load_or_create_deployment_profile", "mode_by_id",
+    "resolve_effective_mode_id", "save_deployment_profile",
+]
 _LAZY_EXPORTS = dict.fromkeys(_DATABASE_NAMES, ".database_profile")
 _LAZY_EXPORTS.update(dict.fromkeys(_DEPLOYMENT_NAMES, ".deployment_modes"))
 
