@@ -14,7 +14,9 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple, cast
+
+from sqlalchemy.engine import CursorResult
 
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
@@ -64,16 +66,19 @@ def _mark_change_request_validation_failed(
     from sqlalchemy import update
 
     with sf() as session:
-        changed = session.execute(
-            update(EmployeeChangeRequest)
-            .where(
-                EmployeeChangeRequest.id == int(change_request_id),
-                EmployeeChangeRequest.status == "pending",
-            )
-            .values(
-                status="failed",
-                error=f"narrow_ci_failed:{str(failed_step or 'unknown')}"[:2000],
-            )
+        changed = cast(
+            CursorResult[Any],
+            session.execute(
+                update(EmployeeChangeRequest)
+                .where(
+                    EmployeeChangeRequest.id == int(change_request_id),
+                    EmployeeChangeRequest.status == "pending",
+                )
+                .values(
+                    status="failed",
+                    error=f"narrow_ci_failed:{str(failed_step or 'unknown')}"[:2000],
+                )
+            ),
         )
         session.commit()
     return changed.rowcount == 1

@@ -170,11 +170,14 @@ def test_revoked_administrator_cannot_apply(changes):
 def test_llm_error_does_not_return_the_later_version(monkeypatch):
     from modstore_server.change_merge import llm_merge_contents
 
-    async def unavailable(**kwargs):
+    async def unavailable(*args, **kwargs):
         raise ValueError("model unavailable")
-        yield "unreachable"
 
-    monkeypatch.setattr("modstore_server.services.llm.chat_dispatch_via_session", unavailable)
+    monkeypatch.setattr(
+        "modstore_server.services.llm.resolve_platform_bench_llm",
+        lambda: ("test-provider", "test-model"),
+    )
+    monkeypatch.setattr("modstore_server.services.llm.chat_dispatch_via_platform_only", unavailable)
     with pytest.raises(ValueError):
         llm_merge_contents("original", "other work", "later proposal", "note.txt")
 
@@ -184,11 +187,15 @@ def test_llm_candidate_receives_complete_versions(monkeypatch):
 
     seen = []
 
-    async def propose(**kwargs):
-        seen.append(kwargs["messages"])
-        yield "review candidate\n"
+    async def propose(provider, model, messages, **kwargs):
+        seen.append(messages)
+        return {"ok": True, "content": "review candidate\n"}
 
-    monkeypatch.setattr("modstore_server.services.llm.chat_dispatch_via_session", propose)
+    monkeypatch.setattr(
+        "modstore_server.services.llm.resolve_platform_bench_llm",
+        lambda: ("test-provider", "test-model"),
+    )
+    monkeypatch.setattr("modstore_server.services.llm.chat_dispatch_via_platform_only", propose)
     text = "x" * 4500 + "END_OF_VALID_WORK"
     assert llm_merge_contents(text, text, text, "note.txt") == "review candidate\n"
     assert seen[0][0]["content"].count("END_OF_VALID_WORK") == 3

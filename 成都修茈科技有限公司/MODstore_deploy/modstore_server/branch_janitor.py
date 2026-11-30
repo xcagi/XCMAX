@@ -21,7 +21,7 @@ _CLEAN_PREFIXES = ("cr/", "auto/daily-")
 _PROTECTED = {"main", "master", "auto/daily", "HEAD"}
 
 
-def _git(root: str, args: List[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess:
+def _git(root: str, args: List[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args],
         cwd=root,

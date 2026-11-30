@@ -11,7 +11,9 @@ import subprocess
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, cast
+
+from sqlalchemy.engine import CursorResult
 
 from modstore_server.employee_change_request_submission import (
     defer_write_as_change_request as defer_write_as_change_request,
@@ -158,16 +160,19 @@ def _persist_attempt(
 
     blob = json.dumps(data, ensure_ascii=False)
     with sf() as session:
-        result = session.execute(
-            update(EmployeeChangeRequest)
-            .where(
-                EmployeeChangeRequest.id == cid,
-                EmployeeChangeRequest.status == "applying",
-                EmployeeChangeRequest.diff_blob == expected_blob,
-            )
-            .values(status=status, diff_blob=blob, error=error[:2000], **values)
+        persist_result = cast(
+            CursorResult[Any],
+            session.execute(
+                update(EmployeeChangeRequest)
+                .where(
+                    EmployeeChangeRequest.id == cid,
+                    EmployeeChangeRequest.status == "applying",
+                    EmployeeChangeRequest.diff_blob == expected_blob,
+                )
+                .values(status=status, diff_blob=blob, error=error[:2000], **values)
+            ),
         )
-        if result.rowcount != 1:
+        if persist_result.rowcount != 1:
             raise RuntimeError("approval fence lost; outcome requires reconciliation")
         session.commit()
     return blob
@@ -283,7 +288,7 @@ def apply_employee_change_request(
                     raise ChangeConflict("target changed since submission; preserve current work")
                 if git_workspace_baseline(workspace, path) != git_baseline:
                     raise ChangeConflict("Git baseline changed before claiming the proposal")
-                attempt = {
+                attempt: Dict[str, Any] = {
                     "id": uuid.uuid4().hex,
                     "started_at": datetime.now(UTC).isoformat(),
                     "approval_mode": "administrator" if actor else "autonomy",
@@ -292,22 +297,25 @@ def apply_employee_change_request(
                 }
                 data["apply_attempt"] = attempt
                 expected_blob = json.dumps(data, ensure_ascii=False)
-                result = session.execute(
-                    update(EmployeeChangeRequest)
-                    .where(
-                        EmployeeChangeRequest.id == cid,
-                        EmployeeChangeRequest.status == "pending",
-                        EmployeeChangeRequest.diff_blob == raw_blob,
-                    )
-                    .values(
-                        status="applying",
-                        diff_blob=expected_blob,
-                        error="",
-                        approved_by_user_id=actor or None,
-                        approved_at=datetime.now(UTC),
-                    )
+                claim_result = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(EmployeeChangeRequest)
+                        .where(
+                            EmployeeChangeRequest.id == cid,
+                            EmployeeChangeRequest.status == "pending",
+                            EmployeeChangeRequest.diff_blob == raw_blob,
+                        )
+                        .values(
+                            status="applying",
+                            diff_blob=expected_blob,
+                            error="",
+                            approved_by_user_id=actor or None,
+                            approved_at=datetime.now(UTC),
+                        )
+                    ),
                 )
-                if result.rowcount != 1:
+                if claim_result.rowcount != 1:
                     return {
                         "ok": False,
                         "error": "another approval already claimed this request",
@@ -454,33 +462,38 @@ def apply_employee_change_request(
         elif raw_blob and not isinstance(exc, (PermissionError, BlockingIOError)):
             try:
                 with sf() as session:
-                    changed = session.execute(
-                        update(EmployeeChangeRequest)
-                        .where(
-                            EmployeeChangeRequest.id == cid,
-                            EmployeeChangeRequest.status == "pending",
-                            EmployeeChangeRequest.diff_blob == raw_blob,
-                        )
-                        .values(
-                            status="conflicted" if isinstance(exc, ChangeConflict) else "failed",
-                            error=error[:2000],
-                        )
+                    settlement_result = cast(
+                        CursorResult[Any],
+                        session.execute(
+                            update(EmployeeChangeRequest)
+                            .where(
+                                EmployeeChangeRequest.id == cid,
+                                EmployeeChangeRequest.status == "pending",
+                                EmployeeChangeRequest.diff_blob == raw_blob,
+                            )
+                            .values(
+                                status=(
+                                    "conflicted" if isinstance(exc, ChangeConflict) else "failed"
+                                ),
+                                error=error[:2000],
+                            )
+                        ),
                     )
                     session.commit()
-                    terminal_recorded = changed.rowcount == 1
+                    terminal_recorded = settlement_result.rowcount == 1
             except RECOVERABLE_ERRORS:
                 logger.exception("CR-%d refusal could not be persisted", cid)
         if terminal_recorded:
             _publish_cr_result(cid, src, False, error)
-        result = {
+        failure_result: Dict[str, Any] = {
             "ok": False,
             "error": error,
             "requires_reconciliation": uncertain,
             "retryable": not claimed and isinstance(exc, BlockingIOError),
         }
         if isinstance(exc, ChangeConflict) and strategy == "llm_merge" and not write_started:
-            result["merge_candidate"] = resolve_conflict(cid, strategy)
-        return result
+            failure_result["merge_candidate"] = resolve_conflict(cid, strategy)
+        return failure_result
 
     # No success signal is published until file, validation, Git and SQL receipts agree.
     ci_out = (

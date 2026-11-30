@@ -79,7 +79,10 @@ def detect_conflict(change_request_id: int, target_path: str) -> Tuple[bool, Lis
 def llm_merge_contents(original: str, content_a: str, content_b: str, path: str) -> str:
     """Produce a full, unapproved candidate. Failure never selects either version."""
     from modstore_server.runtime_async import run_coro_sync
-    from modstore_server.services.llm import chat_dispatch_via_session
+    from modstore_server.services.llm import (
+        chat_dispatch_via_platform_only,
+        resolve_platform_bench_llm,
+    )
 
     prompt = f"""你是代码合并助手。保留三个版本中的有效业务语义和测试，生成待人工复核的候选完整文件。
 
@@ -97,18 +100,20 @@ def llm_merge_contents(original: str, content_a: str, content_b: str, path: str)
 只输出完整候选文件内容，不加解释或 markdown 代码块；该候选不能自动落盘。"""
 
     async def propose() -> str:
-        chunks = []
-        async for chunk in chat_dispatch_via_session(
-            messages=[{"role": "user", "content": prompt}],
-            provider="auto",
-            model="auto",
-            stream=False,
-        ):
-            if isinstance(chunk, str):
-                chunks.append(chunk)
-            elif isinstance(chunk, dict) and isinstance(chunk.get("content"), str):
-                chunks.append(chunk["content"])
-        return "".join(chunks)
+        provider, model = resolve_platform_bench_llm()
+        if not provider or not model:
+            raise RuntimeError("platform LLM is not configured for merge review")
+        response = await chat_dispatch_via_platform_only(
+            provider,
+            model,
+            [{"role": "user", "content": prompt}],
+        )
+        if response.get("ok") is not True:
+            raise RuntimeError(str(response.get("error") or "model merge failed"))
+        content = response.get("content")
+        if not isinstance(content, str):
+            raise ValueError("model returned an invalid merge candidate")
+        return content
 
     merged = run_coro_sync(propose())
     if not isinstance(merged, str) or not merged.strip():
