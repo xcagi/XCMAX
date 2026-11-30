@@ -254,7 +254,10 @@ def recover_abandoned_goal_verification(
             or accumulated < 0
         ):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务活跃预算记录无效")
-        current["active_seconds"] = accumulated + max(0, stopped - started)
+        from app.application.agent_orchestrator.budget import fold_runtime_time, record_runtime_time
+
+        fold_runtime_time(store.repository, run, current)
+        record_runtime_time(current, started, max(started, stopped))
         current.pop("active_started_at", None)
         interrupted_verification(run, current, cancelled=False)
         checkpoint["next_attempt_at"] = 0
@@ -366,8 +369,12 @@ def recover_abandoned_goal_verification(
 
     previous = binding.run
     current = copy.deepcopy(previous)
-    parked = recover(current, current.metadata["xiaox_runtime"])
-    with store.repository.transaction() as db:
+    from app.application.agent_orchestrator.budget import fence_time_observations, time_budget_write
+
+    with time_budget_write(run_id), store.repository.transaction() as db:
+        parked = recover(current, current.metadata["xiaox_runtime"])
+        if not fence_time_observations(db, current):
+            raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
         # The claimed repository fences the original queue lease first. Share
         # the run fence with control admission before checking pause/cancel.
         db.query(AgentRunRecord).filter_by(run_id=run_id).update(

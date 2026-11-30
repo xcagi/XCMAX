@@ -54,6 +54,7 @@ from app.application.workflow.workflow_types import (
 )
 from app.di.registry import get_service_registry
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
+from app.domain.task_lifecycle.results import execution_result_outcome_unknown
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -1658,6 +1659,15 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             pause_for_enterprise_readback()
         if stopped_for_interaction or run.status in {"waiting_user", "blocked"}:
             self._repo.save(run)
+            if run.status == "blocked" and (
+                (run.metadata.get("recovery") or {}).get("state") != "result_pending"
+                or any(
+                    execution_result_outcome_unknown(call.output, include_execution=True)
+                    for call in run.tool_calls
+                )
+            ):
+                self._remember_run_outcome_for(run)
+                self._repo.save(run)
             return
         if not graph_result.success:
             failed = next((item for item in active_steps if item.status == "failed"), None)
@@ -1723,6 +1733,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 for step in active_steps
                 if step.status == "completed"
             }
+            self._repo.save(run)
+            self._remember_run_outcome_for(run)
             self._repo.save(run)
             return
         run.status = "completed"

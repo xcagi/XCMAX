@@ -23,6 +23,7 @@ from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.domain.workbook_write_contract import WORKBOOK_READER, WORKBOOK_WRITER
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import complete_original_goal, goal, review
 from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime
 
 
@@ -61,6 +62,57 @@ def _revision_arguments(state, failed, call_id, replacements):
         },
         "schema_digests": dict.fromkeys(identities, capability["schema_digest"]),
     }
+
+
+def _complete_workbook_goal(state, monkeypatch, *, written_id, read_id):
+    rows = state.store.receipt_snapshot(state.parent.run_id)
+    contract = state.repository.get(state.parent.run_id).metadata["runtime_goal_contract"]
+    snapshot = goal_evidence_snapshot(contract, rows, "独立回读原交付副本")
+    sources = runtime_file_evidence(contract, snapshot) or {}
+    source = sources[read_id]
+    assert source["origin"] == "verified_workbook_readback"
+    assert not source["coverage"]["truncated"]
+
+    def review_original(prompt):
+        observed = {row["evidence_id"]: row for row in prompt["evidence"]}
+        assert observed[written_id]["receipt"]["verified"] is True
+        assert observed[read_id]["receipt"]["verified"] is True
+        document = prompt["file_evidence"][read_id]
+        assert document["sha256"] == source["sha256"]
+        response_blocks = prompt["response_blocks"]
+        citations = []
+        for identity, text in document["blocks"].items():
+            response_id = next(
+                identity for identity, value in response_blocks.items() if value == text
+            )
+            citations.append({"source_block_id": identity, "response_block_id": response_id})
+        assert citations
+        read_goal = goal(
+            "然后读回工作簿",
+            goal_id="readback",
+            kind="read",
+            evidence_ids=[read_id],
+        )
+        read_goal.update(file_basis="complete", file_citations=citations)
+        return review(
+            goal(
+                "按原模板写入两格并保存公式",
+                kind="write",
+                evidence_ids=[written_id],
+            ),
+            read_goal,
+        )
+
+    final = complete_original_goal(
+        state, monkeypatch, output=source["text"], reviewer=review_original
+    )
+    assert final.parent.status == "completed", final.result
+    assert final.result["business_completed"] is True
+    assert final.result["goal_coverage"]["completed"] is True
+    assert final.result["goal_coverage"]["required"] == final.result["goal_coverage"]["verified"]
+    assert final.parent.metadata["runtime_goal_verification"]["accepted"] is True
+    assert len(final.prompts) == 1
+    return final
 
 
 def _exercise_writer_revision(state, monkeypatch, *, fail_revised_writer=False):
@@ -209,6 +261,20 @@ def _exercise_writer_revision(state, monkeypatch, *, fail_revised_writer=False):
     assert read_verified_run_file(completed.run_id, artifact) == content
     assert state.workspace_copy.read_bytes() == state.original
     assert state.repository.get(state.parent.run_id).status == "running"
+    readback = state.invoke(
+        "completed-workbook-readback",
+        {
+            "employee_id": WORKBOOK_READER,
+            "task": "按原目标回读已保存副本",
+            "input": {"file_path": artifact["uri"]},
+        },
+    )
+    assert readback["verified"] is True, readback
+    _complete_workbook_goal(
+        state, monkeypatch, written_id=completed.run_id, read_id=readback["run_id"]
+    )
+    assert read_verified_run_file(completed.run_id, artifact) == content
+    assert state.workspace_copy.read_bytes() == state.original
 
 
 def test_failed_writer_redecomposes_into_inspection_and_one_verified_write(
@@ -290,3 +356,4 @@ def test_revised_reader_cites_only_the_original_verified_artifact(workbook_runti
     readback["params"]["input"] = {"upload_id": state.upload["upload_id"]}
     assert completed.run_id not in (runtime_file_evidence(contract, corrupted) or {})
     assert state.repository.get(state.parent.run_id).status == "running"
+    _complete_workbook_goal(state, monkeypatch, written_id=written.run_id, read_id=completed.run_id)

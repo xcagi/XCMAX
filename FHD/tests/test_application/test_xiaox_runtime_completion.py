@@ -140,7 +140,15 @@ def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(
     asyncio.run(invoke(store, resumed, completion_mode="reply", on_event=elapsed))
     assert resumed.config.turn_timeout_seconds == 23
     assert store.run.metadata["xiaox_runtime"]["active_seconds"] == 14
-    store.run.metadata["xiaox_runtime"]["active_seconds"] = 30
+    from app.application.agent_orchestrator.budget import record_runtime_time
+
+    started = now[0]
+    now[0] += 16
+    store.update(
+        store.run.run_id,
+        lambda _run, metadata: record_runtime_time(metadata, started, now[0]),
+    )
+    assert store.run.metadata["xiaox_runtime"]["active_seconds"] == 30
     exhausted = Transport(store)
     result = asyncio.run(invoke(store, exhausted, completion_mode="reply"))
     assert result["exit_status"] == "runtime_budget_exhausted" and exhausted.inputs == []
