@@ -599,6 +599,26 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
       ]
+    },
+    {
+      "name": "business-readback-and-receipt-fixtures",
+      "reason": "Independent business database readback and shared receipt fixtures affect their direct workflow, verification, task-state, goal-review and result-aggregation consumers; retain the original assertions and scope them from the trusted mainline catalog.",
+      "paths": [
+        "FHD/app/application/business_db_write_verification.py",
+        "FHD/tests/fixtures/result_verification.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_business_readback_quality.py",
+        "FHD/tests/test_application/test_chat_employee_db_workflow_tools.py",
+        "FHD/tests/test_application/test_result_aggregation.py",
+        "FHD/tests/test_application/test_result_verification_engine.py",
+        "FHD/tests/test_application/test_run_state_dimensions.py",
+        "FHD/tests/test_application/test_tools_workflow_registered_branch_cov2.py",
+        "FHD/tests/test_application/test_verification_readback.py",
+        "FHD/tests/test_application/test_workflow_business_db.py",
+        "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
+        "FHD/tests/test_services/test_tools_workflow_registered_branch_cov2.py"
+      ]
     }
   ]
 }
