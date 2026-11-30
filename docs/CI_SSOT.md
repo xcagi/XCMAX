@@ -4,6 +4,44 @@
 
 `FHD/.github/workflows/` 与 `MODstore_deploy/.github/workflows/` 保存实现源，**不会**被 GitHub 直接执行。修改后运行 `python scripts/dev/publish_ci_workflows_to_root.py`，以根目录生成副本调度；`--check` 校验两者一致。
 
+## 共享工程状态与 PR 生命周期
+
+本节是所有 AI 的工程协调规则入口，产品边界仍由[产品宪章](../specs/product-lines-3-plus-2.md)维护。GitHub 是 PR 开闭、HEAD、base、合入和 CI 的权威事实源；固定仓库为 `xcagi/XCMAX`，稳定仓库 ID 为 `1262665373`。历史仓库名称不能绕过身份核验或既有合入队列。
+
+共享台账位于 `refs/heads/automation/engineering-state` 的 `engineering-state.json`，由既有 Para 工具维护。它保存工程快照、任务责任、文件范围、租约代际及生命周期审计，作为协调视图；不另建项目管理服务或 Agent Runtime。写入以读取到的提交为唯一父提交，每份提案使用独立 UUID，经 Git 非强制快进实现 CAS，并准确回读 ref 与内容；相同 payload 同一秒也不能共享提案身份。epoch、租约及审计历史不能倒退；冲突或未知结果须回读，不能清空或强推覆盖。
+
+从仓库根执行 `python FHD/scripts/ci/para_pr_integration.py <命令>`；完整参数以对应子命令 `--help` 为准。
+
+| 命令 | 作用与边界 |
+|---|---|
+| `snapshot` | 只读全量采集，供首次预览；不读取或写入共享台账。 |
+| `refresh` / `refresh --initialize` | 全量采集并 CAS 发布共享快照；仅显式 `--initialize` 可创建缺失台账，已有台账不会被重置。 |
+| `claim` | 登记任务、owner、session、完整 source 身份与相对路径范围；非 main HEAD 必须显式给出 `--source-pr`，同 SHA 的不同 PR 不能互相替代，同一 PR 只有一个当前责任任务。 |
+| `renew` | 当前持有者凭 token 与 generation 续约；main、source PR 或 HEAD 已变时须重新分析、认领，旧执行权永久撤销，原 TTL 内仍保留范围占用。 |
+| `check --path <路径>` | 核验声明路径及实际 Git 已提交、暂存、未暂存、未跟踪修改；`--worktree` 指定工作区，默认当前目录并归一到仓库根。重命名检查两端，最终回读台账及当前时刻，不隐式续约。 |
+| `release` | 释放当前持有者的租约；不关闭 PR，也不删除分支。 |
+| `transition --target <工作状态> --reason <依据>` | 持有效 PR 租约按合法顺序记录工作状态，保留审计；不执行 GitHub 合并或关闭。 |
+
+`snapshot` 与 `refresh` 读取全部开放 PR（包括 Draft）、最近 30 个已关闭 PR（包括已合入项）、准确 HEAD/base、文件清单、必需检查及评审，并核对 main 和权威文档来源。其余命令消费同一共享快照，再回源核对相关事实，不各自另采一份全量状态。分页不全、身份缺失、CI/评审/开放 PR 清单变化或网络及权限阻塞均不得当作通过。
+
+快照有效期为 **300 秒**；施工租约为 **60–1800 秒，默认 600 秒**。保留 `claim` 返回的 task、owner、session、token 和 generation。开始或恢复任务、修改源码、提交、更新 PR 和集成前必须核验当前范围；路径清单须覆盖本轮全部修改，重命名包含旧、新路径。来源身份包含 PR、head/base 的 SHA、ref、仓库名称和稳定 ID；已证实失效的租约永久记为 `REVOKED`，来源恢复也必须领取新 generation；原 TTL 内保留范围及同 PR 占用，其他 task 到期或受控交接后才能接管，未知来源不能授权接管。开放 PR 的存量修改范围和 Draft 同样受保护，空 claims 不代表无人施工。生产 CLI 使用认证 GitHub Date 加单调时间，连续响应不得回拨时钟；所有可变引用写入前从最后读取的原状态与当前时间重新计算，不能用未落库的续约候选为旧执行权授权。
+
+既有 hygiene 工作流每 15 分钟及 PR 开放、重开、同步、编辑、就绪、关闭事件先调用 `refresh --initialize`；所有事件固定检出本仓 `main`，不执行 PR 源码。写台账与提醒标签分属最小权限 job，刷新失败保存 `BLOCKED` 回执并阻断后续标签写入；15 分钟调度不延长 300 秒鲜度限制。
+
+CI 来源复用既有 `measure_required_checks` 的 PR/base、workflow、run、attempt、job/check-suite 核验；缺少来源、新 run 尚无 job、异 PR 或旧 base 都不能沿用旧绿灯。只有可证明的同一 run 后续 attempt 才能替换旧尝试；这些来源核验不替代可信测试内容及独立业务回执。实际全仓刷新耗时、API 额度和线上并发仍须单独验收，合成测试耗时不能证明 300 秒生产预算已满足。
+
+依赖图使用实际 base 分支及修改文件形成关系和潜在冲突。**文件重叠不等于业务重复或功能完整覆盖**；函数、接口、迁移顺序和语义关系未获证据时保留 `UNKNOWN`，不能仅凭标题、重叠文件或 PR 数量关闭工作。
+
+既有 `XCMAX_MAIN_MERGE_QUEUE` 顺序、时间窗口、精确 HEAD 和 GitHub 保护继续生效。队列仅接受当前事实对应的 `READY_FOR_INTEGRATION`，并重新解析独立回执后领取 `main-integration` 租约；当前可信 tested-source producer 与独立集成回执解析器均未接通，真实 merge 入口保持 BLOCKED。实际写入前再次核对 GitHub veto、生命周期、完整路径与执行权，回执解析期间的 hold 或状态降级也不得遗漏，并保留至少 45 秒有界写入窗口。合入引起 main 变化后，下一轮先 `refresh` 再分析和认领，不沿用旧快照。详见[自治闭环](#自治闭环autonomy)。
+
+GitHub 实际开闭/合入事实与工程验收状态分别记录。CLI 只开放 `ANALYZED`、`CLAIMED`、`IMPLEMENTING`、`BLOCKED`、`READY_FOR_REVIEW`、`REVIEW_FIXING` 的合法转换，不接受本地 `--proof` 自报成功。集成、成功、关闭及替代处置需要独立回执 producer 与受信解析器；尚未接通时保持 **BLOCKED**。生命周期合同要求回执绑定 PR 编号、HEAD、main、snapshot、操作与回执身份，并核验对应测试、语义和主线复验；AI Review workflow success、机器人评论或 `ci_passed` 不能替代这些证据。
+
+PR 年龄只触发按 HEAD 与风险类型去重的积压提醒，评论读取失败不得当作未提醒；首次提醒改变 inventory 后仍需统一刷新。旧按年龄关闭入口不再发起关闭；hygiene 仅报告或在明确授权下维护提醒标签，不关闭 PR 或删除分支。子 PR 的有效改动只有进入指定集成目标、通过独立核验并在 main 复验后，才具备后续关闭依据；进入父 PR 的记录不能冒充主线完成。删除规则见[分支生命周期](#分支生命周期策略branch-lifecycle)。
+
+台账保持 **4,000,000 字节**上限。普通写入也必须保全已持久事件前缀；容量归档仅移走已核验父提交的历史事件，`audit_archive` 保存 Git revision 与累计数量，全部新增事件、撤销事实和活动状态保留。不能归档的真实活动事实仍超限时继续 `BLOCKED`，不提高上限或静默删除审计。
+
+**接入边界**：当前租约限制已接入的 Para/CLI 调用者，不能限制所有持有 GitHub 写权限的外部程序。台账摘要和公开租约 token 不提供独立身份认证；外部写入者尚未全部接入，现有连接也没有管理员分支规则权限。台账 ref 的写入限制、防强推/删除和可信 CI 独立保护仍须由有权限的维护入口核验；未完成前不得宣称全体写入者已被硬约束，缺少权限或真实验收数据时记录 `BLOCKED` / `UNKNOWN`。
+
 ## CI / PR 提速执行 SSOT（2026-09-28 立即生效）
 
 > **适用对象**：Windows AI、Mac AI 及后续所有自动开发/修复 Agent。
@@ -595,52 +633,35 @@ cd XCMAX
 
 ## 分支生命周期策略（branch lifecycle）
 
-仓库历史上积累了大量远端/本地分支（886 / 193），部分 `behind main` 达 121–517，
-合并冲突成本爆炸。遵循以下策略控制分支增量，并配套安全清理工具。
-
-> **2026-08-05 受控清理已完成**：远端分支 **888 → 324**（删除 564 个，含 32 个已合并
-> `devfleet/*sub-1*` + 530 个未合并 devfleet agent 分支，另 2 个运行中新生成）。`prune_stale_branches.py`
-> 默认 dry-run 报告曾显示 `active=862 / stale=6 / deletable=0`（因 2026-07-21 git 历史重置，
-> 所有分支提交时间均在旧阈值内，安全口径下无可自动删除项）。真正的僵尸来源是 **562 个
-> 未合并自动 agent 分支**（`devfleet/cursor` + `codex` + `trae` + `claude_code`），它们领先
-> `main` 巨大（ahead 1389+）且从未合并；本次按人工逐个审查后删除（保留当时 6 个开放 PR
-> 分支，其 PR 随清理一并关闭）。**事后约定**：devfleet 子任务分支为一次性 agent 快照，
-> 任务完成后由编排器自行清理，不再沉淀为长期分支。
+分支是有效施工成果与恢复关系的一部分。其处置遵循[共享工程状态与 PR 生命周期](#共享工程状态与-pr-生命周期)，历史清理数量、年龄或 `behind main` 数量不能授予本轮删除权限。
 
 ### 命名规范
+
 - 特性分支：`feature/<module>-<short-desc>`（如 `feature/admin-orders-foundation-ui`）
 - 修复分支：`fix/<short-desc>`（如 `fix/lane-payload-loop`）
 - 热修分支：`hotfix/<short-desc>`（如 `hotfix/cvm-autonomy-watcher-incident`）
 - 发布分支：`release/<version>`（**受保护，永不删除**）
 - 自动化/工具分支：`auto/`、`codex/`、`devfleet/`、`trae/`、`backup/`、`recover/`、`split/`、`merge/` 等
 - 长期主线：`main`、`develop`（**受保护，永不删除**）
+- 共享协调分支：`automation/engineering-state`（必须保留，不参与施工分支清理）
 
-### 合并即删
-- 合并进 `main` 的功能/修复分支，合并完成后原则上立即删除远端+本地分支。
-- 有开放 PR 的分支**永不删除**（防止误删进行中的工作）。
+### 先核验成果，再评估处置
 
-### 陈旧阈值
-- 默认：超过 **30 天无提交** 即视为 `stale`。
-- `deletable` = 已合并进 `main` + 超过陈旧阈值无提交 + `behind main` 超过阈值。
-- 人工清理时可按需放宽（`--stale-days` / `--before` / `--behind`）。
+合并事件本身不构成删除依据。任何未来删除执行都必须核实当前仓库身份、完整分支 SHA、全部有效改动的 main 集成证据、原任务和测试映射、对应 main SHA 的独立复验，以及没有剩余独立改动；squash/cherry-pick 不能只凭旧分支祖先关系判断覆盖。执行前分支 SHA 改变或证据不完整时必须阻断。
 
-### 清理工具（安全 dry-run 优先）
-`FHD/scripts/dev/prune_stale_branches.py` 默认 **dry-run 只输出分类报告**，
-仅 `--apply` 才真正 `git push origin --delete`。分类：`active` / `stale` /
-`deletable` / `protected`。保护清单（main / develop / release/* / 当前分支 /
-开放 PR 分支）永不删除。
+所有开放 PR（包括 Draft）的 **head 和 base** 分支均不得删除，按仓库 ID 与 ref 核对；父 PR 分支仍被子 PR 使用时不能删除。活跃施工租约、当前分支、在用 worktree、未提交修改和待恢复任务同样不得被清理覆盖。关闭 PR、工作组宣布完成或租约过期，不自动解除这些保护。
+
+### 陈旧阈值与只读盘点
+
+默认超过 30 天无提交只标记 `stale`，供提醒和重新认领；`--stale-days`、`--before`、`--behind`、任何 TTL 或历史 `deletable` 分类均不证明安全删除。本流程不执行分支删除，也不提供 `--apply` 删除授权；独立 main 复验与当前分支 SHA 合同尚未接通时保留成果并标记阻塞。
+
+现有 `FHD/scripts/dev/prune_stale_branches.py` 仅使用默认 dry-run 或 `--list-all` 盘点；报告不能替代上述证据。
 
 ```bash
 cd FHD
 .venv/bin/python scripts/dev/prune_stale_branches.py            # dry-run 报告
 .venv/bin/python scripts/dev/prune_stale_branches.py --list-all # 全量清单（dry-run）
-.venv/bin/python scripts/dev/prune_stale_branches.py --apply    # 真正删除可删远端分支
-.venv/bin/python scripts/dev/prune_stale_branches.py --apply --prune-local  # 追加清本地
-.venv/bin/python scripts/dev/prune_stale_branches.py --before 2026-06-01 --behind 50 --stale-days 60
 ```
-
-> **安全护栏**：删除前务必先跑 dry-run 核对报告；`--apply` 是不可逆操作，建议
-> 分阶段（先 `--before` 框定范围）执行。
 
 
 ## 单机部署速查（替代已删除的 K8s/Helm 节）
@@ -707,7 +728,7 @@ PR。合入仍使用既定顺序和 GitHub 保护规则。06:00 仅由批准队�
 | 执行与发布隔离 | 模型 job 不接收发布凭据；独立 publisher 核对原派工、官方 artifact SHA-256、Git 祖先与精确分支，不 checkout/执行候选；原共享身份入口仍硬拒绝。 |
 | 合并与发布状态 | 同一 head 的独立审核和完整检查通过，merge API 仍校验 SHA；持久 PR 回执恢复部分派发。未知派发结果持续对账，72 小时未确认转人工；只有明确拒绝才有限重试，已观测 run 不重派。主干 CI 成功不代表部署成功。 |
 | 交付完成 | Retort 分支验收后沿原 LangGraph checkpoint 等待受保护合入、同 SHA CI/安全扫描、正式发布回执与线上制品身份，才写入已交付知识；历史仅分支验收记录不追认为上线成功。 |
-| `confirmed-high` 才阻断 | ai-review 仅 LLM 高置信度（confirmed-high）高危问题才阻断合并 |
+| AI Review 证据边界 | 工作流 success 只表示原评审流程结束，不能作为任务语义完整或主线独立复验 PASS。 |
 | 跨端门禁默认禁用 | env `XCAGI_CROSS_TIER_GATE=1` 启用，fail-open（查询失败不阻断） |
 | ImpactPredictor 拦截不阻断 | 误判仅写 audit，不抛错；deny 时不执行但记录原因 |
 | Policy 纯函数 | 禁止 `Date.now()`，时间窗口用 signals 自身 `ts`（取最新信号 ts 作为"现在"） |
