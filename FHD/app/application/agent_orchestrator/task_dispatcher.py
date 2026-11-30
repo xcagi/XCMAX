@@ -115,12 +115,6 @@ class AgentTaskDispatcher:
         self._coordinator: threading.Thread | None = None
         self._outcome_worker: threading.Thread | None = None
         self._last_outcome_recovery = float("-inf")
-        # 冷启动先让缓存/首屏请求就绪：启动后一段时间内不做全量对账，
-        # 避免历史 400MB+ payload 的扫描把单核吃满、拖垮健康检查。
-        self._started_at = time.monotonic()
-        self._outcome_warmup_seconds = float(
-            os.environ.get("XCAGI_OUTCOME_RECOVERY_WARMUP_SECONDS", "120")
-        )
         self._xiaox_resume_cursor: dict[str, str] = {}
         self._chat_delivery_cursor: dict[str, str] = {}
         self._diagnostic_worker: threading.Thread | None = None
@@ -187,9 +181,7 @@ class AgentTaskDispatcher:
     def _run_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                # 冷启动阶段只派发新任务，先不做全量历史对账。
-                warm = time.monotonic() - self._started_at >= self._outcome_warmup_seconds
-                self._dispatch_available(allow_recovery=warm)
+                self._dispatch_available()
             except RECOVERABLE_ERRORS:
                 # Database startup, migration, or a transient outage must not
                 # escape the daemon thread as an unhandled exception.
@@ -199,10 +191,9 @@ class AgentTaskDispatcher:
                 self._wake.wait(timeout=self._poll_seconds)
             self._wake.clear()
 
-    def _dispatch_available(self, *, allow_recovery: bool = True) -> None:
+    def _dispatch_available(self) -> None:
         self._prune_and_heartbeat()
-        if allow_recovery:
-            self._recover_outcomes()
+        self._recover_outcomes()
         self._diagnose_runs()
         while not self._stop.is_set() and self._active_count() < self._max_workers:
             owner_id = f"{self._instance_id}:{uuid.uuid4().hex}"

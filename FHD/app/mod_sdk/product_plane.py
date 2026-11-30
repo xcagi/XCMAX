@@ -8,10 +8,10 @@ executable workers merely because their manifest is on disk.
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Any
 
 from app.mod_sdk.product_skus import resolve_product_sku
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 CONTROL_PLANE_EMPLOYEE_IDS = frozenset(
     {
@@ -22,9 +22,8 @@ CONTROL_PLANE_EMPLOYEE_IDS = frozenset(
 CONTROL_PLANE_AREAS = frozenset({"platform-core", "server-and-ops"})
 
 
-@lru_cache(maxsize=1)
 def _admin_duty_employee_ids() -> frozenset[str]:
-    """管理端编制员工 ID（duty_roster 的 areas + departments 并集）。
+    """管理端编制员工 ID（沿用 duty_roster 的唯一编制来源）。
 
     企业客户桌面属于执行平面，这些平台/管理端员工不得预装为路由或调度器。
     """
@@ -32,7 +31,7 @@ def _admin_duty_employee_ids() -> frozenset[str]:
         from app.mod_sdk.duty_roster import all_planned_duty_employee_ids
 
         return all_planned_duty_employee_ids()
-    except Exception:  # noqa: BLE001 - 配置缺失时退化为原有静态判定
+    except RECOVERABLE_ERRORS:  # 编制不可读时不授予企业端员工准入
         return frozenset()
 
 
@@ -46,7 +45,10 @@ def is_control_plane_employee(employee_id: str, manifest: dict[str, Any] | None 
     eid = str(employee_id or "").strip()
     if eid in CONTROL_PLANE_EMPLOYEE_IDS:
         return True
-    if eid and eid in _admin_duty_employee_ids():
+    admin_ids = _admin_duty_employee_ids()
+    if not admin_ids or eid in admin_ids:
+        # Without the roster, an old installed management pack cannot be
+        # distinguished from an enterprise pack. Do not grant admission.
         return True
     data = manifest if isinstance(manifest, dict) else {}
     v2 = data.get("employee_config_v2") if isinstance(data.get("employee_config_v2"), dict) else {}

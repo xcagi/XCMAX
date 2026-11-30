@@ -314,3 +314,37 @@ def test_risk_gate_auto_approves_registered_high_action(monkeypatch):
     assert gate.get("ok") is True
     assert gate.get("risk_level") == "high"
     assert gate.get("decision") == "auto_approve"
+
+
+@pytest.mark.parametrize("sku, admitted", [("personal", True), ("enterprise", False)])
+def test_management_source_root_keeps_plane_and_direct_python_trust(
+    employee_mods_root, monkeypatch, sku, admitted
+):
+    from app.application.employee_runtime import loader
+    from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+    root = Path(loader.__file__).resolve().parents[3] / "mods_admin"
+    pack = root / "_employees" / "top-architect"
+    assert (pack / "manifest.json").is_file()
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", sku)
+    monkeypatch.setenv("XCAGI_ADMIN_MODS_ROOT", str(root))
+    expected = root / "_employees" if admitted else None
+    assert admin_employee_pack_root(employee_mods_root) == expected
+    assert loader.resolve_pack_dir("top-architect") == (pack if admitted else None)
+    assert loader.verify_direct_python_pack_trust(pack)[0] is admitted
+
+
+def test_configured_management_root_does_not_grant_unsigned_python_trust(
+    employee_mods_root, tmp_path, monkeypatch
+):
+    from app.application.employee_runtime import loader
+
+    root = tmp_path / "configured-admin"
+    pack = _write_csv_read_pack(root, "top-architect")
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "personal")
+    monkeypatch.setenv("XCAGI_ADMIN_MODS_ROOT", str(root))
+    assert loader.resolve_pack_dir("top-architect") == pack
+    assert loader.verify_direct_python_pack_trust(pack) == (
+        False,
+        "missing_or_invalid_install_receipt",
+    )

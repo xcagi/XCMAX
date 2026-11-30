@@ -88,6 +88,7 @@ def test_injected_validation_rejects_before_dispatch_or_billing(missing_spec):
     )
     run = AgentRun(user_id="owner", message="query")
     step = AgentStep(node_id="read", tool_id="products", action="query")
+    run.steps.append(step)
 
     execute.execute_step(run, step, runtime_context={}, node_outputs={})
 

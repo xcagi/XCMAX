@@ -47,11 +47,22 @@ _LOCAL_FAILURE_CODES = (
     | {
         "invalid_params",
         "business_rule",
+        "dependency_failed",
         "tool_bad_request",
         "tool_not_found",
         "tool_unavailable",
     }
 )
+
+
+def _interaction_wait_state(output: dict[str, Any]) -> str | None:
+    state = None
+    for row in execution_result_envelopes(output, include_execution=True):
+        if row.get("requires_approval"):
+            return "waiting_approval"
+        if row.get("requires_confirmation") or row.get("requires_user_decision"):
+            state = "waiting_user"
+    return state
 
 
 def _publish_tool_event(record: dict[str, Any]) -> None:
@@ -375,6 +386,16 @@ class LangGraphExecutionMixin:
             "attempts": result.attempts,
         }
 
+    @staticmethod
+    def _settled_node_success(success: bool, output: dict[str, Any]) -> bool:
+        """A transport success or approval pause is not a completed node."""
+        return (
+            success is True
+            and not execution_result_pending_state(output)
+            and not execution_result_requires_reconciliation(output)
+            and not _interaction_wait_state(output)
+        )
+
     def _to_run_result(self, plan: PlanGraph, state: dict[str, Any]) -> WorkflowRunResult:
         node_results = [NodeExecutionResult(**dict(r)) for r in (state.get("results") or [])]
         failure = state.get("failure")
@@ -383,10 +404,7 @@ class LangGraphExecutionMixin:
             completed = sorted(
                 node_id
                 for node_id, result in latest.items()
-                if result.success
-                and not execution_result_pending_state(result.output)
-                and not result.output.get("requires_confirmation")
-                and not result.output.get("requires_approval")
+                if self._settled_node_success(result.success, result.output)
             )
             state["workflow_status"] = {
                 "state": "failed",
@@ -399,6 +417,12 @@ class LangGraphExecutionMixin:
                     node_id for node_id, result in latest.items() if not result.success
                 ),
                 "remaining_nodes": sorted({node.node_id for node in plan.nodes} - set(completed)),
+                "blocked_nodes": sorted(set(state.get("blocked") or [])),
+                "reconciliation_required_nodes": sorted(
+                    node_id
+                    for node_id, result in latest.items()
+                    if execution_result_requires_reconciliation(result.output)
+                ),
             }
             return WorkflowRunResult(
                 plan_id=plan.plan_id,
@@ -435,9 +459,10 @@ class LangGraphExecutionMixin:
                 output = outputs.get(node_id)
                 if not isinstance(output, dict):
                     continue
-                if output.get("requires_approval"):
+                wait_state = _interaction_wait_state(output)
+                if wait_state == "waiting_approval":
                     waiting_approval.append(node_id)
-                elif output.get("requires_confirmation"):
+                elif wait_state == "waiting_user":
                     waiting_user.append(node_id)
 
         if waiting_approval or waiting_user:
@@ -505,11 +530,12 @@ class LangGraphExecutionMixin:
         parallel: bool = True,
         receipts_authoritative: bool = False,
     ) -> dict[str, Any]:
-        """Stream ``stream_mode="values"`` and checkpoint after each successful superstep.
+        """Stream ``stream_mode="values"`` and preserve progress and replay barriers.
 
-        A checkpoint is saved only when a superstep succeeds (no ``failure``) and the
-        count of executed nodes strictly grows — a failed superstep is never persisted.
-        The last yielded value is the final graph state (equivalent to ``invoke``).
+        Settled failures may resume from their successful siblings. An unknown or
+        interaction-pending receipt retains the whole superstep, including its stop
+        boundary, so a restart cannot silently authorize replay. The last yielded
+        value is the final graph state (equivalent to ``invoke``).
 
         When ``parallel=True``, real same-superstep batches containing more than one
         low-risk AND idempotent node are recorded under ``parallel_batches`` in the
@@ -573,15 +599,30 @@ class LangGraphExecutionMixin:
             executed = chunk.get("executed") or []
             failure = chunk.get("failure") or {}
             if len(executed) > last_saved and checkpointer is not None:
-                if failure:
+                unsettled = any(
+                    execution_result_pending_state(output)
+                    or execution_result_requires_reconciliation(output)
+                    or _interaction_wait_state(output)
+                    for output in (chunk.get("node_outputs") or {}).values()
+                    if isinstance(output, dict)
+                )
+                if failure and not unsettled:
                     # Parallel readers may share a failed LangGraph superstep.
                     # Persist only verified successful results from that batch so
                     # resume never replays them and never treats the failed node as
                     # complete.
+                    latest = {
+                        str(result.get("node_id") or ""): result
+                        for result in (chunk.get("results") or [])
+                        if isinstance(result, dict) and result.get("node_id")
+                    }
                     successful = [
                         dict(result)
-                        for result in (chunk.get("results") or [])
-                        if isinstance(result, dict) and result.get("success") is True
+                        for result in latest.values()
+                        if isinstance(result.get("output"), dict)
+                        and self._settled_node_success(
+                            result.get("success") is True, result["output"]
+                        )
                     ]
                     successful_ids = {str(result.get("node_id") or "") for result in successful}
                     newly_completed = successful_ids - checkpointed_nodes

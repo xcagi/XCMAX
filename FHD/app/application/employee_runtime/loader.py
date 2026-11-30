@@ -59,9 +59,7 @@ def _employee_roots() -> list[Path]:
         from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
 
         admin_root = admin_employee_pack_root(roots[0].parent)
-        if admin_root is not None and all(
-            admin_root.resolve() != root.resolve() for root in roots
-        ):
+        if admin_root is not None and all(admin_root.resolve() != root.resolve() for root in roots):
             roots.append(admin_root)
     except RECOVERABLE_ERRORS:
         logger.debug("resolve admin employee root failed", exc_info=True)
@@ -241,6 +239,13 @@ def verify_direct_python_pack_trust(pack_dir: Path | str) -> tuple[bool, str]:
     pdir = Path(pack_dir).resolve()
     source_root = Path(__file__).resolve().parents[3] / "mods" / "_employees"
     if _is_within(pdir, source_root):
+        return True, "source_bundled"
+    admin_source_root = source_root.parents[1] / "mods_admin" / "_employees"
+    if _is_within(pdir, admin_source_root):
+        from app.mod_sdk.product_plane import is_enterprise_client_plane
+
+        if is_enterprise_client_plane():
+            return False, "control_plane_employee"
         return True, "source_bundled"
     try:
         from app.mod_sdk.edition_policy import bundled_mods_dir

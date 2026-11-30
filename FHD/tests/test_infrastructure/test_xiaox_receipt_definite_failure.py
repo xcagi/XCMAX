@@ -2,17 +2,111 @@
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from app.application.agent_orchestrator import result_verification
-from app.application.agent_orchestrator.run_models import AgentStep, ToolCall
+from app.application.agent_orchestrator.run_models import (
+    AgentArtifact,
+    AgentRun,
+    AgentStep,
+    ToolCall,
+)
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.infrastructure.xiaox import receipts
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
+
+
+def _revised_failure():
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    run = AgentRun("owner", "Create the original record", status="failed")
+    run.metadata["runtime_context"] = {"tenant_id": "tenant"}
+    for identity, action in (("old", "create"), ("inspect", "query"), ("new", "create")):
+        output = (
+            {"success": True, "data": []}
+            if action == "query"
+            else {
+                "success": False,
+                "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+            }
+        )
+        step = AgentStep(
+            identity,
+            "customers",
+            action,
+            params={} if action == "query" else {"unit_name": "original"},
+            output=copy.deepcopy(output),
+            status="completed" if action == "query" else "failed",
+        )
+        record = ToolCall(
+            step.step_id,
+            step.node_id,
+            step.tool_id,
+            step.action,
+            params=copy.deepcopy(step.params),
+            status=step.status,
+            output=copy.deepcopy(output),
+        )
+        run.steps.append(step)
+        run.tool_calls.append(record)
+        result_verification.freeze_verification_contract(
+            run,
+            step,
+            record,
+            get_tool_action_spec(step.tool_id, action),
+            run.metadata["runtime_context"],
+        )
+        result_verification.bind_execution_receipt(record)
+        result_verification.verify_step_result(
+            run=run, step=step, call=record, context=run.metadata["runtime_context"]
+        )
+    run.steps[0].status = "skipped"
+    run.metadata["plan_revision"] = {"version": 1, "superseded_step_ids": [run.steps[0].step_id]}
+    return run
+
+
+def test_revised_failure_checks_each_original_write_and_keeps_read_progress():
+    run = _revised_failure()
+    assert receipts.failed_execution_receipt(run) == {
+        "outcome": "not_executed",
+        "committed": False,
+        "effect": "none",
+    }
+    assert run.steps[1].status == "completed"
+    assert run.tool_calls[1].metadata["verification"]["accepted"] is True
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ["unknown", "partial", "running", "input", "contract", "late", "duplicate", "artifact"],
+)
+def test_revised_no_effect_cannot_hide_old_uncertainty_or_unbound_history(defect):
+    run = _revised_failure()
+    record = run.tool_calls[0]
+    if defect in {"unknown", "partial"}:
+        record.output["execution"] = {"outcome": defect, "committed": defect == "partial"}
+        run.steps[0].output = copy.deepcopy(record.output)
+        result_verification.bind_execution_receipt(record)
+    elif defect == "running":
+        record.status = "running"
+    elif defect == "input":
+        record.params["unit_name"] = "other"
+    elif defect == "contract":
+        record.metadata["verification_contract"]["read_only"] = True
+    elif defect == "late":
+        run.metadata.update(
+            non_retryable=True, recovery={"state": "manual_reconciliation_required"}
+        )
+    elif defect == "duplicate":
+        run.tool_calls.append(copy.deepcopy(record))
+    else:
+        run.artifacts.append(AgentArtifact("file", name="unbound.xlsx"))
+    assert receipts.failed_execution_receipt(run) is None
 
 
 @pytest.mark.parametrize(
@@ -105,6 +199,80 @@ def test_uncertain_write_receipt_cannot_be_retried(monkeypatch, status, output):
     assert result["retryable"] is False
     assert result["reconciliation_required"] is True
     repository.get_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "conflict", ["none", "partial", "nested_success", "unknown", "other_attempt"]
+)
+def test_legacy_http_rejection_does_not_create_replay_authority(conflict):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.agent_runtime_results import receipt_settled_failure
+
+    output = {"success": False, "status_code": 403, "data": {"message": "denied"}}
+    if conflict == "partial":
+        output["execution"] = {"outcome": "partial", "committed": True}
+    elif conflict == "nested_success":
+        output["data"]["result"] = {"success": True}
+    elif conflict == "unknown":
+        output["outcome"] = "unknown"
+    child = AgentRun("owner", "Create the original customer", run_id="original", status="completed")
+    child.metadata.update(
+        runtime_context={"tenant_id": "tenant", "parent_run_id": "parent"},
+        task_context={"task_id": "task"},
+    )
+    step = AgentStep(
+        "write",
+        "customers",
+        "create",
+        params={"unit_name": "fixture"},
+        status="completed",
+        output=output,
+    )
+    record = ToolCall(
+        step.step_id,
+        step.node_id,
+        step.tool_id,
+        step.action,
+        params=step.params,
+        status="completed",
+        output=output,
+    )
+    child.steps, child.tool_calls = [step], [record]
+    operation = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
+    child.metadata["plan"] = {"nodes": [{"node_id": step.node_id, **operation}]}
+    if conflict == "other_attempt":
+        child.tool_calls.append(
+            ToolCall(
+                step.step_id,
+                step.node_id,
+                step.tool_id,
+                step.action,
+                params=step.params,
+                status="completed",
+                output=copy.deepcopy(output),
+            )
+        )
+    repository = Mock(spec=SQLAlchemyAgentRunRepository)
+    repository.get.return_value = child
+    binding = _receipt_binding()
+    binding.run_id = "parent"
+    result = receipts.read_call_receipt(
+        XiaoxBindingStore(repository),
+        binding,
+        {
+            "child_task_id": "task",
+            "child_run_id": child.run_id,
+            "fingerprint": canonical_digest(operation),
+            **operation,
+        },
+    )
+    assert result["status"] == ("failed" if conflict == "none" else "unknown")
+    assert result["verified"] is False and result["retryable"] is False
+    assert result["reconciliation_required"] is (conflict != "none")
+    assert "execution" not in result
+    assert not receipt_settled_failure(
+        {"state": result["status"], "read_only": False, "receipt": result}
+    )
 
 
 def _receipt_binding():

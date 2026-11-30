@@ -11,7 +11,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-ROOTS = ("FHD/mods/_employees", "FHD/mods", "FHD/XCAGI/mods")
+ROOTS = ("FHD/mods/_employees", "FHD/mods_admin/_employees", "FHD/mods", "FHD/XCAGI/mods")
 LAYERS = ("industry", "bridge", "employees", "tools")
 
 
@@ -111,8 +111,25 @@ def discover(root: Path, source_sha: str, mod_id: str = "") -> list[dict[str, st
             text=True,
             check=False,
         )
+        previous_source = source
+        if previous.returncode != 0:
+            for candidate in source_candidates(pkg_id):
+                previous = subprocess.run(
+                    ["git", "show", f"{parent}:{candidate}/manifest.json"],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if previous.returncode == 0:
+                    previous_source = candidate
+                    break
         changed = any(source_root(path) == source for path in paths)
         if previous.returncode == 0 and changed:
+            if previous_source != source and run(
+                root, "git", "rev-parse", f"{parent}:{previous_source}"
+            ) == run(root, "git", "rev-parse", f"{source_sha}:{source}"):
+                continue  # A byte-identical relocation is not a new release.
             old = json.loads(previous.stdout)
             if current <= version(old.get("version")):
                 raise ValueError(

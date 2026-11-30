@@ -128,3 +128,12 @@ def test_env_scrub_is_opt_in(monkeypatch):
     assert tool_process._env_scrub_enabled() is False
     monkeypatch.setenv("XCAGI_TOOL_SANDBOX_SCRUB_ENV", "1")
     assert tool_process._env_scrub_enabled() is True
+
+
+@posix_only
+@pytest.mark.parametrize("requested", [1, 250, 700])
+def test_batch_cpu_sizing_cannot_raise_the_configured_ceiling(monkeypatch, requested):
+    monkeypatch.setenv("XCAGI_TOOL_CPU_SECONDS", "15")
+    resource, calls = _record_limits(monkeypatch)
+    tool_process._apply_resource_limits(cpu_seconds=requested)
+    assert calls[resource.RLIMIT_CPU][0] == min(15, requested)

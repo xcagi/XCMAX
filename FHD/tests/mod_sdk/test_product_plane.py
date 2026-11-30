@@ -38,3 +38,18 @@ def test_duty_roster_admin_packs_are_control_plane(monkeypatch) -> None:
 
     assert employee_pack_allowed_in_runtime("top-architect", {}) is False
     assert employee_pack_allowed_in_runtime("excel-generate-employee", {}) is True
+
+
+def test_missing_duty_roster_cannot_admit_an_old_management_pack(monkeypatch):
+    from app.mod_sdk import duty_roster
+
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    monkeypatch.setattr(duty_roster, "all_planned_duty_employee_ids", lambda: frozenset())
+    assert employee_pack_allowed_in_runtime("top-architect", {}) is False
+    assert employee_execution_block_reason("top-architect", {})
+    # A temporarily missing roster is not cached as permission to execute.
+    monkeypatch.setattr(
+        duty_roster, "all_planned_duty_employee_ids", lambda: frozenset({"top-architect"})
+    )
+    assert employee_pack_allowed_in_runtime("top-architect", {}) is False
+    assert employee_pack_allowed_in_runtime("excel-generate-employee", {}) is True

@@ -81,17 +81,8 @@ def _owned_upload(file_path: str, context: dict[str, Any]) -> dict[str, str]:
         if row is None:
             import logging
 
-            probe = (
-                db.query(EltUpload.id, EltUpload.owner_user_id, EltUpload.tenant_id)
-                .filter(or_(EltUpload.id == value, EltUpload.storage_path == value))
-                .first()
-            )
             logging.getLogger(__name__).warning(
-                "elt upload resolve miss actor=%s tenant=%s value=%s probe=%s",
-                actor.id,
-                tenant_now,
-                value,
-                tuple(probe) if probe else None,
+                "elt upload resolve miss actor=%s tenant=%s", actor.id, tenant_now
             )
             return {}
         # 会话关闭后实例会过期，必须在会话内取出需要的字段。

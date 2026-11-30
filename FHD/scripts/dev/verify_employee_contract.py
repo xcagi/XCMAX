@@ -32,7 +32,7 @@ except ImportError:
     _HAS_YAML = False
 
 REPO = Path(__file__).resolve().parents[3]
-EMP_ROOT = REPO / "FHD" / "mods" / "_employees"
+EMP_ROOTS = tuple(REPO / "FHD" / name / "_employees" for name in ("mods", "mods_admin"))
 YUANGON_ROOT = REPO / "成都修茈科技有限公司" / "yuangon"
 
 WARN = "WARN"
@@ -180,7 +180,7 @@ def main() -> int:
     args = parser.parse_args()
 
     all_issues: dict[str, list[tuple[str, str]]] = {}
-    for d in sorted(EMP_ROOT.iterdir()):
+    for d in sorted(path for root in EMP_ROOTS for path in root.iterdir()):
         if not d.is_dir():
             continue
         pkg_id, issues = check_employee(d)

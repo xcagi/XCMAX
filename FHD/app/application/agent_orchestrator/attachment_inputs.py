@@ -303,7 +303,12 @@ def resolve_attachment_inputs(
                 # Bound the per-file prompt preview so 16 bound workbooks do not
                 # overflow the model context; full content stays tool-readable.
                 text = text[:2000]
-                coverage = {**coverage, "truncated": True}
+                coverage = {
+                    **coverage,
+                    "truncated": True,
+                    "max_text_chars": 2000,
+                    "notice": "仅提取了部分附件内容，不得据此声称已读完整文件或作全量统计。",
+                }
             if budget is not None:
                 budget.file_bytes -= len(raw)
                 budget.text_bytes -= len(text.encode("utf-8"))

@@ -2268,3 +2268,32 @@ async def test_query_local_token_usage_group_by_provider(monkeypatch):
     assert r["groups"]["b.ai"]["calls"] == 2
     assert r["groups"]["b.ai"]["total_tokens"] == 30
     assert r["groups"]["openai"]["calls"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enterprise", [False, True])
+async def test_management_pack_tools_keep_plane_admission(monkeypatch, tmp_path, enterprise):
+    from app.mod_sdk import product_plane
+
+    primary = tmp_path / "mods" / "_employees"
+    admin = tmp_path / "mods_admin" / "_employees" / "top-architect"
+    admin.mkdir(parents=True)
+    (admin / "manifest.json").write_text(
+        json.dumps(
+            {
+                "id": "top-architect",
+                "artifact": "employee_pack",
+                "employee_config_v2": {"cognition": {"agent": {"system_prompt": "review"}}},
+            }
+        )
+    )
+    monkeypatch.setattr(est, "_EMPLOYEES_DIR", primary)
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: enterprise)
+    listed = await est.tool_list_employee_packs({}, {})
+    validated = await est.tool_validate_employee_pack({"pack_id": "top-architect"}, {})
+    assert [row["id"] for row in listed["packs"]] == ([] if enterprise else ["top-architect"])
+    assert validated["ok"] is not enterprise
+    if not enterprise:
+        assert validated["valid"] is True
+    escaped = await est.tool_validate_employee_pack({"pack_id": "../top-architect"}, {})
+    assert escaped["ok"] is False

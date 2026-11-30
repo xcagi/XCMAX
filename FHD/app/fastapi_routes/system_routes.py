@@ -16,7 +16,6 @@ resources/config/industry_config.py::_mod_industries_dict 与
 app/infrastructure/mods/manifest.py::ModMetadata.industry。
 """
 
-import json
 import logging
 from typing import Any
 
@@ -316,7 +315,7 @@ async def get_duty_roster(
 ):
     """编制矩阵 SSOT 派生（替代前端硬编码 yuangonDutyRoster.ts）。
 
-    单一真相源：FHD/config/duty_roster.json + mods/_employees/*/manifest.json
+    单一真相源：FHD/config/duty_roster.json + 当前平面可见的员工包 manifest
     运行时派生：areas / departments / employee_labels / employee_descriptions / all_planned_ids
 
     隔离：宿主编制是平台内部组织数据，只有平台管理员可见；企业账号返回空编制，
@@ -332,35 +331,18 @@ async def get_duty_roster(
             all_planned_duty_employee_ids,
             load_duty_roster_document,
         )
-        from app.mod_sdk.host_profile import resolve_fhd_config_dir
+        from app.mod_sdk.employee_ssot_contacts import load_employee_manifest_meta
 
         doc = load_duty_roster_document()
         areas = doc.get("areas") or {}
         departments = doc.get("departments") or {}
 
-        # 从 mods/_employees/*/manifest.json 派生员工中文名与说明
-        employee_labels: dict[str, str] = {}
-        employee_descriptions: dict[str, str] = {}
-        cfg_dir = resolve_fhd_config_dir()
-        if cfg_dir is not None:
-            employees_dir = cfg_dir.parent / "mods" / "_employees"
-            if employees_dir.is_dir():
-                for manifest_path in employees_dir.glob("*/manifest.json"):
-                    try:
-                        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                        if not isinstance(data, dict):
-                            continue
-                        emp_id = str(data.get("id") or "").strip()
-                        if not emp_id:
-                            continue
-                        name = str(data.get("name") or "").strip()
-                        desc = str(data.get("description") or "").strip()
-                        if name:
-                            employee_labels[emp_id] = name
-                        if desc:
-                            employee_descriptions[emp_id] = desc
-                    except RECOVERABLE_ERRORS:
-                        continue
+        # Reuse the same plane-aware manifest metadata as employee contacts.
+        metadata = load_employee_manifest_meta()
+        employee_labels = {eid: row["name"] for eid, row in metadata.items() if row.get("name")}
+        employee_descriptions = {
+            eid: row["description"] for eid, row in metadata.items() if row.get("description")
+        }
 
         all_planned_ids = sorted(all_planned_duty_employee_ids())
 

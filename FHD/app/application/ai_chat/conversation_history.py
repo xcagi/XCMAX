@@ -588,10 +588,7 @@ def reconcile_queued_chat_reply(
     from app.application.agent_runtime.gateway import public_runtime_result
     from app.application.ai_chat.queued_chat_delivery import _queued_chat_source_guard
     from app.application.task_conversation_store import durable_user_id
-    from app.domain.shared_services.conversation_service import (
-        ConversationRevisionError,
-        conversation_known_deleted,
-    )
+    from app.domain.shared_services.conversation_service import ConversationRevisionError
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.infrastructure.tenant_scope import tenant_scope
     from app.request_active_mod_ctx import reset_request_active_mod_id, set_request_active_mod_id
@@ -603,11 +600,6 @@ def reconcile_queued_chat_reply(
     session = str(context.get("conversation_id") or context.get("session_id") or "")
     revision = context.get("_conversation_revision")
     if not owner or (tenant_id and tenant is None) or not session or type(revision) is not int:
-        return False
-    # 已确认删除的会话是终态：所有恢复入口（调度器、队列恢复、任务回执）
-    # 都直接跳过，避免每轮扫描都重开事务再回滚。测试环境关闭该捷径，
-    # 避免同一进程内跨用例的会话 id 互相影响。
-    if not os.environ.get("PYTEST_CURRENT_TEST") and conversation_known_deleted(session):
         return False
     try:
         repository = get_agent_run_repository()
