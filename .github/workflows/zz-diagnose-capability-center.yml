@@ -1,0 +1,45 @@
+name: Diagnose capability center
+
+on:
+  push:
+    branches:
+      - codex/diagnose-capability-center-20261201
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact main diagnostic
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+
+      - name: Run capability builder with full evidence
+        working-directory: FHD
+        shell: bash
+        run: |
+          set +e
+          builder="../成都修茈科技有限公司/scripts/build_capability_center.py"
+          echo '=== initial --check ==='
+          python "$builder" --check 2>&1 | tee "$RUNNER_TEMP/capability-initial.log"
+          initial=${PIPESTATUS[0]}
+          echo "initial_rc=$initial"
+          echo '=== regenerate ==='
+          python "$builder" 2>&1 | tee "$RUNNER_TEMP/capability-build.log"
+          build=${PIPESTATUS[0]}
+          echo "build_rc=$build"
+          echo '=== regenerated --check ==='
+          python "$builder" --check 2>&1 | tee "$RUNNER_TEMP/capability-final.log"
+          final=${PIPESTATUS[0]}
+          echo "final_rc=$final"
+          cd ..
+          echo '=== generated path status ==='
+          git status --short -- 成都修茈科技有限公司/capabilities 成都修茈科技有限公司/data/capabilities.json 成都修茈科技有限公司/data/capabilities || true
+          echo '=== generated path diff stat ==='
+          git diff --stat -- 成都修茈科技有限公司/capabilities 成都修茈科技有限公司/data/capabilities.json 成都修茈科技有限公司/data/capabilities || true
+          exit "$final"
