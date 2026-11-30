@@ -56,6 +56,73 @@ _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
 logger = logging.getLogger(__name__)
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
+_NUMERIC_INT = re.compile(r"-?\d+")
+_NUMERIC_FLOAT = re.compile(r"-?(?:\d+\.\d*|\d*\.\d+|\d+)")
+
+
+def _schema_scalar_type(schema: dict[str, Any]) -> str | None:
+    declared = schema.get("type")
+    if isinstance(declared, str):
+        return declared
+    if isinstance(declared, list):
+        for candidate in ("integer", "number", "object", "array", "string", "boolean"):
+            if candidate in declared:
+                return candidate
+    return None
+
+
+def _schema_object_properties(schema: dict[str, Any]) -> dict[str, Any]:
+    properties: dict[str, Any] = {}
+    declared = schema.get("properties")
+    if isinstance(declared, dict):
+        properties.update(declared)
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    properties.update(_schema_object_properties(branch))
+    return properties
+
+
+def _schema_array_items(schema: dict[str, Any]) -> Any:
+    if "items" in schema:
+        return schema["items"]
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict) and "items" in branch:
+                    return branch["items"]
+    return None
+
+
+def coerce_schema_scalars(schema: Any, value: Any) -> Any:
+    """按 schema 声明的 integer/number 规范化纯数字字符串。
+
+    模型偶尔把数字字段写成字符串（如 ``"limit": "20"``）。契约其余部分仍然从严，
+    只把绑定到 integer/number 的纯数字字符串转回数字，避免这种字面漂移让整次
+    调用以 ``schema_validation_failed`` 失败。
+    """
+    if not isinstance(schema, dict):
+        return value
+    declared = _schema_scalar_type(schema)
+    if isinstance(value, dict) and declared in (None, "object"):
+        properties = _schema_object_properties(schema)
+        return {
+            key: coerce_schema_scalars(properties[key], item) if key in properties else item
+            for key, item in value.items()
+        }
+    if isinstance(value, list) and declared in (None, "array"):
+        items = _schema_array_items(schema)
+        return [coerce_schema_scalars(items, item) for item in value] if items else value
+    if isinstance(value, str):
+        text = value.strip()
+        if declared == "integer" and _NUMERIC_INT.fullmatch(text):
+            return int(text)
+        if declared == "number" and _NUMERIC_FLOAT.fullmatch(text):
+            return float(text)
+    return value
 
 
 def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
@@ -437,6 +504,8 @@ class XiaoxToolBridge:
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
+        params = coerce_schema_scalars(spec.input_schema, params)
+        args = {**args, "params": params}
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
         from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 
