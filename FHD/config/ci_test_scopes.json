@@ -662,7 +662,8 @@
         "FHD/app/application/tenant_workspace_prefs.py",
         "FHD/app/application/tenant_subscription_app_service.py",
         "FHD/app/fastapi_routes/market_bridge/membership.py",
-        "FHD/app/fastapi_routes/market_account.py"
+        "FHD/app/fastapi_routes/market_account.py",
+        "FHD/app/fastapi_routes/domains/static/static_routes.py"
       ],
       "backend": [
         "FHD/tests/test_tenant_workspace_prefs.py",
@@ -676,7 +677,9 @@
         "FHD/tests/test_routes/test_market_account_oidc_bridge.py",
         "FHD/tests/test_middleware/test_subscription_gate.py",
         "FHD/tests/routes/test_market_account.py",
-        "FHD/tests/test_routes/test_market_account*.py"
+        "FHD/tests/test_routes/test_market_account*.py",
+        "FHD/tests/test_routes/test_static_routes.py",
+        "FHD/tests/test_routes/test_misc_routes_cov.py"
       ]
     },
     {
@@ -819,7 +822,8 @@
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/WalletConcurrencyTest.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/LlmWalletServiceIntegrationTest.java",
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/test/java/com/modstore/FlywayPostgresMigrationTest.java",
-        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/UserRepository.java"
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/UserRepository.java",
+        "成都修茈科技有限公司/MODstore_deploy/java_payment_service/src/main/java/com/modstore/repository/WalletRepository.java"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_contract.py",
