@@ -20,6 +20,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_states,
     execution_result_wait_reason,
 )
+from app.utils.operational_errors import is_database_lock_error
 
 _PROGRAMMING_TYPES = frozenset(
     {
@@ -108,6 +109,8 @@ def _exception_kind(error: BaseException) -> str:
     }:
         return "transient"
     original = getattr(error, "orig", error)
+    if is_database_lock_error(error):
+        return "transient"
     code = getattr(original, "sqlite_errorcode", None)
     if isinstance(original, sqlite3.OperationalError) and type(code) is int:
         return (

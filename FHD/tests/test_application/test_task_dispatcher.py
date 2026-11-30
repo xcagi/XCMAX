@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 
 import pytest
 
@@ -16,7 +17,12 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 @pytest.fixture
-def actor(trusted_actor):
+def actor(trusted_actor, monkeypatch):
+    from app.utils.resilience import rate_limiter
+
+    # Fault injections retain the real circuit within a test, without poisoning
+    # an unrelated task in the next test's separate host database.
+    monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
     return trusted_actor()
 
 
@@ -138,6 +144,441 @@ def _wait_until(predicate, *, timeout: float = 3.0) -> bool:
     return False
 
 
+@pytest.mark.parametrize("operation", ["claim", "heartbeat"])
+def test_diagnostic_import_does_not_block_claims_or_heartbeats(monkeypatch, operation):
+    import builtins
+
+    from app.application.agent_orchestrator import run_diagnostics
+
+    repository, queue = InMemoryAgentRunRepository(), InMemoryTaskExecutionRepository()
+    run = repository.save(AgentRun("u", "ordinary queued work"))
+    queue.enqueue(run)
+    entered, import_release, worker_started, worker_release, renewed = (
+        threading.Event() for _ in range(5)
+    )
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=queue,
+        run_repository=repository,
+        max_workers=1,
+        poll_seconds=0.02,
+        heartbeat_seconds=0.5,
+    )
+    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
+    monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **_: None)
+
+    def execute(*_):
+        worker_started.set()
+        worker_release.wait(timeout=10)
+
+    monkeypatch.setattr(dispatcher, "_execute_claim", execute)
+    original_heartbeat, original_import = queue.heartbeat, builtins.__import__
+    imports = []
+
+    def heartbeat(*args, **kwargs):
+        result = original_heartbeat(*args, **kwargs)
+        if result:
+            renewed.set()
+        return result
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "app.application.agent_orchestrator.run_diagnostics":
+            imports.append(name)
+            entered.set()
+            assert import_release.wait(timeout=10)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(queue, "heartbeat", heartbeat)
+    try:
+        if operation == "heartbeat":
+            # Establish the original live worker before blocking the next scan.
+            dispatcher._last_diagnostic_scan = time.monotonic()
+            dispatcher._dispatch_available()
+            assert worker_started.wait(timeout=2)
+        dispatcher._last_diagnostic_scan = float("-inf")
+        monkeypatch.setattr(builtins, "__import__", blocked_import)
+        dispatcher.start()
+        assert entered.wait(timeout=2)
+        if operation == "claim":
+            assert worker_started.wait(timeout=2), "diagnostic import blocked the original claim"
+            assert queue.get(run.run_id).state == "running"
+        else:
+            before = queue.get(run.run_id).heartbeat_at
+            renewed.clear()
+            with dispatcher._active_lock:
+                dispatcher._active[run.run_id].last_heartbeat -= 10
+            assert renewed.wait(timeout=2), "diagnostic import blocked the original heartbeat"
+            assert queue.get(run.run_id).heartbeat_at != before
+        assert imports == ["app.application.agent_orchestrator.run_diagnostics"]
+        assert dispatcher._diagnostic_worker.is_alive()
+    finally:
+        import_release.set()
+        worker_release.set()
+        dispatcher.stop(timeout=2)
+
+
+def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
+    import builtins
+
+    from app.application.agent_orchestrator import run_diagnostics
+
+    entered, release = threading.Event(), threading.Event()
+    scans, imports = [], []
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        poll_seconds=0.02,
+    )
+    monkeypatch.setattr(dispatcher, "_recover_outcomes", lambda: None)
+    monkeypatch.setattr(run_diagnostics, "scan_agent_diagnostics", lambda **kw: scans.append(kw))
+    original_import = builtins.__import__
+
+    def blocked_import(name, *args, **kwargs):
+        if name == "app.application.agent_orchestrator.run_diagnostics":
+            imports.append(name)
+            entered.set()
+            assert release.wait(timeout=10)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    try:
+        dispatcher.start()
+        assert entered.wait(timeout=2)
+        stopped, worker = dispatcher._stop, dispatcher._diagnostic_worker
+        assert worker is not None and worker.is_alive()
+        dispatcher.stop(timeout=0.05)
+        assert stopped.is_set()
+        dispatcher.start()
+        assert dispatcher._stop is not stopped
+        assert dispatcher._diagnostic_worker is worker
+        release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert scans == []
+        assert imports == ["app.application.agent_orchestrator.run_diagnostics"]
+        assert dispatcher._diagnostic_continue is False
+    finally:
+        release.set()
+        dispatcher.stop(timeout=2)
+
+
+def _stub_recovery_scans(monkeypatch, first, *, real_feedback=False):
+    """Keep the real dispatcher and control only external readback latency."""
+    delivered = threading.Event()
+    counts = dict.fromkeys(("goal", "verification", "outcome", "xiaox", "delivery"), 0)
+    scans = (
+        ("goal", "agent_runtime.goal_verification_task", "enqueue_pending_goal_verifications"),
+        (
+            "verification",
+            "agent_orchestrator.verification_recovery",
+            "reconcile_pending_verifications",
+        ),
+        ("outcome", "enterprise_cognition.outcomes", "reconcile_pending_outcomes"),
+        ("xiaox", None, "resume_ready_xiaox_runs"),
+        ("delivery", "ai_chat.queued_chat_delivery", "reconcile_pending_chat_replies"),
+    )
+    for name, module, function in scans:
+
+        def observe(*, _name=name, **kwargs):
+            counts[_name] += 1
+            if _name == "goal":
+                first(**kwargs)
+            if _name == "delivery":
+                delivered.set()
+            return 0
+
+        prefix = (
+            f"app.application.{module}" if module else "app.infrastructure.xiaox.receipt_projection"
+        )
+        monkeypatch.setattr(f"{prefix}.{function}", observe)
+    if not real_feedback:
+        monkeypatch.setattr(AgentTaskDispatcher, "_recover_feedback", lambda *_, **__: None)
+    monkeypatch.setattr("app.infrastructure.llm.trace_store.maintain_trace_delivery", lambda: {})
+    return delivered, counts
+
+
+def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(**_kwargs):
+        entered.set()
+        release.wait(timeout=5)
+
+    delivered, counts = _stub_recovery_scans(monkeypatch, blocked)
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+    )
+    try:
+        dispatcher._recover_outcomes()
+        assert entered.wait(timeout=2)
+        assert delivered.wait(timeout=2), "one stalled observer starved independent recovery"
+        for _ in range(5):
+            dispatcher._recover_outcomes()
+        assert counts == dict.fromkeys(counts, 1), (
+            "a live observer must not be replaced or duplicated"
+        )
+        before = time.monotonic()
+        dispatcher.stop(timeout=0.05)
+        assert time.monotonic() - before < 0.5
+    finally:
+        release.set()
+        dispatcher.stop(timeout=2)
+
+
+def test_recovery_scan_deadline_requests_cooperative_stop_without_cancelling_peers(monkeypatch):
+    observed = threading.Event()
+
+    def cancellable(*, stopped, **_):
+        assert _wait_until(stopped, timeout=1), "scan did not receive its deadline cancellation"
+        observed.set()
+
+    delivered, counts = _stub_recovery_scans(monkeypatch, cancellable)
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        recovery_timeout_seconds=0.03,
+    )
+    try:
+        dispatcher._recover_outcomes()
+        assert delivered.wait(timeout=2) and observed.wait(timeout=2)
+        worker = dispatcher._outcome_workers["goal_verification"].thread
+        worker.join(timeout=2)
+        health = dispatcher.snapshot()["recovery_observers"]
+        assert health["goal_verification"]["outcome"] == "timeout"
+        assert health["goal_verification"]["running"] is False
+        assert dispatcher._stop.is_set() is False
+        dispatcher._recover_outcomes()
+        assert counts == dict.fromkeys(counts, 1)
+    finally:
+        dispatcher.stop(timeout=2)
+
+
+def test_uncancellable_scan_keeps_its_bounded_slot_after_deadline(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def uncancellable(**_):
+        entered.set()
+        release.wait(timeout=5)
+
+    delivered, counts = _stub_recovery_scans(monkeypatch, uncancellable)
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        recovery_timeout_seconds=0.03,
+    )
+    try:
+        dispatcher._recover_outcomes()
+        assert entered.wait(timeout=2) and delivered.wait(timeout=2)
+        assert _wait_until(
+            lambda: dispatcher.snapshot()["recovery_observers"]["goal_verification"][
+                "deadline_exceeded"
+            ]
+        )
+        for _ in range(5):
+            dispatcher._recover_outcomes()
+        assert counts == dict.fromkeys(counts, 1), "timed-out live scans must retain their slot"
+        health = dispatcher.snapshot()["recovery_observers"]["goal_verification"]
+        assert health["running"] is True
+        assert dispatcher._stop.is_set() is False
+    finally:
+        release.set()
+        dispatcher.stop(timeout=2)
+
+
+def test_recovery_defect_is_isolated_and_does_not_spin(monkeypatch):
+    def defect(**_kwargs):
+        raise TypeError("private upstream detail")
+
+    delivered, counts = _stub_recovery_scans(monkeypatch, defect)
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+    )
+    try:
+        dispatcher._recover_outcomes()
+        assert delivered.wait(timeout=2), "a faulty observer killed other recovery paths"
+        for _ in range(5):
+            dispatcher._recover_outcomes()
+        assert counts == dict.fromkeys(counts, 1)
+    finally:
+        dispatcher.stop(timeout=2)
+
+
+def test_recovery_thread_start_failure_does_not_kill_peer_scans(monkeypatch):
+    delivered, counts = _stub_recovery_scans(monkeypatch, lambda **_: None)
+    original_start = threading.Thread.start
+
+    def start(thread):
+        if thread.name.endswith("-recover-goal_verification"):
+            raise RuntimeError("thread capacity unavailable")
+        return original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+    )
+    try:
+        dispatcher._recover_outcomes()
+        assert delivered.wait(timeout=2)
+        dispatcher._recover_outcomes()
+        assert counts["goal"] == 0
+        assert all(counts[key] == 1 for key in counts if key != "goal")
+        health = dispatcher.snapshot()["recovery_observers"]["goal_verification"]
+        assert health["running"] is False and health["error_type"] == "RuntimeError"
+    finally:
+        dispatcher.stop(timeout=2)
+
+
+def test_restart_does_not_revive_or_replace_stopped_inflight_observer(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    captured = []
+
+    def blocked(*, stopped, **_):
+        captured.append(stopped)
+        entered.set()
+        release.wait(timeout=5)
+
+    delivered, counts = _stub_recovery_scans(monkeypatch, blocked)
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        poll_seconds=0.02,
+    )
+    try:
+        dispatcher.start()
+        assert entered.wait(timeout=2) and delivered.wait(timeout=2)
+        dispatcher.stop(timeout=0.1)
+        assert captured[0]() is True
+        dispatcher.start()
+        assert dispatcher.snapshot()["running"] is True
+        assert captured[0]() is True, "restart cleared the old scan's stop signal"
+        assert counts["goal"] == 1
+    finally:
+        release.set()
+        dispatcher.stop(timeout=2)
+
+
+@pytest.mark.parametrize("kind", ["verification", "outcome"])
+def test_stalled_original_readback_does_not_starve_another_run_of_same_kind(monkeypatch, kind):
+    from types import SimpleNamespace
+
+    from app.application.agent_orchestrator import verification_recovery
+    from app.application.enterprise_cognition import outcomes
+
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        max_workers=1,
+    )
+    entered, completed, release = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def read(run_id, **_):
+        calls.append(run_id)
+        if run_id == "slow":
+            entered.set()
+            release.wait(timeout=5)
+        else:
+            completed.set()
+        return {"status": "observed"}
+
+    module = verification_recovery if kind == "verification" else outcomes
+    monkeypatch.setattr(
+        module,
+        "_candidates",
+        lambda *_: [SimpleNamespace(run_id="slow"), SimpleNamespace(run_id="fast")],
+    )
+    monkeypatch.setattr(
+        module,
+        "recover_stopped_verification" if kind == "verification" else "recover_terminal_outcome",
+        read,
+    )
+    scan = (
+        module.reconcile_pending_verifications
+        if kind == "verification"
+        else module.reconcile_pending_outcomes
+    )
+    try:
+        assert (
+            scan(
+                repository=dispatcher._run_repo,
+                submit=lambda run_id, operation: dispatcher._submit_recovery_read(
+                    kind, run_id, operation, dispatcher._stop
+                ),
+            )
+            == 2
+        )
+        assert entered.wait(timeout=2) and completed.wait(timeout=2)
+        for _ in range(5):
+            assert (
+                dispatcher._submit_recovery_read(
+                    kind, "slow", lambda: pytest.fail("duplicate readback"), dispatcher._stop
+                )
+                is False
+            )
+        assert calls.count("slow") == calls.count("fast") == 1
+        dispatcher.stop(timeout=0.05)
+        assert (
+            dispatcher._submit_recovery_read(kind, "after-stop", lambda: None, dispatcher._stop)
+            is False
+        )
+    finally:
+        release.set()
+        dispatcher.stop(timeout=2)
+
+
+def test_stalled_readbacks_keep_a_bounded_number_of_slots():
+    dispatcher = AgentTaskDispatcher(
+        execution_repository=InMemoryTaskExecutionRepository(),
+        run_repository=InMemoryAgentRunRepository(),
+        max_workers=2,
+    )
+    release = threading.Event()
+    try:
+        for index in range(2):
+            assert dispatcher._submit_recovery_read(
+                "verification", str(index), lambda: release.wait(timeout=5), dispatcher._stop
+            )
+        for index in range(2, 20):
+            assert not dispatcher._submit_recovery_read(
+                "verification", str(index), lambda: pytest.fail("capacity leak"), dispatcher._stop
+            )
+        assert dispatcher.snapshot()["recovery_readbacks"] == 2
+    finally:
+        release.set()
+        dispatcher.stop(timeout=2)
+
+
+def _startup_failure_details(repository, runs):
+    import json
+    import sys
+    import traceback
+
+    frames = sys._current_frames()
+    details = {
+        "runs": [
+            {
+                "status": saved.status,
+                "error": saved.error,
+                "steps": [(step.status, step.error) for step in saved.steps],
+            }
+            for original in runs
+            if (saved := repository.get(original.run_id)) is not None
+        ],
+        "task_stacks": {
+            thread.name: [
+                f"{entry.filename}:{entry.lineno} {entry.name}"
+                for entry in traceback.extract_stack(frames[thread.ident])[-16:]
+            ]
+            for thread in threading.enumerate()
+            if thread.name.startswith("agent-task-") and thread.ident in frames
+        },
+    }
+    print("TASK_START_DIAGNOSTIC=" + json.dumps(details))
+    return details
+
+
 def test_dispatcher_runs_two_tasks_concurrently_with_stable_idempotency_keys(actor) -> None:
     run_repository = InMemoryAgentRunRepository()
     queue = InMemoryTaskExecutionRepository()
@@ -156,7 +597,7 @@ def test_dispatcher_runs_two_tasks_concurrently_with_stable_idempotency_keys(act
 
     dispatcher.start()
     try:
-        assert executor.two_started.wait(timeout=3)
+        assert executor.two_started.wait(timeout=3), _startup_failure_details(run_repository, runs)
         assert dispatcher.snapshot()["active_count"] == 2
         executor.release.set()
         assert _wait_until(

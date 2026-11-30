@@ -144,6 +144,11 @@ def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(
     store.rows = [receipt()]
     assert store.rows[0]["call_id"] == original_identity
     resumed = Transport(store)
+    # A new native SDK turn has a new identity; replaying turn-one is deduplicated.
+    for notification in resumed.events:
+        notification["turn_id"] = "turn-two"
+        if "turn" in notification["payload"]:
+            notification["payload"]["turn"]["id"] = "turn-two"
     result = asyncio.run(invoke(store, resumed, completion_mode="reply", on_event=elapsed))
     assert result["ok"] and len(resumed.inputs) == 1
     assert resumed.config.turn_timeout_seconds == 23
@@ -349,7 +354,17 @@ def test_waiting_input_requires_explicit_new_user_answer(setup_runtime):
     )
     assert result["ok"] is True
     assert "waiting_input" not in store.run.metadata["xiaox_runtime"]
-    assert any(e.event_type == "runtime.input_answered" for e in store.run.events)
+    answer = next(e for e in store.run.events if e.event_type == "runtime.input_answered")
+    observations = [e.data for e in store.run.events if e.event_type == "observation.recorded"]
+    user_feedback = [item for item in observations if item["source"] == "user"]
+    assert len(user_feedback) == 1
+    observation = user_feedback[0]
+    assert observation["run_id"] == store.run.run_id
+    assert observation["owner_id"] == store.run.user_id
+    assert observation["source_id"] == answer.event_id
+    assert observation["knowledge_kind"] == "fact"
+    assert observation["payload"]["business_effect_verified"] is False
+    assert "answer" not in observation["payload"] and "input_data" not in observation["payload"]
 
 
 def test_resume_waits_for_authoritative_child_approval_without_starting_model(setup_runtime):

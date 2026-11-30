@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import threading
 from collections.abc import AsyncIterator, Callable
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Thread
@@ -402,6 +403,7 @@ class DatasetRagApplicationService:
         *,
         tenant_id: str = "",
         access_context: DatasetAccessContext | dict[str, Any] | None = None,
+        automatic: bool = False,
     ) -> dict[str, Any]:
         """Re-fetch one document from its recorded external source and version it.
 
@@ -431,7 +433,7 @@ class DatasetRagApplicationService:
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_key)
             document = state.documents.get(doc_key) if state is not None else None
-            snapshot = document.to_dict() if document is not None else None
+            snapshot = deepcopy(document.to_dict()) if document is not None else None
         if snapshot is None or not document_visible_to(snapshot.get("metadata"), context):
             return {
                 "success": False,
@@ -449,6 +451,9 @@ class DatasetRagApplicationService:
         if denied is not None:
             denied["document_id"] = doc_key
             return denied
+        if tenant_key and tenant_key != str(snapshot.get("tenant_id") or ""):
+            return {"success": False, "error_code": "dataset_source_scope_changed"}
+        tenant_key = str(snapshot.get("tenant_id") or "")
         metadata = dict(snapshot.get("metadata") or {})
         coordinates = source_coordinates(metadata)
         if coordinates is None:
@@ -460,6 +465,15 @@ class DatasetRagApplicationService:
                 "message": "该文档没有可刷新的外部来源（支持 url / confluence / feishu / notion）",
             }
         kind, ref = coordinates
+        if automatic:
+            from app.application.dataset_rag.source_authority import source_access
+
+            context = source_access(
+                snapshot, storage_path=self._repository.storage_path, dataset_id=dataset_key
+            )
+            if context is None or not document_visible_to(metadata, context):
+                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
+            access_context = context
         try:
             text, source_label, extra_metadata = fetch_source_text(kind, ref)
         except ValueError as exc:
@@ -478,10 +492,42 @@ class DatasetRagApplicationService:
                 "error_code": "dataset_refresh_failed",
                 "message": "来源返回空正文",
             }
+        from app.infrastructure.document_parsing.request_budget import request_timeout
+
+        request_timeout(15)
+        if automatic:
+            context = source_access(
+                snapshot, storage_path=self._repository.storage_path, dataset_id=dataset_key
+            )
+            if context is None or not document_visible_to(metadata, context):
+                return {"success": False, "error_code": "dataset_source_authority_unavailable"}
+            access_context = context
         fresh_hash = hashlib.sha256(str(text).strip().encode("utf-8")).hexdigest()
         synced_at = _utc_now_iso()
+
+        def source_write_guard() -> None:
+            from app.infrastructure.document_parsing.errors import DocumentSourceError
+            from app.infrastructure.document_parsing.request_budget import (
+                assert_source_write_allowed,
+            )
+
+            assert_source_write_allowed()
+            if automatic:
+                latest_access = source_access(
+                    snapshot, storage_path=self._repository.storage_path, dataset_id=dataset_key
+                )
+                if latest_access is None or not document_visible_to(metadata, latest_access):
+                    raise DocumentSourceError("source authorization changed before commit")
+
         if fresh_hash == str(metadata.get("document_content_hash") or ""):
-            self._mark_source_synced(dataset_key, doc_key, synced_at)
+            if not self._mark_source_synced(
+                dataset_key,
+                doc_key,
+                synced_at,
+                expected=snapshot,
+                guard=source_write_guard if automatic else None,
+            ):
+                return {"success": False, "error_code": "dataset_source_changed_during_refresh"}
             return {
                 "success": True,
                 "dataset_id": dataset_key,
@@ -516,6 +562,9 @@ class DatasetRagApplicationService:
             metadata=metadata,
             tenant_id=tenant_key,
             access_context=access_context,
+            expected_document_snapshot=snapshot,
+            expected_source_version=int(snapshot.get("version") or 1),
+            source_write_guard=source_write_guard if automatic else None,
         )
         response = dict(result)
         response.update(
@@ -527,15 +576,26 @@ class DatasetRagApplicationService:
         )
         return response
 
-    def _mark_source_synced(self, dataset_id: str, document_id: str, synced_at: str) -> None:
+    def _mark_source_synced(
+        self,
+        dataset_id: str,
+        document_id: str,
+        synced_at: str,
+        *,
+        expected: dict,
+        guard: Callable[[], None] | None = None,
+    ) -> bool:
         """内容未变时也记录同步时间，避免批量同步反复抓同一来源。"""
         with self._repository.lock:
             state = self._repository.datasets.get(dataset_id)
             document = state.documents.get(document_id) if state is not None else None
-            if document is None:
-                return
+            if document is None or document.to_dict() != expected:
+                return False
+            if guard is not None:
+                guard()
             document.metadata = {**(document.metadata or {}), "last_source_sync_at": synced_at}
             self._repository._persist_locked()
+            return True
 
     def refresh_documents(
         self,
@@ -656,47 +716,19 @@ class DatasetRagApplicationService:
         *,
         max_age_hours: float = 24.0,
         limit_per_dataset: int = 50,
+        total_limit: int = 50,
+        stopped: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """后台定时任务入口：刷新所有知识库中超过新鲜度阈值的来源。"""
-        with self._repository.lock:
-            dataset_ids = sorted(
-                key
-                for key, state in self._repository.datasets.items()
-                if state.documents
-                and any(source_coordinates(doc.metadata) for doc in state.documents.values())
-            )
-        totals = {
-            "datasets": 0,
-            "processed": 0,
-            "changed": 0,
-            "unchanged": 0,
-            "failed": 0,
-            "fresh": 0,
-        }
-        results: list[dict[str, Any]] = []
-        for dataset_id in dataset_ids:
-            outcome = self.refresh_documents(
-                dataset_id,
-                max_age_hours=max_age_hours,
-                limit=limit_per_dataset,
-                access_context=None,
-            )
-            if not outcome.get("success"):
-                results.append({"dataset_id": dataset_id, "error": outcome.get("message", "")})
-                continue
-            totals["datasets"] += 1
-            for key in ("processed", "changed", "unchanged", "failed", "fresh"):
-                totals[key] += int(outcome.get(key) or 0)
-            results.append(
-                {
-                    "dataset_id": dataset_id,
-                    "processed": int(outcome.get("processed") or 0),
-                    "changed": int(outcome.get("changed") or 0),
-                    "failed": int(outcome.get("failed") or 0),
-                    "fresh": int(outcome.get("fresh") or 0),
-                }
-            )
-        return {**totals, "max_age_hours": float(max_age_hours), "results": results}
+        from app.application.dataset_rag.source_sync import refresh_authorized_sources
+
+        return refresh_authorized_sources(
+            self,
+            max_age_hours=max_age_hours,
+            limit_per_dataset=limit_per_dataset,
+            total_limit=total_limit,
+            stopped=stopped,
+        )
 
     def clear_dataset(
         self,

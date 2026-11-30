@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import stat
 from concurrent.futures import ThreadPoolExecutor
@@ -147,6 +148,40 @@ def test_failed_setup_is_not_rebilled_on_each_chat_and_explicit_retry_is_bounded
     assert qualified.require_qualified() == qualified.route
     configuration.get_account_runtime_settings("41", retry=True)
     assert len(account.attempts) == 2
+
+
+@pytest.mark.parametrize("certificate_state", ["new", "unchanged", "invalid", "foreign_attempt"])
+def test_lost_qualification_ack_requires_new_valid_exact_certificate(account, certificate_state):
+    settings = configuration.get_account_runtime_settings("41")
+    certificate = settings.qualification_file
+    original = json.loads(certificate.read_text())
+    attempt = {
+        "state": "started",
+        "route_identity": original["route_identity"],
+        "host_identity": original["host_identity"],
+        "qualification_before_sha256": hashlib.sha256(certificate.read_bytes()).hexdigest(),
+    }
+    if certificate_state != "unchanged":
+        current = synthetic_qualification(settings.route, certificate.parent)
+        if certificate_state == "invalid":
+            current["evidence_sha256"] = {}
+        certificate.write_text(json.dumps(current))
+    if certificate_state == "foreign_attempt":
+        attempt["route_identity"] = "another-route"
+    journal = certificate.with_name("setup-attempt.json")
+    journal.write_text(json.dumps(attempt))
+    if certificate_state == "new":
+        assert (
+            configuration.get_account_runtime_settings("41").route.identity
+            == settings.route.identity
+        )
+        recovered = json.loads(journal.read_text())
+        assert recovered["state"] == "passed" and recovered["recovered_ack"] is True
+    else:
+        with pytest.raises(configuration.RuntimeSetupError, match="中断"):
+            configuration.get_account_runtime_settings("41")
+        assert json.loads(journal.read_text()) == attempt
+    assert len(account.attempts) == 1
 
 
 @pytest.mark.parametrize(

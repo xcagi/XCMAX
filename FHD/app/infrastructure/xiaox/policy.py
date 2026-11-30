@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import stat
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from app.infrastructure.llm.response_completion import strict_json_loads, termination_reason
 from app.utils.security.safe_download_path import resolve_under_allowed_dirs
 
 CODEX_VERSION = "0.171.0"
@@ -105,7 +108,26 @@ def _read_evidence(path: Path, root: Path, maximum: int) -> bytes:
         raise RuntimePolicyError("Runtime qualification evidence cannot be verified") from exc
 
 
-def _verify_evidence(receipt: dict, certificate: Path) -> None:
+def qualification_refresh_due(attempt: dict) -> bool:
+    """Expire successful admission evidence without replaying failed/unknown probes."""
+    try:
+        seconds = int(os.environ.get("XCAGI_RUNTIME_QUALIFICATION_MAX_AGE_SEC", "86400"))
+    except ValueError:
+        seconds = 86400
+    if seconds == 0:
+        return False
+    seconds = max(600, min(seconds, 604800))
+    verified = attempt.get("qualified_at")
+    if isinstance(verified, bool) or not isinstance(verified, (int, float)):
+        return True
+    return (
+        attempt.get("state") != "passed"
+        or not math.isfinite(verified)
+        or not -300 <= time.time() - verified < seconds
+    )
+
+
+def _verify_evidence(receipt: dict, certificate: Path) -> list[dict[str, Any]]:
     refs, digests = receipt["evidence_refs"], receipt.get("evidence_sha256")
     if (
         not 1 <= len(refs) <= 8
@@ -114,12 +136,13 @@ def _verify_evidence(receipt: dict, certificate: Path) -> None:
         or set(digests) != set(refs)
     ):
         raise RuntimePolicyError("Runtime qualification evidence digests are missing")
+    verified = []
     for ref in refs:
         raw = _read_evidence(Path(ref), certificate.parent, 1_048_576)
         if hashlib.sha256(raw).hexdigest() != digests[ref]:
             raise RuntimePolicyError("Runtime qualification evidence digest mismatch")
         try:
-            evidence = json.loads(raw)
+            evidence = strict_json_loads(raw)
         except (UnicodeError, ValueError) as exc:
             raise RuntimePolicyError("Runtime qualification evidence cannot be decoded") from exc
         if (
@@ -132,6 +155,8 @@ def _verify_evidence(receipt: dict, certificate: Path) -> None:
             )
         ):
             raise RuntimePolicyError("Runtime qualification evidence binding mismatch")
+        verified.append(evidence)
+    return verified
 
 
 def _positive(value: Any, name: str, maximum: int) -> int:
@@ -233,6 +258,10 @@ class ModelRoute:
             raise RuntimePolicyError("Output capacity must leave room for model input")
 
     @property
+    def input_token_budget(self) -> int:
+        return self.context_window - self.max_output_tokens
+
+    @property
     def identity(self) -> str:
         values = {
             key: getattr(self, key)
@@ -323,14 +352,26 @@ class RuntimeSettings:
                 or candidate.codex_bin != self.codex_bin
             ):
                 raise RuntimePolicyError("Fallback routes must share one runtime without nesting")
-            if "market" in (self.route.gateway_kind, candidate.route.gateway_kind):
-                raise RuntimePolicyError("Account routes do not yet authorize model fallback")
+            if "market" in (self.route.gateway_kind, candidate.route.gateway_kind) and not (
+                self.route.gateway_kind == candidate.route.gateway_kind == "market"
+                and self.route.key_source == candidate.route.key_source == "platform"
+                and self.route.base_url == candidate.route.base_url
+                and self.route.credential == candidate.route.credential
+            ):
+                raise RuntimePolicyError(
+                    "Account fallback requires one authorized platform account"
+                )
             if candidate.route.identity in identities:
                 raise RuntimePolicyError("Authorized fallback routes must be distinct")
             identities.add(candidate.route.identity)
             if any(
                 getattr(candidate.route, name) < getattr(self.route, name)
-                for name in ("context_window", "max_output_tokens", "max_request_bytes")
+                for name in (
+                    "input_token_budget",
+                    "max_output_tokens",
+                    "max_request_bytes",
+                    "max_model_calls",
+                )
             ):
                 raise RuntimePolicyError("Fallback capacity cannot shrink the original task")
 
@@ -351,12 +392,42 @@ class RuntimeSettings:
         return tuple(routes)
 
     def require_qualified(self) -> ModelRoute:
+        return self._qualified_evidence()[0]
+
+    def qualification_digest(self) -> str:
+        certificate = self.qualification_file
+        if certificate is None:
+            return ""
+        try:
+            return hashlib.sha256(
+                _read_evidence(certificate, certificate.parent, 65_536)
+            ).hexdigest()
+        except RuntimePolicyError:
+            return ""
+
+    def qualification_ack_recoverable(self, attempt: dict) -> bool:
+        """After require_qualified, match a new certificate to its original lost ACK.
+
+        An unchanged old PASS cannot clear an unknown model request or authorize
+        another paid qualification. The caller owns the original journal lock.
+        """
+        return (
+            self.route is not None
+            and attempt.get("state") == "interrupted"
+            and not attempt.get("pending_request_id")
+            and attempt.get("route_identity") == self.route.identity
+            and attempt.get("host_identity") == qualification_host_identity()
+            and isinstance(attempt.get("qualification_before_sha256"), str)
+            and self.qualification_digest() not in {"", attempt["qualification_before_sha256"]}
+        )
+
+    def _qualified_evidence(self) -> tuple[ModelRoute, list[dict[str, Any]]]:
         if self.route is None or self.qualification_file is None:
             raise RuntimePolicyError(
                 "Xiaox gateway qualification is missing; runtime was not started"
             )
         try:
-            receipt = json.loads(
+            receipt = strict_json_loads(
                 _read_evidence(self.qualification_file, self.qualification_file.parent, 65_536)
             )
         except (OSError, ValueError) as exc:
@@ -375,14 +446,101 @@ class RuntimeSettings:
             or any(receipt["checks"].get(key) != "PASS" for key in QUALIFICATION_CHECKS[:-1])
         ):
             raise RuntimePolicyError("Exact route has not passed independent runtime qualification")
-        _verify_evidence(receipt, self.qualification_file)
+        evidence = _verify_evidence(receipt, self.qualification_file)
         if QUALIFICATION_CHECKS[-1] not in receipt["checks"]:
             raise QualificationUpgradeRequired(
                 "Exact route requires multi-step runtime qualification"
             )
         if receipt["checks"][QUALIFICATION_CHECKS[-1]] != "PASS":
             raise RuntimePolicyError("Exact route has not passed independent runtime qualification")
-        return self.route
+        return self.route, evidence
+
+    def qualification_capabilities(self) -> dict[str, Any]:
+        """Read the original qualified evidence; catalog declarations cannot grant PASS."""
+        from jsonschema.exceptions import SchemaError, ValidationError
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+        from referencing.exceptions import Unresolvable
+
+        from app.infrastructure.xiaox.model_gateway import response_usage
+
+        route, evidence = self._qualified_evidence()
+        result: dict[str, Any] = {
+            "tools": "PASS",  # require_qualified verified multi_turn_tools on this exact route.
+            "vision": "UNKNOWN",  # The existing probe contains no image/answer evidence.
+            "schema": "UNKNOWN",
+            "context": "UNKNOWN",
+            "configured_input_tokens": route.input_token_budget,
+            "observed_input_tokens": 0,
+        }
+        for item in evidence:
+            models = item.get("models")
+            if not isinstance(models, list) or len(models) > 64:
+                continue
+            for observed in models:
+                if not isinstance(observed, dict) or not (
+                    observed.get("completed") is True
+                    and observed.get("single_attempt") is True
+                    and observed.get("model") == route.response_model
+                ):
+                    continue
+                usage = observed.get("usage")
+                tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+                if type(tokens) is int and 0 < tokens <= route.context_window:
+                    result["context"] = "PASS"
+                    result["observed_input_tokens"] = max(result["observed_input_tokens"], tokens)
+                schema, response = observed.get("output_schema"), observed.get("schema_response")
+                if (
+                    not isinstance(schema, dict)
+                    or not isinstance(response, dict)
+                    or not (
+                        response.get("model") == route.response_model
+                        and response.get("status") == "completed"
+                        and isinstance(observed.get("response_id"), str)
+                        and response.get("id") == observed["response_id"]
+                        and isinstance(usage, dict)
+                        and response_usage(response) == usage
+                        and termination_reason(response) == "completed"
+                    )
+                ):
+                    continue
+                output = response.get("output")
+                if not isinstance(output, list):
+                    continue
+                text = "".join(
+                    part["text"]
+                    for message in output
+                    if isinstance(message, dict)
+                    for part in (
+                        message["content"] if isinstance(message.get("content"), list) else []
+                    )
+                    if isinstance(part, dict)
+                    and part.get("type") == "output_text"
+                    and isinstance(part.get("text"), str)
+                )
+                try:
+                    validator = validator_for(schema)
+                    validator.check_schema(schema)
+                    validator(schema, registry=Registry()).validate(strict_json_loads(text))
+                except (
+                    ValueError,
+                    TypeError,
+                    RecursionError,
+                    SchemaError,
+                    ValidationError,
+                    Unresolvable,
+                ):
+                    continue
+                result["schema"] = "PASS"
+        return result
+
+    def require_capabilities(self, required: tuple[str, ...]) -> None:
+        if not required:
+            return
+        matrix = self.qualification_capabilities()
+        missing = [name for name in required if matrix.get(name) != "PASS"]
+        if missing:
+            raise RuntimePolicyError("Unverified model capabilities: " + ", ".join(missing))
 
 
 def _qualification_path(value: Any, root: Path) -> Path | None:

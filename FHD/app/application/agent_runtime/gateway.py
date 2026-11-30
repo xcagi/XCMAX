@@ -26,6 +26,12 @@ from app.application.agent_runtime.configuration import (
     RuntimeSetupError,
     get_account_runtime_settings,
 )
+from app.application.agent_runtime.goal_admission import (
+    RUNTIME_PRIVATE_KEYS as _PRIVATE_KEYS,
+)
+from app.application.agent_runtime.goal_admission import (
+    trusted_runtime_context as _trusted_context,
+)
 from app.application.agent_runtime.instructions import goal_instructions as _goal_instructions
 from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -34,6 +40,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 from app.domain.task_lifecycle.agent_runtime_results import base_runtime_result
 from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
+from app.infrastructure.llm.response_completion import required_model_capabilities
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
     XiaoxBindingStore,
@@ -48,38 +55,6 @@ from app.infrastructure.xiaox.queued_runtime import admit_runtime_request
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
-_PRIVATE_KEYS = frozenset(
-    {
-        "runtime_context",
-        "runtime_current_request_key",
-        "goal_response",
-        "verification_feedback",
-        "runtime_goal_verification",
-        "runtime_goal_verification_task",
-        "verification_budget",
-        "verification_response",
-        "active_phase",
-        "execution_deadline_at",
-        "failure_reason",
-        "runtime_failure_reason",
-        "runtime_error",
-        "upstream_error",
-        "token_hashes",
-        "model_token",
-        "mcp_token",
-        "provider_token",
-        "route_token",
-        "credential",
-        "auth_token",
-        "api_key",
-        "access_token",
-        "refresh_token",
-        "authorization",
-        "proof",
-        "secret",
-        "password",
-    }
-)
 _CONTEXT_COMPARISON = (
     "user_id",
     "actor_id",
@@ -148,63 +123,6 @@ def _failure(code: str, message: str, *, run_id: str = "") -> dict[str, Any]:
         "exit_status": code,
         "error": message,
     }
-
-
-def _trusted_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    if not isinstance(raw, dict):
-        raise XiaoxBindingError("runtime_identity_required", "运行需要可信登录身份")
-    context = copy.deepcopy(raw)
-    actor = _bound_actor(context)
-    owner = str(actor.id)
-    if context.get("local_user_id") not in (None, "", actor.id, owner):
-        raise XiaoxBindingError("owner_changed", "会话持久用户与登录身份不一致")
-    conversation = str(context.get("conversation_id") or "")
-    session = str(context.get("session_id") or "")
-    if conversation and session and conversation != session:
-        raise XiaoxBindingError("conversation_changed", "会话标识不一致")
-    if (conversation or session) and (
-        type(context.get("_conversation_revision")) is not int
-        or context["_conversation_revision"] < 0
-    ):
-        raise XiaoxBindingError("conversation_changed", "会话缺少可信历史版本")
-    turn = context.get("turn_id")
-    if not isinstance(turn, str) or not turn.strip() or len(turn) > 160:
-        raise XiaoxBindingError("runtime_request_identity_required", "运行需要稳定的服务端请求标识")
-    # These are always supplied by the host's explicit factory arguments or
-    # qualified deployment configuration, never copied from request metadata.
-    for key in (
-        *(_PRIVATE_KEYS - {"runtime_context"}),
-        "expected_operations",
-        "runtime_expected_operations",
-        "frozen_plan",
-        "runtime_frozen_plan",
-        "runtime_goal_digest",
-        "runtime_goal_contract",
-        "runtime_hierarchy",
-        "goal_node_id",
-        "hierarchy_parent_node_id",
-        "hierarchy_plan_version",
-        "narrowed_allowed_actions",
-        "runtime_goal_verification",
-        "runtime_task_id",
-        "deadline_at",
-        "model_requests",
-        "admit_goal",
-        "runtime_goal_admission",
-        "start_paused",
-        "start_queued",
-        "runtime_config",
-        "runtime_authorized_model_routes",
-        "runtime_effective_model_route",
-        "authorized_model_routes",
-        "runtime_type",
-    ):
-        context.pop(key, None)
-    if "desktop_navigation" in context:
-        from app.infrastructure.xiaox.tools import desktop_navigation_items
-
-        context["desktop_navigation"] = desktop_navigation_items(context["desktop_navigation"])
-    return context, owner
 
 
 def _actions(value: list[str] | None) -> list[str] | None:
@@ -597,6 +515,7 @@ async def run_runtime_task_async(
         )
         explicit_settings = settings is not None
         settings = settings or runtime_settings()
+        required_capabilities = required_model_capabilities({"input": [input_data, history]})
         if settings.engine != "xiaox":
             return _failure(
                 "runtime_not_selected", "当前部署未选择 Xiaox 运行时", run_id=resolved_id
@@ -611,13 +530,36 @@ async def run_runtime_task_async(
                     "runtime_changed", "原任务缺少模型路由绑定，请恢复原部署配置。"
                 )
             options = {"qualify": False} if deferred else {}
+            from app.application.agent_runtime.model_routing import RoutingScope
+            from app.infrastructure.llm.model_router import RoutingRequest
+
+            mod_binding = context.get("_mod_authorization")
+            mod_binding = mod_binding if isinstance(mod_binding, dict) else {}
             settings = await asyncio.to_thread(
-                get_account_runtime_settings, owner, previous=previous, **options
+                get_account_runtime_settings,
+                owner,
+                previous=previous,
+                task_routing=True,
+                routing_request=RoutingRequest(
+                    message=task,
+                    tool_count=len(actions or []),
+                    conversation_history_len=len(history or []),
+                    profile=context.get("llm_profile"),
+                    required_capabilities=required_capabilities,
+                ),
+                routing_scope=RoutingScope(
+                    repository=repository,
+                    tenant_id=str(context.get("tenant_id") or ""),
+                    mod_id=str(mod_binding.get("mod_id") or ""),
+                ),
+                **options,
             )
         surface = "employee" if context.get("employee_id") else "chat"
         if surface not in settings.surfaces:
             raise RuntimePolicyError("当前入口未启用固定 Xiaox 执行器")
         routes = () if deferred else settings.qualified_routes()
+        if not deferred:
+            settings.require_capabilities(required_capabilities)
         route = settings.route if deferred else routes[0]
         if route is None or settings.runtime_root is None:
             raise RuntimePolicyError("Xiaox model route and private runtime_root are required")
@@ -642,7 +584,20 @@ async def run_runtime_task_async(
                 runtime_context=context,
                 runtime_route_identity=route.identity,
                 runtime_authorized_model_routes=authorized_routes,
-                runtime_route=route.runtime_identity(),
+                runtime_route={
+                    **route.runtime_identity(),
+                    **(
+                        {
+                            "fallback_routes": [
+                                item.route.runtime_identity()
+                                for item in settings.authorized_fallbacks
+                                if item.route is not None
+                            ]
+                        }
+                        if settings.authorized_fallbacks
+                        else {}
+                    ),
+                },
                 runtime_gate_required=gate is not None,
                 runtime_instruction_digest=instruction_digest,
                 runtime_completion_mode=completion_mode,
@@ -783,6 +738,14 @@ async def run_runtime_task_async(
         app.state.xiaox_tool_bridge = bridge
         app.state.xiaox_model_route = route
         app.state.xiaox_model_routes = routes
+        qualified_settings = {
+            candidate.route.identity: candidate
+            for candidate in (settings, *settings.authorized_fallbacks)
+            if candidate.route is not None
+        }
+        app.state.xiaox_require_model_capabilities = lambda candidate, required: qualified_settings[
+            candidate.identity
+        ].require_capabilities(required)
         app.include_router(model_router)
         app.include_router(mcp_router)
         with LocalRuntimeServer(app) as server:

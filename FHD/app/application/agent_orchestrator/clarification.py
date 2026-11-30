@@ -481,6 +481,11 @@ def apply_clarification_answer(
             "control_receipts": [_control_binding(run, answered) for answered in answered_steps],
         },
     )
+    from app.application.agent_orchestrator.observation_contract import record_user_feedback
+
+    # The answer and revised remaining plan share the caller's existing CAS.
+    # This proves what the original user corrected, not a business effect.
+    record_user_feedback(run, run.events[-1], step=step)
 
 
 def pause_for_clarification(run: AgentRun, step: AgentStep, outputs: dict | None = None) -> bool:

@@ -50,8 +50,10 @@ def remember(monkeypatch):
     return calls
 
 
-def test_verified_feedback_keeps_original_identity_and_deduplicates(monkeypatch, remember):
+@pytest.mark.parametrize("status", ["completed", "succeeded"])
+def test_verified_feedback_keeps_original_identity_and_deduplicates(monkeypatch, remember, status):
     run = verified_run(monkeypatch)
+    run.status = status
     repository = InMemoryAgentRunRepository()
     repository.save(run)
     planning = RunKnowledge(repository)
@@ -70,7 +72,10 @@ def test_verified_feedback_keeps_original_identity_and_deduplicates(monkeypatch,
     assert run.metadata["memory_feedback"]["remembered"] is True
 
 
-@pytest.mark.parametrize("state", ["running", "queued", "waiting_user", "blocked"])
+@pytest.mark.parametrize(
+    "state",
+    ["running", "queued", "waiting_user", "waiting_input", "waiting_auth", "blocked", "unknown"],
+)
 def test_pending_result_never_becomes_failure_or_success_memory(monkeypatch, remember, state):
     run = verified_run(monkeypatch)
     run.status = state
@@ -101,9 +106,21 @@ def test_uncommitted_verification_observation_never_writes_memory(monkeypatch, r
     assert run.events[-1].data["reason"] == "terminal_receipt_not_committed"
 
 
-def test_changed_verification_evidence_cannot_teach_success(monkeypatch, remember):
+@pytest.mark.parametrize("status", ["completed", "succeeded"])
+def test_changed_verification_evidence_cannot_teach_success(monkeypatch, remember, status):
     run = verified_run(monkeypatch)
+    run.status = status
     run.tool_calls[0].metadata["verification"]["checks"][0]["evidence"]["row_id"] = 999
+    repository = InMemoryAgentRunRepository()
+    repository.save(run)
+    RunKnowledge(repository).remember_run_outcome_for(run)
+    assert not remember
+    assert run.events[-1].data["reason"] == "result_not_verified"
+
+
+def test_timed_out_never_becomes_failure_memory(monkeypatch, remember):
+    run = verified_run(monkeypatch)
+    run.status, run.error = "timed_out", "worker connection lost"
     repository = InMemoryAgentRunRepository()
     repository.save(run)
     RunKnowledge(repository).remember_run_outcome_for(run)

@@ -13,10 +13,13 @@ import re
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from filelock import FileLock, Timeout
+
+if TYPE_CHECKING:
+    from app.application.agent_runtime.model_routing import RoutingScope
 
 from app.application.agent_runtime.runtime_error_surface import (
     public_runtime_failure as public_runtime_failure,
@@ -25,6 +28,7 @@ from app.application.market_llm.authentication import validate_demo_destination
 from app.application.market_llm.protocols import Connection, PreparedChatRoute
 from app.application.market_llm.routing import resolve_account_route
 from app.application.tenant_workspace_prefs import enterprise_model_for_actor
+from app.infrastructure.llm.model_router import RoutingRequest
 from app.infrastructure.modstore_transport import MarketModelError, httpx_sync_client
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
@@ -34,6 +38,7 @@ from app.infrastructure.xiaox.policy import (
     RuntimePolicyError,
     RuntimeSettings,
     qualification_host_identity,
+    qualification_refresh_due,
     runtime_settings,
 )
 from app.infrastructure.xiaox.transport import _write_private
@@ -291,6 +296,7 @@ def _qualified_settings(
     evidence: dict,
     retry: bool = False,
     retry_hint: str | None = None,
+    refresh_stale: bool = True,
 ) -> tuple[RuntimeSettings, bool]:
     """One bounded attempt per exact owner/route, serialized with existing filelock."""
     from app.infrastructure.xiaox.qualification import qualify_runtime
@@ -300,6 +306,7 @@ def _qualified_settings(
     assert qualification is not None and route is not None
     attempt = qualification.with_name("setup-attempt.json")
     lock = qualification.with_name("setup.lock")
+
     try:
         if any(path.is_symlink() for path in (qualification, attempt, lock)):
             raise RuntimeSetupError(
@@ -309,6 +316,16 @@ def _qualified_settings(
             upgrade = False
             try:
                 settings.require_qualified()
+                previous = _read_setup_attempt(attempt, qualification)
+                if settings.qualification_ack_recoverable(previous):
+                    previous.update(state="passed", qualified_at=time.time(), recovered_ack=True)
+                    _write_private(attempt, json.dumps(previous))
+                if (
+                    refresh_stale
+                    and attempt.exists()
+                    and qualification_refresh_due(_read_setup_attempt(attempt, qualification))
+                ):
+                    raise QualificationUpgradeRequired("Qualification freshness expired")
                 return settings, False
             except QualificationUpgradeRequired:
                 upgrade = True
@@ -339,7 +356,16 @@ def _qualified_settings(
                 "route_identity": route.identity,
                 "host_identity": qualification_host_identity(),
             }
-            _write_private(attempt, json.dumps({"state": "started", **binding}))
+            _write_private(
+                attempt,
+                json.dumps(
+                    {
+                        "state": "started",
+                        **binding,
+                        "qualification_before_sha256": settings.qualification_digest(),
+                    }
+                ),
+            )
             from app.infrastructure.chat_stream_lifetime import publish_stream_note
 
             publish_stream_note(
@@ -367,6 +393,7 @@ def _qualified_settings(
                         "model_attempted": result.get("model_attempted") is not False,
                         "pending_request_id": result.get("pending_request_id"),
                         "pending_receipt_until": time.time() + settings.turn_timeout_seconds,
+                        "qualified_at": time.time() if result.get("ok") is True else None,
                     }
                 ),
             )
@@ -518,13 +545,16 @@ def _turn_timeout_seconds() -> int:
 
 
 def _account_runtime_inputs(
-    owner: str, previous: dict[str, Any] | None = None
+    owner: str,
+    previous: dict[str, Any] | None = None,
+    *,
+    selected_candidate: tuple[str, str] | None = None,
 ) -> tuple[RuntimeSettings, str, PreparedChatRoute]:
     """Resolve the authoritative account route without writing local state."""
     connection = _account_connection(owner)
     validate_demo_destination(connection)
-    preference = None if previous else enterprise_model_for_actor(owner)
-    selected = None
+    preference = None if previous or selected_candidate else enterprise_model_for_actor(owner)
+    selected = selected_candidate
     if previous:
         provider, model = previous.get("provider_id"), previous.get("model")
         if (
@@ -594,9 +624,33 @@ def get_account_runtime_settings(
     previous: dict[str, Any] | None = None,
     retry: bool = False,
     qualify: bool = True,
+    task_routing: bool = False,
+    routing_request: RoutingRequest | None = None,
+    routing_scope: RoutingScope | None = None,
 ) -> RuntimeSettings:
     """Called only after the gateway verifies the actor and any existing task owner."""
     settings, scope, prepared = _account_runtime_inputs(owner, previous)
+    if task_routing:
+        from app.application.agent_runtime.model_routing import account_task_routes
+
+        selected = account_task_routes(
+            owner, settings, prepared, previous, routing_request, routing_scope
+        )
+        if selected.route != settings.route:
+            assert selected.route is not None
+            selected_route = selected.route
+            choice = (
+                selected_route.provider_id,
+                selected_route.model.removeprefix(selected_route.provider_id + "/"),
+            )
+            prepared = _prepared_route(prepared.connection, choice)
+            refreshed = _model_route(prepared)
+            if refreshed.identity != selected_route.identity:
+                raise RuntimeSetupError(
+                    "runtime_changed", "备用模型签名已变化，请重新读取模型设置。"
+                )
+            selected = replace(selected, route=refreshed)
+        settings = selected
     root, destination, route = settings.runtime_root, settings.qualification_file, settings.route
     assert root is not None and destination is not None and route is not None
     _private_directory(root.parent)
@@ -604,7 +658,11 @@ def get_account_runtime_settings(
     if not qualify:
         return settings  # Staging freezes the route without paid model calls.
     settings, fresh = _qualified_settings(
-        settings, owner_scope=scope, evidence=prepared.snapshot["runtime"], retry=retry
+        settings,
+        owner_scope=scope,
+        evidence=prepared.snapshot["runtime"],
+        retry=retry,
+        refresh_stale=previous is None,
     )
     if fresh:
         # Qualification can consume most of the short-lived route-token TTL.
@@ -632,6 +690,12 @@ def _read_setup_attempt(path: Path, qualification: Path) -> dict:
             result = json.loads(stream.read(65_537))
         if isinstance(result, dict) and result.get("state") in {"passed", "failed"}:
             return result
+        if isinstance(result, dict) and result.get("state") == "started":
+            return {
+                **result,
+                "state": "interrupted",
+                "error_code": "runtime_qualification_interrupted",
+            }
     except (OSError, ValueError):
         pass
     # A missing journal beside prior probe evidence, truncation or a crash cannot
@@ -722,6 +786,16 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
     def read() -> dict[str, Any]:
         try:
             settings.require_qualified()
+            journal = _read_setup_attempt(attempt, qualification)
+            if not attempt.exists():
+                status["freshness"] = "unknown"
+            elif qualification_refresh_due(journal):
+                status.update(
+                    refresh_due=True,
+                    automatic_refresh=journal.get("state") == "passed",
+                    message="运行验收需要更新；下个已授权新任务会自动复验，原任务保持原路由。",
+                )
+                raise QualificationUpgradeRequired("Qualification freshness expired")
         except RuntimePolicyError as exc:
             previous = _read_setup_attempt(attempt, qualification)
             if _attempt_binding_changed(previous, settings) or (

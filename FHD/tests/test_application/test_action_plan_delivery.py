@@ -238,14 +238,25 @@ def test_wire_plan_schema_exposes_only_complete_step_variants(plan, monkeypatch)
     from jsonschema import Draft202012Validator
 
     from app.infrastructure.xiaox.model_gateway import _prepare_body
+    from app.infrastructure.xiaox.policy import ModelRoute
 
     specs = [
         SimpleNamespace(tool_id="fixture_catalog", action="lookup"),
         SimpleNamespace(tool_id="fixture_documents", action="search"),
     ]
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(specs))
-    route = SimpleNamespace(
-        model="fixture", max_output_tokens=400, gateway_kind="market", upstream_vendor="fixture"
+    route = ModelRoute(
+        base_url="http://127.0.0.1:9876/v1",
+        model="fixture",
+        provider_id="fixture",
+        upstream_vendor="fixture",
+        context_window=32000,
+        max_output_tokens=400,
+        gateway_kind="market",
+        credential="synthetic-wire-fixture",
+        route_token="synthetic-route-fixture",
+        config_revision="synthetic-config-1",
+        key_source="synthetic-fixture",
     )
     schema = plan_delivery_schema(plan.binding)
     envelope = {"type": "json_schema", "name": "plan", "strict": True, "schema": schema}

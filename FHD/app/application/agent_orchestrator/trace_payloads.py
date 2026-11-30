@@ -582,3 +582,86 @@ def project_call_receipts(run: AgentRun) -> list[dict[str, Any]]:
             receipt["reconciliation_required"] = True
         receipts.append(receipt)
     return receipts
+
+
+def runtime_model_observation(run: AgentRun) -> dict[str, Any]:
+    """Read public model facts from original requests; never meter this view again."""
+    requests = _dict(_dict(run.metadata.get("xiaox_runtime")).get("model_requests"))
+    calls = {call.call_id: call for call in run.llm_calls}
+    execution = [
+        (key, value)
+        for key, value in requests.items()
+        if isinstance(value, dict) and value.get("purpose", "execution") == "execution"
+    ]
+    # JSON object key order is not an execution fact. Preserve legacy ordering
+    # only when the original request has no admission timestamp.
+    execution.sort(key=lambda row: _number(row[1].get("started_at")) or 0)
+    request_id, request = execution[-1] if execution else ("", {})
+    call = calls.get(request_id)
+    verified = request.get("model_identity_verified") is True
+    provider = str(request.get("provider_id") or "")
+    model = str(request.get("observed_model") or "") if verified else ""
+    usage = _dict(request.get("usage"))
+    observation = _dict(request.get("observation"))
+    trace = {
+        "protocol": PROTOCOL,
+        "source": "agent_runs.model_observation",
+        "display_only": True,
+        "run_id": run.run_id,
+        "request_id": request_id,
+        "call_id": call.call_id if call is not None else request_id,
+        "provider_id": provider,
+        "provider": provider,
+        "model": model,
+        "requested_model": str(request.get("model") or ""),
+        "model_identity_verified": verified,
+        "status": normalize_call_status(request.get("state")),
+        "termination_reason": str(request.get("termination_reason") or "unknown"),
+        "attempt": _count(request.get("attempt")),
+        "latency_ms": _number(observation.get("duration_ms")),
+        **{key: _count(usage.get(key)) for key in _TOKEN_FIELDS},
+        "cost_units": _count(request.get("cost_units")),
+    }
+    # Native lifecycle has already fenced duplicate/late items. Project both
+    # phases: a statusless compaction that started without its completion remains
+    # unconfirmed even when the containing turn failed or was interrupted.
+    compact = [
+        row
+        for row in run.events
+        if row.event_type in {"runtime.xiaox.item.started", "runtime.xiaox.item.completed"}
+        and row.data.get("protocol") == "xiaox.lifecycle.v1"
+        and row.data.get("item_type") == "contextCompaction"
+    ]
+    seen = {
+        (row.data.get("thread_id"), row.data.get("turn_id"), row.data.get("item_id"))
+        for row in compact
+    }
+    completed = {
+        (row.data.get("thread_id"), row.data.get("turn_id"), row.data.get("item_id"))
+        for row in compact
+        if row.event_type == "runtime.xiaox.item.completed"
+        and row.data.get("status") == "completed"
+    }
+    incomplete = seen - completed
+    interrupted_turns = {
+        (row.data.get("thread_id"), row.data.get("turn_id"))
+        for row in run.events
+        if row.event_type == "runtime.xiaox.turn.completed"
+        and row.data.get("protocol") == "xiaox.lifecycle.v1"
+        and row.data.get("status") == "interrupted"
+    }
+    return {
+        "provider": provider,
+        "model": model,
+        "llm_trace": trace,
+        "context_compression": {
+            "source": "agent_runs.native_lifecycle",
+            "completed_count": len(completed),
+            "incomplete_count": len(incomplete),
+            "interrupted_count": sum(identity[:2] in interrupted_turns for identity in incomplete),
+            # The SDK item attests neither its own failure nor before/after savings.
+            # A failed containing turn is not proof that the compaction itself failed.
+            "failed_count": None,
+            "tokens_saved": None,
+        },
+    }

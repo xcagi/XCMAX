@@ -123,28 +123,39 @@ def settle_with_original_dispatcher(core, run):
     dispatcher = AgentTaskDispatcher(run_repository=core.repo, execution_repository=queue)
     # The default dispatcher's normal poll invokes this same background observer.
     # No HTTP observer, test-selected verifier, new planner, or tool replay is used.
-    dispatcher._recover_outcomes()
-    assert dispatcher._outcome_worker is not None
-    dispatcher._outcome_worker.join(timeout=10)
-    assert not dispatcher._outcome_worker.is_alive()
-    queued = core.repo.get(run.run_id)
-    assert queued.status == "queued", json.dumps(
-        {
-            "verification": queued.metadata.get("verification"),
-            "recovery": queued.metadata.get("verification_recovery"),
-            "queue": queue.get(run.run_id).to_dict(),
-        },
-        ensure_ascii=False,
-    )
-    assert queued.metadata["verification"]["accepted"] is True
-    assert queued.tool_calls[0].output == run.tool_calls[0].output
-    claim = queue.claim("original-verification-finalizer", run_id=run.run_id, lease_seconds=60)
-    assert claim is not None
-    dispatcher._execute_claim(claim, "original-verification-finalizer")
-    finished = core.repo.get(run.run_id)
-    assert finished.status == "completed", finished.error
-    assert queue.get(run.run_id).state == "succeeded"
-    return finished
+    try:
+        dispatcher._recover_outcomes()
+        observer = dispatcher._outcome_workers["verification"].thread
+        assert observer is not None
+        deadline = time.monotonic() + 10
+        observer.join(timeout=max(0.0, deadline - time.monotonic()))
+        assert not observer.is_alive()
+        # The bounded scanner submits the original run's independent SQL readback.
+        with dispatcher._active_lock:
+            readback = dispatcher._recovery_reads.get(("verification", run.run_id))
+        if readback is not None:
+            readback.join(timeout=max(0.0, deadline - time.monotonic()))
+            assert not readback.is_alive()
+        queued = core.repo.get(run.run_id)
+        assert queued.status == "queued", json.dumps(
+            {
+                "verification": queued.metadata.get("verification"),
+                "recovery": queued.metadata.get("verification_recovery"),
+                "queue": queue.get(run.run_id).to_dict(),
+            },
+            ensure_ascii=False,
+        )
+        assert queued.metadata["verification"]["accepted"] is True
+        assert queued.tool_calls[0].output == run.tool_calls[0].output
+        claim = queue.claim("original-verification-finalizer", run_id=run.run_id, lease_seconds=60)
+        assert claim is not None
+        dispatcher._execute_claim(claim, "original-verification-finalizer")
+        finished = core.repo.get(run.run_id)
+        assert finished.status == "completed", finished.error
+        assert queue.get(run.run_id).state == "succeeded"
+        return finished
+    finally:
+        dispatcher.stop(timeout=2)
 
 
 def dispatch(relay):

@@ -472,5 +472,12 @@ fhd_complete_release_identity \
 
 MUTATION_STARTED=0
 FHD_SERVICE_QUIESCED=0
+# Retire only this deployment's previously managed learning cron after commit.
+# Failure here must not retry or roll back an already verified release.
+if ! FHD_INSTALL_VIA_SSH=0 FHD_DEPLOY_ROOT="$DEPLOY_ROOT" \
+    FHD_ONLINE_UPDATE_SCRIPT="$DEPLOY_ROOT/scripts/deploy/online_update_daemon.py" \
+    bash "$DEPLOY_ROOT/scripts/deploy/fhd-install-online-update-cron.sh"; then
+  log "WARN: 旧学习 cron 清理失败；发布已成功，需重试退役维护命令"
+fi
 log "发布成功 health=200 sha256=${TARBALL_SHA256:0:16}..."
 deploy_emit apply ok "port=$HEALTH_PORT"

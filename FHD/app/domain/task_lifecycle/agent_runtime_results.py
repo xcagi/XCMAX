@@ -63,6 +63,42 @@ def withhold_runtime_output(result: dict[str, Any], *, status: str, error: str) 
     )
 
 
+def interrupted_queue_result(run: Any, request_key: str) -> dict[str, Any] | None:
+    """Use the committed result only for the interrupted worker that owned this queue turn."""
+    pending = run.metadata.get("_xiaox_queued_request") or {}
+    binding = run.metadata.get("xiaox_runtime") or {}
+    requests = run.metadata.get("runtime_requests") or {}
+    generation = pending.get("generation")
+    worker_turn = pending.get("worker_turn_id")
+    if (
+        run.status != "blocked"
+        or pending.get("request_key") != request_key
+        or pending.get("state") != "queued"
+        or (requests.get(request_key) or {}).get("state") != "queued"
+        or type(generation) is not int
+        or binding.get("generation") != generation + 1
+        or binding.get("coordinator_active") is not False
+        or binding.get("revoked") is not True
+        or not isinstance(worker_turn, str)
+        or not worker_turn
+    ):
+        return None
+    worker_key = canonical_digest({"turn_id": worker_turn, "owner": run.user_id})
+    worker = requests.get(worker_key) or {}
+    result = run.final_output.get("xiaox_result")
+    if (
+        worker.get("state") == "interrupted"
+        and worker.get("turn_id") == worker_turn
+        and isinstance(result, dict)
+        and result.get("run_id") == run.run_id
+        and result.get("execution_state") == "unknown"
+        and result.get("reconciliation_required") is True
+        and result.get("ok") is False
+    ):
+        return copy.deepcopy(result)
+    return None
+
+
 def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
     """Describe the current failure; recovered attempts remain in their own ledger."""
     stage = kind = reason = ""
@@ -76,7 +112,10 @@ def runtime_failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, s
         )
         reason = str(report.get("feedback") or result.get("error") or "")
     elif result.get("execution_state") == "unknown":
-        model_unknown = model_unsettled(run.metadata.get("xiaox_runtime") or {})
+        model_unknown = any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
         stage = "model" if model_unknown else "business"
         kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
         reason = str(result.get("error") or "")
@@ -265,38 +304,6 @@ def hierarchy_report_verified(
         hierarchy.get("all_business_verified") is True
         and (report or {}).get("hierarchy_digest") == hierarchy.get("hierarchy_digest")
     )
-
-
-def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
-    """Describe the current failure; recovered attempts remain in their own ledger."""
-    stage = kind = reason = ""
-    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
-        report = run.metadata.get("runtime_goal_verification") or {}
-        stage = "goal_verification"
-        kind = str(
-            result["exit_status"]
-            if result["exit_status"] == "goal_verification_invalid_gap"
-            else report.get("error_code") or "goal_verification_required"
-        )
-        reason = str(report.get("feedback") or result.get("error") or "")
-    elif result.get("execution_state") == "unknown":
-        model_unknown = any(
-            model_unsettled(run.metadata.get(key) or {})
-            for key in ("xiaox_runtime", "codex_runtime")
-        )
-        stage = "model" if model_unknown else "business"
-        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
-        reason = str(result.get("error") or "")
-    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
-        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
-        kind = str(
-            run.metadata.get("runtime_failure_kind")
-            or result.get("error_code")
-            or result.get("exit_status")
-            or "runtime_failed"
-        )
-        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
-    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
 
 
 def classify_runtime_result(

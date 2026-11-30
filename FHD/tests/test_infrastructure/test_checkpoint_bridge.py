@@ -149,6 +149,112 @@ def test_preprovisioned_sqlite_saver_persists_without_schema_statements(tmp_path
         engine.dispose()
 
 
+@pytest.mark.parametrize("release_owner", [True, False])
+def test_sqlite_run_checkpoint_setup_waits_for_original_writer(
+    tmp_path, monkeypatch, release_owner
+):
+    import sqlite3
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.infrastructure.workflow.checkpoint_bridge import open_run_checkpointer
+
+    path = tmp_path / "shared-run.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
+    with repository.transaction(read_only=True):
+        pass
+    held, release = threading.Event(), threading.Event()
+    failures, connections = [], []
+    original_setup = SqliteSaver.setup
+
+    def retain_original_write():
+        with engine.begin() as owner:
+            owner.exec_driver_sql("BEGIN IMMEDIATE")
+            owner.exec_driver_sql("PRAGMA user_version=7")
+            held.set()
+            assert release.wait(10), "The test must release its original SQL owner"
+
+    def observe_native_setup(saver):
+        connections.append(saver.conn)
+        try:
+            return original_setup(saver)
+        except sqlite3.OperationalError as error:
+            failures.append(error.sqlite_errorcode)
+            if release_owner:
+                release.set()
+            raise
+
+    monkeypatch.setattr(SqliteSaver, "setup", observe_native_setup)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            owner = pool.submit(retain_original_write)
+            try:
+                assert held.wait(5)
+                started = time.monotonic()
+                if release_owner:
+                    with open_run_checkpointer(repository) as saver:
+                        bridge = LanggraphCheckpointBridge(saver, setup=False)
+                        checkpoint_id = bridge.save("original-plan", 1, {"receipt": "saved"}, ["n"])
+                else:
+                    with pytest.raises(sqlite3.OperationalError, match="locked"):
+                        with open_run_checkpointer(repository):
+                            pytest.fail("A retained lock must not admit graph execution")
+                assert time.monotonic() - started < 10
+            finally:
+                release.set()
+                owner.result(timeout=5)
+        assert failures and set(failures) == {sqlite3.SQLITE_BUSY}
+        assert len(failures) <= 20
+        for connection in connections:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                connection.execute("SELECT 1")
+        with engine.connect() as readback:
+            assert readback.exec_driver_sql("PRAGMA user_version").scalar_one() == 7
+        if release_owner:
+            with open_run_checkpointer(repository) as saver:
+                bridge = LanggraphCheckpointBridge(saver, setup=False)
+                assert bridge.get("original-plan", checkpoint_id)["runtime_context"] == {
+                    "receipt": "saved"
+                }
+    finally:
+        engine.dispose()
+
+
+def test_sqlite_run_checkpoint_setup_does_not_retry_permanent_failure(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from app.infrastructure.workflow import checkpoint_bridge
+
+    path = tmp_path / "readonly.sqlite"
+    with closing(sqlite3.connect(path)) as owner:
+        owner.execute("CREATE TABLE original_receipt (id INTEGER PRIMARY KEY)")
+    attempts = []
+    original_setup = SqliteSaver.setup
+
+    def observe_native_setup(saver):
+        attempts.append(True)
+        return original_setup(saver)
+
+    monkeypatch.setattr(SqliteSaver, "setup", observe_native_setup)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+        saver = SqliteSaver(connection)
+        with pytest.raises(sqlite3.OperationalError) as error:
+            checkpoint_bridge._setup_sqlite_saver(saver)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
+        assert not saver.is_setup and not connection.in_transaction
+    assert attempts == [True]
+
+
 @pytest.mark.parametrize("existing_file", [False, True])
 def test_preprovisioned_sqlite_saver_does_not_create_or_repair_storage(tmp_path, existing_file):
     import sqlite3

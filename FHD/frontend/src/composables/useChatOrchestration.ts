@@ -309,7 +309,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   let observedTurn: { turn: ActiveChatTurn; controller: AbortController; message: ChatMessage; checkingReceipt: boolean;
     sessionId: string; revision?: number; isCurrent: () => boolean; retryAt: number; failures: number;
     stream?: AuthenticatedEventStream; reconnectTimer?: number; lastEventId?: string;
-    events: AgentRunEvent[]; seenEvents: Set<string> } | undefined
+    events: AgentRunEvent[]; seenEvents: Set<string>; resyncing: boolean } | undefined
 
   function stopTurnObservation() {
     observedTurn?.controller.abort()
@@ -358,7 +358,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     const observation = { turn, controller, message, checkingReceipt: false, sessionId: scope.sessionId,
       revision: options.revision, isCurrent: () => scope.isCurrent() && options.isCurrent?.() !== false, retryAt: 0, failures: 0,
       events: [] as AgentRunEvent[], seenEvents: new Set<string>(), stream: undefined as AuthenticatedEventStream | undefined,
-      reconnectTimer: undefined as number | undefined, lastEventId: undefined as string | undefined }
+      reconnectTimer: undefined as number | undefined, lastEventId: undefined as string | undefined, resyncing: false }
     observedTurn = observation
     const isCurrent = () => observedTurn === observation && observation.isCurrent() && messages.value.includes(message)
     const connectRunEvents = () => {
@@ -367,7 +367,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       const stream = new AuthenticatedEventStream(url)
       observation.stream = stream
       const reconnect = () => {
-        if (!isCurrent() || observation.stream !== stream) return
+        if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
         stream.close()
         observation.stream = undefined
         void agentTaskRuntime.refreshTasks().catch(() => undefined)
@@ -377,7 +377,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         }, 1500)
       }
       const handle = (raw: Event) => {
-        if (!isCurrent()) return
+        if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
         let event: AgentRunEvent
         try { event = JSON.parse((raw as MessageEvent).data) as AgentRunEvent } catch { return }
         if (event.run_id !== turn.runId || !event.event_id || observation.seenEvents.has(event.event_id)) return
@@ -406,6 +406,32 @@ export function useChatOrchestration(options: UseChatViewOptions) {
         'runtime.model.completed', 'runtime.model.failed', 'runtime.model.failure',
         'runtime.goal.verification.started', 'runtime.goal.verified', 'runtime.xiaox.finished',
         'run.state_changed']) stream.addEventListener(name, handle)
+      stream.addEventListener('stream.resync_required', (raw: Event) => {
+        if (!isCurrent() || observation.stream !== stream || observation.resyncing) return
+        let signal: Record<string, unknown>
+        try { signal = asRecord(JSON.parse((raw as MessageEvent).data)) } catch { return }
+        if (signal.run_id !== turn.runId || signal.resync_required !== true) return
+        observation.resyncing = true
+        stream.close()
+        void (async () => {
+          try {
+            const snapshot = (await agentRunsApi.getRun(turn.runId, controller.signal))?.data
+            if (!isCurrent() || controller.signal.aborted || snapshot?.run_id !== turn.runId || !Array.isArray(snapshot.events)) return
+            if (snapshot.events.some(event => event.run_id !== turn.runId || !event.event_id)) return
+            const baseline = asArray<AgentRunEvent>(snapshot.events).filter(event => event.run_id === turn.runId && event.event_id)
+            observation.events = baseline
+            observation.seenEvents = new Set(baseline.map(event => event.event_id))
+            observation.lastEventId = baseline.at(-1)?.event_id
+            message.agentRunTrace = buildAgentRunTraceFromEvents(baseline, turn.runId)
+            void agentTaskRuntime.refreshTasks().catch(() => undefined)
+          } catch (error) {
+            if (error instanceof ApiError && [401, 403].includes(error.status) && isCurrent()) stopTurnObservation()
+          } finally {
+            observation.resyncing = false
+            reconnect()
+          }
+        })()
+      })
       stream.addEventListener('stream.closed', reconnect)
       stream.addEventListener('stream.unauthorized', () => { if (isCurrent()) stopTurnObservation() })
       stream.onerror = reconnect

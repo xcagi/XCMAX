@@ -230,6 +230,12 @@ def _register_scheduler_phase_03():
                     out.get("reason"),
                     out.get("target"),
                 )
+                if out.get("action") in {"disabled", "blocked"}:
+                    from modstore_server.scheduler_runtime import DeferredJobRun
+
+                    raise DeferredJobRun("llm_autopilot:configuration_unavailable")
+                if out.get("ok") is not True:
+                    raise ConnectionError("llm_autopilot:reconciliation_failed")
 
             _facade()._run_tracked_scheduler_job("llm_route_autopilot", _run)
         except RECOVERABLE_ERRORS:

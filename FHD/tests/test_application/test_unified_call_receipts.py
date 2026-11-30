@@ -328,3 +328,170 @@ def test_public_run_projection_keeps_storage_snapshot_unchanged():
     assert "credential-do-not-project" not in json.dumps(public["call_receipts"])
     assert "call_receipts" not in run.to_dict()
     assert run.to_dict() == before
+
+
+def test_native_public_model_observation_keeps_execution_identity_and_cannot_charge_again():
+    from app.application.agent_orchestrator.trace_model_usage import _extract_llm_calls
+    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
+    from app.application.agent_runtime.chat import runtime_chat_payload
+
+    run = _run()
+    run.metadata["xiaox_runtime"] = {
+        "model_requests": {
+            "original": {
+                "purpose": "execution",
+                "state": "completed",
+                "provider_id": "actual-provider",
+                "model": "requested",
+                "observed_model": "actual-model",
+                "model_identity_verified": True,
+                "started_at": 20.0,
+                "termination_reason": "completed",
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+                "api_key": "never-public",
+            },
+            "review": {
+                "purpose": "verification",
+                "state": "completed",
+                "provider_id": "reviewer",
+                "observed_model": "review-model",
+                "model_identity_verified": True,
+                "started_at": 30.0,
+            },
+            "older": {
+                "purpose": "execution",
+                "state": "completed",
+                "provider_id": "previous-provider",
+                "observed_model": "previous-model",
+                "model_identity_verified": True,
+                "started_at": 10.0,
+            },
+        }
+    }
+    before = copy.deepcopy(run.to_dict())
+    observation = runtime_model_observation(run)
+    payload = runtime_chat_payload(
+        {
+            "run_id": run.run_id,
+            "ok": True,
+            "execution_state": "completed",
+            "output": "verified result",
+            **observation,
+        }
+    )
+    assert (payload["data"]["provider"], payload["data"]["model"]) == (
+        "actual-provider",
+        "actual-model",
+    )
+    assert payload["data"]["llm_trace"]["request_id"] == "original"
+    assert payload["data"]["llm_trace"]["total_tokens"] == 5
+    assert _extract_llm_calls(payload) == []
+    assert "never-public" not in json.dumps(payload)
+    assert run.to_dict() == before
+    assert runtime_model_observation(run) == observation
+
+
+def test_unknown_native_identity_and_usage_are_not_fabricated_from_requested_model():
+    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
+
+    run = _run()
+    run.metadata["xiaox_runtime"] = {
+        "model_requests": {
+            "unconfirmed": {"model": "requested-only", "state": "unknown", "provider_id": "route"}
+        }
+    }
+    observation = runtime_model_observation(run)
+    assert observation["model"] == ""
+    assert observation["llm_trace"]["requested_model"] == "requested-only"
+    assert observation["llm_trace"]["model_identity_verified"] is False
+    assert observation["llm_trace"]["total_tokens"] is None
+    assert observation["llm_trace"]["status"] == "unknown"
+
+
+def test_compression_counts_native_statusless_items_without_inventing_tokens_or_model_calls():
+    from openai_codex.generated.v2_all import ContextCompactionThreadItem
+
+    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
+    from app.infrastructure.xiaox.lifecycle import RuntimeEventUnchanged, reduce_runtime_event
+
+    run = _run()
+    metadata = {"generation": 1, "thread_id": "thread"}
+    run.metadata["xiaox_runtime"] = metadata
+    item = ContextCompactionThreadItem(id="one", type="contextCompaction").model_dump(
+        by_alias=True, mode="json"
+    )
+    assert "status" not in item
+    event = {
+        "method": "item/completed",
+        "thread_id": "thread",
+        "turn_id": "turn",
+        "payload": {"item": item},
+    }
+    reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+    with pytest.raises(RuntimeEventUnchanged):
+        reduce_runtime_event(run, metadata, event, generation=1, host_attempt=1)
+    before = copy.deepcopy(run.to_dict())
+    observation = runtime_model_observation(run)
+    assert observation["context_compression"] == {
+        "source": "agent_runs.native_lifecycle",
+        "completed_count": 1,
+        "incomplete_count": 0,
+        "interrupted_count": 0,
+        "failed_count": None,
+        "tokens_saved": None,
+    }
+    assert run.llm_calls == []
+    assert run.to_dict() == before
+
+
+@pytest.mark.parametrize("turn_state", [None, "failed", "interrupted", "completed"])
+def test_started_compaction_without_completion_keeps_its_unknown_outcome(turn_state):
+    from openai_codex.generated.v2_all import ContextCompactionThreadItem
+
+    from app.application.agent_orchestrator.trace_payloads import runtime_model_observation
+    from app.infrastructure.xiaox.lifecycle import reduce_runtime_event
+
+    run = _run()
+    metadata = {"generation": 1, "thread_id": "thread"}
+    run.metadata["xiaox_runtime"] = metadata
+    item = ContextCompactionThreadItem(id="one", type="contextCompaction").model_dump(
+        by_alias=True, mode="json"
+    )
+    event = {"thread_id": "thread", "turn_id": "turn", "payload": {"item": item}}
+    reduce_runtime_event(
+        run, metadata, {**event, "method": "item/started"}, generation=1, host_attempt=1
+    )
+    if turn_state:
+        reduce_runtime_event(
+            run,
+            metadata,
+            {
+                "thread_id": "thread",
+                "turn_id": "turn",
+                "method": "turn/completed",
+                "payload": {"turn": {"id": "turn", "status": turn_state}},
+            },
+            generation=1,
+            host_attempt=1,
+        )
+    before = copy.deepcopy(run.to_dict())
+    assert runtime_model_observation(run)["context_compression"] == {
+        "source": "agent_runs.native_lifecycle",
+        "completed_count": 0,
+        "incomplete_count": 1,
+        "interrupted_count": int(turn_state == "interrupted"),
+        "failed_count": None,
+        "tokens_saved": None,
+    }
+    assert run.to_dict() == before
+    # A late original item receipt resolves only this compaction observation;
+    # an interrupted or failed parent turn remains in its original state.
+    reduce_runtime_event(
+        run, metadata, {**event, "method": "item/completed"}, generation=1, host_attempt=1
+    )
+    compression = runtime_model_observation(run)["context_compression"]
+    assert compression["completed_count"] == 1
+    assert compression["incomplete_count"] == compression["interrupted_count"] == 0
+    assert compression["failed_count"] is compression["tokens_saved"] is None
+    assert metadata["lifecycle"]["turns"]["turn"]["state"] == (turn_state or "running")
+    assert run.llm_calls == []

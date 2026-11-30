@@ -22,13 +22,18 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from app.application.agent_orchestrator import run_lifecycle
 from app.application.agent_orchestrator.run_models import AgentRun, RunStatus
+from app.application.agent_orchestrator.trace_observation import (
+    record_runtime_exit,
+    record_runtime_progress,
+    record_sdk_event,
+)
+from app.application.agent_runtime.goal_review_segments import review_input_identity
 from app.application.agent_runtime.goal_verification_task import (
     begin_verification,
     compensable_verification,
     finish_verification,
     interrupted_verification,
     resumable_verification,
-    review_input_identity,
     save_verification_progress,
     verify_artifact_bytes,
 )
@@ -39,7 +44,7 @@ from app.application.agent_runtime.verification_budget import (
     verification_reserve,
 )
 from app.application.tool_execution_deadline import remaining_invocation_seconds
-from app.domain.task_lifecycle.adapters import canonicalize
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, canonicalize
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES as _ACTIVE,
 )
@@ -79,8 +84,10 @@ from app.domain.task_lifecycle.react_progress import (
     admit_turn,
     bind_repair,
     ensure_control,
+    input_revision,
     note_no_progress,
     output_channel,
+    receipt_facts,
     requires_actions,
     review_signature,
 )
@@ -94,7 +101,6 @@ if TYPE_CHECKING:
     from app.infrastructure.xiaox import XiaoxTransportConfig
 
 _CONTROL_POLL_SECONDS = 0.5
-_TERMINAL = frozenset({"completed", "failed", "cancelled", "rejected"})
 logger = logging.getLogger(__name__)
 
 
@@ -517,12 +523,15 @@ async def run_xiaox_agent(
         def stalled(run: AgentRun, metadata: dict[str, Any]) -> None:
             nonlocal decision
             from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+            from app.domain.task_lifecycle.hierarchy import hierarchy_identity
 
             state = metadata[CONTROL_KEY]
-            if hierarchy and state.get("last_hierarchy_feedback") != hierarchy["hierarchy_digest"]:
+            plan_digest = hierarchy_identity(run.metadata.get("runtime_hierarchy"))
+            if hierarchy and state.get("last_hierarchy_feedback") != plan_digest:
                 # A committed refinement permits another original execution turn.
-                # It is never a business fact and replenishes none of the budgets.
-                state["last_hierarchy_feedback"] = hierarchy["hierarchy_digest"]
+                # An alias of an original call is not a refinement. Neither is a
+                # business fact, and this observation replenishes no budget.
+                state["last_hierarchy_feedback"] = plan_digest
                 decision = "hierarchy_progress"
                 run.add_event(
                     "runtime.hierarchy.pending",
@@ -775,6 +784,11 @@ async def run_xiaox_agent(
                         result["terminal_code"] = verification["terminal_code"]
                 result["active_seconds"] = float(metadata.get("active_seconds") or 0)
                 result["model_request_attempts"] = len(metadata.get("model_requests") or {})
+                from app.application.agent_orchestrator.trace_payloads import (
+                    runtime_model_observation,
+                )
+
+                result.update(runtime_model_observation(run))
                 if result.get("error_code") == budget_stop and not result.get(
                     "reconciliation_required"
                 ):
@@ -806,7 +820,7 @@ async def run_xiaox_agent(
                         run.metadata.pop(key, None)
                 _project_child_calls(run, rows)
                 if (
-                    run.status not in _TERMINAL
+                    run.status not in AGENT_TERMINAL_STATES
                     and run.status != "paused"
                     # Answer cleanup cannot consume an independent approval/auth gate.
                     and not (
@@ -842,7 +856,6 @@ async def run_xiaox_agent(
 
                 if sources := released_chat_file_sources(run, result):
                     result["file_sources"] = sources
-                run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
                 metadata["runtime_status"] = runtime_status
                 from app.application.agent_orchestrator.run_state_dimensions import (
                     run_state_dimensions,
@@ -862,6 +875,14 @@ async def run_xiaox_agent(
                         "receipt_count": len(rows),
                     },
                 )
+                record_runtime_exit(run, result, rows)
+                result["observation_integrity"] = copy.deepcopy(
+                    run.metadata["loop_observation"]["integrity"]
+                )
+                run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
+                from app.application.agent_orchestrator.run_trace_quality import grade_trace
+
+                run.metadata["trace_quality"] = grade_trace(run)
 
             def publication_guard(
                 db: Any, run: AgentRun, metadata: dict[str, Any], credential_current: bool
@@ -1023,6 +1044,11 @@ async def run_xiaox_agent(
                             "input_data": copy.deepcopy(input_data),
                         },
                     )
+                    from app.application.agent_orchestrator.observation_contract import (
+                        record_user_feedback,
+                    )
+
+                    record_user_feedback(run, run.events[-1])
 
             mutate(answer)
 
@@ -1211,7 +1237,11 @@ async def run_xiaox_agent(
                         from app.application.agent_orchestrator.run_terminal_metrics import (
                             observed_source_sha,
                         )
+                        from app.application.agent_orchestrator.run_trace_quality import (
+                            freeze_trace_rules,
+                        )
 
+                        freeze_trace_rules(run)
                         run.status = "running"
                         metadata["runtime_status"] = "running"
                         run.add_event(
@@ -1374,6 +1404,31 @@ async def run_xiaox_agent(
                                         texts.pop(key, None)
                                     else:
                                         texts[key] = str(item.get("text") or "")
+                                if method == "turn/plan/updated":
+                                    from app.infrastructure.xiaox.lifecycle import (
+                                        RuntimeEventUnchanged,
+                                    )
+
+                                    plan_observation = None
+
+                                    def record_plan(
+                                        run: AgentRun, metadata: dict[str, Any]
+                                    ) -> None:
+                                        nonlocal plan_observation
+                                        plan_observation = record_sdk_event(
+                                            run, metadata, event, round_number=attempt + 1
+                                        )
+                                        if plan_observation is None:
+                                            raise RuntimeEventUnchanged
+
+                                    try:
+                                        store.update(run_id, record_plan, generation=generation)
+                                    except RuntimeEventUnchanged:
+                                        pass
+                                    if plan_observation is not None:
+                                        result["trajectory"].append(
+                                            {"event": method, **plan_observation}
+                                        )
                                 if on_event is not None and method in {
                                     "turn/started",
                                     "turn/completed",
@@ -1426,6 +1481,13 @@ async def run_xiaox_agent(
                             break
                         output = "\n\n".join(value for value in texts.values() if value.strip())
                         rows = store.receipt_snapshot(run_id)
+                        store.update(
+                            run_id,
+                            lambda run, _metadata: record_runtime_progress(
+                                run, rows, turn_id=turn_id
+                            ),
+                            generation=generation,
+                        )
                         binding = store.get(run_id)
                         if (
                             _model_unsettled(binding.metadata)
@@ -1469,9 +1531,17 @@ async def run_xiaox_agent(
                             plan_delivery.output if plan_delivery is not None else output,
                         )
                         unchanged = control.get("last_review_signature") == signature
-                        if channel != "reply" or unchanged:
+                        unchanged_business = (
+                            requires_actions(control)
+                            and control.get("input_revision") == input_revision(binding.run)
+                            and (control.get("repair") or {}).get("preserved_receipts")
+                            == receipt_facts(rows)
+                        )
+                        if channel != "reply" or unchanged or unchanged_business:
                             # Reply goals include the candidate text in their revision;
                             # new prose may be valid progress without invoking any tool.
+                            # An independently identified business gap still needs
+                            # a new host receipt, not another wording of the same claim.
                             texts.clear()
                             goal_feedback = await recover_without_review(output, rows, channel)
                             continue

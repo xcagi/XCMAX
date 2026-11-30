@@ -74,6 +74,22 @@ def _reopen(env):
     set_task_execution_repository_for_tests(env["queue"])
 
 
+@pytest.mark.parametrize("status", ["succeeded", "timed_out"])
+def test_late_approval_rejection_preserves_a_canonical_terminal_run(contract_client, status):
+    from app.application.agent_orchestrator.cross_module_chain import reject_cross_module_task
+    from app.application.agent_orchestrator.run_models import AgentRun
+
+    env = contract_client
+    run = AgentRun(str(env["user_id"]), "原任务已结束", status=status)
+    run.metadata["runtime_context"] = {"tenant_id": "1", "task_id": f"terminal-{status}"}
+    env["runs"].save(run)
+    before = env["runs"].get(run.run_id).to_dict()
+    result = reject_cross_module_task(run.run_id, "迟到的审批拒绝")
+    assert result.to_dict() == before
+    assert env["runs"].get(run.run_id).to_dict() == before
+    assert env["queue"].get(run.run_id) is None
+
+
 def test_committed_import_binds_elt_rows_queue_http_and_download(contract_client, monkeypatch):
     from app.application.agent_orchestrator import cross_module_chain as chain
     from app.application.agent_orchestrator.business_write_guard import capture_worker_claim

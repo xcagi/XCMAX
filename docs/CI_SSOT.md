@@ -190,6 +190,7 @@ PR 范围执行沿用原 `pr_test_scope.py` 和分片收集器：读取实际合
 
 | 环节 | 执行与验证口径 |
 | --- | --- |
+| MODstore 范围 | PR 与正常分支 push 绑定原来源，同一受信目录提供 `modstore` 选集，原发布 marker 在关联文件中运行；原 Python collector/证据校验器核对选集与 full/behavior 回执。改动源码按 base/source `pyproject.toml` 较高地板校验行与分支合计覆盖率，缺报告或无实际成功用例失败；Java 和共享员工测试只随关联路径运行。显式手动入口保留原全量、全局覆盖率及 Java 验收。 |
 | 事件去重 | Flutter、Android smoke、Market E2E 和 Retort 的分支 push 限定 main/develop/master，特性分支由 PR 验证；保留 tag、手动及既有定时入口。源 workflow 与根镜像的触发路径分别保留，生成器仅重写精确的根路径。 |
 | 旧轮取消 | 无副作用的 PR 测试和守卫按 workflow/PR 分组取消旧轮；非 PR 以 run_id 隔离。可信主线的 `cancel-superseded-ci.yml` 在同仓 PR synchronize 后只读元数据：新 head 冲突等原因未触发原生取消时，对同 PR、同主 CI、旧 head 的原始 attempt 请求官方普通 cancel；只有同 attempt 已有 cancelled job 且仍未完成时才使用 force-cancel 收尾。取消前复查事件 head、live PR、run/attempt、时间边界和完整 jobs，身份缺失或漂移即停止；没有取消证据的人工重跑不启动清理。它不检出 PR 内容，也不修改检查结论；当前 head 的 `always()` 聚合仍失败阻断。发布、部署及缓存预热沿用各自策略。Mac 专项分类精确补取 base/head 后读取 diff，缺失时仍保守全跑。 |
 | 统一分类 | `change_classifier.py --all` 绑定实际 checkout；PR 核验两父 merge，分支 push 核验原事件 before/head。两者从受信 base 目录生成范围，保留 base/source 必需业务节点并集；消费时重算范围及源码哈希。身份、目录、有效改动或映射缺失均阻断，不回退全量；非范围事件沿原分类模式。同路径测试内容的变更仍须独立代码审查。 |

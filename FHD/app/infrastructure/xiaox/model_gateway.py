@@ -18,7 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, aclosing, contextmanager
 from types import SimpleNamespace
-from typing import Any, get_args
+from typing import Any, NoReturn, get_args
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -34,8 +34,15 @@ from app.application.agent_runtime.verification_budget import (
     phase_deadline,
     verification_reserve,
 )
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
+from app.infrastructure.llm.response_completion import (
+    required_model_capabilities,
+    strict_json_loads,
+    termination_reason,
+)
 from app.infrastructure.llm.retry_policy import retry_after_seconds, retry_delay
-from app.infrastructure.xiaox.policy import ModelRoute
+from app.infrastructure.xiaox.policy import ModelRoute, RuntimePolicyError
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -247,8 +254,128 @@ def _validate_output_item(item: Any) -> None:
 def _validate_model_output(response: Any) -> None:
     if not isinstance(response, dict) or not isinstance(response.get("output", []), list):
         raise ValueError("Invalid model response")
+    call_ids: set[str] = set()
+    item_ids: set[str] = set()
     for item in response.get("output", []):
         _validate_output_item(item)
+        if item.get("type") == "function_call" and response.get("status") == "completed":
+            _function_arguments(item.get("arguments"))
+            call_id, item_id = item.get("call_id"), item.get("id")
+            if (
+                not isinstance(call_id, str)
+                or not call_id.strip()
+                or len(call_id) > 256
+                or call_id in call_ids
+                or item_id is not None
+                and (not isinstance(item_id, str) or not item_id.strip() or item_id in item_ids)
+            ):
+                raise ModelGatewayContractError(
+                    "model_tool_identity_invalid", "Tool output identity is missing or duplicated"
+                )
+            call_ids.add(call_id)
+            if item_id is not None:
+                item_ids.add(item_id)
+
+
+def _function_arguments(raw: Any) -> str:
+    """Validate the encoded argument object before the SDK can execute it."""
+    if not isinstance(raw, str):
+        raise ModelGatewayContractError(
+            "model_tool_arguments_invalid", "Tool arguments must be JSON text"
+        )
+    parsed = strict_json_loads(raw)
+    if not isinstance(parsed, dict):
+        raise ModelGatewayContractError(
+            "model_tool_arguments_invalid", "Tool arguments must be a JSON object"
+        )
+    return canonical_digest(parsed)
+
+
+def _validated_tool_frames(frames: list[bytes], response: dict[str, Any]) -> list[bytes]:
+    """Only release original SDK frames whose tool facts match the final snapshot."""
+    output = response["output"]
+    final_arguments = {
+        index: _function_arguments(item.get("arguments"))
+        for index, item in enumerate(output)
+        if item.get("type") == "function_call"
+    }
+    retained: list[bytes] = []
+    seen: dict[tuple[str, int], str] = {}
+    fragments: dict[int, list[str]] = {}
+    arguments_done: set[int] = set()
+
+    def conflict() -> NoReturn:
+        raise ModelGatewayContractError(
+            "model_tool_stream_conflict", "Streamed tool facts conflict with the final response"
+        )
+
+    for frame in frames:
+        event = strict_json_loads(frame.removeprefix(b"data: ").strip())
+        kind, item = event.get("type"), event.get("item")
+        item_event = (
+            kind in {"response.output_item.added", "response.output_item.done"}
+            and isinstance(item, dict)
+            and item.get("type") == "function_call"
+        )
+        argument_event = kind in {
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        }
+        if not (item_event or argument_event):
+            retained.append(frame)
+            continue
+        index = event.get("output_index")
+        if type(index) is not int or not 0 <= index < len(output):
+            conflict()
+        final = output[index]
+        if final.get("type") != "function_call":
+            conflict()
+        expected_arguments = final_arguments[index]
+        if item_event:
+            if any(
+                (item.get(key) or "") != (final.get(key) or "")
+                for key in ("id", "call_id", "name", "namespace")
+            ):
+                conflict()
+            raw = item.get("arguments")
+        else:
+            if (
+                not final.get("id")
+                or event.get("item_id") != final["id"]
+                or ("name" in event and event["name"] != final["name"])
+            ):
+                conflict()
+            raw = event.get("delta" if kind.endswith(".delta") else "arguments")
+        if not isinstance(raw, str):
+            conflict()
+        if kind == "response.function_call_arguments.delta":
+            if index in arguments_done:
+                conflict()
+            fragments.setdefault(index, []).append(raw)
+        else:
+            digest = raw if kind.endswith(".added") else _function_arguments(raw)
+            key = (kind, index)
+            if key in seen:
+                if seen[key] != digest:
+                    conflict()
+                continue  # Repeated item/done observations cannot dispatch another action.
+            seen[key] = digest
+            if kind.endswith(".added"):
+                if index in fragments:
+                    conflict()
+                fragments[index] = [raw]
+            else:
+                if digest != expected_arguments or (
+                    index in fragments
+                    and _function_arguments("".join(fragments[index])) != expected_arguments
+                ):
+                    conflict()
+                arguments_done.add(index)
+        retained.append(frame)
+    for index, chunks in fragments.items():
+        if _function_arguments("".join(chunks)) != final_arguments[index]:
+            conflict()
+    return retained
 
 
 def _prepare_body(body: Any, route: ModelRoute) -> dict[str, Any]:
@@ -515,6 +642,20 @@ def _claim(
                 "started_at": time.time(),
                 "trace_id": ensure_run_trace(run, live=False)["trace_id"],
                 "route_identity": route.identity,
+                "receipt_scope": {
+                    name: getattr(route, name)
+                    for name in PlatformModelReceiptScope.__dataclass_fields__
+                },
+                "receipt_endpoint": str(
+                    httpx.URL(route.base_url).copy_with(
+                        raw_path=httpx.URL(route.base_url)
+                        .raw_path.rstrip(b"/")
+                        .removesuffix(b"/v1")
+                        + b"/api/llm/chat/requests/"
+                    )
+                )
+                if route.gateway_kind == "market"
+                else "",
                 **({"observation": observation} if observation else {}),
                 "purpose": "verification" if verification_job else "execution",
                 **(
@@ -566,14 +707,43 @@ def _finish(
     usage: dict[str, int] | None,
     usage_key: str,
     state: str = "completed",
-    market_route: ModelRoute | None = None,
+    market_route: ModelRoute | PlatformModelReceiptScope | None = None,
     platform_receipt: Any = None,
     observation: dict[str, Any] | None = None,
     verification_response: dict[str, Any] | None = None,
+    reconciled_response: dict[str, Any] | None = None,
+    reconciled_rejection: dict[str, Any] | None = None,
+    expected_request: dict[str, Any] | None = None,
 ) -> None:
     from app.application.agent_orchestrator.run_models import LLMCall
     from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
     from app.infrastructure.billing.model_reservation import settle_model_usage
+
+    completed_observation: dict[str, Any] | None = None
+
+    def validate_original(metadata: dict[str, Any]) -> None:
+        if expected_request is None:
+            return
+        current = (metadata.get("model_requests") or {}).get(request_id)
+        if (
+            not isinstance(current, dict)
+            or metadata.get("coordinator_active")
+            or any(
+                current.get(field) != expected_request.get(field)
+                for field in (
+                    "state",
+                    "receipt_scope",
+                    "receipt_endpoint",
+                    "route_identity",
+                    "usage_key",
+                    "reserved_units",
+                    "reconciliation_after",
+                )
+            )
+        ):
+            raise ModelGatewayContractError(
+                "model_receipt_conflict", "Original request changed during reconciliation"
+            )
 
     settled: dict[str, Any] | None
     if market_route is not None and usage is not None:
@@ -581,6 +751,7 @@ def _finish(
 
         with _settlement_storage("binding_read"):
             binding = store.get(run_id)
+            validate_original(binding.metadata)
         with _settlement_storage("usage_ledger"):
             settled = record_platform_model_usage(
                 usage_key=usage_key,
@@ -596,6 +767,9 @@ def _finish(
             settled = settle_model_usage(usage_key, usage) if usage is not None else None
 
     def finish(run: Any, metadata: dict[str, Any]) -> None:
+        nonlocal completed_observation
+        completed_observation = None  # A lost CAS may retry against an already settled request.
+        validate_original(metadata)
         call = metadata["model_requests"][request_id]
         if observation:
             call["observation"] = observation
@@ -616,6 +790,56 @@ def _finish(
             item.get("state") in {"reserved", "unknown"}
             for item in metadata["model_requests"].values()
         )
+        if reconciled_response is not None or reconciled_rejection is not None:
+            from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+            field = (
+                "reconciled_response" if reconciled_response is not None else "reconciled_rejection"
+            )
+            original = (
+                reconciled_response if reconciled_response is not None else reconciled_rejection
+            )
+            if field in call and canonical_digest(call[field]) != canonical_digest(original):
+                raise ModelGatewayContractError(
+                    "model_receipt_conflict", "Original terminal receipt cannot change"
+                )
+            call.setdefault(field, original)
+            if reconciled_response is not None:
+                call.update(
+                    observed_model=reconciled_response["model"],
+                    model_identity_verified=True,
+                    gateway_attempts_verified=True,
+                    termination_reason=termination_reason(reconciled_response),
+                )
+            if reconciled_rejection is not None:
+                from app.infrastructure.llm.retry_policy import (
+                    MODEL_CONTEXT_LIMIT,
+                    MODEL_QUOTA_EXHAUSTED,
+                )
+
+                kind, reason = {
+                    MODEL_CONTEXT_LIMIT: (
+                        "model_input_over_budget",
+                        "模型拒绝了超出上下文上限的输入。",
+                    ),
+                    MODEL_QUOTA_EXHAUSTED: ("model_quota_exhausted", "所选模型供应商额度已用尽。"),
+                }.get(
+                    reconciled_rejection["code"],
+                    ("model_schema_rejected", "所选模型拒绝了结构化输出格式。"),
+                )
+                call["diagnostic"] = {
+                    **(call.get("diagnostic") or {}),
+                    "failure_kind": kind,
+                    "failure_reason": reason,
+                    "outcome": "not_started",
+                    "retryable": False,
+                }
+            if not terminal:
+                run.add_event(
+                    "runtime.model.reconciled",
+                    "已核对原模型终态与计量，未重放调用",
+                    {"model_request_id": request_id},
+                )
         if (
             verification_response is not None
             and call.get("purpose") == "verification"
@@ -675,9 +899,29 @@ def _finish(
             int(run.metadata.get("ai_cost_units_total") or 0) + settled["cost_units"]
         )
         refresh_ai_budget_metadata(run)
+        if (
+            state == "completed"
+            and call.get("model_identity_verified") is True
+            and call.get("purpose", "execution") == "execution"
+        ):
+            completed_observation = {
+                "request_id": request_id,
+                "run_id": run_id,
+                "model": call["observed_model"],
+                "provider_id": call["provider_id"],
+                "user_id": run.user_id,
+                "latency_ms": (call.get("observation") or {}).get("duration_ms"),
+                "token_count": usage["total_tokens"],
+            }
 
     with _settlement_storage("run_projection"):
         store.update(run_id, finish)
+    if completed_observation is not None:
+        from app.neuro_bus.application_neuro_bridge import neuro_notify_ai_model_roundtrip
+
+        # Only the committed original model completion publishes this event.
+        # Receipt rereads, verification calls and compaction statistics do not.
+        neuro_notify_ai_model_roundtrip(**completed_observation)
 
 
 class _ModelSettlementStorageError(RuntimeError):
@@ -768,12 +1012,33 @@ async def forward_responses(request: Request):
         if len(raw) > primary.max_request_bytes:
             raise HTTPException(413, "Model request is too large")
     try:
-        requested_body = json.loads(raw)
+        requested_body = strict_json_loads(raw)
         logical_body = _prepare_body(requested_body, primary)  # Keep the SDK's original contract.
         requested_body["max_output_tokens"] = logical_body["max_output_tokens"]
         body = _prepare_body({**requested_body, "model": route.model}, route)
     except (TypeError, ValueError) as exc:
         raise HTTPException(400, "Invalid Responses request") from exc
+
+    def require_capabilities(candidate: ModelRoute, prepared: dict[str, Any]) -> None:
+        required = required_model_capabilities(prepared)
+        if not required:
+            return
+        check = getattr(request.app.state, "xiaox_require_model_capabilities", None)
+        try:
+            if not callable(check):
+                raise RuntimePolicyError("Model capability qualification is unavailable")
+            check(candidate, required)
+        except RuntimePolicyError as exc:
+            raise HTTPException(
+                422,
+                {
+                    "code": "model_capability_unverified",
+                    "required": list(required),
+                    "message": "当前模型缺少所需能力的独立验收回执；未发起付费调用。",
+                },
+            ) from exc
+
+    require_capabilities(route, body)
     verification_job = request.headers.get(JOB_HEADER, "")
     if verification_job or binding.metadata.get("active_phase") == "verification":
         if not verification_job or verification_job != active_verification_job_id(
@@ -960,6 +1225,7 @@ async def forward_responses(request: Request):
             route_index += 1
             route = routes[route_index]
             body = _prepare_body({**requested_body, "model": route.model}, route)
+            require_capabilities(route, body)
             route.token()
 
     try:
@@ -967,6 +1233,9 @@ async def forward_responses(request: Request):
         # its observation, without admitting a model call or resetting budget.
         inference_deadline = deadline = model_request_deadline(binding)
         from app.infrastructure.llm.retry_policy import (
+            MODEL_CONTEXT_LIMIT,
+            MODEL_QUOTA_EXHAUSTED,
+            MODEL_SCHEMA_REJECTED,
             is_safe_transport_retry,
             model_failure_details,
         )
@@ -976,6 +1245,7 @@ async def forward_responses(request: Request):
             *,
             output_started: bool = False,
             upstream_error: str = "",
+            rejection_code: str | None = None,
             stream_phase: str | None = None,
             stream_frame: int | None = None,
         ) -> None:
@@ -1007,6 +1277,16 @@ async def forward_responses(request: Request):
                 details["upstream_error"] = upstream_error[:500]
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
                 details.update(outcome="not_started", retryable=True)
+            if rejection_code:
+                details.update(
+                    failure_kind={
+                        MODEL_CONTEXT_LIMIT: "model_input_over_budget",
+                        MODEL_QUOTA_EXHAUSTED: "model_quota_exhausted",
+                        MODEL_SCHEMA_REJECTED: "model_schema_rejected",
+                    }[rejection_code],
+                    outcome="not_started",
+                    retryable=False,
+                )
             if isinstance(error, ModelGatewayContractError):
                 details.update(failure_kind=error.code, failure_reason=str(error), retryable=False)
             if isinstance(error, _ModelSettlementStorageError):
@@ -1026,21 +1306,36 @@ async def forward_responses(request: Request):
 
             from app.domain.task_lifecycle.failure_protocol import recovery_decision
 
-            # The gateway may have settled a rejection or found storage uncertainty
-            # since the transport diagnostic. Decide from those final facts.
-            details["recovery_action"] = recovery_decision({"success": False, **details})[
-                "recovery_action"
-            ]
-
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata.get("model_requests", {}).get(request_id)
+                if call is not None:
+                    if (
+                        call.get("state") in {"completed", "failed"}
+                        and call.get("usage") is not None
+                    ):
+                        details.update(outcome="settled", retryable=False)
+                    if call.get("termination_reason"):
+                        details["termination_reason"] = call["termination_reason"]
+                # Settlement may have changed since the transport observation;
+                # choose recovery from the facts read in this same SQL mutation.
+                details["recovery_action"] = recovery_decision({"success": False, **details})[
+                    "recovery_action"
+                ]
                 if call is not None:
                     call["diagnostic"] = details
                     call["duration_ms"] = details["elapsed_ms"]
                 run.metadata["runtime_failure_kind"] = details["failure_kind"]
                 run.metadata["runtime_failure_reason"] = details["failure_reason"]
                 run.metadata["runtime_failure_stage"] = "model"
-                run.add_event("runtime.model.failure", details["failure_reason"], details)
+                run.add_event(
+                    "runtime.model.failure",
+                    details["failure_reason"],
+                    {
+                        **details,
+                        "model_request_id": request_id,
+                        "purpose": (call or {}).get("purpose"),
+                    },
+                )
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
 
@@ -1062,14 +1357,21 @@ async def forward_responses(request: Request):
 
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]
-                call.update(observed_model=observed, model_identity_verified=matches)
                 response_id = response.get("id")
+                if call.get("provider_response_id") and response_id != call["provider_response_id"]:
+                    raise ModelGatewayContractError(
+                        "model_response_identity_conflict", "Original response identity changed"
+                    )
+                call.update(observed_model=observed, model_identity_verified=matches)
                 if (
                     isinstance(response_id, str)
+                    and response_id
                     and len(response_id) <= 256
                     and response_id.isprintable()
                 ):
                     call["provider_response_id"] = response_id
+                if response.get("status") in _TERMINAL_STATES:
+                    call["termination_reason"] = termination_reason(response)
                 call["duration_ms"] = round((time.monotonic() - attempt_started) * 1000, 1)
 
             await anyio.to_thread.run_sync(lambda: store.update(binding.run_id, record))
@@ -1280,7 +1582,19 @@ async def forward_responses(request: Request):
                 raise
             except (httpx.HTTPError, UnicodeDecodeError, OSError):
                 upstream_error = ""
-            await record_failure(slot_failure, upstream_error=upstream_error)
+            rejection_code = None
+            if route.gateway_kind == "market" and upstream.status_code in {422, 429}:
+                try:
+                    envelope = strict_json_loads(upstream.content)
+                except (ValueError, UnicodeDecodeError):
+                    envelope = None
+                detail = envelope.get("detail") if isinstance(envelope, dict) else None
+                code = detail.get("code") if isinstance(detail, dict) else None
+                if code in (MODEL_CONTEXT_LIMIT, MODEL_QUOTA_EXHAUSTED, MODEL_SCHEMA_REJECTED):
+                    rejection_code = code
+            await record_failure(
+                slot_failure, upstream_error=upstream_error, rejection_code=rejection_code
+            )
             # Explicit rejection has no generated completion. A 5xx/408 can
             # hide a started model request and remains unresolved, without replay.
             definite = (
@@ -1302,7 +1616,15 @@ async def forward_responses(request: Request):
             retry_after = (
                 _retry_after_seconds(upstream.headers) if upstream.status_code == 429 else None
             )
-            if upstream.status_code == 429 and attempt < 3:
+            quota_exhausted = rejection_code == MODEL_QUOTA_EXHAUSTED
+            can_change_route = route_index + 1 < len(routes) and _portable_fallback_body(
+                requested_body
+            )
+            if (
+                upstream.status_code == 429
+                and attempt < 3
+                and (not quota_exhausted or can_change_route)
+            ):
                 delay = retry_delay(attempt, upstream.headers.get("retry-after"))
                 if request_remaining(deadline) > delay:
                     cleanup_deadline = time.monotonic() + model_phase_timeout_seconds("cleanup")
@@ -1320,6 +1642,7 @@ async def forward_responses(request: Request):
                     "error": {
                         "message": "Qualified model gateway request failed",
                         "type": "upstream_error",
+                        **({"code": rejection_code} if rejection_code else {}),
                     }
                 },
                 status_code=upstream.status_code if definite else 502,
@@ -1331,7 +1654,7 @@ async def forward_responses(request: Request):
         slot_failure = None
         if not body.get("stream"):
             with anyio.fail_after(request_remaining(inference_deadline)):
-                response = json.loads(await upstream.aread())
+                response = strict_json_loads(await upstream.aread())
             await observe_identity(response)
             _validate_model_output(response)
             status = response.get("status")
@@ -1358,9 +1681,11 @@ async def forward_responses(request: Request):
                 lambda: store.authenticate(token, audience="model")
             )
             _remaining(current)
-            if status != "completed":
+            reason = termination_reason(response)
+            if status != "completed" or reason not in {"completed", "tool_calls"}:
                 error = ModelGatewayContractError(
-                    f"model_response_{status}", f"Gateway response ended as {status}"
+                    f"model_response_{status if status != 'completed' else reason}",
+                    f"Gateway response ended as {reason}",
                 )
                 await record_failure(error)
                 if any(item.get("type") == "function_call" for item in response.get("output", [])):
@@ -1378,6 +1703,9 @@ async def forward_responses(request: Request):
             hold_tools = False
             stream_phase = "event_shape"
             stream_frame = 0
+            sequenced: bool | None = None
+            last_sequence: int | None = None
+            last_digest = ""
             try:
                 # The stream closes on the same absolute clock that bounded
                 # the header wait; downstream slowness cannot extend it, and
@@ -1388,9 +1716,31 @@ async def forward_responses(request: Request):
                             continue
                         stream_frame += 1
                         stream_phase = "event_shape"
-                        payload = json.loads(event.data)
+                        if len(event.data.encode()) > route.max_request_bytes:
+                            raise ModelGatewayContractError(
+                                "model_event_too_large", "Model event exceeded its byte budget"
+                            )
+                        payload = strict_json_loads(event.data)
                         if not isinstance(payload, dict):
                             raise ValueError("Invalid model event")
+                        if sequenced is None:
+                            sequenced = "sequence_number" in payload
+                        if sequenced or "sequence_number" in payload:
+                            sequence = payload.get("sequence_number")
+                            digest = canonical_digest(payload)
+                            if not sequenced or type(sequence) is not int or sequence < 0:
+                                raise ModelGatewayContractError(
+                                    "model_event_sequence_invalid",
+                                    "Model event sequence is missing or invalid",
+                                )
+                            if sequence == last_sequence and digest == last_digest:
+                                continue
+                            if last_sequence is not None and sequence != last_sequence + 1:
+                                raise ModelGatewayContractError(
+                                    "model_event_sequence_conflict",
+                                    "Model event is conflicting, missing or out of order",
+                                )
+                            last_sequence, last_digest = sequence, digest
                         stream_phase = "event_identity"
                         kind = payload.get("type", event.event)
                         if "response" in payload:
@@ -1418,6 +1768,8 @@ async def forward_responses(request: Request):
                                     "model_terminal_state_invalid",
                                     "Gateway terminal event does not match its response state",
                                 )
+                            if status == "completed" and hold_tools:
+                                held = _validated_tool_frames(held, response)
                             stream_phase = "settlement"
                             usage = response_usage(response)
                             await anyio.to_thread.run_sync(
@@ -1433,11 +1785,15 @@ async def forward_responses(request: Request):
                             if usage is None:
                                 raise ModelReservationError("Gateway stream omitted verified usage")
                             terminal = True
-                            completed = status == "completed"
+                            reason = termination_reason(response)
+                            completed = status == "completed" and reason in {
+                                "completed",
+                                "tool_calls",
+                            }
                             if not completed:
                                 error = ModelGatewayContractError(
-                                    f"model_response_{status}",
-                                    f"Gateway response ended as {status}",
+                                    f"model_response_{status if status != 'completed' else reason}",
+                                    f"Gateway response ended as {reason}",
                                 )
                                 await record_failure(error, output_started=output_visible)
                                 if any(

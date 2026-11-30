@@ -7,14 +7,21 @@ can only review the frozen candidate; the existing runtime owns compensation.
 from __future__ import annotations
 
 import copy
+import math
+import re
 import time
 from typing import Any
 
+from app.application.agent_runtime.goal_review_segments import (
+    review_input_identity as review_input_identity,
+)
+from app.application.agent_runtime.goal_review_segments import validate_saved_review_segments
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     VERIFIER_VERSION,
     verification_reserve,
 )
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import (
     GOAL_PROTOCOL,
     REPAIRABLE_GOAL_REVIEW_ERRORS,
@@ -47,6 +54,100 @@ _RECOVERABLE = frozenset(
 )
 
 
+_REFERENCE_PREFIX = re.compile(r"^\[原文消息 #[^\]]*\]\n?")
+_LANGUAGE_MENTION = re.compile(
+    r"英文|英语|中文|汉语|简体|繁体|日文|日语|韩文|韩语|德文|德语|法文|法语|"
+    r"西班牙文|西班牙语|俄文|俄语|葡萄牙语|English|Chinese|Japanese|Korean|German|"
+    r"French|Spanish|Russian|Portuguese",
+    re.IGNORECASE,
+)
+_REVISION_CUE = re.compile(
+    r"(?:再|更)(?:正式|简洁|详细|礼貌|专业|口语|生动)"
+    r"|(?:润色|重写|改写|缩写|扩写|调整|修改|补充|完善)"
+    r"(?:一下|一遍)?(?:这封|该|上述|上一版|这个)?(?:邮件|正文|文案|回复|回答|内容|方案|措辞|语气|格式)",
+)
+
+
+def _dominant_script(text: str) -> str:
+    cjk = len(re.findall(r"[\u3400-\u9fff]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    if cjk >= 8 and cjk * 4 >= latin:
+        return "zh"
+    if latin >= 40 and latin * 4 >= cjk:
+        return "en"
+    return ""
+
+
+def _established_language(request: dict[str, Any]) -> str:
+    if _LANGUAGE_MENTION.search(str(request.get("text") or "")):
+        return ""
+    for row in reversed(request.get("history") or []):
+        if isinstance(row, dict) and row.get("role") == "assistant":
+            content = _REFERENCE_PREFIX.sub("", str(row.get("content") or ""))
+            if script := _dominant_script(content):
+                return script
+    return ""
+
+
+def language_continuity_feedback(request: dict[str, Any], response: str) -> str:
+    """Reject a revised deliverable that silently switches its established language."""
+    if not _REVISION_CUE.search(str(request.get("text") or "")):
+        return ""
+    expected = _established_language(request)
+    actual = _dominant_script(response)
+    if not expected or not actual or expected == actual:
+        return ""
+    name = "英文" if expected == "en" else "中文"
+    return f"上一版成稿使用{name}，本轮未要求更换成稿语言；请沿用{name}重写完整成稿。"
+
+
+def verbatim_blocks(text: str) -> list[str]:
+    lines = text.splitlines(keepends=True)
+    stride = max(1, math.ceil(len(lines) / 128))
+    blocks = []
+    for start in range(0, len(lines), stride):
+        block = "".join(lines[start : start + stride]).strip()
+        for offset in range(0, len(block), 4000):
+            if bounded := block[offset : offset + 4000].strip():
+                blocks.append(bounded)
+    return blocks
+
+
+def file_citation_catalogue(
+    file_evidence: dict[str, dict[str, Any]],
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, tuple[str, str]],
+]:
+    documents = {}
+    sources: dict[str, tuple[str, str]] = {}
+    for identity, source in file_evidence.items():
+        blocks = {}
+        for block in verbatim_blocks(source["text"]):
+            block_id = f"s{len(sources) + 1}"
+            sources[block_id] = (identity, block)
+            blocks[block_id] = block
+        documents[identity] = {key: value for key, value in source.items() if key != "text"}
+        documents[identity]["blocks"] = blocks
+    return documents, sources
+
+
+def resolve_file_citations(
+    review: dict[str, Any],
+    sources: dict[str, tuple[str, str]],
+    responses: dict[str, str],
+) -> None:
+    for goal in review["goals"]:
+        if "file_citations" in goal:
+            for cite in goal["file_citations"]:
+                identity, source = sources[cite.pop("source_block_id")]
+                cite.update(
+                    evidence_id=identity,
+                    source_excerpt=source,
+                    response_excerpt=responses[cite.pop("response_block_id")],
+                )
+
+
 def current_review_inputs(
     binding: Any,
     contract: dict[str, Any],
@@ -67,17 +168,6 @@ def current_review_inputs(
         )
     except AgentRuntimeContractError:
         return False
-
-
-def review_input_identity(source: dict[str, Any]) -> dict[str, Any]:
-    """Keep legacy no-tree checkpoints stable; a tree adds its exact version/bindings."""
-    keys = ("goal_digest", "evidence_digest", "response_digest")
-    return {
-        **{key: source.get(key) for key in keys},
-        **(
-            {"hierarchy_digest": source["hierarchy_digest"]} if "hierarchy_digest" in source else {}
-        ),
-    }
 
 
 def review_repair_checkpoint(
@@ -267,7 +357,7 @@ def resumable_verification(
         or (respect_backoff and float(job.get("next_attempt_at") or 0) > current_time)
         or model_unsettled(metadata)
         or run.metadata.get("non_retryable")
-        or run.status in {"completed", "cancelled", "paused", "rejected", "failed"}
+        or run.status in AGENT_TERMINAL_STATES | {"paused"}
         or not isinstance(job.get("output"), str)
     ):
         return False
@@ -292,7 +382,7 @@ def compensable_verification(run: Any, rows: list[dict]) -> bool:
         or not isinstance(report.get("review"), dict)
         or model_unsettled(metadata)
         or run.metadata.get("non_retryable")
-        or run.status in {"completed", "cancelled", "paused", "rejected", "failed", "waiting_user"}
+        or run.status in AGENT_TERMINAL_STATES | {"paused", "waiting_user"}
         or not isinstance(job.get("output"), str)
         or (metadata.get("verification_budget") and verification_reserve(metadata)[0] <= 0)
         or any(
@@ -364,6 +454,8 @@ def begin_verification(
             job["progress"] = copy.deepcopy(previous["progress"])
         if same and "review_repair" in previous:
             job["review_repair"] = copy.deepcopy(previous["review_repair"])
+        if same and "review_segments" in previous:
+            job["review_segments"] = copy.deepcopy(previous["review_segments"])
         run.metadata[JOB_KEY] = job
         metadata["active_phase"] = "verification"
         store._validate_current(run, metadata, generation)
@@ -402,7 +494,7 @@ def save_verification_progress(
             or job.get("job_id") != job_id
             or job.get("generation") != generation
             or job.get("state") != "running"
-            or run.status in {"cancelled", "paused", "completed", "rejected"}
+            or run.status in AGENT_TERMINAL_STATES | {"paused"}
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验执行权或控制状态已变化")
         if (
@@ -412,9 +504,13 @@ def save_verification_progress(
             raise XiaoxBindingError("goal_verification_changed", "核验请求前原目标或证据已变化")
         # This is only an observation. It neither extends a deadline nor
         # publishes a verdict; completion rechecks live authority and evidence.
+        if isinstance(progress.get("review_segments"), dict):
+            validate_saved_review_segments(job, metadata, progress["review_segments"])
         job["progress"] = copy.deepcopy(progress)
         if isinstance(progress.get("review_repair"), dict):
             job["review_repair"] = copy.deepcopy(progress["review_repair"])
+        if isinstance(progress.get("review_segments"), dict):
+            job["review_segments"] = copy.deepcopy(progress["review_segments"])
         job["observed_at"] = time.time()
 
     store.update(run_id, save)

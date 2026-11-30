@@ -120,6 +120,8 @@ def gateway(tmp_path, monkeypatch):
     app = FastAPI()
     app.state.xiaox_binding_store = store
     app.state.xiaox_model_route = route
+    # Synthetic admission port; policy tests independently read full local evidence.
+    app.state.xiaox_require_model_capabilities = lambda _route, _required: None
     app.state.xiaox_run_id = store.run.run_id
     app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
         transport=httpx.MockTransport(handler),

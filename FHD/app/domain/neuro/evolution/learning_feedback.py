@@ -5,7 +5,7 @@
 - task_outcome：任务成败
 - sla_hit：软 SLA 命中
 
-统一 reward 写入 routing_decisions.jsonl，供 OnlineLearner / Evolution 消费。
+统一 reward 写入宿主 SQL，供 OnlineLearner / Evolution 消费。
 意图标签变更仍走离线蒸馏 + canary。
 """
 
@@ -52,12 +52,12 @@ class FeedbackEvent:
 
 
 def record_learning_feedback(event: FeedbackEvent) -> dict[str, Any]:
-    """把反馈落到 routing_decisions.jsonl（策略学习通道）。"""
+    """Persist the observation; user assertions alone are not verified labels."""
     tid = event.trace_id or uuid.uuid4().hex[:16]
     reward = event.reward()
     sla = bool(event.sla_hit) if event.sla_hit is not None else bool(event.success)
     try:
-        append_routing_decision(
+        result = append_routing_decision(
             trace_id=tid,
             features=list(event.features or []),
             action=str(event.processor or "conscious"),
@@ -76,7 +76,7 @@ def record_learning_feedback(event: FeedbackEvent) -> dict[str, Any]:
                 "online_label_update": False,  # 明确：不在线改分类器标签
             },
         )
-        return {"ok": True, "trace_id": tid, "reward": reward}
+        return {**result, "trace_id": tid, "reward": reward}
     except RECOVERABLE_ERRORS:
         logger.debug("record_learning_feedback failed", exc_info=True)
         return {"ok": False, "trace_id": tid, "reward": reward}
@@ -129,15 +129,16 @@ def record_task_outcome(
 def maybe_trigger_online_learner() -> dict[str, Any]:
     """窗口够大时触发策略增量更新（不碰意图分类器）。"""
     try:
-        from app.neuro_bus.routing.online_learner import OnlineLearner
+        from app.application.neuro_learning import run_learning_tick
 
-        learner = OnlineLearner()
-        # OnlineLearner 窗口在实例内；生产侧由路由路径喂样本。
-        # 这里提供显式钩子：若外部环境注入了共享 learner 再更新。
-        if hasattr(learner, "should_update") and learner.should_update():
-            version = learner.update_policy()
-            return {"updated": bool(version), "version": version}
-        return {"updated": False, "version": None, "reason": "below_threshold"}
-    except RECOVERABLE_ERRORS:
+        return run_learning_tick()
+    except RECOVERABLE_ERRORS as exc:
         logger.debug("maybe_trigger_online_learner failed", exc_info=True)
-        return {"updated": False, "version": None, "reason": "error"}
+        return {
+            "updated": False,
+            "version": None,
+            "reason": "error",
+            "status": "error",
+            "error": type(exc).__name__,
+            "backlog": None,
+        }

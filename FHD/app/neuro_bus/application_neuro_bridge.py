@@ -209,9 +209,12 @@ def neuro_notify_intent_resolved(user_id: str, intent_result: dict[str, Any]) ->
 def neuro_notify_ai_model_roundtrip(
     *,
     model: str,
-    latency_ms: float,
+    latency_ms: float | None,
     token_count: int = 0,
     user_id: str = "",
+    request_id: str = "",
+    run_id: str = "",
+    provider_id: str = "",
 ) -> None:
     """Services 层完成一次主模型推理后可选调用（轻量）。"""
     if not _stack_on():
@@ -220,10 +223,13 @@ def neuro_notify_ai_model_roundtrip(
         from app.neuro_bus.domains.ai_service_domain import get_ai_service_domain
 
         get_ai_service_domain().emit_ai_completed(
-            request_id=str(uuid.uuid4()),
+            request_id=request_id or str(uuid.uuid4()),
             model=model,
             latency_ms=latency_ms,
             token_count=token_count,
+            run_id=run_id,
+            user_id=user_id,
+            provider_id=provider_id,
         )
     except RECOVERABLE_ERRORS:
         logger.debug("neuro_notify_ai_model_roundtrip skipped", exc_info=True)

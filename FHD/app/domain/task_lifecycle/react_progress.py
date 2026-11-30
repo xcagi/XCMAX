@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest, goal_answers
 from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
 from app.domain.task_lifecycle.goal_review_models import GoalReview
+from app.domain.task_lifecycle.hierarchy import hierarchy_identity
 
 CONTROL_KEY = "react_progress"
 STRATEGIES = ("native_repair", "tool_constraint", "context_repair")
@@ -147,14 +148,18 @@ def receipt_facts(rows: list[dict[str, Any]]) -> list[str]:
 
 
 def input_revision(run: Any) -> str:
-    """A new answer, frozen goal or authority change can legitimately reopen review."""
-    return canonical_digest(
-        {
-            "goal": run.metadata.get("runtime_goal_digest"),
-            "answers": goal_answers(run),
-            "authority": (run.metadata.get("xiaox_runtime") or {}).get("identity_digest"),
-        }
-    )
+    """Host inputs, including the committed tree, can legitimately reopen review."""
+    metadata = run.metadata.get("xiaox_runtime") or {}
+    revision = {
+        "goal": run.metadata.get("runtime_goal_digest"),
+        "answers": goal_answers(run),
+        "authority": metadata.get("identity_digest"),
+    }
+    if "runtime_hierarchy" in run.metadata:
+        # Only the tree read from the original SQL run is an input revision.
+        # Call aliases cannot reopen review; receipt_facts owns business progress.
+        revision["hierarchy_digest"] = hierarchy_identity(run.metadata["runtime_hierarchy"])
+    return canonical_digest(revision)
 
 
 def requires_actions(state: dict[str, Any]) -> bool:

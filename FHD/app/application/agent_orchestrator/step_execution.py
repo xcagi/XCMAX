@@ -194,6 +194,7 @@ class StepExecution:
             verify_step_result(run=run, step=observed_step, call=prior, context=context)
             restore_verified_artifacts(run, step, prior, self.attach_artifacts)
             self._record_verification(run, step, prior)
+            self._observe_receipt(run, step, prior)
             blocked = step_verification_blocked(run, step)
             if not blocked and not preview_resume:
                 node_outputs[step.node_id] = verified_step_output(run, step)
@@ -360,16 +361,20 @@ class StepExecution:
         # independent report gates graph progress and the final run status.
         bind_execution_receipt(tool_call)
         project_verification(run)
+        # Persist collection intent with the original receipt. A crash or a
+        # failed observer resumes collection, never the committed tool call.
+        run.metadata["observation_recovery_pending"] = True
+        tool_call.metadata["observation_pending"] = True
         self.repository.save(run)
         verify_step_result(run=run, step=step, call=tool_call, context=ctx)
         restore_verified_artifacts(run, step, tool_call, self.attach_artifacts)
         self._record_verification(run, step, tool_call)
+        observation = self._observe_receipt(run, step, tool_call)
         self.repository.save(run)
         if step_verification_blocked(run, step):
             return
         projected = verified_step_output(run, step)
         success = projected.get("success") is True
-        observation = self.observe(run, step, tool_call=tool_call, success=success)
         event_data = self._trace(run, step, ctx, tool_call, spec, execution_status)
         event_data["observation_id"] = observation.get("observation_id")
         if success:
@@ -398,6 +403,41 @@ class StepExecution:
             {**event_data, "error": step.error, "reason": step.error},
         )
         self.repository.save(run)
+
+    def _observe_receipt(self, run: AgentRun, step: AgentStep, call: ToolCall) -> dict[str, Any]:
+        """Observe a settled receipt without converting telemetry failure into a retry."""
+        run.metadata["observation_recovery_pending"] = True
+        call.metadata["observation_pending"] = True
+        # The observer may exit the process. Commit the independent verdict and
+        # pending collection together before entering that optional boundary.
+        self.repository.save(run)
+        try:
+            observation = self.observe(
+                run,
+                step,
+                tool_call=call,
+                success=verified_step_output(run, step).get("success") is True,
+            )
+            if not isinstance(observation, dict) or not observation.get("observation_id"):
+                raise ValueError("observation_receipt_missing")
+        except BOUNDARY_ERRORS as exc:
+            # Plugin observers are an isolation boundary; details may contain
+            # customer output or credentials. The original receipt is durable.
+            logger.warning("tool observation deferred: %s", type(exc).__name__)
+            run.add_event(
+                "observation.deferred",
+                "原工具回执已保留，等待只读补采观察",
+                {
+                    "step_id": step.step_id,
+                    "call_id": call.call_id,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            return {}
+        call.metadata.pop("observation_pending", None)
+        if not any(item.metadata.get("observation_pending") for item in run.tool_calls):
+            run.metadata.pop("observation_recovery_pending", None)
+        return observation
 
     def _execute_call(
         self,

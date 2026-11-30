@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from typing import Protocol, cast
 
+from app.application.agent_orchestrator.run_events import events_after, sequence_run_events
 from app.application.agent_orchestrator.run_models import (
     AgentRun,
     RunContextScope,
@@ -188,6 +189,7 @@ class InMemoryAgentRunRepository:
             )
 
             record_state_transition(run, previous, requested_status=requested_status)
+            sequence_run_events(run)
             run.touch()
             self._runs[run.run_id] = copy.deepcopy(run)
             key = self._task_key(
@@ -454,15 +456,7 @@ class InMemoryAgentRunRepository:
 
     def list_events(self, run_id: str, *, after_event_id: str | None = None) -> list[RunEvent]:
         run = self.get(run_id)
-        if run is None:
-            return []
-        events = run.events
-        if after_event_id:
-            for idx, event in enumerate(events):
-                if event.event_id == after_event_id:
-                    events = events[idx + 1 :]
-                    break
-        return [copy.deepcopy(event) for event in events]
+        return events_after(run_id, run.events if run else [], after_event_id)
 
     def clear(self) -> None:
         with self._lock:

@@ -78,6 +78,14 @@ def _llm_call_signature(call: LLMCall) -> tuple[Any, ...]:
 def _llm_call_from_trace(trace: dict[str, Any]) -> LLMCall | None:
     from app.infrastructure.billing.model_usage import estimate_llm_cost_units
 
+    if (
+        trace.get("protocol") == "xcagi.call-receipt.v1"
+        and trace.get("source") == "agent_runs.model_observation"
+        and trace.get("display_only") is True
+    ):
+        # Public readback is not another physical request. Its original gateway
+        # already reserved and settled usage in the authoritative SQL ledger.
+        return None
     provider_id = str(trace.get("provider_id") or trace.get("providerId") or "").strip()
     provider = str(
         trace.get("provider")

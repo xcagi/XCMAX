@@ -11,6 +11,7 @@ from app.domain.task_lifecycle.react_progress import (
     CONTROL_KEY,
     admit_turn,
     ensure_control,
+    input_revision,
     note_no_progress,
     output_channel,
     receipt_facts,
@@ -136,6 +137,63 @@ def test_new_receipt_followed_by_internal_envelope_requests_reply_before_another
     )
 
 
+def test_alias_receipts_do_not_make_an_unchanged_pending_tree_progress(setup_runtime):
+    from app.domain.task_lifecycle.hierarchy import revise_hierarchy
+
+    invoke, _ = setup_runtime
+    original = {**receipt(), "goal_node_id": "query", "hierarchy_plan_version": 1}
+    store = Store(rows=[original])
+    store.run.metadata["runtime_hierarchy"] = revise_hierarchy(
+        None,
+        {
+            "expected_version": 0,
+            "parent_node_id": "root",
+            "reason": "先核对已有事实，再细化原剩余目标",
+            "nodes": [
+                {
+                    "node_id": "query",
+                    "goal": "查询原业务事实",
+                    "kind": "atomic",
+                    "covers": ["original"],
+                    "capability": {
+                        "tool_id": "sales",
+                        "action": "query",
+                        "schema_digest": "a" * 64,
+                    },
+                },
+                {
+                    "node_id": "pending",
+                    "goal": "核对原交付缺口",
+                    "kind": "composite",
+                    "covers": ["original"],
+                },
+            ],
+        },
+        original_goal=store.run.message,
+        calls={},
+    )
+
+    class Aliasing(Transport):
+        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
+            alias = copy.deepcopy(original)
+            alias["call_id"] = f"alias-{len(self.inputs)}"
+            store.rows.append(alias)
+            self.events = completed(f"第 {len(self.inputs)} 次宣称完成，但未细化原任务。")
+            async for value in super().stream_turn(
+                text, goal_feedback=goal_feedback, output_schema=output_schema
+            ):
+                yield value
+
+    transport = Aliasing(store)
+    result = asyncio.run(invoke(store, transport))
+    assert result["error_code"] == "react_no_progress_exhausted"
+    assert not result["ok"] and len(transport.inputs) <= 6
+    events = [event.event_type for event in store.run.events]
+    assert events.count("runtime.hierarchy.pending") == 1
+    assert "runtime.goal.verification.started" not in events
+    assert receipt_facts(store.rows) == receipt_facts([original])
+
+
 def test_revised_reply_candidates_remain_eligible_beyond_three_turns_within_original_budget(
     setup_runtime,
 ):
@@ -163,6 +221,37 @@ def test_revised_reply_candidates_remain_eligible_beyond_three_turns_within_orig
     state = store.run.metadata["xiaox_runtime"][CONTROL_KEY]
     assert state["execution_turns"] == 1 and state["repair_turns"] == 3
     assert state["no_progress"] == 0
+
+
+@pytest.mark.parametrize("kind", ["read", "write"])
+def test_reworded_business_claims_without_new_evidence_use_existing_loop_recovery(
+    setup_runtime, kind
+):
+    from tests.fixtures.xiaox_goal_review import goal, review
+
+    invoke, _ = setup_runtime
+    store = Store()
+    store.review_kind = kind
+    store.reviews = [
+        review(goal(store.run.message, kind=kind, status="unmet", evidence_ids=[]))
+    ] * 10
+
+    class Rewording(Transport):
+        async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
+            self.events = completed(f"已完成原业务操作，第 {len(self.inputs) + 1} 次说明。")
+            async for value in super().stream_turn(
+                text, goal_feedback=goal_feedback, output_schema=output_schema
+            ):
+                yield value
+
+    transport = Rewording(store)
+    result = asyncio.run(invoke(store, transport, completion_mode="business"))
+    events = [item.event_type for item in store.run.events]
+    assert events.count("runtime.goal.verification.started") == 1
+    assert events.count("runtime.recovery.strategy_changed") == 2
+    assert len(transport.inputs) == 4 and store.rows == []
+    assert result["error_code"] == "react_no_progress_exhausted"
+    assert not result["ok"] and not result["business_completed"]
 
 
 def test_repair_exhaustion_creates_no_extra_dispatch_intent(setup_runtime):
@@ -274,6 +363,119 @@ def test_review_signature_accepts_revised_reply_original_answers_and_goal_revisi
     before = review_signature(run, [], "已完成")
     run.metadata["runtime_goal_digest"] = "changed-by-host"
     assert review_signature(run, [], "已完成") != before
+
+
+def test_committed_hierarchy_changes_review_identity_without_replenishing_sql_budget(trusted_actor):
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_runtime.verification_budget import initialize_verification_budget
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from tests.test_application.test_xiaox_binding import make_binding
+
+    actor = trusted_actor()
+    store, run, grant = make_binding(actor)
+    generation = grant.binding.metadata["generation"]
+
+    def checkpoint(current, metadata):
+        initialize_verification_budget(
+            current, metadata, context_window=1000, max_model_calls=24, total_seconds=60
+        )
+        ensure_control(metadata, 24)
+        admit_turn(metadata)
+        note_no_progress(current, metadata, [], "reply")
+        admit_turn(metadata)
+        metadata["goal_format_retry_used"] = True
+
+    before = store.update(run.run_id, checkpoint, generation=generation)
+    original_revision = input_revision(before.run)
+    original_signature = review_signature(before.run, [], "同一候选回复")
+    claimed = copy.deepcopy(before.run)
+    claimed.add_event("runtime.model.message", data={"hierarchy_digest": "model-claimed-only"})
+    assert input_revision(claimed) == original_revision
+
+    proposal = {
+        "expected_version": 0,
+        "parent_node_id": "root",
+        "reason": "细化原目标",
+        "nodes": [
+            {
+                "node_id": "research",
+                "goal": "核对原任务事实",
+                "kind": "composite",
+                "covers": ["original"],
+            }
+        ],
+    }
+    first = store.revise_hierarchy(run.run_id, proposal, generation=generation)
+    assert input_revision(first.run) != original_revision
+    assert review_signature(first.run, [], "同一候选回复") != original_signature
+    refined = {
+        "expected_version": 1,
+        "parent_node_id": "research",
+        "reason": "细化原未执行子目标",
+        "nodes": [
+            {
+                "node_id": "detail",
+                "goal": "准备核验所需明细",
+                "kind": "composite",
+                "covers": ["original"],
+            }
+        ],
+    }
+    second = store.revise_hierarchy(run.run_id, refined, generation=generation)
+    assert input_revision(second.run) != input_revision(first.run)
+    replay = store.revise_hierarchy(run.run_id, refined, generation=generation)
+    assert input_revision(replay.run) == input_revision(second.run)
+    assert receipt_facts([]) == second.metadata[CONTROL_KEY]["facts"] == []
+    for saved in (first, second, replay):
+        assert saved.metadata[CONTROL_KEY] == before.metadata[CONTROL_KEY]
+        assert saved.metadata["verification_budget"] == before.metadata["verification_budget"]
+        assert saved.metadata["goal_format_retry_used"] is True
+        assert saved.metadata.get("model_requests") == before.metadata.get("model_requests")
+    store.close(run.run_id, "waiting_user", generation=generation)
+    reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
+    resumed = reopened.create(run.run_id).binding
+    assert input_revision(resumed.run) == input_revision(second.run)
+    assert ensure_control(resumed.metadata, 1000) == before.metadata[CONTROL_KEY]
+    assert resumed.metadata["verification_budget"] == before.metadata["verification_budget"]
+    leaf = {
+        "expected_version": 2,
+        "parent_node_id": "detail",
+        "reason": "准备原子查询",
+        "nodes": [
+            {
+                "node_id": "query",
+                "goal": "查询原明细",
+                "kind": "atomic",
+                "covers": ["original"],
+                "capability": {"tool_id": "sales", "action": "query", "schema_digest": "a" * 64},
+            }
+        ],
+    }
+    reopened.revise_hierarchy(run.run_id, leaf, generation=resumed.metadata["generation"])
+    arguments = {
+        "tool_id": "sales",
+        "action": "query",
+        "params": {"period": "2026-11"},
+        "read_only": True,
+        "goal_node_id": "query",
+        "schema_digest": "a" * 64,
+        "generation": resumed.metadata["generation"],
+    }
+    _, created = reopened.claim_call(run.run_id, "original", **arguments)
+    assert created
+    before_alias = reopened.get(run.run_id).run
+    _, created = reopened.claim_call(run.run_id, "new-id-for-original", **arguments)
+    assert not created
+    after_alias = reopened.get(run.run_id).run
+    assert input_revision(after_alias) == input_revision(before_alias)
+    assert review_signature(after_alias, [], "原候选") == review_signature(
+        before_alias, [], "原候选"
+    )
+    assert after_alias.metadata["xiaox_runtime"][CONTROL_KEY] == before.metadata[CONTROL_KEY]
+    assert (
+        after_alias.metadata["xiaox_runtime"]["verification_budget"]
+        == before.metadata["verification_budget"]
+    )
 
 
 @pytest.mark.parametrize(

@@ -308,6 +308,58 @@ describe('useAgentRunEvents', () => {
     expect(removeTask).toHaveBeenCalledWith('agent_run_plain')
   })
 
+  it('resynchronizes an expired cursor from the original snapshot without replaying historical notifications', async () => {
+    const mutation = (id: string) => ({ event_id: id, run_id: 'original', event_type: 'tool.completed', data: { tool_id: 'document_template', action: 'update' } })
+    agentRunsApiMock.listEvents.mockResolvedValueOnce({ data: [{ event_id: 'lost', run_id: 'original', event_type: 'tool.started' }] })
+    const sync = useAgentRunEventSync({ upsertTask: vi.fn() })
+    await sync.syncAgentRunEvents('original')
+    const snapshot = { run_id: 'original', status: 'running', user_id: 'owner', message: 'Original', events: [mutation('baseline')] }
+    agentRunsApiMock.getRun.mockResolvedValue({ data: snapshot })
+    agentRunsApiMock.listEvents.mockRejectedValueOnce({ status: 409, data: { error_code: 'observation_cursor_expired' } })
+      .mockResolvedValueOnce({ data: [mutation('new')] })
+    const notified = vi.fn()
+    window.addEventListener('xcagi:templates-updated', notified)
+    try {
+      await sync.syncAgentRunEvents('original')
+      expect(agentRunsApiMock.listEvents).toHaveBeenNthCalledWith(2, 'original', { after_event_id: 'lost' })
+      expect(agentRunsApiMock.listEvents).toHaveBeenNthCalledWith(3, 'original', { after_event_id: 'baseline' })
+      expect(notified).toHaveBeenCalledOnce()
+    } finally { window.removeEventListener('xcagi:templates-updated', notified) }
+  })
+
+  it.each(['generation', 'account'])('discards the resync snapshot when its %s changes', async change => {
+    agentRunsApiMock.listEvents.mockResolvedValueOnce({ data: [{ event_id: 'lost', run_id: 'original', event_type: 'tool.started' }] })
+    const upsertTask = vi.fn(), sync = useAgentRunEventSync({ upsertTask })
+    await sync.syncAgentRunEvents('original')
+    upsertTask.mockClear()
+    let current = true
+    agentRunsApiMock.getRun.mockResolvedValueOnce({ data: undefined }).mockImplementationOnce(async () => {
+      if (change === 'generation') current = false
+      else setRuntimeTenantStorageScopeInput({ tenantId: 1, localUserId: 2 })
+      return { data: { run_id: 'original', status: 'completed', events: [] } }
+    })
+    agentRunsApiMock.listEvents.mockRejectedValueOnce({ status: 409, data: { error_code: 'observation_cursor_expired' } })
+    await sync.syncAgentRunEvents('original', '', () => current)
+    expect(agentRunsApiMock.listEvents).toHaveBeenCalledTimes(2)
+    expect(upsertTask).not.toHaveBeenCalled()
+  })
+
+  it('keeps the newer resync snapshot when the earlier status read finishes late', async () => {
+    agentRunsApiMock.listEvents.mockResolvedValueOnce({ data: [{ event_id: 'lost', run_id: 'original', event_type: 'tool.started' }] })
+    const upsertTask = vi.fn(), sync = useAgentRunEventSync({ upsertTask })
+    await sync.syncAgentRunEvents('original')
+    let resolveOld!: (value: unknown) => void
+    agentRunsApiMock.getRun.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+      .mockResolvedValueOnce({ data: { run_id: 'original', status: 'cancelled', message: 'Original', events: [] } })
+    agentRunsApiMock.listEvents.mockRejectedValueOnce({ status: 409, data: { error_code: 'observation_cursor_expired' } })
+      .mockResolvedValueOnce({ data: [] })
+    const pending = sync.syncAgentRunEvents('original')
+    await vi.waitFor(() => expect(upsertTask).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'cancelled' })))
+    resolveOld({ data: { run_id: 'original', status: 'running', message: 'Old' } })
+    await pending
+    expect(upsertTask).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'cancelled' }))
+  })
+
   it('skips task panel upsert for single successful customers.query tool', async () => {
     agentRunsApiMock.listEvents.mockResolvedValueOnce({
       success: true,

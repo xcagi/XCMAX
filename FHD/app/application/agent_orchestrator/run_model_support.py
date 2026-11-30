@@ -185,6 +185,8 @@ def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_sw
             "started_at",
             "trace_id",
             "route_identity",
+            "receipt_scope",
+            "receipt_endpoint",
             "purpose",
             "reserved_units",
             "verification_job_id",
@@ -229,12 +231,14 @@ def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_sw
                     )
                 ):
                     raise ValueError("terminal model request receipt identity cannot change")
-            if (
-                "verification_response" in original
-                and "verification_response" in candidate
-                and (
-                    canonical_digest(original["verification_response"])
-                    != canonical_digest(candidate["verification_response"])
+            if any(
+                field in original
+                and field in candidate
+                and canonical_digest(original[field]) != canonical_digest(candidate[field])
+                for field in (
+                    "verification_response",
+                    "reconciled_response",
+                    "reconciled_rejection",
                 )
             ):
                 raise ValueError("terminal model request receipt response cannot change")

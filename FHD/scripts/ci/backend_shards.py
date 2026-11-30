@@ -136,16 +136,21 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
     if not files:
         raise ValueError("Empty backend test source inventory")
     configuration["conftests"] = dict(sorted(conftests.items()))
-    from scripts.ci.pr_test_scope import fingerprint, read_scope
+    from scripts.ci.pr_test_scope import MODSTORE, fingerprint, read_scope
 
-    scope = read_scope(root.parent)
+    modstore = root.as_posix().endswith("/" + MODSTORE)
+    lane = "modstore" if modstore else "backend"
+    scope = read_scope(root.parents[1] if modstore else root.parent)
     if scope is not None:
-        selected = scope["lanes"]["backend"]["tests"]
+        selected = scope["lanes"][lane]["tests"]
         if not selected or not set(selected) <= set(files):
             raise ValueError("PR scope contains missing or undiscoverable backend tests")
         configuration["pr_scope_sha256"] = fingerprint(scope)
+        configuration["pr_scope_lane"] = lane
         configuration["scope_measurement"] = scope["measurement"]
-        configuration["required_backend_nodes"] = scope["required_backend_nodes"]
+        configuration["required_backend_nodes"] = (
+            scope["required_backend_nodes"] if lane == "backend" else []
+        )
         files = {name: files[name] for name in selected}
     return configuration, dict(sorted(files.items()))
 

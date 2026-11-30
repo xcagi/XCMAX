@@ -16,6 +16,99 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
+RUNTIME_PRIVATE_KEYS = frozenset(
+    {
+        "runtime_context",
+        "runtime_current_request_key",
+        "goal_response",
+        "verification_feedback",
+        "runtime_goal_verification",
+        "runtime_goal_verification_task",
+        "verification_budget",
+        "verification_response",
+        "active_phase",
+        "execution_deadline_at",
+        "failure_reason",
+        "runtime_failure_reason",
+        "runtime_error",
+        "upstream_error",
+        "token_hashes",
+        "model_token",
+        "mcp_token",
+        "provider_token",
+        "route_token",
+        "credential",
+        "auth_token",
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "proof",
+        "secret",
+        "password",
+    }
+)
+
+
+def trusted_runtime_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    from app.infrastructure.auth.agent_mod_scope import _bound_actor
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    if not isinstance(raw, dict):
+        raise XiaoxBindingError("runtime_identity_required", "运行需要可信登录身份")
+    context = copy.deepcopy(raw)
+    actor = _bound_actor(context)
+    owner = str(actor.id)
+    if context.get("local_user_id") not in (None, "", actor.id, owner):
+        raise XiaoxBindingError("owner_changed", "会话持久用户与登录身份不一致")
+    conversation = str(context.get("conversation_id") or "")
+    session = str(context.get("session_id") or "")
+    if conversation and session and conversation != session:
+        raise XiaoxBindingError("conversation_changed", "会话标识不一致")
+    if (conversation or session) and (
+        type(context.get("_conversation_revision")) is not int
+        or context["_conversation_revision"] < 0
+    ):
+        raise XiaoxBindingError("conversation_changed", "会话缺少可信历史版本")
+    turn = context.get("turn_id")
+    if not isinstance(turn, str) or not turn.strip() or len(turn) > 160:
+        raise XiaoxBindingError("runtime_request_identity_required", "运行需要稳定的服务端请求标识")
+    # These are always supplied by the host's explicit factory arguments or
+    # qualified deployment configuration, never copied from request metadata.
+    for key in (
+        *(RUNTIME_PRIVATE_KEYS - {"runtime_context"}),
+        "expected_operations",
+        "runtime_expected_operations",
+        "frozen_plan",
+        "runtime_frozen_plan",
+        "runtime_goal_digest",
+        "runtime_goal_contract",
+        "runtime_hierarchy",
+        "goal_node_id",
+        "hierarchy_parent_node_id",
+        "hierarchy_plan_version",
+        "narrowed_allowed_actions",
+        "runtime_goal_verification",
+        "runtime_task_id",
+        "deadline_at",
+        "model_requests",
+        "admit_goal",
+        "runtime_goal_admission",
+        "start_paused",
+        "start_queued",
+        "runtime_config",
+        "runtime_authorized_model_routes",
+        "runtime_effective_model_route",
+        "authorized_model_routes",
+        "runtime_type",
+    ):
+        context.pop(key, None)
+    if "desktop_navigation" in context:
+        from app.infrastructure.xiaox.tools import desktop_navigation_items
+
+        context["desktop_navigation"] = desktop_navigation_items(context["desktop_navigation"])
+    return context, owner
+
 
 @dataclass(frozen=True)
 class RuntimeGoal:

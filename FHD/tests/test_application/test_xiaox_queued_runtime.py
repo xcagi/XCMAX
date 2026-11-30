@@ -300,6 +300,43 @@ def test_control_after_claim_does_not_let_generation_zero_start(runtime_entry, a
     assert state.calls == state.servers == []
 
 
+@pytest.mark.parametrize("status", ["succeeded", "failed", "timed_out"])
+def test_late_queue_failure_preserves_original_terminal_receipt(runtime_entry, monkeypatch, status):
+    from app.infrastructure.xiaox import queued_runtime
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    state = runtime_entry
+    run_id = create(state)
+    execution = state.queue.claim("late-worker", lease_seconds=120)
+    original = state.repository.get(run_id)
+    original.status = "running"
+    state.repository.save(original)
+    original.status = status
+    original.error = "original terminal evidence"
+    original.final_output["xiaox_result"] = {
+        "run_id": run_id,
+        "execution_state": status,
+        "output": "original verified receipt",
+    }
+    key = original.metadata["_xiaox_queued_request"]["request_key"]
+    queued_runtime._return_queue_result(original, key, original.final_output["xiaox_result"])
+    state.repository.save(original)
+    original = state.repository.get(run_id)
+
+    def late_failure(*_args):
+        raise XiaoxBindingError("owner_changed", "late worker failure")
+
+    monkeypatch.setattr(queued_runtime, "_execute_queued_runtime", late_failure)
+    execute_queued_runtime(state.repository, execution, "late-worker")
+    saved = state.repository.get(run_id)
+    assert saved.status == original.status
+    assert saved.error == original.error
+    assert saved.final_output["xiaox_result"] == original.final_output["xiaox_result"]
+    assert saved.metadata["runtime_requests"] == original.metadata["runtime_requests"]
+    assert saved.metadata["_xiaox_queued_request"] == original.metadata["_xiaox_queued_request"]
+    assert state.calls == state.servers == []
+
+
 def test_revoked_actor_is_rechecked_before_starting_a_queued_runtime(runtime_entry):
     from app.db.models.user import Session as UserSession
 

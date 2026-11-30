@@ -32,9 +32,15 @@ from app.application.agent_orchestrator.worker_repository import (
     assert_shared_task_storage,
     lock_execution_claim,
 )
+from app.domain.task_lifecycle.adapters import (
+    AGENT_TERMINAL_STATES,
+    canonicalize,
+    execution_requeue_allowed,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
+    interrupted_queue_result,
     model_unsettled,
     withhold_runtime_output,
 )
@@ -108,42 +114,6 @@ def stage_queued_request(
     run.final_output["xiaox_result"] = copy.deepcopy(result)
     run.add_event("runtime.queued", "原任务已进入后台执行队列")
     return result
-
-
-def interrupted_queue_result(run: AgentRun, request_key: str) -> dict[str, Any] | None:
-    """Use the committed result only for the interrupted worker that owned this queue turn."""
-    pending = run.metadata.get("_xiaox_queued_request") or {}
-    binding = run.metadata.get("xiaox_runtime") or {}
-    requests = run.metadata.get("runtime_requests") or {}
-    generation = pending.get("generation")
-    worker_turn = pending.get("worker_turn_id")
-    if (
-        run.status != "blocked"
-        or pending.get("request_key") != request_key
-        or pending.get("state") != "queued"
-        or (requests.get(request_key) or {}).get("state") != "queued"
-        or type(generation) is not int
-        or binding.get("generation") != generation + 1
-        or binding.get("coordinator_active") is not False
-        or binding.get("revoked") is not True
-        or not isinstance(worker_turn, str)
-        or not worker_turn
-    ):
-        return None
-    worker_key = canonical_digest({"turn_id": worker_turn, "owner": run.user_id})
-    worker = requests.get(worker_key) or {}
-    result = run.final_output.get("xiaox_result")
-    if (
-        worker.get("state") == "interrupted"
-        and worker.get("turn_id") == worker_turn
-        and isinstance(result, dict)
-        and result.get("run_id") == run.run_id
-        and result.get("execution_state") == "unknown"
-        and result.get("reconciliation_required") is True
-        and result.get("ok") is False
-    ):
-        return copy.deepcopy(result)
-    return None
 
 
 def _return_queue_result(run: AgentRun, key: str, result: dict[str, Any]) -> None:
@@ -539,10 +509,6 @@ def enqueue_resume(
     """Publish a continuation and its queue row in the same host transaction."""
     from app.application.agent_orchestrator.task_models import task_from_run
     from app.db.models.agent import AgentTaskExecutionRecord
-    from app.domain.task_lifecycle.adapters import (
-        canonicalize,
-        execution_requeue_allowed,
-    )
     from app.domain.task_lifecycle.control import SessionBook
     from app.infrastructure.xiaox.receipt_projection import (
         stage_continuation_checkpoint,
@@ -806,21 +772,20 @@ def execute_queued_runtime(
     except XiaoxBindingError as exc:
         code, message = exc.code, str(exc)
         result = _failure(code, message, run_id=execution.run_id)
-        if code in {"paused", "cancelled"}:
-            result["execution_state"] = code
-        else:
-            result["execution_state"] = "blocked"
+        result["execution_state"] = code if code in {"paused", "cancelled"} else "blocked"
         if code == "reconciliation_required":
             result.update(execution_state="unknown", reconciliation_required=True)
 
         def blocked(run: AgentRun, metadata: dict[str, Any]) -> None:
-            if run.status not in {"paused", "cancelled", "completed", "rejected"}:
+            if run.status in AGENT_TERMINAL_STATES:
+                return
+            if run.status != "paused":
                 run.status = "blocked"
                 run.error = message
                 run.final_output["xiaox_result"] = copy.deepcopy(result)
-            pending = run.metadata.get("_xiaox_queued_request") or {}
-            if pending.get("request_key") in (run.metadata.get("runtime_requests") or {}):
-                _return_queue_result(run, pending["request_key"], result)
+            key = (run.metadata.get("_xiaox_queued_request") or {}).get("request_key", "")
+            if key in (run.metadata.get("runtime_requests") or {}):
+                _return_queue_result(run, key, result)
             if result.get("reconciliation_required"):
                 run.metadata.update(
                     non_retryable=True, recovery={"state": "manual_reconciliation_required"}

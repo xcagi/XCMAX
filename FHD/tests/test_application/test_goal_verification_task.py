@@ -59,6 +59,39 @@ def test_checkpoint_and_settled_progress_survive_a_new_sql_repository(review_tas
     assert recovered.metadata["runtime_goal_contract"] == original.metadata["runtime_goal_contract"]
 
 
+@pytest.mark.parametrize(
+    "run_status", ["completed", "succeeded", "failed", "timed_out", "cancelled", "rejected"]
+)
+@pytest.mark.parametrize("kind", ["resume", "compensate"])
+def test_canonical_terminal_run_cannot_reopen_review_or_business_repair(
+    review_task, run_status, kind
+):
+    state = review_task
+    if kind == "resume":
+        report = _review(state, status="unavailable", error_code="goal_verification_timeout")
+    else:
+        report = _review(state, status="needs_work")
+        report["review"]["goals"][0].update(status="unmet", evidence_ids=[])
+        report["report_digest"] = canonical_digest(
+            {key: value for key, value in report.items() if key != "report_digest"}
+        )
+    _finish(state, report)
+    observed = state.repository.get(state.run_id)
+
+    def decision(run):
+        return (
+            checkpoint.resumable_verification(run, [], respect_backoff=False)
+            if kind == "resume"
+            else checkpoint.compensable_verification(run, [])
+        )
+
+    assert decision(observed)
+    observed.status = run_status
+    saved = copy.deepcopy(observed)
+    assert not decision(observed)
+    assert observed == saved
+
+
 @pytest.mark.parametrize("control", ["cancel", "pause", "revoke_actor", "replace_generation"])
 def test_late_review_cannot_override_original_control_or_authority(review_task, control):
     from app.db.models.user import User
@@ -88,6 +121,26 @@ def test_late_review_cannot_override_original_control_or_authority(review_task, 
     assert after.metadata.get("runtime_goal_verification") is None
     assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
     assert after.status == before.status and after.status != "completed"
+
+
+@pytest.mark.parametrize("run_status", ["failed", "timed_out", "succeeded"])
+def test_late_progress_cannot_change_a_canonical_terminal_review_checkpoint(
+    review_task, run_status
+):
+    state = review_task
+    state.store.update(state.run_id, lambda run, _metadata: setattr(run, "status", run_status))
+    before = state.repository.get(state.run_id)
+    with pytest.raises(XiaoxBindingError):
+        checkpoint.save_verification_progress(
+            state.store,
+            state.run_id,
+            job_id=state.job["job_id"],
+            generation=state.generation,
+            progress={"state": "response_received", "response": {"id": "late-response"}},
+        )
+    after = state.repository.get(state.run_id)
+    assert after.metadata[JOB_KEY] == before.metadata[JOB_KEY]
+    assert after.status == before.status == run_status
 
 
 @pytest.mark.parametrize("review_task", ["conversation"], indirect=True)

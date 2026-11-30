@@ -417,6 +417,7 @@ raise SystemExit(99)
     assert child.returncode == 23, (child.stdout.decode(), child.stderr.decode())
     interrupted = repository.get(run.run_id)
     receipt = copy.deepcopy(interrupted.steps[0].to_dict())
+    original_call = copy.deepcopy(interrupted.tool_calls[0].to_dict())
     assert receipt["status"] == "completed"
     assert interrupted.steps[1].status == ("running" if crash_at == "next_tool" else "pending")
     checkpoint_thread = interrupted.metadata["checkpoint"]["thread_id"]
@@ -444,7 +445,47 @@ raise SystemExit(99)
         return {"success": True, "data": [{"id": 2}]}
 
     stored = _finish_with_startup(monkeypatch, repository, queue, execute, run.run_id)
-    assert stored.steps[0].to_dict() == receipt
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.observation_recovery import (
+        reconcile_pending_observations,
+    )
+
+    # The original execution stays byte-for-byte intact. Observation recovery
+    # may append its separate projection; validate that append before comparing.
+    reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    reconcile_pending_observations(repository=reopened)
+    stored = reopened.get(run.run_id)
+    preserved = stored.steps[0].to_dict()
+    observations = preserved["observations"]
+    assert observations[: len(receipt["observations"])] == receipt["observations"]
+    contract = original_call["metadata"]["verification_contract"]
+    assert contract["input_sha256"] == canonical_hash(original_call["params"])
+    for observation in observations[len(receipt["observations"]) :]:
+        assert (observation["run_id"], observation["task_id"], observation["source"]) == (
+            run.run_id,
+            run.metadata["task_context"]["task_id"],
+            "tool",
+        )
+        assert observation["source_id"].split(":", 1)[0] == original_call["call_id"]
+        assert {
+            "kind": "tool_receipt",
+            "run_id": run.run_id,
+            "call_id": original_call["call_id"],
+            "content_sha256": canonical_hash(original_call["output"]),
+            "contract_sha256": contract["contract_sha256"],
+        } in observation["evidence_refs"]
+    assert len({row["observation_id"] for row in observations}) == len(observations)
+    preserved["observations"] = receipt["observations"]
+    assert preserved == receipt
+    retained_call = stored.tool_calls[0].to_dict()
+    # Only the observation ACK may be cleared; the full verification report,
+    # cost, input/output, status and all original call fields remain unchanged.
+    assert "observation_pending" not in retained_call["metadata"]
+    original_call["metadata"].pop("observation_pending", None)
+    assert retained_call == original_call
+    snapshot = stored.to_dict()
+    assert reconcile_pending_observations(repository=reopened)["recovered"] == 0
+    assert reopened.get(run.run_id).to_dict() == snapshot
     assert [step.step_id for step in stored.steps] == [step.step_id for step in run.steps]
     assert stored.metadata["checkpoint"]["thread_id"] == checkpoint_thread
     with sqlite3.connect(path) as db:

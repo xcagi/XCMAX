@@ -598,6 +598,58 @@ describe('persisted chat turn observation through the real SDK and task workspac
     expect(reply.content).toContain('原任务核验未通过')
   })
 
+  it('resubscribes after cursor resync using the original run snapshot without replaying tools', async () => {
+    const originalFetch = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input), window.location.origin)
+      if (url.pathname === '/api/agent/runs/original-run') return Response.json({ success: true, data: {
+        run_id: 'original-run', user_id: 'owner', message: 'Original', status: 'running', events: [
+          { event_id: 'baseline', run_id: 'original-run', event_type: 'runtime.model.completed', data: { request_id: 'old' } },
+        ],
+      } })
+      return originalFetch(input, init)
+    })
+    const reply = originalReply()
+    runStreams[0].emit({ run_id: 'original-run', resync_required: true }, 'stream.resync_required')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(runStreams).toHaveLength(2)
+    const requests = fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/agent/runs/original-run/events/stream'))
+    expect(String(requests.at(-1)?.[0])).toContain('after_event_id=baseline')
+    expect(resumed).toHaveLength(1)
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+    // The old model event builds the baseline trace but is not a new live hint.
+    expect(reply.toolProgressLabel).not.toBe('模型响应已完成')
+    runStreams[1].emit({ event_id: 'next', run_id: 'original-run', event_type: 'runtime.model.started', data: { request_id: 'new' } }, 'runtime.model.started', 'next')
+    await flushPromises()
+    expect(reply.waitingHint).toContain('模型正在分析')
+  })
+
+  it('aborts a cursor resync read on unmount and never restarts the old subscription', async () => {
+    const originalFetch = fetchMock.getMockImplementation()!
+    let resolveSnapshot!: (value: Response) => void
+    let signal: AbortSignal | null | undefined
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input), window.location.origin)
+      if (url.pathname === '/api/agent/runs/original-run') {
+        signal = init?.signal
+        return new Promise(resolve => { resolveSnapshot = resolve })
+      }
+      return originalFetch(input, init)
+    })
+    runStreams[0].emit({ run_id: 'original-run', resync_required: true }, 'stream.resync_required')
+    await flushPromises()
+    wrapper.unmount()
+    expect(signal?.aborted).toBe(true)
+    resolveSnapshot(Response.json({ success: true, data: { run_id: 'original-run', status: 'running', events: [] } }))
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(runStreams).toHaveLength(1)
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+  })
+
   it('reads the original turn receipt when the task finishes and ignores another turn receipt', async () => {
     const reply = originalReply()
     readReceipt = async () => ({

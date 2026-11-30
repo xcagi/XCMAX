@@ -7,6 +7,7 @@ the executor and committed external effects across a crash.
 
 from __future__ import annotations
 
+import json
 import random
 import sqlite3
 import threading
@@ -74,9 +75,43 @@ def _stop(process, pipe):
     process.close()
 
 
+def _record_recovery(request, scope, started, before, after, checkpoint, recovered):
+    """Read SQL identities/checkpoints; do not imply business effects were measured."""
+    # Public item metadata reaches the native TestReport/JUnit in both families;
+    # record_property's fixture setup warns under the default xunit2 family.
+    request.node.user_properties.append(
+        (
+            "xcagi.recovery_006",
+            json.dumps(
+                {
+                    "evidence_kind": "measured_engineering_fixture",
+                    "scope": scope,
+                    "outcome": "recovered",
+                    "duration_seconds": time.monotonic() - started,
+                    **{
+                        name: {
+                            key: getattr(row, key)
+                            for key in ("run_id", "task_id", "user_id", "tenant_id")
+                        }
+                        for name, row in (("identity_before", before), ("identity_after", after))
+                    },
+                    **{
+                        name: [step.step_id for step in run.steps if step.status == "completed"]
+                        for name, run in (
+                            ("completed_step_ids_before_fault", checkpoint),
+                            ("completed_step_ids_after_recovery", recovered),
+                        )
+                    },
+                    "effect_counts": None,
+                }
+            ),
+        )
+    )
+
+
 @pytest.mark.parametrize("seed", [1, 5, 9])
 def test_random_checkpoint_kill_preserves_progress_and_has_one_takeover(
-    tmp_path, spawn_context, seed
+    tmp_path, spawn_context, seed, request
 ):
     url = f"sqlite:///{tmp_path / 'worker.db'}"
     engine, runs, queue = _repositories(url, auto_create=True)
@@ -99,11 +134,12 @@ def test_random_checkpoint_kill_preserves_progress_and_has_one_takeover(
             assert received.recv() == index
             if index < kill_after:
                 received.send("next")
+        before_fault = runs.get(run.run_id)
+        original = queue.get(run.run_id)
         # Abrupt OS termination cannot run worker finally blocks or release its lease.
         process.kill()
         process.join(timeout=5)
         assert process.exitcode is not None and process.exitcode != 0
-        original = queue.get(run.run_id)
         assert original.lease_owner == "departed" and original.execution_count == 1
         engine.dispose()
         engine, runs, queue = _repositories(url)
@@ -119,6 +155,8 @@ def test_random_checkpoint_kill_preserves_progress_and_has_one_takeover(
             datetime.fromisoformat(original.lease_expires_at) + timedelta(seconds=1)
         ).isoformat()
         barrier = spawn_context.Barrier(4)
+        # Measure eligibility-to-takeover, not the injected 300-second lease wait.
+        recovery_started = time.monotonic()
         for index in range(4):
             receiver, sender = spawn_context.Pipe(duplex=False)
             child = spawn_context.Process(
@@ -157,6 +195,15 @@ def test_random_checkpoint_kill_preserves_progress_and_has_one_takeover(
         with pytest.raises(WorkerLeaseLost):
             ClaimedRunRepository(runs, original, "departed").save(saved)
         assert runs.get(run.run_id).to_dict() == saved.to_dict()
+        _record_recovery(
+            request,
+            "lease_takeover",
+            recovery_started,
+            original,
+            queue.get(run.run_id),
+            before_fault,
+            runs.get(run.run_id),
+        )
     finally:
         _stop(process, received)
         for child, receiver in workers:
@@ -164,7 +211,7 @@ def test_random_checkpoint_kill_preserves_progress_and_has_one_takeover(
         engine.dispose()
 
 
-def test_sqlite_write_lock_retries_in_dispatcher_without_losing_task(tmp_path):
+def test_sqlite_write_lock_retries_in_dispatcher_without_losing_task(tmp_path, request):
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 
     url = f"sqlite:///{tmp_path / 'locked-queue.db'}"
@@ -174,6 +221,7 @@ def test_sqlite_write_lock_retries_in_dispatcher_without_losing_task(tmp_path):
     run = AgentRun(user_id="owner", message="cancelled before queue receipt", status="cancelled")
     runs.save(run)
     queue.enqueue(run)
+    original, before_fault = queue.get(run.run_id), runs.get(run.run_id)
     busy = threading.Event()
 
     @event.listens_for(engine, "handle_error")
@@ -193,6 +241,7 @@ def test_sqlite_write_lock_retries_in_dispatcher_without_losing_task(tmp_path):
         assert dispatcher.snapshot()["running"] is True
         assert queue.get(run.run_id).state == "queued"
         assert queue.get(run.run_id).execution_count == 0
+        recovery_started = time.monotonic()
         holder.rollback()
         deadline = time.monotonic() + 10
         while queue.get(run.run_id).state != "cancelled" and time.monotonic() < deadline:
@@ -201,6 +250,15 @@ def test_sqlite_write_lock_retries_in_dispatcher_without_losing_task(tmp_path):
         assert queue.get(run.run_id).execution_count == 1
         assert runs.get(run.run_id).status == "cancelled"
         assert dispatcher.snapshot()["running"] is True
+        _record_recovery(
+            request,
+            "queue_reconciliation",
+            recovery_started,
+            original,
+            queue.get(run.run_id),
+            before_fault,
+            runs.get(run.run_id),
+        )
     finally:
         holder.rollback()
         holder.close()

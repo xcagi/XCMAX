@@ -8,6 +8,97 @@ from modstore_server import llm_quota_monitor
 from modstore_server.infrastructure import http_clients
 
 
+def test_model_feedback_reads_sql_observations_without_byok_or_semantic_claims(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from modstore_server import models
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'feedback.db'}")
+    models.LlmCallLog.__table__.create(engine)
+    factory = sessionmaker(engine)
+    monkeypatch.setattr(models, "get_session_factory", lambda: factory)
+    with factory() as session:
+        for status, hold, age in [
+            ("success", "platform-1", 0),
+            ("success", "platform-1", 0),
+            ("success", "platform-2", 0),
+            ("failed", "platform-3", 0),
+            ("processing", "platform-4", 0),
+            ("failed", "byok-private", 0),
+            ("failed", "platform-old", 30),
+            ("success", "conflicting-hold", 0),
+            ("failed", "conflicting-hold", 0),
+        ]:
+            session.add(
+                models.LlmCallLog(
+                    user_id=12345,
+                    provider="openai",
+                    model="observed-model",
+                    status=status,
+                    hold_no=hold,
+                    created_at=datetime.now(UTC) - timedelta(hours=age),
+                    error="private-business-content",
+                )
+            )
+        session.add(
+            models.LlmCallLog(
+                user_id=54321,
+                provider="openai",
+                model="observed-model",
+                status="success",
+                hold_no="platform-1",
+                created_at=datetime.now(UTC),
+            )
+        )
+        session.commit()
+    catalog = {
+        "providers": [
+            {
+                "provider": "openai",
+                "configured": True,
+                "runtime_models": ["observed-model", "unused-model"],
+            }
+        ]
+    }
+    result = llm_quota_monitor._model_feedback(catalog)
+    assert result["ok"] is True
+    assert result["semantic_quality"] is None
+    observed, unused = result["models"]
+    assert observed["calls"] == 6
+    assert observed["settled_calls"] == 4
+    assert observed["unresolved_calls"] == 2
+    assert observed["response_reliability_score"] == 75
+    assert unused["response_reliability_score"] is None
+    assert unused["activity"] == "no_billed_calls_in_window"
+    assert "12345" not in json.dumps(result)
+    assert "54321" not in json.dumps(result)
+    assert "private-business-content" not in json.dumps(result)
+    engine.dispose()
+
+
+def test_model_feedback_database_failure_cannot_claim_unused_models(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    from modstore_server import models
+
+    def unavailable():
+        raise OperationalError("select", {}, Exception("private database error"))
+
+    monkeypatch.setattr(models, "get_session_factory", unavailable)
+    result = llm_quota_monitor._model_feedback(
+        {"providers": [{"provider": "openai", "configured": True, "runtime_models": ["model"]}]}
+    )
+    assert result["ok"] is False
+    assert result["models"] == []
+    assert result["reason"] == "OperationalError"
+    assert "private database error" not in json.dumps(result)
+
+
 class _Response:
     status_code = 200
 

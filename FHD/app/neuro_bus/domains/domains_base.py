@@ -159,6 +159,8 @@ class NeuroDomain(ABC):
         event_type: str,
         payload: dict[str, Any],
         priority: EventPriority = EventPriority.NORMAL,
+        *,
+        preserve_queue_identity: bool = False,
         **kwargs,
     ) -> bool:
         """
@@ -166,10 +168,20 @@ class NeuroDomain(ABC):
 
         便捷方法，自动设置领域
         """
-        event = NeuroEvent(event_type=event_type, payload=payload, priority=priority, **kwargs)
+        event = NeuroEvent(
+            event_type=event_type,
+            payload=payload,
+            priority=priority,
+            preserve_queue_identity=preserve_queue_identity,
+            **kwargs,
+        )
         event.with_domain(self.domain_name)
         event.with_source(self.domain_name)
 
+        if preserve_queue_identity:
+            # Preserve the same request identity at queue admission as well as
+            # construction, even when the optional reliability layer is disabled.
+            return self._bus.publish(event, _preserve_queue_identity=True)
         return self._bus.publish(event)
 
     @abstractmethod

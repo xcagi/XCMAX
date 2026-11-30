@@ -12,6 +12,10 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -321,3 +325,111 @@ def test_reset_circuit_breaker(monkeypatch: pytest.MonkeyPatch):
 
 def test_reset_circuit_breaker_missing_name():
     rl.reset_circuit_breaker("nope")  # 不存在也不抛错
+
+
+@pytest.fixture
+def isolated_tool_gate(monkeypatch):
+    monkeypatch.setattr(rl, "_tool_breakers", OrderedDict())
+    monkeypatch.setenv("XCAGI_TOOL_BREAKER_THRESHOLD", "1")
+    monkeypatch.setenv("XCAGI_TOOL_BREAKER_COOLDOWN", "1")
+    clock = [10.0]
+    monkeypatch.setattr(rl, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    return clock
+
+
+@pytest.mark.parametrize("late_success", [True, False])
+def test_active_tool_entry_does_not_reopen_from_stale_result(isolated_tool_gate, late_success):
+    from app.application.agent_orchestrator.run_models import AgentStep
+    from app.application.agent_orchestrator.tool_executor import execute_with_tool_deadline
+
+    step = AgentStep(node_id="read", tool_id="business_db", action="read")
+    entered, release = Event(), Event()
+
+    def execute(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return {"success": late_success, "error_code": "" if late_success else "business_rejected"}
+
+    def call(fn):
+        return execute_with_tool_deadline(
+            SimpleNamespace(execute_with_deadline=fn),
+            step,
+            runtime_context={"tenant_id": "t1"},
+            timeout_seconds=30,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(call, execute)
+        try:
+            assert entered.wait(5)
+            assert (
+                call(lambda *a, **kw: {"success": False, "error_code": "tool_upstream_failure"})[
+                    "success"
+                ]
+                is False
+            )
+        finally:
+            release.set()
+        assert future.result(timeout=5)["success"] is late_success
+    called = []
+    result = call(lambda *a, **kw: called.append(1) or {"success": True})
+    assert result["error_code"] == "tool_circuit_open"
+    assert called == []
+    # A different tenant is not caught in the failing tenant's circuit.
+    result = execute_with_tool_deadline(
+        SimpleNamespace(execute_with_deadline=lambda *a, **kw: {"success": True}),
+        step,
+        runtime_context={"tenant_id": "t2"},
+        timeout_seconds=30,
+    )
+    assert result["success"] is True
+    isolated_tool_gate[0] += 2
+    assert call(lambda *a, **kw: {"success": True})["success"] is True
+    assert call(lambda *a, **kw: {"success": True})["success"] is True
+
+
+@pytest.mark.parametrize(
+    "outcome", ["unknown", "pending", "exception", "after_report", "unreported"]
+)
+def test_incomplete_half_open_probe_neither_closes_nor_leaks_slot(isolated_tool_gate, outcome):
+    with rl.tool_execution_slot("write", tenant_id="t1") as report:
+        report({"success": False, "error_code": "tool_upstream_failure"})
+    isolated_tool_gate[0] += 2
+    try:
+        with rl.tool_execution_slot("write", tenant_id="t1") as report:
+            if outcome == "after_report":
+                report({"success": True})
+            if outcome in {"exception", "after_report"}:
+                raise ValueError("programmer error is not a healthy probe")
+            if outcome != "unreported":
+                report(
+                    {
+                        "success": True,
+                        "execution_state": "unknown" if outcome == "unknown" else "queued",
+                    }
+                )
+    except ValueError:
+        assert outcome in {"exception", "after_report"}
+    with pytest.raises(rl.ToolCircuitOpenError):
+        with rl.tool_execution_slot("write", tenant_id="t1"):
+            pass
+    isolated_tool_gate[0] += 2
+    with rl.tool_execution_slot("write", tenant_id="t1") as report:
+        report({"success": True})
+    with rl.tool_execution_slot("write", tenant_id="t1") as report:
+        report({"success": True})
+
+
+def test_tool_circuit_does_not_count_permission_or_programming_errors_as_transient(
+    isolated_tool_gate,
+):
+    for error in (
+        PermissionError("denied"),
+        FileNotFoundError("missing configuration"),
+        ValueError("schema"),
+    ):
+        with pytest.raises(type(error)):
+            with rl.tool_execution_slot("read", tenant_id="t1"):
+                raise error
+        with rl.tool_execution_slot("read", tenant_id="t1") as report:
+            report({"success": True})

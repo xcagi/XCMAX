@@ -25,6 +25,7 @@ from app.domain.shared_services.conversation_service import (
     begin_conversation_write,
     lock_conversation_session,
 )
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.execution_mode import CONVERSATION_KEY
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -39,7 +40,6 @@ _SYSTEM = (
 _INFLIGHT: dict[tuple[str, str], FileLock] = {}
 _REVISION_KEY = "_conversation_revision"
 _INPUT_FINGERPRINT_KEY = "_conversation_input_fingerprint"
-_FINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "rejected"})
 _MEMORY_TTL_SECONDS = 90 * 24 * 60 * 60
 _MEMORY_MAX_TURNS = 400
 _SECRET_TEXT = re.compile(
@@ -262,7 +262,7 @@ def settle_chat_turn(
                 logger.warning("dialogue settle skipped: turn already bound to another input")
                 return
             previous = _assistant_for(data, turn_id)
-            if previous and previous.get("status") in _FINAL_STATUSES:
+            if previous and previous.get("status") in AGENT_TERMINAL_STATES:
                 release_lease = True
                 return
             previous_payload = previous.get("payload") if previous else None

@@ -3,6 +3,24 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import MagicMock
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _empty_experiment_store(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from modstore_server import retort_experiment_runtime
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'experiments.db'}")
+    retort_experiment_runtime.User.__table__.create(engine)
+    retort_experiment_runtime.RetortEvolutionRun.__table__.create(engine)
+    factory = sessionmaker(engine)
+    monkeypatch.setattr(retort_experiment_runtime, "get_session_factory", lambda: factory)
+    yield
+    engine.dispose()
+
 
 def _hardcoded_config() -> dict:
     return {

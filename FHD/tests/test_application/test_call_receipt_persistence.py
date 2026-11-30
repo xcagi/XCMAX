@@ -487,3 +487,48 @@ def test_late_verification_body_must_match_its_original_digest(storage, saved_di
         ]
         == original_response
     )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("receipt_scope", {"provider_id": "original", "model": "qualified"}),
+        ("receipt_endpoint", "https://original.example/tenant/api/llm/chat/requests/"),
+    ],
+)
+def test_original_request_location_is_immutable_even_under_current_sql_cas(storage, field, value):
+    repository, read = storage
+    owner = repository()
+    run = _run(owner)
+    receipt = {**_unsettled_request(), field: value}
+    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
+    owner.save(run)
+    prior = owner.get(run.run_id)
+    changed = copy.deepcopy(prior)
+    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = "replacement"
+    with pytest.raises(ValueError, match="identity cannot change"):
+        owner.save_if_unchanged(changed, prior)
+    assert (
+        read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"][field]
+        == value
+    )
+
+
+@pytest.mark.parametrize("field", ["reconciled_response", "reconciled_rejection"])
+def test_original_reconciled_terminal_cannot_be_replaced(storage, field):
+    repository, read = storage
+    owner = repository()
+    run = _run(owner)
+    receipt = {**_unsettled_request(), "state": "failed", field: {"original": "evidence"}}
+    run.metadata["xiaox_runtime"] = {"model_requests": {"original-request": receipt}}
+    owner.save(run)
+    prior = owner.get(run.run_id)
+    changed = copy.deepcopy(prior)
+    changed.metadata["xiaox_runtime"]["model_requests"]["original-request"][field] = {
+        "forged": True
+    }
+    with pytest.raises(ValueError, match="response cannot change"):
+        owner.save_if_unchanged(changed, prior)
+    assert read(run.run_id)["metadata"]["xiaox_runtime"]["model_requests"]["original-request"][
+        field
+    ] == {"original": "evidence"}

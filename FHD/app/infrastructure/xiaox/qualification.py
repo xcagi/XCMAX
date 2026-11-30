@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import FastAPI, Request
@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse, Response
 from httpx_sse import EventSource
 
 from app.build_identity import build_identity
+from app.infrastructure.llm.response_completion import strict_json_loads
 from app.infrastructure.xiaox.launcher import verify_installation
 from app.infrastructure.xiaox.local_server import LocalRuntimeServer
 from app.infrastructure.xiaox.policy import (
@@ -42,6 +43,9 @@ from app.infrastructure.xiaox.transport import (
     _write_private,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS
+
+if TYPE_CHECKING:
+    from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 
 _MAX_PROBE_CALLS = 64
 
@@ -230,7 +234,9 @@ class _ProbeMcpResponse(Response):
             await manager.handle_request(scope, receive, send)
 
 
-def _market_receipt(response: dict, route: ModelRoute, request_id: str) -> dict:
+def _market_receipt(
+    response: dict, route: ModelRoute | PlatformModelReceiptScope, request_id: str
+) -> dict:
     proof = response.get("xcagi")
     if not isinstance(proof, dict) or any(
         proof.get(key) != value
@@ -285,7 +291,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
     raw = await request.body()
     if len(raw) > route.max_request_bytes or len(probe.models) >= min(route.max_model_calls, 12):
         raise _QualificationError("runtime_qualification_limit")
-    payload = json.loads(raw)
+    payload = strict_json_loads(raw)
     if isinstance(payload, dict):
         # This disposable probe needs a small receipt/compaction summary, not
         # the deployment's maximum generation allowance or wallet hold.
@@ -334,7 +340,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                         if len(raw_error) > 4096:
                             break
                 try:
-                    detail = json.loads(raw_error).get("detail")
+                    detail = strict_json_loads(raw_error).get("detail")
                 except (ValueError, AttributeError):
                     detail = None
                 if (
@@ -358,7 +364,7 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
             async for event in EventSource(upstream).aiter_sse():
                 if event.data == "[DONE]":
                     continue
-                value = json.loads(event.data)
+                value = strict_json_loads(event.data)
                 if not isinstance(value, dict) or terminal is not None:
                     raise _QualificationError("runtime_stream_evidence_missing")
                 response = value.get("response")
@@ -386,6 +392,11 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                         raise _QualificationError("runtime_usage_evidence_missing")
                     terminal = response
                     observation["usage"] = usage
+                    observation["response_id"] = response.get("id")
+                    text_format = (payload.get("text") or {}).get("format") or {}
+                    if isinstance(text_format.get("schema"), dict):
+                        observation["output_schema"] = text_format["schema"]
+                        observation["schema_response"] = response
                     if route.gateway_kind == "market":
                         observation["billing"] = _market_receipt(response, route, request_id)
                 line = "data: " + json.dumps(value, ensure_ascii=False) + "\n\n"
@@ -430,9 +441,11 @@ def _probe_app(route: ModelRoute, probe: _Probe, model_token: str, mcp_token: st
     return app
 
 
-async def _completed_turn(runtime: XiaoxTransport, text: str) -> None:
+async def _completed_turn(
+    runtime: XiaoxTransport, text: str, *, output_schema: dict | None = None
+) -> None:
     completed = False
-    async for event in runtime.stream_turn(text):
+    async for event in runtime.stream_turn(text, output_schema=output_schema):
         if event["method"] == "turn/completed":
             completed = event["payload"].get("turn", {}).get("status") == "completed"
     if not completed:
@@ -503,7 +516,17 @@ async def _run_probe(settings: RuntimeSettings, owner_scope: str, probe: _Probe)
                 "receipt for this turn. Never call execute_action with step=1 again.\n"
                 "2. On a verified step 1 receipt, call execute_action with step=2 exactly once.\n"
                 "3. On its success, call task_evidence with step=2. Finish only after that "
-                "tool verifies the step 2 receipt. Do not stop after acknowledging step 1.",
+                "tool verifies the step 2 receipt. Do not stop after acknowledging step 1. "
+                "Return the original nonce and completed=true as the final JSON object.",
+                output_schema={
+                    "type": "object",
+                    "properties": {
+                        "nonce": {"type": "string", "enum": [probe.nonce]},
+                        "completed": {"type": "boolean"},
+                    },
+                    "required": ["nonce", "completed"],
+                    "additionalProperties": False,
+                },
             )
         probe.recovery = {
             "thread_id": thread_id,

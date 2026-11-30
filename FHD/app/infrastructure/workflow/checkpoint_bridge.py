@@ -33,6 +33,8 @@ from typing import Any, Iterator
 
 from langgraph.checkpoint.base.id import uuid6
 
+from app.utils.resilience.retry import retry_on_exception
+
 _LG_PREFIX = "lg"
 _SNAPSHOT_CHANNEL = "__workflow__"
 
@@ -88,6 +90,22 @@ def validate_sqlite_checkpoint_schema(
             raise ValueError(f"native checkpoint schema requires offline provisioning: {table}")
 
 
+@retry_on_exception(
+    max_attempts=20,
+    initial_wait=0.05,
+    max_wait=0.5,
+    max_elapsed=5.0,
+    exceptions=(sqlite3.OperationalError,),
+    replay_safe=True,
+)
+def _setup_sqlite_saver(saver: _Saver) -> None:
+    # WAL conversion may return BUSY immediately while a host transaction owns
+    # the writer. Only native idempotent setup retries, before any graph node;
+    # the shared classifier rejects permanent database errors. No host SQL
+    # transaction remains open in this caller while the original owner commits.
+    saver.setup()
+
+
 @contextmanager
 def open_run_checkpointer(repository: Any) -> Iterator[Any]:
     """Use the run repository's database, never an unrelated process-local fallback.
@@ -119,7 +137,7 @@ def open_run_checkpointer(repository: Any) -> Iterator[Any]:
         ) as sqlite_connection:
             saver = SqliteSaver(sqlite_connection)
             if allow_setup:
-                saver.setup()
+                _setup_sqlite_saver(saver)
             else:
                 validate_sqlite_checkpoint_schema(sqlite_connection)
                 saver.is_setup = True

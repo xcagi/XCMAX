@@ -26,6 +26,7 @@ export interface AgentRunEvent extends ExecutionObservation {
   message?: string
   data?: Record<string, unknown>
   created_at?: string
+  sequence?: number
 }
 
 export interface AgentRunStep {
@@ -358,8 +359,8 @@ export const agentRunsApi = {
     return api.post<AgentRunResponse>(url, {}, { timeoutMs: 30_000, quiet: true, headers: getActiveExtensionModHeaders(url) })
   },
 
-  getRun(runId: string): Promise<AgentRunResponse> {
-    return api.get<AgentRunResponse>(`/api/agent/runs/${encodeURIComponent(runId)}`, {}, { timeoutMs: 30_000, quiet: true })
+  getRun(runId: string, signal?: AbortSignal): Promise<AgentRunResponse> {
+    return api.get<AgentRunResponse>(`/api/agent/runs/${encodeURIComponent(runId)}`, {}, { timeoutMs: 30_000, quiet: true, ...(signal ? { signal } : {}) })
   },
 
   listRuns(params: { limit?: number } = {}): Promise<ApiResponse<AgentRun[]>> {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 
@@ -190,7 +191,7 @@ def test_runs_declared_compensations_in_reverse_order(monkeypatch) -> None:
     executed = run_compensations(
         run,
         plan=_plan(),
-        execute=lambda tool_id, action, params: (
+        execute=lambda tool_id, action, params, source_step_id: (
             calls.append((tool_id, action, params))
             or _verified_compensation(run, tool_id, action, params)
         ),
@@ -238,7 +239,7 @@ def test_output_params_prefer_first_non_empty_path(monkeypatch) -> None:
     run_compensations(
         run,
         plan=_plan(),
-        execute=lambda tool_id, action, params: (
+        execute=lambda tool_id, action, params, source_step_id: (
             calls.append((tool_id, action, params))
             or _verified_compensation(run, tool_id, action, params)
         ),
@@ -272,7 +273,7 @@ def test_missing_output_id_keeps_declared_params(monkeypatch) -> None:
     run_compensations(
         run,
         plan=_plan(),
-        execute=lambda tool_id, action, params: (
+        execute=lambda tool_id, action, params, source_step_id: (
             calls.append((tool_id, action, params))
             or _verified_compensation(run, tool_id, action, params)
         ),
@@ -295,7 +296,7 @@ def test_compensation_failure_is_recorded_without_raising(monkeypatch) -> None:
     )
     run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
 
-    def broken(tool_id, action, params):
+    def broken(tool_id, action, params, source_step_id):
         raise OSError("database unavailable")
 
     executed = run_compensations(run, plan=_plan(), execute=broken, runtime_context={})
@@ -319,7 +320,7 @@ def test_compensations_are_not_repeated(monkeypatch) -> None:
     )
     run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
     calls: list[tuple] = []
-    execute = lambda tool_id, action, params: (
+    execute = lambda tool_id, action, params, source_step_id: (
         calls.append((tool_id, action)) or _verified_compensation(run, tool_id, action, params)
     )
 
@@ -341,20 +342,20 @@ def test_registry_declares_create_compensation() -> None:
 
 
 def _orchestrator_for_compensation():
-    from types import SimpleNamespace
-
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 
     service = AgentOrchestrator.__new__(AgentOrchestrator)
-    service._repo = SimpleNamespace(save=lambda run: None)
+    service._repo = InMemoryAgentRunRepository()
     return service
 
 
 def test_compensating_delete_rechecks_real_action_allowlist():
     service = _orchestrator_for_compensation()
+    run = service._repo.save(_run())
     result = execute_authorized_compensation(
         service,
-        _run(),
+        run,
         "products",
         "delete",
         {"id": 7, "_runtime_context": {"employee_tool_allowlist": ["products"]}},
@@ -368,6 +369,7 @@ def test_compensating_delete_rechecks_real_action_allowlist():
 def test_original_create_approval_cannot_approve_compensating_delete():
     service = _orchestrator_for_compensation()
     run = _run(metadata={"approval_receipt": {"status": "approved"}})
+    service._repo.save(run)
     result = execute_authorized_compensation(
         service,
         run,
@@ -387,6 +389,7 @@ def test_safe_compensation_obeys_original_cost_budget():
     service = _orchestrator_for_compensation()
     service._step_cost_units = lambda step: 1
     run = _run(metadata={"ai_cost_budget_units": 1, "ai_cost_units_total": 1})
+    service._repo.save(run)
     result = execute_authorized_compensation(
         service,
         run,
@@ -400,7 +403,8 @@ def test_safe_compensation_obeys_original_cost_budget():
     assert run.metadata["ai_cost_units_total"] == 1
 
 
-def test_safe_compensation_uses_normal_step_boundary_and_stable_identity():
+@pytest.mark.parametrize("independently_verified", [False, True])
+def test_safe_compensation_uses_normal_step_boundary_and_stable_identity(independently_verified):
     service = _orchestrator_for_compensation()
     service._step_cost_units = lambda step: 1
     calls = []
@@ -409,12 +413,14 @@ def test_safe_compensation_uses_normal_step_boundary_and_stable_identity():
         calls.append((step.step_id, dict(runtime_context), dict(step.params)))
         step.output = {"success": True, "data": []}
         step.status = "completed"
-        _seal_receipt(run, step)
+        if independently_verified:
+            _seal_receipt(run, step)
         run.status = "running"
 
     service._execute_step = execute
     run = _run(metadata={"runtime_context": {"tenant_id": "owner"}})
     run.status, run.error = "failed", "original failure"
+    service._repo.save(run)
     for _ in range(2):
         result = execute_authorized_compensation(
             service,
@@ -424,7 +430,9 @@ def test_safe_compensation_uses_normal_step_boundary_and_stable_identity():
             {"_runtime_context": {"tenant_id": "attacker"}},
             runtime_context={"tenant_id": "owner"},
         )
-        assert result["success"] is True
+        assert result["success"] is independently_verified
+        if not independently_verified:
+            assert result["error_code"] == "compensation_verification_required"
     assert len(calls) == 1
     assert calls[0][1] == {"tenant_id": "owner"}
     assert calls[0][2] == {}
@@ -465,7 +473,7 @@ def test_not_started_approval_can_be_readmitted_without_erasing_history():
     )
     calls = []
 
-    def execute(tool_id, action, params):
+    def execute(tool_id, action, params, source_step_id):
         calls.append(action)
         if len(calls) == 1:
             return {
@@ -530,7 +538,7 @@ def test_pending_approval_blocks_earlier_undo():
     )
     calls = []
 
-    def execute(tool_id, action, params):
+    def execute(tool_id, action, params, source_step_id):
         calls.append(params["id"])
         return {
             "success": False,
@@ -556,6 +564,7 @@ def test_legacy_raw_success_without_any_verification_contract_never_completes():
 
     service._execute_step = execute
     run = _run()
+    service._repo.save(run)
     for _ in range(2):
         result = execute_authorized_compensation(
             service, run, "products", "query", {}, runtime_context={}
@@ -607,7 +616,7 @@ def test_original_unknown_blocks_undo_but_known_failure_is_not_unknown():
     run.status = "unknown"
     calls = []
 
-    def execute(tool_id, action, params):
+    def execute(tool_id, action, params, source_step_id):
         calls.append(action)
         return _verified_compensation(run, tool_id, action, params)
 
@@ -760,7 +769,9 @@ def test_revoked_access_cannot_erase_an_already_verified_compensation():
     run_compensations(
         run,
         plan=_plan(),
-        execute=lambda tool, action, params: _verified_compensation(run, tool, action, params),
+        execute=lambda tool, action, params, source_step_id: _verified_compensation(
+            run, tool, action, params
+        ),
         runtime_context={},
     )
     assert run.metadata["compensated_node_ids"] == ["source"]
@@ -776,11 +787,12 @@ def test_revoked_access_cannot_erase_an_already_verified_compensation():
 
 
 @pytest.mark.parametrize("missing_report", [False, True])
-def test_sql_reopen_rechecks_original_compensation_without_replay(tmp_path, missing_report):
+def test_sql_reopen_rechecks_original_compensation_without_replay(
+    tmp_path, monkeypatch, missing_report
+):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from app.application.agent_orchestrator.result_verification import verify_step_result
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 
     path = f"sqlite:///{tmp_path / 'compensation.sqlite'}"
@@ -798,7 +810,31 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(tmp_path, miss
             output={"id": 7},
         )
     )
+    service._repo.save(run)
     dispatches = []
+    readback_status = ["inconclusive"]
+    observed = []
+
+    def readback(**kwargs):
+        observed.append(kwargs["call"].call_id)
+        status = readback_status[0]
+        return {
+            "status": status,
+            "code": "original_undo_readback",
+            "checks": [
+                {
+                    "check_id": "original_effect_removed",
+                    "status": "passed" if status == "verified" else "unavailable",
+                    "source": "separate_test_store",
+                    "evidence": {"removed_id": 7},
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        readback,
+    )
 
     def execute(run, step, **kwargs):
         dispatches.append(step.step_id)
@@ -809,8 +845,6 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(tmp_path, miss
         call = _seal_receipt(run, step)
         if missing_report:
             call.metadata.pop("verification")
-        else:
-            call.metadata["verification"].update(status="inconclusive", accepted=False)
 
     service._execute_step = execute
     apply_failure_compensations(service, run, plan=_plan(), runtime_context={})
@@ -838,18 +872,29 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(tmp_path, miss
         assert "original-receipt" not in str(denied)
         apply_failure_compensations(service, restored, plan=_plan(), runtime_context={})
         assert len(dispatches) == 1 and restored.metadata["compensated_node_ids"] == []
-        comp_step = restored.steps[-1]
         call = restored.tool_calls[-1]
+        original_call_id = call.call_id
         raw_output = copy.deepcopy(call.output)
-        verify_step_result(run=restored, step=comp_step, call=call, context={})
-        service._repo.save(restored)
+        blocked_history = copy.deepcopy(restored.metadata["compensation_results"])
+        assert len(blocked_history) == 2
+        assert all(row["outcome_unknown"] for row in blocked_history)
+        readback_status[0] = "verified"
         restored = service._repo.get(run.run_id)
         apply_failure_compensations(service, restored, plan=_plan(), runtime_context={})
         assert len(dispatches) == 1
         assert restored.metadata["compensated_node_ids"] == ["source"]
-        assert len(restored.metadata["compensation_results"]) == 2
+        assert restored.metadata["compensation_results"][:-1] == blocked_history
+        assert restored.metadata["compensation_results"][-1]["success"] is True
         assert (restored.status, restored.error) == ("failed", "original failure")
+        assert restored.tool_calls[-1].call_id == original_call_id
         assert restored.tool_calls[-1].output == raw_output
+        assert observed == [original_call_id] * 3
+        completed_history = copy.deepcopy(restored.metadata["compensation_results"])
+        completed_report = copy.deepcopy(restored.tool_calls[-1].metadata["verification"])
+        apply_failure_compensations(service, restored, plan=_plan(), runtime_context={})
+        assert restored.metadata["compensation_results"] == completed_history
+        assert restored.tool_calls[-1].metadata["verification"] == completed_report
+        assert observed == [original_call_id] * 3
         denied = execute_authorized_compensation(
             service,
             restored,
@@ -864,3 +909,482 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(tmp_path, miss
         assert len(dispatches) == 1
     finally:
         reopened.dispose()
+
+
+@pytest.mark.parametrize("readback_status", ["inconclusive", "failed", "verified"])
+@pytest.mark.parametrize("persisted_status", [None, "running", "failed"])
+def test_compensation_success_requires_original_independent_readback(
+    tmp_path, monkeypatch, readback_status, persisted_status
+):
+    """A committed undo is not verified merely because the executor returned True."""
+    import sqlite3
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.run_usage import RunUsageLedger
+    from app.application.agent_orchestrator.step_execution import StepExecution
+    from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, ToolValidationResult
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    from app.db.db_base import Base
+
+    path = tmp_path / "compensation.db"
+    engine = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine)
+    repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
+    with engine.begin() as db:
+        db.exec_driver_sql("CREATE TABLE original_effects(id INTEGER PRIMARY KEY)")
+        db.exec_driver_sql("INSERT INTO original_effects(id) VALUES (7)")
+    service = _orchestrator_for_compensation()
+    service._repo = repository
+    service._can_auto_execute = lambda step: True  # Explicitly authorized fixture.
+    service._step_cost_units = lambda step: 0
+    spec = ToolActionSpecV2(
+        tool_id="products",
+        action="delete",
+        risk="low",
+        idempotent=False,
+        output_schema={
+            "type": "object",
+            "required": ["success", "id"],
+            "properties": {"success": {"type": "boolean"}, "id": {"type": "integer"}},
+        },
+    )
+    validation = ToolValidationResult(ok=True, tool_id=spec.tool_id, action=spec.action, spec=spec)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.tool_spec.validate_tool_call", lambda *a: validation
+    )
+    context = {"tenant_id": "7", "user_id": "7", "actor_id": "7"}
+    run = _run(metadata={"runtime_context": copy.deepcopy(context)})
+    if persisted_status is not None:
+        run.status = persisted_status
+        run.error = "original failure" if persisted_status == "failed" else ""
+        repository.save(run)
+    run.status, run.error = "failed", "original failure"
+    dispatched, observed, parent_checkpoints = [], [], []
+    receipt = {"success": True, "id": 7}
+    current_status = [readback_status]
+    save, save_if_unchanged = repository.save, repository.save_if_unchanged
+
+    def record_parent_checkpoint(candidate):
+        saved = save(candidate)
+        parent_checkpoints.append((saved.status, saved.error))
+        return saved
+
+    monkeypatch.setattr(repository, "save", record_parent_checkpoint)
+
+    def record_parent_cas(candidate, previous):
+        accepted = save_if_unchanged(candidate, previous)
+        if accepted:
+            saved = repository.get(candidate.run_id)
+            parent_checkpoints.append((saved.status, saved.error))
+        return accepted
+
+    monkeypatch.setattr(repository, "save_if_unchanged", record_parent_cas)
+
+    def execute(*args, **kwargs):
+        parent = repository.get(run.run_id)
+        assert (parent.status, parent.error) == ("failed", "original failure")
+        dispatched.append(1)
+        with sqlite3.connect(path) as business:
+            business.execute("DELETE FROM original_effects WHERE id=7")
+        return copy.deepcopy(receipt)
+
+    def verify(**kwargs):
+        with sqlite3.connect(path) as independent:
+            assert independent.execute("SELECT id FROM original_effects").fetchall() == []
+        observed.append(kwargs["call"].call_id)
+        status = current_status[0]
+        return {
+            "status": status,
+            "code": "original_undo_readback",
+            "checks": [
+                {
+                    "check_id": "original_effect_removed",
+                    "source": "separate_sql_connection",
+                    "status": {
+                        "verified": "passed",
+                        "failed": "failed",
+                        "inconclusive": "unavailable",
+                    }[status],
+                    "evidence": {"removed_id": 7},
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result", verify
+    )
+    dependencies = SimpleNamespace(
+        action_spec=lambda *a: spec, validate=lambda *a: validation, refresh_budget=lambda run: None
+    )
+    executor = StepExecution(
+        repository,
+        SimpleNamespace(execute_with_deadline=execute),
+        RunUsageLedger(dependencies),
+        dependencies,
+        attach_artifacts=lambda *a, **kw: None,
+        observe=lambda *a, **kw: {},
+    )
+    service._execute_step = executor.execute_step
+    try:
+        if persisted_status is None:
+            with pytest.raises(WorkerLeaseLost, match="original task missing"):
+                execute_authorized_compensation(
+                    service, run, "products", "delete", {"id": 7}, runtime_context=context
+                )
+            assert dispatched == observed == parent_checkpoints == []
+            assert run.steps == run.tool_calls == []
+            assert repository.get(run.run_id) is None
+            with sqlite3.connect(path) as independent:
+                assert independent.execute("SELECT id FROM original_effects").fetchall() == [(7,)]
+            return
+        result = execute_authorized_compensation(
+            service, run, "products", "delete", {"id": 7}, runtime_context=context
+        )
+        assert result["success"] is (readback_status == "verified")
+        assert (run.status, run.error) == ("failed", "original failure")
+        assert run.steps[0].output == receipt  # Original execution fact stays unchanged.
+        first_call_id = run.tool_calls[0].call_id
+        assert dispatched == [1]
+        reopened = repository.get(run.run_id)
+        assert reopened is not None
+        current_status[0] = "verified"
+        # A prior write's readback must remain possible after the execution budget is spent.
+        reopened.metadata.update(ai_cost_budget_units=1, ai_cost_units_total=1)
+        service._step_cost_units = lambda step: 1
+        result = execute_authorized_compensation(
+            service, reopened, "products", "delete", {"id": 7}, runtime_context=context
+        )
+        assert result["success"] is True
+        assert dispatched == [1]
+        assert observed[-1] == first_call_id
+        assert reopened.tool_calls[0].call_id == first_call_id
+        assert reopened.tool_calls[0].output == receipt
+        recovered = repository.get(run.run_id)
+        assert (
+            recovered.tool_calls[0].metadata["verification"]
+            == reopened.tool_calls[0].metadata["verification"]
+        )
+        assert recovered.tool_calls[0].metadata["verification"]["status"] == "verified"
+        assert reopened.metadata["ai_cost_units_total"] == 1
+        assert (reopened.status, reopened.error) == ("failed", "original failure")
+        assert parent_checkpoints
+        assert set(parent_checkpoints) == {("failed", "original failure")}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("authoritative_status", ["cancelled", "failed"])
+def test_compensation_cannot_dispatch_after_authoritative_parent_changed(authoritative_status):
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+
+    service = _orchestrator_for_compensation()
+    service._repo = InMemoryAgentRunRepository()
+    current = _run()
+    current.status, current.error = authoritative_status, "authoritative reason"
+    service._repo.save(current)
+    stale = copy.deepcopy(current)
+    stale.status, stale.error = "failed", "stale failure"
+    service._execute_step = lambda *a, **kw: pytest.fail("changed parent cannot authorize undo")
+    with pytest.raises(WorkerLeaseLost, match="original task changed"):
+        execute_authorized_compensation(service, stale, "products", "query", {}, runtime_context={})
+    saved = service._repo.get(current.run_id)
+    assert (saved.status, saved.error) == (authoritative_status, "authoritative reason")
+    assert (stale.status, stale.error) == (saved.status, saved.error)
+    assert saved.steps == saved.tool_calls == []
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["succeeded", "completed", "cancelled", "rejected", "unknown", "blocked", "waiting_approval"],
+)
+def test_nonfailed_parent_cannot_authorize_new_compensation(status):
+    service = _orchestrator_for_compensation()
+    run = _run()
+    run.status = status
+    service._repo.save(run)
+    before = service._repo.get(run.run_id).to_dict()
+    service._execute_step = lambda *a, **kw: pytest.fail("nonfailed parent cannot dispatch undo")
+    result = execute_authorized_compensation(
+        service, run, "products", "query", {}, runtime_context={}
+    )
+    assert result["success"] is False
+    assert result["error_code"] == "compensation_parent_not_failed"
+    assert result["execution"] == {"outcome": "not_executed", "committed": False}
+    assert service._repo.get(run.run_id).to_dict() == before
+    assert run.steps == run.tool_calls == []
+
+
+@pytest.mark.parametrize("loss", ["missing", "cas", "dispatch"])
+def test_failure_compensation_never_saves_after_losing_original_parent(monkeypatch, loss):
+    from app.application.agent_orchestrator.compensation import apply_failure_compensations
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda *a: {"tool_id": "products", "action": "query"},
+    )
+    service = _orchestrator_for_compensation()
+    run = _run(
+        AgentStep(
+            node_id="original",
+            tool_id="products",
+            action="create",
+            status="completed",
+            idempotent=False,
+        )
+    )
+    run.error = "original failure"
+    original_calls = copy.deepcopy(run.tool_calls)
+    if loss != "missing":
+        service._repo.save(run)
+    save, cas = service._repo.save, service._repo.save_if_unchanged
+    writes, dispatches = [], []
+
+    def record_save(candidate):
+        writes.append(candidate.error)
+        return save(candidate)
+
+    def competing_failure(candidate, previous):
+        current = service._repo.get(run.run_id)
+        current.error = "new authoritative failure"
+        save(current)
+        return cas(candidate, previous)
+
+    def lost_dispatch(*a, **kw):
+        dispatches.append(True)
+        raise WorkerLeaseLost("worker lease lost before tool dispatch")
+
+    monkeypatch.setattr(service._repo, "save", record_save)
+    if loss == "cas":
+        monkeypatch.setattr(service._repo, "save_if_unchanged", competing_failure)
+    service._step_cost_units = lambda step: 0
+    service._execute_step = lost_dispatch
+    with pytest.raises(WorkerLeaseLost):
+        apply_failure_compensations(service, run, plan=_plan(), runtime_context={})
+    assert writes == []
+    assert dispatches == ([True] if loss == "dispatch" else [])
+    saved = service._repo.get(run.run_id)
+    if loss == "missing":
+        assert saved is None
+    else:
+        assert (saved.status, saved.error) == (
+            "failed",
+            "new authoritative failure" if loss == "cas" else "original failure",
+        )
+        assert len(saved.steps) == 1 and saved.tool_calls == original_calls
+
+
+def test_failed_attempt_is_not_compensated_and_prior_results_are_preserved(monkeypatch):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda *a: {"tool_id": "products", "action": "delete"},
+    )
+    run = _run(
+        AgentStep(node_id="n2", tool_id="products", action="create", status="completed"),
+        metadata={
+            "compensated_node_ids": ["n1"],
+            "compensation_results": [{"node_id": "n1", "success": True}],
+        },
+    )
+    result = run_compensations(
+        run,
+        plan=_plan(),
+        execute=lambda *a: {
+            "success": False,
+            "outcome": "unknown",
+            "reconciliation_required": True,
+            "error_code": "original_receipt_missing",
+        },
+        runtime_context={},
+    )
+    assert result[0]["success"] is False
+    assert run.metadata["compensated_node_ids"] == ["n1"]
+    assert [r["node_id"] for r in run.metadata["compensation_results"]] == ["n1", "n2"]
+
+
+def test_pending_success_flag_does_not_claim_compensation(monkeypatch):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "delete"}
+    )
+    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    result = run_compensations(
+        run,
+        plan=_plan(),
+        execute=lambda *a: {"success": True, "execution_state": "queued"},
+        runtime_context={},
+    )
+    assert result[0]["success"] is False
+    assert run.metadata["compensated_node_ids"] == []
+
+
+@pytest.mark.parametrize("unknown", ["exception", "missing", "pending"])
+def test_unidentified_compensation_outcome_never_replays(monkeypatch, unknown):
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "delete"}
+    )
+    run = _run(AgentStep(node_id="n1", tool_id="products", action="create", status="completed"))
+    calls = []
+
+    def execute(*args):
+        calls.append(1)
+        if unknown == "exception":
+            raise OSError("connection lost after commit")
+        return {
+            "success": False,
+            "execution_state": "queued" if unknown == "pending" else "unknown",
+        }
+
+    run_compensations(run, plan=_plan(), execute=execute, runtime_context={})
+    run_compensations(run, plan=_plan(), execute=execute, runtime_context={})
+    assert calls == [1]
+    assert run.metadata["compensated_node_ids"] == []
+    assert len(run.metadata["compensation_results"]) == 1
+
+
+@pytest.mark.parametrize("independently_verified", [False, True])
+def test_compensation_identity_is_per_original_step_and_never_undoes_its_own_steps(
+    monkeypatch, independently_verified
+):
+    from app.application.agent_orchestrator.compensation import apply_failure_compensations
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for", lambda *a: {"action": "query"}
+    )
+    service = _orchestrator_for_compensation()
+    service._step_cost_units = lambda step: 0
+    calls = []
+
+    def execute(run, step, **kwargs):
+        calls.append(step.step_id)
+        step.output, step.status = {"success": True, "data": []}, "completed"
+        if independently_verified:
+            _seal_receipt(run, step)
+
+    service._execute_step = execute
+    run = _run(
+        *(
+            AgentStep(node_id=node, tool_id="products", action="create", status="completed")
+            for node in ("n1", "n2")
+        )
+    )
+    run.status, run.error = "failed", "original failure"
+    service._repo.save(run)
+    for _ in range(2):
+        apply_failure_compensations(service, run, plan=_plan(), runtime_context={})
+    expected_dispatches = 2 if independently_verified else 1
+    assert len(calls) == len(set(calls)) == expected_dispatches
+    assert len(run.steps) == 2 + expected_dispatches
+    assert [step.depends_on for step in run.steps[2:]] == [
+        [step.step_id] for step in reversed(run.steps[:2])
+    ][:expected_dispatches]
+    assert run.metadata["compensated_node_ids"] == (["n2", "n1"] if independently_verified else [])
+    assert [r["node_id"] for r in run.metadata["compensation_results"]] == ["n2", "n1"]
+    if not independently_verified:
+        assert run.metadata["compensation_results"][0]["outcome_unknown"] is True
+        assert run.metadata["compensation_results"][1]["outcome"] == "not_started"
+    assert (run.status, run.error) == ("failed", "original failure")
+
+
+def test_legacy_compensation_identity_is_not_replayed_when_source_binding_is_added():
+    service = _orchestrator_for_compensation()
+    service._step_cost_units = lambda step: 0
+    calls = []
+
+    def execute(run, step, **kwargs):
+        calls.append(step.step_id)
+        step.output, step.status = {"success": True}, "completed"
+
+    service._execute_step = execute
+    run = _run()
+    service._repo.save(run)
+    execute_authorized_compensation(service, run, "products", "query", {}, runtime_context={})
+    result = execute_authorized_compensation(
+        service, run, "products", "query", {}, runtime_context={}, source_step_id="original-step"
+    )
+    assert calls == [run.steps[0].step_id]
+    assert result["success"] is False
+    assert result["error_code"] == "compensation_verification_required"
+    assert len(run.steps) == 1
+
+
+@pytest.fixture
+def changing_compensation_registry(monkeypatch):
+    from app.application.agent_orchestrator.compensation import apply_failure_compensations
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+
+    version, permission, calls = [1], [True], []
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.compensation._spec_for",
+        lambda *a: {"tool_id": "products", "action": "undo", "params": {"id": version[0]}},
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.tool_spec.validate_tool_call",
+        lambda tool, action, params: SimpleNamespace(
+            ok=True, spec=SimpleNamespace(action=action, risk="low", idempotent=False)
+        ),
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.tool_permission.actor_tool_denial", lambda *a: None
+    )
+
+    def execute(run, step, **kwargs):
+        calls.append(dict(step.params))
+        step.output = {"success": False, "outcome": "unknown", "reconciliation_required": True}
+        step.status = "failed"
+
+    service = SimpleNamespace(
+        _repo=InMemoryAgentRunRepository(),
+        _can_auto_execute=lambda step: permission[0],
+        _step_cost_units=lambda step: 0,
+        _execute_step=execute,
+    )
+    run = _run(
+        AgentStep(
+            node_id="original",
+            tool_id="products",
+            action="create",
+            status="completed",
+            idempotent=False,
+        )
+    )
+    run.status = "failed"
+    service._repo.save(run)
+
+    def invoke():
+        apply_failure_compensations(service, run, plan=_plan(), runtime_context={})
+
+    return version, permission, calls, run, invoke
+
+
+@pytest.mark.parametrize("history_saved", [True, False])
+def test_unknown_original_compensation_cannot_create_another_after_registry_changes(
+    changing_compensation_registry, history_saved
+):
+    version, permission, calls, run, invoke = changing_compensation_registry
+    invoke()
+    assert calls == [{"id": 1}]
+    assert run.metadata["compensation_results"][0]["outcome_unknown"] is True
+    if not history_saved:
+        run.metadata.pop("compensation_results")  # Crash after the original step receipt was saved.
+    version[0] = 2
+    invoke()
+    assert calls == [{"id": 1}]
+    assert run.metadata["compensation_results"][-1]["compensation_step_id"] == run.steps[1].step_id
+
+
+def test_proven_unstarted_approval_block_can_recheck_after_authorization(
+    changing_compensation_registry,
+):
+    version, permission, calls, run, invoke = changing_compensation_registry
+    permission[0] = False
+    invoke()
+    assert calls == []
+    assert run.metadata["compensation_results"][0]["error_code"] == "compensation_approval_required"
+    assert run.metadata["compensation_results"][0]["outcome_unknown"] is False
+    permission[0] = True
+    invoke()
+    assert calls == [{"id": 1}]

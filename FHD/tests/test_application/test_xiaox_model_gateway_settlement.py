@@ -805,3 +805,104 @@ def test_effective_route_change_during_backoff_cannot_move_another_requests_cont
     )
     assert post(client).status_code == 409
     assert len(calls) == 1
+
+
+def test_native_completed_notification_uses_original_settled_request_once(gateway, monkeypatch):
+    from app.neuro_bus import application_neuro_bridge as bridge
+
+    client, store, _, _, _ = gateway
+    observed = []
+
+    def notify(**payload):
+        call = store.binding.metadata["model_requests"][payload["request_id"]]
+        assert call["state"] == "completed"
+        assert any(row.call_id == payload["request_id"] for row in store.run.llm_calls)
+        observed.append(payload)
+
+    monkeypatch.setattr(bridge, "neuro_notify_ai_model_roundtrip", notify)
+    assert post(client).status_code == 200
+    request_id, row = next(iter(store.binding.metadata["model_requests"].items()))
+    assert len(observed) == 1
+    assert observed[0]["request_id"] == request_id
+    assert observed[0]["run_id"] == store.run.run_id
+    assert observed[0]["model"] == row["observed_model"]
+    assert observed[0]["token_count"] == 2000
+    _finish(store, store.run.run_id, request_id, usage=row["usage"], usage_key=row["usage_key"])
+    assert len(observed) == 1
+
+
+def test_model_notification_is_not_emitted_when_sql_settlement_fails(gateway, monkeypatch):
+    from app.neuro_bus import application_neuro_bridge as bridge
+
+    client, store, _, _, _ = gateway
+    observed = []
+    monkeypatch.setattr(
+        bridge, "neuro_notify_ai_model_roundtrip", lambda **payload: observed.append(payload)
+    )
+    import sqlite3
+
+    original = store.update
+
+    def fail_settlement(run_id, mutation, **kwargs):
+        if mutation.__name__ == "finish":
+            raise sqlite3.OperationalError("SQL unavailable before original completion commit")
+        return original(run_id, mutation, **kwargs)
+
+    monkeypatch.setattr(store, "update", fail_settlement)
+    assert post(client).status_code == 503
+    assert observed == []
+
+
+def test_completed_event_identity_is_stable_per_original_request():
+    from app.neuro_bus.domains.ai_service_domain import AIServiceNeuroDomain
+
+    events = []
+
+    def publish(event, *, _preserve_queue_identity=False):
+        assert _preserve_queue_identity is True
+        events.append(event)
+        return True
+
+    domain = AIServiceNeuroDomain(bus=SimpleNamespace(publish=publish))
+    for request_id in ("request-a", "request-a", "request-b"):
+        domain.emit_ai_completed(request_id, "actual", None, 7, run_id="same-run", user_id="owner")
+    assert events[0].get_dedup_key() == events[1].get_dedup_key()
+    assert events[0].get_dedup_key() != events[2].get_dedup_key()
+    assert events[0].payload["request_id"] == "request-a"
+    assert events[0].payload["latency_ms"] is None
+
+
+@pytest.mark.parametrize("dedup_enabled", ["0", "1"])
+@pytest.mark.asyncio
+async def test_native_completed_identity_survives_the_real_queue(monkeypatch, dedup_enabled):
+    import asyncio
+
+    from app.neuro_bus.bus import NeuroBus
+    from app.neuro_bus.domains.ai_service_domain import AIServiceNeuroDomain
+
+    monkeypatch.setenv("FHD_ENV", "test")
+    monkeypatch.setenv("XCAGI_NEURO_BUS_DEDUP", dedup_enabled)
+    monkeypatch.setenv("XCAGI_NEURO_BUS_REDIS_TRANSPORT", "")
+    monkeypatch.setenv("XCAGI_NEURO_BUS_REDIS_PUBSUB", "0")
+    bus = NeuroBus(enable_metrics=False)
+    domain = AIServiceNeuroDomain(bus=bus)
+    domain.register()
+    events = []
+    delivered = asyncio.Event()
+
+    async def capture(event):
+        events.append(event)
+        delivered.set()
+
+    bus.subscribe("ai.completed", capture)
+    await bus.start()
+    try:
+        assert domain.emit_ai_completed("original", "actual", None, 7, run_id="run") is True
+        assert domain.emit_ai_completed("original", "actual", None, 7, run_id="run") is False
+        await asyncio.wait_for(delivered.wait(), 2)
+    finally:
+        await bus.stop()
+    assert len(events) == domain.get_stats()["requests"] == 1
+    assert events[0].metadata.event_id == events[0].get_dedup_key()
+    assert events[0].metadata.correlation_id == "original"
+    assert events[0].payload["latency_ms"] is None

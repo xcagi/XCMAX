@@ -90,6 +90,7 @@ class NeuroIntentResult:
     reflex_used: bool = False
     ai_enhanced: bool = False
     recognizer_result: Any | None = None
+    routing_decision: dict[str, Any] | None = None
 
 
 class NeuroIntentRecognizer:
@@ -119,20 +120,28 @@ class NeuroIntentRecognizer:
         """识别意图，用 MLP 元认知路由决定走 Reflex/Subconscious/Conscious。
 
         MLP 未启用或 shadow 模式时回退到规则路由（reflex confidence >= 0.8）。
-        路由决策和结果写入 routing_decisions.jsonl，供 online_learner 学习。
+        路由观察写入现有 SQL 账本；学习还要求原任务独立核验和决策归因。
         """
         from app.neuro_bus.routing.cognitive_router import get_cognitive_router
+        from app.neuro_bus.routing.features import build_routing_features
 
         start_time = time.perf_counter()
         reflex_result = self._reflex.process(text)
 
         # 元认知路由：MLP 决定走哪一级处理器
         cognitive_router = get_cognitive_router()
+        routing_extra: dict[str, Any] = {
+            "user_id": user_id,
+            "intent_confidence": reflex_result.confidence if reflex_result.triggered else 0.0,
+            **{
+                key: (context_data or {})[key]
+                for key in ("run_id", "tenant_id", "mod_id")
+                if key in (context_data or {})
+            },
+        }
         cognitive_decision, trace_id = cognitive_router.route(
             text,
-            extra={
-                "intent_confidence": (reflex_result.confidence if reflex_result.triggered else 0.0),
-            },
+            extra=routing_extra,
         )
 
         result: NeuroIntentResult
@@ -198,13 +207,19 @@ class NeuroIntentRecognizer:
         cognitive_router.record_outcome(
             trace_id=trace_id,
             processor_type=used_processor,
-            features=None,
+            features=build_routing_features(text, extra=routing_extra),
             latency_ms=latency_ms,
             sla_hit=sla_hit,
             success=success,
             confidence=result.confidence,
         )
 
+        if (
+            cognitive_decision is not None
+            and cognitive_decision.metadata
+            and used_processor == cognitive_decision.processor_type
+        ):
+            result.routing_decision = dict(cognitive_decision.metadata)
         return result
 
     def _build_reflex_result(

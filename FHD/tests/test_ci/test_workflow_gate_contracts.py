@@ -13,6 +13,36 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "成都修茈科技有限公司/MODstore_deploy/.github/workflows/ci-backend-python.yml",
+        ".github/workflows/modstore-ci-backend-python.yml",
+    ],
+)
+def test_modstore_branch_push_preserves_scope_through_both_native_gates(path):
+    workflow = yaml.safe_load((ROOT / path).read_text())
+    scope = workflow["env"]["CI_TEST_SCOPE"]
+    assert "github.event_name == 'pull_request'" in scope
+    assert "github.event_name == 'push'" in scope
+    assert "startsWith(github.ref, 'refs/heads/')" in scope
+    jobs = workflow["jobs"]
+    for name in ("release-gate", "modstore-backend-test"):
+        steps = jobs[name]["steps"]
+        for step in steps:
+            if "modstore-scope-" in str(step.get("with", {}).get("name", "")):
+                assert step["if"] == "env.CI_TEST_SCOPE != ''"
+            if "-scope-" in str(step.get("with", {}).get("name", "")):
+                assert "env.CI_TEST_SCOPE != ''" in step["if"]
+    backend = jobs["modstore-backend-test"]["steps"]
+    revalidate = next(step for step in backend if "read --lane modstore" in step.get("run", ""))
+    assert revalidate["if"] == "env.CI_TEST_SCOPE != ''"
+    checkout = next(step for step in backend if "actions/checkout@" in step.get("uses", ""))
+    assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
+    coverage = next(step for step in backend if "codecov/" in step.get("uses", ""))
+    assert coverage["if"] == "env.CI_TEST_SCOPE == ''"
+
+
 @pytest.fixture(
     scope="module",
     params=[
