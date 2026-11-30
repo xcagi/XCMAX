@@ -369,7 +369,13 @@ def apply_employee_change_request(
             except RECOVERABLE_ERRORS:
                 logger.exception("CR file-effect notification failed")
             verify_out = _run_post_apply_verification(
-                repo, change_request_id=cid, source_employee_id=src
+                repo,
+                change_request_id=cid,
+                source_employee_id=src,
+                repo_relative_path=rel_repo,
+                workspace_root=workspace,
+                workspace_path=path,
+                file_receipt=receipt,
             )
             checks = verify_out.get("checks")
             verify_ok = (

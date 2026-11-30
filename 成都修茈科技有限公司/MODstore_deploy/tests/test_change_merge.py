@@ -577,3 +577,105 @@ def test_two_processes_cannot_apply_the_same_baseline_twice(changes, same_reques
                 process.join(timeout=5)
         queue.close()
         queue.join_thread()
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content", "verified"),
+    [
+        ("valid.py", "def valid():\n    return True\n", True),
+        ("broken.py", "def broken(:\n", False),
+        ("notes.txt", "plain text without a bound validator\n", False),
+    ],
+)
+def test_post_apply_requires_executed_source_bound_validation(
+    changes, monkeypatch, rel_path, content, verified
+):
+    from modstore_server import incident_bus
+    from modstore_server.employee_change_request_verification import (
+        _run_post_apply_verification,
+    )
+
+    monkeypatch.setattr(
+        changes.service, "_run_post_apply_verification", _run_post_apply_verification
+    )
+    events = []
+    monkeypatch.setattr(
+        incident_bus, "publish", lambda name, body, **kw: events.append((name, body))
+    )
+    request = changes.submit(content, path=rel_path)
+    outcome = changes.service.apply_employee_change_request(request, 1)
+    assert outcome["ok"] is verified, outcome
+    with changes.factory() as session:
+        row = session.get(changes.models.EmployeeChangeRequest, request)
+        assert row.status == ("applied" if verified else "applied_unverified")
+        assert json.loads(row.diff_blob)["apply_attempt"]["stage"] == (
+            "verified" if verified else "applied_unverified"
+        )
+    for event_type in ("change_request.verify_complete", "change_request.result"):
+        receipts = [body for name, body in events if name == event_type]
+        assert len(receipts) == 1 and receipts[0]["ok"] is verified
+
+
+def test_post_apply_disabled_narrow_ci_cannot_certify(changes, monkeypatch):
+    from modstore_server.employee_change_request_verification import (
+        _run_post_apply_verification,
+    )
+
+    monkeypatch.setattr(
+        changes.service, "_run_post_apply_verification", _run_post_apply_verification
+    )
+    monkeypatch.setenv("MODSTORE_CR_NARROW_CI_ENABLED", "0")
+    request = changes.submit("a = 1\n", path="disabled.py")
+    outcome = changes.service.apply_employee_change_request(request, 1)
+    assert outcome["ok"] is False
+    assert outcome["post_apply_verify"]["narrow_ci"]["ok"] is False
+    with changes.factory() as session:
+        assert session.get(changes.models.EmployeeChangeRequest, request).status == (
+            "applied_unverified"
+        )
+
+
+def test_post_apply_missing_bound_receipt_never_uses_placeholder(changes):
+    from modstore_server.employee_change_request_verification import (
+        _run_post_apply_verification,
+    )
+
+    result = _run_post_apply_verification(
+        changes.root, change_request_id=1, source_employee_id="employee"
+    )
+    assert result["ok"] is False
+    assert result["narrow_ci"]["ok"] is False
+
+
+def test_post_apply_file_drift_keeps_uncertain_effect(changes, monkeypatch):
+    from modstore_server import cr_narrow_ci, incident_bus
+    from modstore_server.employee_change_request_verification import (
+        _run_post_apply_verification,
+    )
+
+    monkeypatch.setattr(
+        changes.service, "_run_post_apply_verification", _run_post_apply_verification
+    )
+    observed = []
+    monkeypatch.setattr(
+        incident_bus, "publish", lambda name, body, **kw: observed.append((name, body))
+    )
+
+    def drift(*args, **kwargs):
+        (changes.root / "drift.py").write_text("external edit\n")
+        return {"ok": True, "steps": [{"ok": True, "step": "py_compile"}]}
+
+    monkeypatch.setattr(cr_narrow_ci, "run_narrow_ci_validation", drift)
+    request = changes.submit("a = 1\n", path="drift.py")
+    outcome = changes.service.apply_employee_change_request(request, 1)
+    assert outcome["ok"] is False
+    assert outcome.get("requires_reconciliation") is True
+    with changes.factory() as session:
+        assert session.get(changes.models.EmployeeChangeRequest, request).status == (
+            "outcome_unknown"
+        )
+    assert not any(
+        body.get("ok") is True
+        for name, body in observed
+        if name in ("change_request.verify_complete", "change_request.result")
+    )

@@ -483,19 +483,104 @@ def _maybe_run_post_apply_consistency(
     }
 
 
+def _verify_file_bound_narrow_ci(
+    repo_root: Path,
+    *,
+    repo_relative_path: str,
+    workspace_root: str,
+    workspace_path: str,
+    file_receipt: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Only an executed check against the exact persisted file may certify a CR."""
+    denied: Dict[str, Any] = {"name": "file_bound_narrow_ci", "ok": False}
+    if (
+        not repo_relative_path
+        or not workspace_root
+        or not workspace_path
+        or not isinstance(file_receipt, dict)
+        or file_receipt.get("exists") is not True
+    ):
+        return {**denied, "reason": "exact file receipt or source path missing"}
+    try:
+        relative = Path(repo_relative_path)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("invalid bound verification path")
+        if Path(file_receipt.get("target") or "") != repo_root / relative:
+            raise ValueError("source path does not match persisted file receipt")
+        if file_baseline(workspace_root, workspace_path) != file_receipt:
+            raise ChangeConflict("file changed before bound post-apply verification")
+        actual_content = read_baseline_text(workspace_root, workspace_path, file_receipt)
+        digest = hashlib.sha256(actual_content.encode("utf-8")).hexdigest()
+        if digest != file_receipt.get("sha256"):
+            raise ChangeConflict("readback digest differs from applied receipt")
+
+        from modstore_server.cr_narrow_ci import run_narrow_ci_validation
+
+        report = run_narrow_ci_validation(
+            repo_relative_path, actual_content, project_root=str(repo_root)
+        )
+        steps = report.get("steps") if isinstance(report, dict) else None
+        steps = steps if isinstance(steps, list) else []
+        executed = [
+            step.get("step")
+            for step in steps
+            if isinstance(step, dict)
+            and step.get("ok") is True
+            and step.get("skipped") is not True
+            and isinstance(step.get("step"), str)
+        ]
+        # The current narrow runner has real syntax validation only for Python.
+        # A skipped/disabled/all-placeholder chain cannot certify other formats.
+        successful = (
+            isinstance(report, dict)
+            and report.get("ok") is True
+            and report.get("skipped") is not True
+            and relative.suffix == ".py"
+            and "py_compile" in executed
+            and all(
+                isinstance(step, dict) and (step.get("skipped") is True or step.get("ok") is True)
+                for step in steps
+            )
+        )
+        if file_baseline(workspace_root, workspace_path) != file_receipt:
+            raise ChangeConflict("file changed during bound post-apply verification")
+        return {
+            **denied,
+            "ok": bool(successful),
+            "reason": "" if successful else "no applicable executed source-bound check",
+            "path": repo_relative_path,
+            "file_sha256": digest,
+            "executed_steps": executed,
+            "steps": steps,
+        }
+    except (OSError, ValueError, UnicodeError) as exc:
+        return {**denied, "reason": str(exc)[:500]}
+
+
 def _run_post_apply_verification(
     repo_root: Path,
     *,
     change_request_id: int,
     source_employee_id: str,
+    repo_relative_path: str = "",
+    workspace_root: str = "",
+    workspace_path: str = "",
+    file_receipt: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    narrow_out = _verify_file_bound_narrow_ci(
+        repo_root,
+        repo_relative_path=repo_relative_path,
+        workspace_root=workspace_root,
+        workspace_path=workspace_path,
+        file_receipt=file_receipt,
+    )
     pytest_out = _maybe_run_post_apply_pytest(repo_root)
     consistency_out = _maybe_run_post_apply_consistency(
         repo_root,
         change_request_id=change_request_id,
         source_employee_id=source_employee_id,
     )
-    checks: List[Dict[str, Any]] = []
+    checks: List[Dict[str, Any]] = [narrow_out]
     if pytest_out.get("ran"):
         checks.append(
             {
@@ -523,6 +608,7 @@ def _run_post_apply_verification(
         "reason": reason,
         "pytest": pytest_out,
         "consistency": consistency_out,
+        "narrow_ci": narrow_out,
     }
 
 
