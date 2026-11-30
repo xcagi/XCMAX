@@ -1240,6 +1240,18 @@ describe('ChatView interactions', () => {
     expect((wrapper.vm as any).messageInput).toBe('候选词已确认')
   })
 
+  it.each([false, true])('Tab 保留浏览器原焦点导航（shiftKey=%s）', async (shiftKey) => {
+    const wrapper = await mountChatView()
+    await fillChatComposer(wrapper, '保留草稿')
+    const input = wrapper.get('#messageInput')
+    const key = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })
+    input.element.dispatchEvent(key)
+    expect(key.defaultPrevented).toBe(false)
+    expect((wrapper.vm as any).messageInput).toBe('保留草稿')
+    expect(chatComposerText(input.element)).toBe('保留草稿')
+    expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
+  })
+
   it('Shift+Enter 用原编辑器保留精确换行', async () => {
     const wrapper = await mountChatView()
     await fillChatComposer(wrapper, '第一行')

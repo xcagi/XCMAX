@@ -235,7 +235,7 @@
         :placeholder="inputPlaceholder"
         @compositionstart.capture="composerIme.compositionStart"
         @compositionend.capture="composerIme.compositionEnd"
-        @keydown.capture="protectComposerEnter"
+        @keydown.capture="protectComposerKeydown"
         @beforeinput.capture="protectComposerLineBreak"
         @input.capture="onComposerInput"
         @change="onComposerChange"
@@ -1063,8 +1063,14 @@ const sendQuick = (text: string) => {
   void nextTick(() => chatSender.value?.focus('last'))
 }
 
-function protectComposerEnter(event: KeyboardEvent) {
-  if (event.target !== composerInput() || event.key !== 'Enter') return
+function protectComposerKeydown(event: KeyboardEvent) {
+  if (event.target !== composerInput()) return
+  // Keep the browser's original Tab/Shift+Tab focus navigation.
+  if (event.key === 'Tab') {
+    event.stopPropagation()
+    return
+  }
+  if (event.key !== 'Enter') return
   // XSender processes Enter itself. Keep native newline and protect interrupted IME composition.
   if (composerIme.shouldSuppressEnter(event) || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
     event.stopPropagation()
