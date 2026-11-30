@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          test "$(git merge-base HEAD "$BASE_SHA")" = "$BASE_SHA"
           mapfile -t changed < <(git diff --name-only "$BASE_SHA"...HEAD)
           test "${#changed[@]}" -eq 1
           test "${changed[0]}" = "$WORKFLOW_PATH"
