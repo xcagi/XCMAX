@@ -62,7 +62,12 @@
         "FHD/tests/fixtures/goal_verification_task.py",
         "FHD/tests/fixtures/xiaox_goal_review.py",
         "FHD/app/domain/neuro/cognition/plan_constraints.py",
-        "FHD/app/domain/app_pure/git_workspace_manager.py"
+        "FHD/app/domain/app_pure/git_workspace_manager.py",
+        "FHD/tests/conftest.py",
+        "FHD/tests/fixtures/xiaox_model_gateway.py",
+        "FHD/app/application/chat_stream_replay.py",
+        "FHD/app/domain/shared_services/conversation_service.py",
+        "FHD/app/application/local_duty_graph_health.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -168,7 +173,11 @@
         "FHD/tests/test_infrastructure/test_xiaox_receipt_definite_failure.py",
         "FHD/tests/test_application/test_plan_selection*.py",
         "FHD/tests/test_application/test_recovery_strategy*.py",
-        "FHD/tests/test_application/test_git_workspace_manager.py"
+        "FHD/tests/test_application/test_git_workspace_manager.py",
+        "FHD/tests/application/test_local_duty_graph_health.py",
+        "FHD/tests/test_application/test_local_duty_graph_health.py",
+        "FHD/tests/test_application/test_goal_inventory_batches.py",
+        "FHD/tests/test_application/test_react_gateway_contract.py"
       ]
     },
     {
@@ -188,7 +197,8 @@
         "FHD/app/application/workflow/checkpointer.py",
         "FHD/app/domain/task_lifecycle/dependency_contracts.py",
         "FHD/app/domain/task_lifecycle/ready_batch_optimizer.py",
-        "FHD/app/domain/task_lifecycle/resource_policy.py"
+        "FHD/app/domain/task_lifecycle/resource_policy.py",
+        "FHD/tests/langgraph_absorption/fixtures/langgraph_runtime_contract.json"
       ],
       "backend": [
         "FHD/tests/application/test_plan_graph_execution_contract.py",
@@ -420,7 +430,11 @@
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_submission.py",
-        "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py"
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_verification.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/mac_control_dispatch_api.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_evolution.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_experiment_surfaces.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_github_workspace.py"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_llm*.py",
@@ -457,7 +471,18 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_production_line_employee.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_terminal_failure.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_employee_pack.py",
-        "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_policy_extra.py"
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_auto_approve_policy_extra.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_mac_control_dispatch_api.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_strategic_pr_repair.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_strategic_remote_bridge.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_strategic_workspace_bridge.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_xss_sanitizer.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_evolution.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_experiment_lifecycle.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_retort_workflow_experiment.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_autonomy_posthoc_auditor.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_self_maintenance_loop_runner_policy.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_self_evolution_loop.py"
       ]
     },
     {
@@ -549,7 +574,8 @@
         "FHD/app/infrastructure/llm/model_*.py",
         "FHD/app/infrastructure/llm/response_completion.py",
         "FHD/app/infrastructure/llm/structured_output.py",
-        "FHD/app/infrastructure/llm/token_estimator.py"
+        "FHD/app/infrastructure/llm/token_estimator.py",
+        "FHD/tests/fixtures/xiaox_model_gateway.py"
       ],
       "backend": [
         "FHD/tests/test_infrastructure/test_llm*.py",
@@ -561,7 +587,19 @@
         "FHD/tests/test_application/test_context_budget*.py",
         "FHD/tests/test_application/test_xiaox_model*.py",
         "FHD/tests/test_infrastructure/test_billing*.py",
-        "FHD/tests/stability/test_model_transport_faults.py"
+        "FHD/tests/stability/test_model_transport_faults.py",
+        "FHD/tests/test_application/test_goal_inventory_batches.py",
+        "FHD/tests/test_application/test_goal_obligation_inventory.py",
+        "FHD/tests/test_application/test_goal_verification_budget.py",
+        "FHD/tests/test_application/test_model_original_receipt_reconciliation.py",
+        "FHD/tests/test_application/test_model_response_completion.py",
+        "FHD/tests/test_application/test_react_gateway_contract.py",
+        "FHD/tests/test_application/test_xiaox_gateway_cleanup.py",
+        "FHD/tests/test_application/test_xiaox_model_gateway.py",
+        "FHD/tests/test_application/test_xiaox_model_gateway_settlement.py",
+        "FHD/tests/test_application/test_xiaox_model_observability.py",
+        "FHD/tests/test_application/test_xiaox_model_routing.py",
+        "FHD/tests/test_services/test_conversation_api.py"
       ]
     },
     {
@@ -586,7 +624,12 @@
         "FHD/assets/contracts/openapi.json",
         "FHD/app/application/replanning_experience.py",
         "FHD/app/application/replanning_evolution.py",
-        "FHD/app/infrastructure/experience_readback.py"
+        "FHD/app/infrastructure/experience_readback.py",
+        "FHD/tests/conftest.py",
+        "packages/retort_engine/retort_engine/evolution_evidence.py",
+        "packages/retort_engine/retort_engine/evolution_optimizer.py",
+        "packages/retort_engine/retort_engine/evolution_workflow.py",
+        "packages/retort_engine/tests/test_persistent_evolution.py"
       ],
       "backend": [
         "FHD/tests/neuro/test_*.py",
@@ -615,7 +658,8 @@
         "FHD/app/application/local_file_access/*",
         "FHD/app/fastapi_routes/dataset_access.py",
         "FHD/app/fastapi_routes/knowledge/document_routes.py",
-        "FHD/app/infrastructure/document_parsing/*"
+        "FHD/app/infrastructure/document_parsing/*",
+        "FHD/app/domain/app_pure/dataset_rag_queue.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_dataset*.py",
@@ -666,7 +710,8 @@
         "FHD/scripts/observability/verify_production_slo_window.py",
         "FHD/.github/workflows/closure-evidence-report.yml",
         ".github/workflows/fhd-closure-evidence-report.yml",
-        "FHD/scripts/dev/autonomy_operating_gate.py"
+        "FHD/scripts/dev/autonomy_operating_gate.py",
+        "FHD/scripts/dev/autonomy_evolution_evidence.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_run_trace*.py",
@@ -725,7 +770,8 @@
         "FHD/frontend/src/test-stubs/chatComposer.ts",
         "FHD/frontend/src/composables/useAppShellBridge.ts",
         "FHD/frontend/e2e/_run_sidebar_capability_closed_loop.mjs",
-        "FHD/frontend/compat-vue-element-plus-x.tgz"
+        "FHD/frontend/compat-vue-element-plus-x.tgz",
+        "FHD/frontend/visual-regression/capture.ts"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRunApproval.test.*",
@@ -785,12 +831,68 @@
       "name": "modstore-employee-archive-contract",
       "reason": "Office employee manifests and archive contents affect the shared employee package and platform registration contract.",
       "paths": [
-        "FHD/mods/_employees/*"
+        "FHD/mods/_employees/*",
+        "FHD/mods_admin/_employees/*",
+        "FHD/app/fastapi_routes/mods_routes.py",
+        "FHD/app/infrastructure/mods/employee_registry.py",
+        "FHD/app/infrastructure/mods/management/http_routes.py",
+        "FHD/app/mod_sdk/edition_policy.py",
+        "FHD/app/mod_sdk/employee_pack_locations.py",
+        "FHD/app/mod_sdk/product_plane.py",
+        "scripts/dev/sync_duty_roster.py",
+        "FHD/scripts/build_mod.py",
+        "FHD/scripts/dev/mod_publish_plan.py",
+        "FHD/scripts/dev/verify_employee_contract.py",
+        "FHD/tests/test_top_architect_blueprints.py",
+        "FHD/.github/workflows/mod-auto-publish.yml",
+        ".github/workflows/fhd-mod-auto-publish.yml",
+        "FHD/app/mod_sdk/employee_ssot_contacts.py",
+        "FHD/app/fastapi_routes/system_routes.py",
+        "FHD/frontend/src/domain/yuangonDutyRoster.ts",
+        "FHD/frontend/src/constants/enterpriseWorkflowEstablishment.ts",
+        "FHD/mobile-flutter-poc/lib/src/data/duty_roster_ssot.dart",
+        "成都修茈科技有限公司/MODstore_deploy/market/src/domain/yuangonDutyRoster.ts",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/duty_roster.py",
+        "FHD/app/infrastructure/mods/catalog_visibility.py",
+        "FHD/app/mod_sdk/employee_tools/employees.py",
+        "FHD/app/fastapi_routes/mobile_extensions/employee_catalog.py",
+        "FHD/app/application/group_chat/employee_registry.py"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_register_workflow_employee_catalog.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_executor_catalog_support.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/release_gate/test_release_gate_manifest.py"
+      ],
+      "backend": [
+        "FHD/tests/mod_sdk/test_product_plane.py",
+        "FHD/tests/test_edition_policy.py",
+        "FHD/tests/test_mod_sdk/test_edition_policy_cov.py",
+        "FHD/tests/test_infrastructure/test_mod_manager*.py",
+        "FHD/tests/test_routes/test_duty_roster_isolation.py",
+        "FHD/tests/test_employee_ssot.py",
+        "FHD/tests/test_dev/test_build_mod.py",
+        "FHD/tests/test_dev/test_mod_publish_plan.py",
+        "FHD/tests/test_top_architect_blueprints.py",
+        "FHD/tests/test_mod_sdk/test_employee_specialized_tools.py",
+        "FHD/tests/test_mod_sdk/test_employee_ssot_contacts.py",
+        "FHD/tests/test_routes/test_mobile_api_extensions_branch_cov.py",
+        "FHD/tests/test_application/test_ai_group_chat_service_branch_cov.py"
+      ],
+      "frontend": [
+        "FHD/frontend/src/domain/yuangonDutyRoster.test.ts",
+        "FHD/frontend/src/constants/enterpriseWorkflowEstablishment.test.ts",
+        "FHD/frontend/src/constants/enterpriseWorkflowEstablishment.functions.test.ts",
+        "FHD/frontend/src/utils/syncEnterpriseWorkflowRegistry.test.ts",
+        "FHD/frontend/src/components/DutyGap.admin-console.test.ts",
+        "FHD/frontend/src/components/workflow/EnterpriseEstablishmentGraph.test.ts",
+        "FHD/frontend/src/components/workflow/DutyRosterWorkflowLoopView.test.ts",
+        "FHD/frontend/src/views/ModStore.enhanced.test.ts",
+        "FHD/frontend/src/views/ModStore.coverage.test.ts"
+      ],
+      "mobile": [
+        "FHD/mobile-flutter-poc/test/duty_roster_ssot_test.dart",
+        "FHD/mobile-flutter-poc/test/ai_employee_profile_test.dart",
+        "FHD/mobile-flutter-poc/test/widget_test.dart"
       ]
     },
     {
@@ -798,7 +900,8 @@
       "reason": "Independent business database readback and shared receipt fixtures affect their direct workflow, verification, task-state, goal-review and result-aggregation consumers; retain the original assertions and scope them from the trusted mainline catalog.",
       "paths": [
         "FHD/app/application/business_db_write_verification.py",
-        "FHD/tests/fixtures/result_verification.py"
+        "FHD/tests/fixtures/result_verification.py",
+        "FHD/app/application/sales/verification.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_business_readback_quality.py",
@@ -810,7 +913,12 @@
         "FHD/tests/test_application/test_verification_readback.py",
         "FHD/tests/test_application/test_workflow_business_db.py",
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
-        "FHD/tests/test_services/test_tools_workflow_registered_branch_cov2.py"
+        "FHD/tests/test_services/test_tools_workflow_registered_branch_cov2.py",
+        "FHD/tests/test_application/test_agent_orchestrator.py",
+        "FHD/tests/test_application/test_business_full_chain_acceptance.py",
+        "FHD/tests/test_application/test_sales_agent_acceptance.py",
+        "FHD/tests/test_application/test_sales_closed_loop_restart.py",
+        "FHD/tests/test_services/test_sales_domain_acceptance.py"
       ]
     },
     {
@@ -843,7 +951,8 @@
         "FHD/app/application/tenant_subscription_app_service.py",
         "FHD/app/fastapi_routes/market_bridge/membership.py",
         "FHD/app/fastapi_routes/market_account.py",
-        "FHD/app/fastapi_routes/domains/static/static_routes.py"
+        "FHD/app/fastapi_routes/domains/static/static_routes.py",
+        "FHD/app/fastapi_routes/mobile_extensions/routes_workspace.py"
       ],
       "backend": [
         "FHD/tests/test_tenant_workspace_prefs.py",
@@ -885,7 +994,9 @@
         "FHD/scripts/migrate_mod_dbs.py",
         "FHD/XCAGI/xcagi-backend-with-db.cmd",
         "FHD/.env.example",
-        "FHD/scripts/migrate_sqlite_to_postgres.py"
+        "FHD/scripts/migrate_sqlite_to_postgres.py",
+        "FHD/app/desktop_runtime/__init__.py",
+        "FHD/app/db/session.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_db_mod_isolation_flag.py",
@@ -908,7 +1019,8 @@
         "FHD/tests/test_db/test_init_db_cov.py",
         "FHD/tests/test_db/test_ensure_mod_postgres.py",
         "FHD/tests/test_security/test_desktop_deployment_authorization.py",
-        "FHD/tests/test_scripts/test_migrate_sqlite_to_postgres.py"
+        "FHD/tests/test_scripts/test_migrate_sqlite_to_postgres.py",
+        "FHD/tests/test_db/test_session*.py"
       ]
     },
     {

@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import pytest
 from sqlalchemy import create_engine
@@ -17,26 +19,33 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 @pytest.fixture(params=["sqlite", "postgres"])
 def admission_sessions(request, tmp_path):
-    admin = None
-    schema = "task_admission_" + uuid.uuid4().hex
-    if request.param == "postgres":
-        url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
-        if not url:
-            pytest.skip("requires CI PostgreSQL service")
-        admin = create_engine(url)
-        with admin.begin() as db:
-            db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
-    else:
-        engine = create_engine(f"sqlite:///{tmp_path / 'admission.db'}")
-    try:
-        yield sessionmaker(bind=engine)
-    finally:
-        engine.dispose()
-        if admin is not None:
+    from app.application.agent_orchestrator import task_execution_repository as task_queues
+
+    with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
+        # Retained failure tracebacks can keep queues alive after their schema is
+        # dropped. Restore discovery before disposing this test's database.
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_task_execution_repository", None)
+        if request.param == "postgres":
+            url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
+            if not url:
+                pytest.skip("requires CI PostgreSQL service")
+            admin = create_engine(url)
+            resources.callback(admin.dispose)
+            schema = "task_admission_" + uuid.uuid4().hex
             with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+                db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+            def drop_schema():
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+
+            resources.callback(drop_schema)
+            engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+        else:
+            engine = create_engine(f"sqlite:///{tmp_path / 'admission.db'}")
+        resources.callback(engine.dispose)
+        yield sessionmaker(bind=engine)
 
 
 def _scope_run(user_id: str, task_id: str, mod_id: str) -> AgentRun:
