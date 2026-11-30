@@ -277,3 +277,303 @@ def test_provider_refresh_replaces_old_risk_and_removed_actions():
     assert policy.get_action_spec("mcp__demo", "removed") is None
     with pytest.raises(ValueError, match="Duplicate capability definition"):
         policy.register_actions("customers", actions={"query": {"risk": "high"}})
+
+
+def test_discovery_digest_binds_actor_narrowed_schema(trusted_actor):
+    from app.application.capability_catalog import authorized_tool_specs
+
+    actor = trusted_actor(permissions=["customer.view"])
+    rows = {row["capability_id"]: row for row in capability_entries(actor.context)}
+    spec = authorized_tool_specs(actor.context)[("business_db", "read")]
+    row = rows["business_db.read"]
+    assert row["contract_digest"] == row["schema_digest"] == spec.schema_digest
+    assert (
+        row["schema_digest"] != tool_spec.get_tool_action_spec("business_db", "read").schema_digest
+    )
+    assert row["source"]["authority"] == "ToolActionSpecV2"
+    assert row["health_status"] == "unknown"
+
+
+def test_discovery_trace_uses_existing_provider_and_excludes_task_and_credential_bodies(
+    trusted_actor, monkeypatch
+):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.sdk.trace.sampling import ALWAYS_ON
+
+    from app.application.employee_runtime import loader
+    from app.infrastructure.llm import trace_store
+
+    provider, exporter = TracerProvider(sampler=ALWAYS_ON), InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace_store, "get_runtime_tracer", provider.get_tracer)
+    row = {
+        "pack_id": "specialist",
+        "capability_id": "employee.specialist.execute",
+        "label": "Specialist",
+        "runtime_ok": True,
+        "enabled": True,
+        "version": "2.1",
+        "contract_digest": "a" * 64,
+        "declared_tool_ids": ["customers.query"],
+        "health_status": "unknown",
+        "qualifications": ["private-qualification-body"],
+        "verified_qualifications": [],
+        "source": {"kind": "employee", "id": "specialist", "authority": "EmployeeDirectory"},
+    }
+    monkeypatch.setattr(
+        "app.mod_sdk.employee_directory.build_employee_directory", lambda **kwargs: [deepcopy(row)]
+    )
+    monkeypatch.setattr(loader, "resolve_pack_dir", lambda _: "signed-fixture")
+    monkeypatch.setattr(loader, "pack_has_direct_python_runtime", lambda _: True)
+    monkeypatch.setattr(loader, "verify_direct_python_pack_trust", lambda _: (True, "fixture"))
+    actor = trusted_actor(permissions=["employee.list", "employee.execute", "customer.view"])
+    try:
+        result = discover_capabilities(
+            {**actor.context, "message": "private-task-body", "api_key": "private-credential-body"}
+        )
+        discover_capabilities(actor.context, query="private-query-body")
+        spans = exporter.get_finished_spans()
+        catalog = next(
+            span
+            for span in spans
+            if span.attributes["xcagi.discovery.kind"] == "catalog"
+            and span.attributes["xcagi.discovery.employee_count"] == 1
+        )
+        assert result["success"] and catalog.attributes["xcagi.discovery.success"] is True
+        assert catalog.attributes["xcagi.discovery.capability_count"] == result["capability_count"]
+        employee = next(
+            event.attributes
+            for event in catalog.events
+            if event.attributes["capability.id"] == "employee.specialist.execute"
+        )
+        assert employee["capability.contract_digest"] == "a" * 64
+        assert employee["capability.version"] == "2.1"
+        assert employee["capability.source.authority"] == "EmployeeDirectory"
+        assert employee["capability.health_status"] == "unknown"
+        assert employee["capability.qualifications.declared_count"] == 1
+        assert employee["capability.qualifications.verified_count"] == 0
+        assert any(
+            span.parent is not None and span.parent.span_id == catalog.context.span_id
+            for span in spans
+            if span.attributes["xcagi.discovery.kind"] == "employees"
+        )
+        exported = repr(
+            [
+                (dict(span.attributes), [dict(event.attributes) for event in span.events])
+                for span in spans
+            ]
+        )
+        for secret in (
+            "private-task-body",
+            "private-credential-body",
+            "private-query-body",
+            "private-qualification-body",
+        ):
+            assert secret not in exported
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("failure", ["start", "record", "end"])
+def test_discovery_telemetry_failure_cannot_change_live_authorization(
+    trusted_actor, monkeypatch, failure
+):
+    from contextlib import contextmanager
+
+    from app.infrastructure.llm import trace_store
+
+    class FailingTelemetry:
+        @contextmanager
+        def start_as_current_span(self, *args, **kwargs):
+            if failure == "start":
+                raise OSError("telemetry unavailable")
+            yield self
+            if failure == "end":
+                raise RuntimeError("exporter failed")
+
+        def set_attribute(self, *args):
+            if failure == "record":
+                raise RuntimeError("invalid exporter")
+
+        def add_event(self, *args):
+            pass
+
+    monkeypatch.setattr(trace_store, "get_runtime_tracer", lambda _: FailingTelemetry())
+    actor = trusted_actor(permissions=["customer.view"])
+    result = discover_capabilities(actor.context)
+    assert result["success"] is True
+    assert "customers.query" in {row["capability_id"] for row in result["capabilities"]}
+    denied = discover_capabilities({"user_id": str(actor.user_id)})
+    assert denied["success"] is False
+    assert denied["capabilities"] == denied["employees"] == []
+
+
+def test_employee_lookup_rechecks_digest_install_and_live_permissions(trusted_actor, monkeypatch):
+    from app.application.capability_catalog import authorized_employee
+    from app.application.employee_runtime import loader
+    from app.db.models.permission import Role
+
+    actor = trusted_actor(permissions=["employee.list", "employee.execute", "customer.view"])
+    row = {
+        "pack_id": "new-specialist",
+        "runtime_ok": True,
+        "enabled": True,
+        "contract_digest": "version-one",
+        "declared_tool_ids": ["customers.query", "customers.create"],
+    }
+    installed = [row]
+    monkeypatch.setattr(
+        "app.mod_sdk.employee_directory.build_employee_directory",
+        lambda **kwargs: deepcopy(installed),
+    )
+    monkeypatch.setattr(loader, "resolve_pack_dir", lambda _: "signed-fixture")
+    monkeypatch.setattr(loader, "pack_has_direct_python_runtime", lambda _: True)
+    monkeypatch.setattr(
+        loader, "verify_direct_python_pack_trust", lambda _: (True, "signed-fixture")
+    )
+    first = authorized_employee(actor.context, "new-specialist", "version-one")
+    assert first["authorized"] is True
+    assert first["authorized_tool_ids"] == ["customers.query"]
+    row["contract_digest"] = "version-two"
+    assert authorized_employee(actor.context, "new-specialist", "version-one") is None
+    assert authorized_employee(actor.context, "new-specialist", "version-two") is not None
+    row["enabled"] = False
+    assert authorized_employee(actor.context, "new-specialist") is None
+    row["enabled"] = True
+    installed.clear()
+    assert authorized_employee(actor.context, "new-specialist") is None
+    installed.append(row)
+    with actor.factory.begin() as db:
+        db.query(Role).filter_by(name="user").one().permissions = []
+    assert authorized_employee(actor.context, "new-specialist") is None
+
+
+def test_skill_discovery_is_live_metadata_and_cannot_grant_a_tool(
+    trusted_actor, monkeypatch, tmp_path
+):
+    from app.application.skills import skill_registry as instructions
+    from app.infrastructure import skills as runtime_skills
+
+    root = tmp_path / "skills"
+    folder = root / "unfamiliar-specialist"
+    folder.mkdir(parents=True)
+    path = folder / "SKILL.md"
+    path.write_text(
+        "---\nname: customers.create\nversion: 1.0\ndescription: Original receipts\n---\nDo not invent evidence",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(instructions, "_workspace_roots", lambda: [root])
+    registry = runtime_skills.SkillRegistry(root)
+    registry.initialize()
+    monkeypatch.setattr(runtime_skills, "_skill_registry", registry)
+    actor = trusted_actor(permissions=["customer.view"])
+    result = discover_capabilities(actor.context)
+    assert "customers.create" not in {row["capability_id"] for row in result["capabilities"]}
+    assert len(result["skills"]) == 2
+    assert all(row["executable"] is False and row["contract_digest"] for row in result["skills"])
+    assert len({row["capability_id"] for row in result["skills"]}) == 2
+    path.unlink()
+    assert discover_capabilities(actor.context)["skills"] == []
+
+
+def test_external_employee_projection_reuses_live_canonical_gate(trusted_actor, monkeypatch):
+    from app.application.capability_catalog import authorized_employee, available_employees
+    from app.db.models.user import Session as UserSession
+    from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
+
+    monkeypatch.setattr(
+        "app.domain.shared_services.mobile_relay_service.MobileRelayService.list_desktops",
+        lambda self, **kwargs: [],
+    )
+    actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
+    assert not available_employees(actor.context)
+    with actor.factory.begin() as db:
+        session = db.get(UserSession, actor.session_row_id)
+        session.account_kind = "admin"
+        session.market_is_admin = True
+    context = {
+        **actor.context,
+        "_actor_authorization": bind_agent_actor_scope(
+            session_id=actor.session_id, user_id=str(actor.user_id)
+        ),
+    }
+    employees = available_employees(context)
+    assert employees
+    assert all(row["source"]["kind"] == "external_agent" for row in employees)
+    assert all(row["health_status"] == "unknown" for row in employees)
+    first = employees[0]
+    assert authorized_employee(context, first["employee_id"], first["contract_digest"]) is not None
+    with actor.factory.begin() as db:
+        db.get(UserSession, actor.session_row_id).account_kind = "enterprise"
+    assert authorized_employee(context, first["employee_id"], first["contract_digest"]) is None
+
+
+def test_remote_health_is_actor_scoped_and_never_runs_inside_claim_lookup(
+    trusted_actor, monkeypatch
+):
+    import httpx
+
+    from app.application.capability_catalog import authorized_employee, available_employees
+    from app.application.super_employee.para import ParaClient
+    from app.db.models.user import Session as UserSession
+    from app.infrastructure.auth.agent_mod_scope import bind_agent_actor_scope
+
+    actor = trusted_actor(tenant_id=None, role="admin", tier="admin")
+    with actor.factory.begin() as db:
+        db.get(UserSession, actor.session_row_id).account_kind = "admin"
+        db.get(UserSession, actor.session_row_id).market_is_admin = True
+    context = {
+        **actor.context,
+        "_actor_authorization": bind_agent_actor_scope(
+            session_id=actor.session_id, user_id=str(actor.user_id)
+        ),
+    }
+    observed_users = []
+    requests = []
+
+    def desktops(self, *, user_id):
+        observed_users.append(user_id)
+        return [
+            {"relay_id": "paired", "capabilities": {"codex_cli": True}, "last_seen_at": "invalid"}
+        ]
+
+    def handle(request):
+        requests.append((request.method, request.url.path))
+        return httpx.Response(
+            200,
+            json={
+                "devices": [
+                    {
+                        "id": "worker",
+                        "status": "online",
+                        "tools": [{"toolName": "codex", "status": "ready"}],
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(
+        "app.domain.shared_services.mobile_relay_service.MobileRelayService.list_desktops", desktops
+    )
+    monkeypatch.setenv("MODSTORE_PARA_API_URL", "https://para.test")
+    monkeypatch.setenv("MODSTORE_PARA_TOKEN", "test-token")
+    monkeypatch.setattr(
+        ParaClient,
+        "default_http_client",
+        lambda self: httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    employees = available_employees(context)
+    codex = next(row for row in employees if row["employee_id"] == "codex-super-employee")
+    assert codex["health_status"] == "available"
+    assert codex["health_sources"][0]["executor_id"] == "worker"
+    assert codex["health_sources"][1]["health_status"] == "unknown"
+    assert requests == [("GET", "/api/devices")]
+    assert observed_users == [actor.user_id]
+    assert authorized_employee(context, codex["employee_id"], codex["contract_digest"]) is not None
+    assert len(requests) == len(observed_users) == 1
+    with actor.factory.begin() as db:
+        db.get(UserSession, actor.session_row_id).account_kind = "enterprise"
+    assert authorized_employee(context, codex["employee_id"], codex["contract_digest"]) is None
+    assert len(requests) == len(observed_users) == 1

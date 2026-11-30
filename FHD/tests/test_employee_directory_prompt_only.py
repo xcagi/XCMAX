@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+
 import app.mod_sdk.employee_directory as employee_directory
 
 
@@ -87,3 +90,53 @@ def test_directory_preserves_explicit_department_without_reclassifying_by_name(m
     row = employee_directory.build_employee_directory()[0]
     assert row["enterprise_layer"] == "service"
     assert row["area"] == "craft-workshop"
+
+
+def test_live_directory_tracks_install_upgrade_disable_and_remove(tmp_path, monkeypatch):
+    from app.application.employee_runtime import loader
+    from app.infrastructure.mods import employee_registry
+    from app.mod_sdk.employee_tool_registry import invalidate_employee_tool_cache
+
+    registry = employee_registry.EmployeeRegistry(str(tmp_path))
+    root = tmp_path / "_employees"
+    root.mkdir()
+    monkeypatch.setattr(employee_registry, "get_employee_registry", lambda: registry)
+    monkeypatch.setattr(loader, "_employee_roots", lambda: [root])
+    invalidate_employee_tool_cache()
+    assert employee_directory.build_employee_directory() == []
+
+    pack_id = "new-audit-specialist"
+    folder = root / pack_id
+    folder.mkdir()
+    manifest = _manifest(pack_id)
+    manifest.update(version="1.0", tools=["customers.query"])
+    manifest["employee"].update(
+        capabilities=[{"label": "audit.receipts", "description": "独立核对原始回执"}],
+        qualifications=["self-reported-accountant"],
+        requirements={"permissions": ["customer.view"], "environment": ["linux"]},
+        limits={"max_concurrency": 2},
+    )
+    manifest["employee_config_v2"]["actions"] = {"handlers": ["direct_python"]}
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (folder / "rule_spec.json").write_text('{"runtime_kind":"csv_full_read"}', encoding="utf-8")
+    first = employee_directory.build_employee_directory()[0]
+    assert first["capabilities"][0]["key"] == "audit.receipts"
+    assert first["capability_id"] == f"employee.{pack_id}.execute"
+    assert first["source"]["version"] == first["version"] == "1.0"
+    assert first["declared_tool_ids"] == ["customers.query"]
+    assert first["verified_qualifications"] == []
+    assert first["health_status"] == "unknown"
+    assert first["capacity"]["remaining_concurrency"] is None
+    first["limits"]["max_concurrency"] = 99
+    assert employee_directory.build_employee_directory()[0]["limits"]["max_concurrency"] == 2
+
+    manifest["version"] = "2.0"
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    second = employee_directory.build_employee_directory()[0]
+    assert second["version"] == "2.0"
+    assert second["contract_digest"] != first["contract_digest"]
+    manifest["enabled"] = False
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert employee_directory.build_employee_directory()[0]["health_status"] == "disabled"
+    shutil.rmtree(folder)
+    assert employee_directory.build_employee_directory() == []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from typing import Any
 
 from .profiles import SuperEmployeeToolProfile
@@ -11,6 +12,52 @@ from .profiles import SuperEmployeeToolProfile
 class DeviceSelection:
     def __init__(self, profile: SuperEmployeeToolProfile) -> None:
         self._p = profile
+
+    def observe_health(self, item: Any) -> str:
+        """Project scheduler evidence without promoting installation to readiness."""
+        if not isinstance(item, dict):
+            return "unknown"
+        status = str(item.get("status") or "").lower()
+        if status in {"offline", "disabled", "degraded"}:
+            return status
+        if status != "online":
+            return "unknown"
+        tool = self.device_tool(item, self._p.tool_name)
+        if not tool:
+            return "unknown"
+        status = str(tool.get("status") or "").lower()
+        if tool.get("currentTask") or status in {"running", "busy"}:
+            return "busy"
+        if status in {"not_installed", "disabled"}:
+            return "disabled"
+        if status in {"error", "degraded", "failed"}:
+            return "degraded"
+        if status in {"ready", "idle", "available"}:
+            return "available"
+        return "unknown"
+
+    def relay_health(self, item: dict[str, Any], *, observed_at: datetime) -> dict[str, Any]:
+        """A paired desktop heartbeat proves connectivity, not CLI readiness."""
+        last_seen = item.get("last_seen_at")
+        transport = "unknown"
+        try:
+            seen = datetime.fromisoformat(str(last_seen).replace("Z", "+00:00"))
+            if seen.tzinfo is None:
+                seen = seen.replace(tzinfo=UTC)
+            age = (observed_at - seen).total_seconds()
+            if age >= 0:
+                transport = "online" if age <= 120 else "offline"
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return {
+            "source": "MobileRelayService.list_desktops",
+            "executor_id": str(item.get("relay_id") or ""),
+            "observed_at": observed_at.isoformat(),
+            "last_seen_at": last_seen,
+            "transport_status": transport,
+            "health_status": "offline" if transport == "offline" else "unknown",
+            "reason": "heartbeat_does_not_verify_tool_readiness",
+        }
 
     def device_eligible(self, item: Any) -> bool:
         """单台设备能否承接派工：在线 + 目标工具已装且非占用 + 具备能力。

@@ -10,6 +10,18 @@ from typing import Any
 from uuid import UUID
 
 from jsonschema import Draft202012Validator
+from retort_dispatch_contracts import (
+    digest as digest,
+)
+from retort_dispatch_contracts import (
+    dispatch_experiment_verdict as dispatch_experiment_verdict,
+)
+from retort_dispatch_contracts import (
+    dispatch_holdout_verdict as dispatch_holdout_verdict,
+)
+from retort_dispatch_contracts import (
+    validate_evaluation_partitions as validate_evaluation_partitions,
+)
 
 SHA = r"^[0-9a-f]{40}$"
 CHECK_SCHEMA = {
@@ -87,18 +99,6 @@ REQUEST_SCHEMA = {
         },
     },
 }
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value,
-            sort_keys=True,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode()
-    ).hexdigest()
 
 
 def safe_relative(value: str) -> Path:

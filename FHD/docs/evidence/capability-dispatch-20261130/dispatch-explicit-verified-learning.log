@@ -1,0 +1,40 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: mock-3.17.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 89 items
+
+tests/neuro/test_routing_policy.py::test_feature_vector_length PASSED    [  1%]
+tests/neuro/test_routing_policy.py::test_policy_predict_with_in_memory_model SKIPPED [  2%]
+tests/test_application/test_agent_run_repository.py::test_retry_reuses_saved_chat_plan_without_another_model_request PASSED [  3%]
+tests/test_application/test_agent_run_repository.py::test_sql_tenant_filter_precedes_limit_across_streaming_batches[target] PASSED [  4%]
+tests/test_application/test_agent_run_repository.py::test_sql_tenant_filter_precedes_limit_across_streaming_batches[7] PASSED [  5%]
+tests/test_application/test_agent_run_repository.py::test_sql_tenant_filter_precedes_limit_across_streaming_batches[True] PASSED [  6%]
+tests/test_application/test_agent_run_repository.py::test_sql_mod_filter_precedes_limit_across_batches PASSED [  7%]
+tests/test_application/test_agent_run_repository.py::test_runtime_scope_keeps_legacy_scalar_and_alias_semantics[1-m-s-3.0] PASSED [  8%]
+tests/test_application/test_agent_run_repository.py::test_runtime_scope_keeps_legacy_scalar_and_alias_semantics[True-True-7-True] PASSED [ 10%]
+tests/test_application/test_agent_run_repository.py::test_runtime_scope_keeps_legacy_scalar_and_alias_semantics[1e+20-m-s-3] PASSED [ 11%]
+tests/test_application/test_agent_run_repository.py::test_runtime_scope_keeps_legacy_scalar_and_alias_semantics[10000000000000000000000000-m-s-0] PASSED [ 12%]
+tests/test_application/test_agent_run_repository.py::test_status_filter_precedes_matches_and_limit[memory] PASSED [ 13%]
+tests/test_application/test_agent_run_repository.py::test_status_filter_precedes_matches_and_limit[sql] PASSED [ 14%]
+tests/test_application/test_agent_run_repository.py::test_sql_waiting_query_does_not_deserialize_completed_history PASSED [ 15%]
+tests/test_application/test_agent_run_repository.py::test_sqlalchemy_agent_run_repository_persists_runs_across_instances PASSED [ 16%]
+tests/test_application/test_agent_run_repository.py::test_desktop_repository_persists_four_tasks_concurrently PASSED [ 17%]
+tests/test_application/test_agent_run_repository.py::test_sql_plain_save_locks_before_reading_concurrently_returned_evidence PASSED [ 19%]
+tests/test_application/test_agent_run_repository.py::test_concurrent_parent_saves_keep_child_receipts_and_reject_rebinding PASSED [ 20%]
+tests/test_application/test_agent_run_repository.py::test_run_scopes_reads_json_projection_and_observes_saves PASSED [ 21%]
+tests/test_application/test_agent_run_repository.py::test_scope_authority_isolated_across_databases PASSED [ 22%]
+tests/test_application/test_agent_run_repository.py::test_scope_authority_refreshes_after_a_session_commit PASSED [ 23%]
+tests/test_application/test_agent_run_repository.py::test_sql_task_query_preserves_metadata_identity[42] PASSED [ 24%]
+tests/test_application/test_agent_run_repository.py::test_sql_task_query_preserves_metadata_identity[True] PASSED [ 25%]
+tests/test_application/test_agent_run_repository.py::test_sql_task_query_preserves_metadata_identity[1e-08] PASSED [ 26%]
+tests/test_application/test_agent_run_repository.py::test_sql_task_query_preserves_metadata_identity[] PASSED [ 28%]
+tests/test_application/test_agent_run_repository.py::test_sql_task_query_preserves_metadata_identity[None] PASSED [ 29%]
+tests/test_application/test_agent_run_repository.py::test_sql_task_query_preserves_metadata_identity[0] PASSED [ 30%]
+tests/test_application/test_agent_run_repository.py::test_sql_projection_skips_malformed_payload_without_losing_valid_runs PASSED [ 31%]
+tests/test_application/test_agent_run_repository.py::test_sql_projection_preserves_existing_scope_for_nonfinite_run_data PASSED [ 32%]
+tests/test_application/test_dispatch_learning.py::test_sql_calibration_seals_holdout_and_never_applies_offline_candidate PASSED [ 33%]
+tests/test_application/test_dispatch_learning.py::test_real_shadow_authorized_canary_promotes_and_actual_regression_rolls_back 

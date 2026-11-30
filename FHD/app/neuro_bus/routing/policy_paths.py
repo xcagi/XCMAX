@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any, TypeVar
+
+from filelock import FileLock
+
+_T = TypeVar("_T")
 
 # 仓库/bundle 内置目录（种子数据，只读用途）
 BUNDLED_POLICIES_DIR = Path(__file__).resolve().parents[3] / "resources" / "routing_policies"
@@ -34,3 +42,35 @@ def resolve_policy_file(name: str, *, for_write: bool = False) -> Path:
         return candidate
     bundled = BUNDLED_POLICIES_DIR / name
     return bundled if bundled.is_file() else candidate
+
+
+def read_policy_manifest() -> dict[str, Any]:
+    """Read one atomically published manifest; a corrupt file never resets authority."""
+    path = resolve_policy_file("manifest.json")
+    value = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if not isinstance(value, dict):
+        raise ValueError("invalid routing policy manifest")
+    return value
+
+
+def update_policy_manifest(update: Callable[[dict[str, Any]], _T]) -> _T:
+    """Serialize every namespace's read/modify/write across processes."""
+    target = resolve_policy_file("manifest.json", for_write=True)
+    with FileLock(str(target) + ".lock", timeout=2):
+        manifest = read_policy_manifest()
+        before = json.dumps(manifest, sort_keys=True, allow_nan=False)
+        result = update(manifest)
+        encoded = json.dumps(manifest, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if json.dumps(manifest, sort_keys=True, allow_nan=False) == before:
+            return result
+        fd, name = tempfile.mkstemp(prefix=".manifest-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, target)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+        return result

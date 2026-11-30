@@ -35,6 +35,7 @@ from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
     XiaoxBindingStore,
     canonical_digest,
+    dispatch_budget_units,
 )
 from app.infrastructure.xiaox.receipts import read_call_receipt
 from app.infrastructure.xiaox.tool_names import DIRECT_ACTION_TOOLS, XIAOX_TOOL_NAMES
@@ -569,6 +570,12 @@ class XiaoxToolBridge:
                         f"{json.dumps(change['after'][1], ensure_ascii=False, default=str)}"
                         for change in changes
                     )
+        budget_units = None
+        dispatch_contract = binding.run.metadata.get("dispatch_contract")
+        if safe_read and isinstance(dispatch_contract, dict):
+            # A dispatched employee's independent registered reads consume only
+            # their own tool envelope, within the already reserved child slice.
+            budget_units = min(dispatch_budget_units(dispatch_contract), spec.cost_units)
         call, created = self.store.claim_call(
             binding.run_id,
             call_id,
@@ -581,6 +588,7 @@ class XiaoxToolBridge:
             isolated_artifact=isolated_artifact,
             goal_node_id=args.get("goal_node_id", ""),
             schema_digest=args.get("schema_digest"),
+            budget_units=budget_units,
         )
         if not created:
             return self._evidence(self.store.get(binding.run_id), call_id)

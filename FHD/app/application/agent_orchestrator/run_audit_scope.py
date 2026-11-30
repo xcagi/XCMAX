@@ -20,7 +20,7 @@ def _result_scope(run: Any) -> tuple[str, str, str] | None:
     mod = str(binding.get("mod_id") or context.get("mod_id") or "")
     if context.get("mod_id") and binding.get("mod_id") and str(context["mod_id"]) != mod:
         return None
-    return (owner, tenant, mod) if owner and tenant else None
+    return (owner, tenant, mod) if owner and "tenant_id" in context else None
 
 
 def attach_child_result(parent: Any, child: Any) -> bool:
@@ -34,6 +34,7 @@ def attach_child_result(parent: Any, child: Any) -> bool:
         or child_context.get("parent_run_id") != parent.run_id
     ):
         return False
+    previous = (parent.metadata.get("child_results") or {}).get(child.run_id) or {}
     parent.metadata.setdefault("child_results", {})[child.run_id] = {
         "status": child.status,
         "final_output": copy.deepcopy(child.final_output),
@@ -44,6 +45,7 @@ def attach_child_result(parent: Any, child: Any) -> bool:
         "mod_id": scope[2],
         "source": "snapshot",
         "employee_id": child_context.get("employee_id"),
+        **{key: previous[key] for key in ("budget_units", "contract_sha256") if key in previous},
     }
     return True
 

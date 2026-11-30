@@ -57,6 +57,9 @@ class EmployeeExecution:
             "assignment_focus": assignment_focus,
             "sender_name": sender_name,
         }
+        if isinstance(member.get("dispatch_contract"), dict):
+            input_data["dispatch_contract"] = member["dispatch_contract"]
+            input_data["dispatch_selection"] = member.get("dispatch_selection") or {}
         if branch_context:
             input_data["branch"] = branch_context
             input_data["branch_context"] = branch_context
@@ -138,9 +141,10 @@ class EmployeeExecution:
                 "original_task": task,
                 "assignment_focus": assignment_focus,
                 "branch_context": branch_context,
-                "status": "failed",
+                "status": "unknown",
                 "success": False,
                 "summary": str(exc)[:500],
-                "risk": "执行入口异常，需要重试或改派。",
-                "raw": {"error": str(exc)[:500]},
+                "reconciliation_required": True,
+                "risk": "执行入口回执中断，须先核对原任务和回收执行权，再决定是否恢复。",
+                "raw": {"error": str(exc)[:500], "outcome_unknown": True},
             }

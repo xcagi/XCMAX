@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "retort-dispatch-contracts"
+version = "0.1.0"
+description = "Shared Retort held-out evaluation and dispatch outcome contracts"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = ["scipy>=1.10,<2"]
+
+[tool.setuptools.packages.find]
+include = ["retort_dispatch_contracts*"]
+
+[tool.setuptools.package-data]
+retort_dispatch_contracts = ["py.typed"]

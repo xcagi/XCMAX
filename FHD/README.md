@@ -34,6 +34,10 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 
 ## 开源组件选型
 
+能力发现和自主派工继续使用 `CapabilityCatalog`、`EmployeeDirectory`、`SkillRegistry`、`AgentTaskDispatcher` 与原 SQL Run/Task/queue 账本；模型执行仍为 Codex SDK，状态流仍为 LangGraph。简单任务按已授权能力与独立核验绩效评分；多任务资源竞争使用 [OR-Tools 9.15.6755 的 CP-SAT](https://developers.google.com/optimization/cp/cp_solver)（Apache-2.0，锁定于 `pyproject.toml` / `uv.lock`），不增加调度循环。Pydantic 校验需求合同，SQLAlchemy 原事务负责预算切片、员工容量、排他认领与同任务执行权转交；求解结果本身不授予权限或占有资源。
+
+派工学习复用 NeuroBus、OnlineLearner 和 Retort。`FHD/packages/retort_dispatch_contracts`（仓内 0.1.0、Apache-2.0）只共享 Retort 的纯统计与证据校验函数，不保存任务或策略状态；既有 `policy/manifest.json` 在原文件锁内保存策略候选。拟合复用 [SciPy 的 SLSQP](https://docs.scipy.org/doc/scipy/reference/optimize.minimize-slsqp.html)，只生成受约束权重，已核验影子数据和管理员授权后才进入灰度；实际对照结果支持晋升，退化自动回退。完整的 48 项实现、T01–T12 回归与未取得的生产证据维护在[流程 SSOT §11](docs/architecture/PROCESS_FLOW_SSOT.md#11-能力发现与自主派工48项施工与验收)。
+
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
 模型和工具统一回读 `xcagi.call-receipt.v1`：已授权任务 API 与 Xiaox 原业务回执的 `call_receipts` 从上述 SQL 原记录派生，包含 task/run/step/call/request、租户、尝试、执行、独立核验、用量、时序及原记录摘要。预留或未决模型请求也可读；缺少计量为 `null`，不假设零消耗。执行完成不替代业务核验，未知结果不重放；投影视图不授予重试权限、不写第二份账本，也不进入原快照 CAS。相同原调用按身份去重并保留终态，不按用量相似性合并。此适配只表达宿主授权和证据语义，继续复用既有 SQLAlchemy 事务与结果核验器，版本和许可不变。

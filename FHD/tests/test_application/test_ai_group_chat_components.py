@@ -247,7 +247,17 @@ async def test_dispatch_component_persists_order_before_executing() -> None:
     component = WorkDispatch(_memory_messages(persisted), execute, ChatProjection.message_row)
     messages, reports = await component.dispatch_work(
         group={"id": "g1"},
-        members=[{"employee_id": "worker", "name": "负责人"}],
+        members=[
+            {
+                "employee_id": "worker",
+                "name": "负责人",
+                "assigned_task": "处理任务",
+                "dispatch_contract": {
+                    "employee_id": "worker",
+                    "requirements": {"task_id": "part-0"},
+                },
+            }
+        ],
         task="处理任务",
         user_id=7,
         sender_name="我",

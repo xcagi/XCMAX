@@ -434,9 +434,12 @@ def latest_step_call(run: AgentRun, step: AgentStep) -> ToolCall | None:
 
 def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool = False) -> bool:
     """Recognize known unfinished receipts; a block alone is not admission evidence."""
+    from app.application.agent_orchestrator.verification_cognition import dispatch_pending_receipt
+
     states = {"pending", "accepted", "queued", "running", "processing"}
     if include_blocked:
         states.add("blocked")
+    acknowledged_sdk = dispatch_pending_receipt(output)
     return bool(
         not execution_result_outcome_unknown(output)
         and execution_result_pending_state(output) in states
@@ -444,7 +447,7 @@ def pending_execution_receipt(output: dict[str, Any], *, include_blocked: bool =
             execution_result_states(row) & {"failed", "rejected", "cancelled", "expired"}
             or row.get("error_code")
             or (include_blocked and row.get("error"))
-            or row.get("ok") is False
+            or (row.get("ok") is False and not acknowledged_sdk)
             for row in execution_result_envelopes(output)
         )
     )

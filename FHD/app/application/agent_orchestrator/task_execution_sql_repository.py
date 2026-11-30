@@ -255,6 +255,28 @@ class SQLAlchemyTaskExecutionRepository:
             record = db.get(AgentTaskExecutionRecord, str(run_id or ""))
             return self._to_model(record) if record is not None else None
 
+    def reassign_employee(
+        self,
+        run_id: str,
+        *,
+        run_repository: Any,
+        expected_execution_count: int,
+        expected_contract_digest: str,
+        replacement_contract: dict[str, Any],
+        selection: dict[str, Any] | None = None,
+    ) -> AgentRun | None:
+        from app.application.agent_orchestrator.employee_reassignment import reassign_employee
+
+        return reassign_employee(
+            self,
+            run_repository,
+            run_id,
+            expected_execution_count=expected_execution_count,
+            expected_contract_digest=expected_contract_digest,
+            replacement_contract=replacement_contract,
+            selection=selection,
+        )
+
     def list_for_run_ids(self, run_ids: list[str]) -> dict[str, AgentTaskExecution]:
         self._ensure_schema()
         wanted = sorted({str(run_id or "") for run_id in run_ids if str(run_id or "")})
@@ -468,6 +490,12 @@ class SQLAlchemyTaskExecutionRepository:
                     body["history"][-1]["execution_count"] = int(candidate.execution_count or 0)
                     book.put("agent", str(candidate.tenant_id or ""), candidate.run_id, body)
                     continue
+                from app.application.agent_orchestrator.dispatch_admission import (
+                    admit_employee_claim,
+                )
+
+                if not admit_employee_claim(db, candidate, now=current):
+                    continue
                 updated = (
                     db.query(AgentTaskExecutionRecord)
                     .filter(
@@ -481,6 +509,7 @@ class SQLAlchemyTaskExecutionRepository:
                             AgentTaskExecutionRecord.lease_owner: str(owner_id or ""),
                             AgentTaskExecutionRecord.lease_expires_at: expires,
                             AgentTaskExecutionRecord.heartbeat_at: current,
+                            AgentTaskExecutionRecord.last_error_code: None,
                             AgentTaskExecutionRecord.execution_count: (
                                 AgentTaskExecutionRecord.execution_count + 1
                             ),

@@ -96,3 +96,16 @@ def test_skill_symlink_cannot_load_outside_configured_root(tmp_path):
     root.mkdir()
     (root / "linked").symlink_to(outside / "secret", target_is_directory=True)
     assert load_skills([root]) == []
+
+
+def test_skill_contract_changes_with_upgrade_and_removal(tmp_path):
+    write_skill(tmp_path, "audit", "name: audit\nversion: 1.0", "Check original receipts")
+    old = load_skills([tmp_path])[0]
+    path = tmp_path / "audit" / "SKILL.md"
+    path.write_text("---\nname: audit\nversion: 2.0\n---\nRead independently", encoding="utf-8")
+    new = load_skills([tmp_path])[0]
+    assert old.version == "1.0" and new.version == "2.0"
+    assert old.content_digest != new.content_digest
+    assert old.content == "Check original receipts"
+    path.unlink()
+    assert load_skills([tmp_path]) == []

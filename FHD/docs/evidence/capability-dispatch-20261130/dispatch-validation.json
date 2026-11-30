@@ -1,0 +1,286 @@
+{
+  "tested_code_head": "f5f01e9019662ae827c66e633ae9e7d0a1a8caa0",
+  "tested_target_base": "5668883b9837805997b2f0462abc481cdc51d9ca",
+  "full_repository_suite_run": false,
+  "all_scoped_gates_passed": false,
+  "production_acceptance_run": false,
+  "source_hashes_match_current_files": true,
+  "verified_source_file_count": 112,
+  "scoped_module_count": 63,
+  "completed_module_count": 37,
+  "pending_module_count": 26,
+  "deduplicated_completed_counts": {
+    "passed": 1495,
+    "skipped": 3
+  },
+  "completed_groups": [
+    {
+      "group": "group-chat-and-selection",
+      "environment": "standard",
+      "module_count": 8,
+      "modules": [
+        "tests/test_application/test_ai_group_chat_components.py",
+        "tests/test_application/test_ai_group_chat_dispatch_reassign.py",
+        "tests/test_application/test_ai_group_chat_service.py",
+        "tests/test_application/test_ai_group_chat_service_branch_cov.py",
+        "tests/test_application/test_ai_group_chat_service_branch_cov2.py",
+        "tests/test_application/test_ai_group_chat_tenant_isolation.py",
+        "tests/test_application/test_ai_group_chat_tenant_route_isolation.py",
+        "tests/test_application/test_autonomous_dispatch_selection.py"
+      ],
+      "counts": {
+        "passed": 810,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-group-chat-and-selection.log",
+      "junit": "dispatch-group-chat-and-selection.xml"
+    },
+    {
+      "group": "live-capability-catalog",
+      "environment": "standard",
+      "module_count": 1,
+      "modules": [
+        "tests/test_application/test_capability_catalog.py"
+      ],
+      "counts": {
+        "passed": 23,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-live-capability-catalog.log",
+      "junit": "dispatch-live-capability-catalog.xml"
+    },
+    {
+      "group": "employee-skill-device-discovery",
+      "environment": "standard",
+      "module_count": 6,
+      "modules": [
+        "tests/test_application/test_group_chat_organization_dispatch_guards.py",
+        "tests/test_application/test_skill_registry.py",
+        "tests/test_application/test_super_employee_components.py",
+        "tests/test_employee_directory_prompt_only.py",
+        "tests/test_infrastructure/test_skills_init.py",
+        "tests/test_routes/test_employee_directory_scope.py"
+      ],
+      "counts": {
+        "passed": 111,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-employee-skill-device-discovery.log",
+      "junit": "dispatch-employee-skill-device-discovery.xml"
+    },
+    {
+      "group": "dispatch-budgets-resources",
+      "environment": "standard",
+      "module_count": 8,
+      "modules": [
+        "tests/test_application/test_agent_claim_concurrency.py",
+        "tests/test_application/test_agent_orchestrator_execution.py",
+        "tests/test_application/test_business_write_guard.py",
+        "tests/test_application/test_dispatch_budget_slices.py",
+        "tests/test_application/test_dispatch_resources.py",
+        "tests/test_application/test_employee_dispatch_admission.py",
+        "tests/test_application/test_parallel_budget_admission.py",
+        "tests/test_application/test_task_cost_budget.py"
+      ],
+      "counts": {
+        "passed": 147,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-dispatch-budgets-resources.log",
+      "junit": "dispatch-dispatch-budgets-resources.xml"
+    },
+    {
+      "group": "queue-worker-authority",
+      "environment": "standard",
+      "module_count": 5,
+      "modules": [
+        "tests/test_application/test_task_dispatcher.py",
+        "tests/test_application/test_task_execution_authority.py",
+        "tests/test_application/test_task_execution_repository.py",
+        "tests/test_application/test_worker_claim_boundary.py",
+        "tests/test_application/test_worker_repository.py"
+      ],
+      "counts": {
+        "passed": 165,
+        "skipped": 3,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-queue-worker-authority.log",
+      "junit": "dispatch-queue-worker-authority.xml"
+    },
+    {
+      "group": "sdk-dispatch-completion",
+      "environment": "explicit_required_plugins",
+      "module_count": 2,
+      "modules": [
+        "tests/test_application/test_dispatch_parent_recovery.py",
+        "tests/test_application/test_dispatch_pending_sdk.py"
+      ],
+      "counts": {
+        "passed": 8,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-explicit-sdk-dispatch-completion.log",
+      "junit": "dispatch-explicit-sdk-dispatch-completion.xml"
+    },
+    {
+      "group": "queued-sdk-tools",
+      "environment": "explicit_required_plugins",
+      "module_count": 2,
+      "modules": [
+        "tests/test_application/test_xiaox_queued_runtime.py",
+        "tests/test_application/test_xiaox_tools.py"
+      ],
+      "counts": {
+        "passed": 79,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-explicit-queued-sdk-tools.log",
+      "junit": "dispatch-explicit-queued-sdk-tools.xml"
+    },
+    {
+      "group": "step-recovery-consumers",
+      "environment": "explicit_required_plugins",
+      "module_count": 5,
+      "modules": [
+        "tests/test_application/test_step_execution_errors.py",
+        "tests/test_application/test_step_receipt_persistence.py",
+        "tests/test_application/test_tool_execution_deadline.py",
+        "tests/test_application/test_verification_recovery.py",
+        "tests/test_services/test_tool_executor_log_privacy.py"
+      ],
+      "counts": {
+        "passed": 152,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "log": "dispatch-explicit-step-recovery-consumers.log",
+      "junit": "dispatch-explicit-step-recovery-consumers.xml"
+    }
+  ],
+  "incomplete_groups": [
+    {
+      "group": "sdk-gateway-boundary",
+      "modules": [
+        "tests/test_application/test_xiaox_binding.py",
+        "tests/test_application/test_xiaox_gateway.py",
+        "tests/test_application/test_xiaox_gateway_cleanup.py",
+        "tests/test_application/test_xiaox_gateway_integration.py",
+        "tests/test_application/test_xiaox_gateway_routes.py"
+      ],
+      "standard_exit": -9,
+      "explicit_exit": -9
+    },
+    {
+      "group": "hierarchical-sql-authority",
+      "modules": [
+        "tests/test_agent_runtime_hierarchy_integration.py",
+        "tests/test_application/test_xiaox_goal_gateway_integration.py",
+        "tests/test_application/test_xiaox_goal_review_budget.py",
+        "tests/test_application/test_xiaox_hierarchy_authority.py",
+        "tests/test_application/test_xiaox_hierarchy_binding.py",
+        "tests/test_application/test_xiaox_hierarchy_tools.py"
+      ],
+      "standard_exit": -9,
+      "explicit_exit": -9
+    },
+    {
+      "group": "tool-result-consumers",
+      "modules": [
+        "tests/test_application/test_browser_tool.py",
+        "tests/test_application/test_catalog_product_edits.py",
+        "tests/test_application/test_catalog_terminal_orchestration.py",
+        "tests/test_application/test_chat_component_boundaries.py"
+      ],
+      "standard_exit": -9,
+      "explicit_exit": -9
+    },
+    {
+      "group": "handoff-independent-results",
+      "modules": [
+        "tests/test_application/test_employee_handoff_durability.py",
+        "tests/test_application/test_employee_handoff_e25.py",
+        "tests/test_application/test_enterprise_verification_readback.py",
+        "tests/test_application/test_genai_spans.py",
+        "tests/test_application/test_goal_verification_recovery.py",
+        "tests/test_application/test_result_verification_engine.py"
+      ],
+      "standard_exit": -9,
+      "explicit_exit": -9
+    },
+    {
+      "group": "verified-learning",
+      "modules": [
+        "tests/neuro/test_routing_policy.py",
+        "tests/test_application/test_agent_run_repository.py",
+        "tests/test_application/test_dispatch_learning.py",
+        "tests/test_application/test_verified_result_feedback.py",
+        "tests/test_neuro_bus/test_online_learner.py"
+      ],
+      "standard_exit": -9,
+      "explicit_exit": -9
+    }
+  ],
+  "signal_interruption_root_cause": "not established; SIGKILL is an incomplete process, not a passing test run",
+  "supplementary_environment": {
+    "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+    "loaded_plugins": [
+      "pytest_asyncio.plugin",
+      "anyio.pytest_plugin",
+      "pytest_mock"
+    ],
+    "effect": "same test assertions; does not certify the default environment or CI"
+  },
+  "retort_separate": {
+    "passed": 17,
+    "skipped": [
+      {
+        "class": "tests.test_persistent_evolution",
+        "test": "test_real_docker_comparison_cannot_write_project_or_read_host_credentials",
+        "reason": "explicit isolated Docker test image required"
+      },
+      {
+        "class": "tests.test_persistent_evolution",
+        "test": "test_official_postgres_checkpointer_restores_human_interrupt",
+        "reason": "isolated PostgreSQL required"
+      }
+    ],
+    "junit": "retort-final.xml",
+    "installation": "normal pip install of current source; source digest checked"
+  },
+  "modstore_release_test": {
+    "pytest_status": "blocked during existing conftest by AnyIO/Starlette warning-as-error in shared environment",
+    "direct_contract_assertions": "passed earlier; not a pytest or CI pass"
+  },
+  "mypy": {
+    "production_files": 40,
+    "complete": true,
+    "result": "mypy-final-result.json",
+    "flags": [
+      "--follow-imports=silent"
+    ]
+  },
+  "ruff": {
+    "changed_python_files": 63,
+    "lint": "passed",
+    "format": "passed",
+    "result": "dispatch-ruff-final.json"
+  },
+  "unknown_results": "kept unknown; no blind side-effect replay and no self-reported learning reward",
+  "mainline_merged": false,
+  "deployed": false
+}

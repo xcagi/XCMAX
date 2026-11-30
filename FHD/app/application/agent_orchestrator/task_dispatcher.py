@@ -130,6 +130,7 @@ class AgentTaskDispatcher:
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
         self._goal_verification_cursor: dict[str, str] = {}
+        self._employee_reassignment_cursor: dict[str, str] = {}
 
     @property
     def instance_id(self) -> str:
@@ -290,6 +291,9 @@ class AgentTaskDispatcher:
         self._last_outcome_recovery = now
 
         def recover() -> None:
+            from app.application.agent_orchestrator.employee_reassignment import (
+                recover_employee_assignments,
+            )
             from app.application.agent_orchestrator.verification_recovery import (
                 reconcile_pending_verifications,
             )
@@ -299,6 +303,16 @@ class AgentTaskDispatcher:
             from app.application.ai_chat.queued_chat_delivery import reconcile_pending_chat_replies
             from app.application.enterprise_cognition.outcomes import reconcile_pending_outcomes
             from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
+
+            try:
+                recover_employee_assignments(
+                    repository=self._run_repo,
+                    queue=self._execution_repo,
+                    stopped=self._stop.is_set,
+                    cursor=self._employee_reassignment_cursor,
+                )
+            except RECOVERABLE_ERRORS:
+                logger.warning("original employee reassignment remains blocked", exc_info=True)
 
             try:
                 enqueue_pending_goal_verifications(
@@ -370,6 +384,15 @@ class AgentTaskDispatcher:
                         current.last_heartbeat = now
 
     def _execute_claim(self, execution: AgentTaskExecution, owner_id: str) -> None:
+        from app.infrastructure.llm.trace_store import get_runtime_tracer
+
+        with get_runtime_tracer(__name__).start_as_current_span("agent.dispatch.execute") as span:
+            span.set_attribute("task.run_id", execution.run_id)
+            span.set_attribute("task.id", execution.task_id)
+            span.set_attribute("dispatch.execution_count", execution.execution_count)
+            self._execute_claimed_run(execution, owner_id)
+
+    def _execute_claimed_run(self, execution: AgentTaskExecution, owner_id: str) -> None:
         from contextlib import nullcontext
 
         from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
@@ -403,6 +426,21 @@ class AgentTaskDispatcher:
             from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
 
             preview = self._run_repo.get(execution.run_id)
+            if preview is not None:
+                from app.application.agent_orchestrator.dispatch_admission import (
+                    check_dispatch_contract,
+                )
+
+                if denial := check_dispatch_contract(preview):
+                    preview.status, preview.error = "blocked", denial
+                    preview.add_event(
+                        "dispatch.authority_changed",
+                        "认领后员工权限或能力已变化，未开始执行",
+                        {"code": denial},
+                    )
+                    repository.save(preview)
+                    state, error_code = "blocked", denial
+                    return
             if preview is not None and has_legacy_runtime_binding(preview):
                 # Never send an old runtime request to the generic step executor.
                 # Preserve its signed output and ledger for explicit reconciliation.

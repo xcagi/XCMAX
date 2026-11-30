@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import inspect
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from cryptography.fernet import Fernet
 
@@ -123,6 +124,7 @@ from app.application.group_chat.storage import GroupChatRepository, resolve_grou
 from app.application.group_chat.work_dispatch import WorkDispatch
 from app.application.group_chat.work_reports import WorkReports
 from app.infrastructure.tenant_scope import current_tenant_id, tenant_scope
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
 def _with_bound_tenant(func: Callable):
@@ -156,8 +158,11 @@ class AiGroupChatService:
         employee_loader: Callable[[], list[dict[str, Any]]] | None = None,
         mode: str = "admin",
         runtime_context: dict[str, Any] | None = None,
+        dispatch_candidate_loader: Callable[[dict[str, Any]], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._mode = mode if mode in {"admin", "enterprise"} else "admin"
+        self._runtime_context = dict(runtime_context or {})
+        self._dispatch_candidate_loader = dispatch_candidate_loader
         from functools import partial
 
         self._completion_fn = completion_fn or partial(
@@ -254,7 +259,12 @@ class AiGroupChatService:
         )
         self._work_reports = WorkReports(groups, messages, progress_sources, make_row)
         self._work_dispatch = WorkDispatch(
-            messages, lambda **kw: self._execute_employee_work(**kw), make_row
+            messages,
+            lambda **kw: self._execute_employee_work(**kw),
+            make_row,
+            submit_batch=None
+            if self._has_custom_employee_executor
+            else self._submit_dispatch_batch,
         )
         self._discussion_router = GroupDiscussion(
             messages,
@@ -263,6 +273,8 @@ class AiGroupChatService:
             timeout=lambda: SUPER_DISCUSSION_COMPLETION_TIMEOUT_SEC,
             reply=lambda **kw: self._super_discussion_reply(**kw),
             route=lambda **kw: self._route_after_discussion(**kw),
+            prepare=self._prepare_dispatch_plan,
+            policy=self._dispatch_policy,
         )
         self._conversation = GroupConversation(
             groups,
@@ -434,6 +446,9 @@ class AiGroupChatService:
         return self._conversation.get_messages(user_id=user_id, group_id=group_id, limit=limit)
 
     def _sync_relay_progress_for_group(self, *, user_id: int, group_id: str) -> None:
+        self._progress.sync_dispatch_progress_for_group(
+            user_id=user_id, group_id=group_id, runtime_context=self._runtime_context
+        )
         return self._progress.sync_relay_progress_for_group(user_id=user_id, group_id=group_id)
 
     @_with_bound_tenant
@@ -584,6 +599,7 @@ class AiGroupChatService:
         mentions: list[str] | None,
         persist: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        candidates = await asyncio.to_thread(self._live_dispatch_candidates, candidates)
         return await self._discussion_router.run_super_discussion_then_route(
             group=group,
             task=task,
@@ -593,6 +609,104 @@ class AiGroupChatService:
             mentions=mentions,
             persist=persist,
         )
+
+    def _live_dispatch_candidates(self, members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from app.application.capability_catalog import available_employees
+
+        loader = self._dispatch_candidate_loader or available_employees
+        try:
+            live = {row["employee_id"]: row for row in loader(self._runtime_context)}
+        except RECOVERABLE_ERRORS:
+            return []
+        # Roster labels cannot replace live authority with a stored group snapshot.
+        return [
+            {
+                **live[member["employee_id"]],
+                "name": str(
+                    member.get("name")
+                    or live[member["employee_id"]].get("label")
+                    or member["employee_id"]
+                ),
+                "avatar": str(member.get("avatar") or ""),
+            }
+            for member in DispatchTargeting.unique_dispatch_members(members)
+            if member["employee_id"] in live
+        ]
+
+    def _prepare_dispatch_plan(self, plan, candidates):
+        from app.application.agent_orchestrator.dispatch_admission import employee_capacity_snapshot
+        from app.application.agent_orchestrator.run_knowledge import employee_performance
+        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+
+        candidates = self._live_dispatch_candidates(candidates)
+        context = self._runtime_context
+        if not candidates or not context.get("user_id"):
+            return candidates
+        capacity = employee_capacity_snapshot(context, candidates)
+        for row in candidates:
+            row["capacity"] = {
+                **(row.get("capacity") or {}),
+                **capacity.get(row["employee_id"], {}),
+            }
+        versions = {
+            row["employee_id"]: {row["capability_id"]: row["contract_digest"]} for row in candidates
+        }
+        for task in plan.tasks:
+            performance = employee_performance(
+                get_agent_run_repository(),
+                user_id=str(context["user_id"]),
+                tenant_id=str(context.get("tenant_id") or ""),
+                mod_id=str(context.get("mod_id") or context.get("active_mod_id") or ""),
+                candidate_ids={row["employee_id"] for row in candidates},
+                capability_ids=task.capability_ids,
+                capability_versions=versions,
+            )
+            for row in candidates:
+                row.setdefault("performance_by_task", {})[task.task_id] = performance.get(
+                    row["employee_id"], {}
+                )
+        return candidates
+
+    def _dispatch_policy(self, candidates):
+        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+        from app.application.group_chat.dispatch_learning import select_dispatch_policy
+        from app.application.group_chat.employee_registry import _group_runtime_context
+
+        if not self._runtime_context.get("user_id"):
+            return None, {}
+        context = _group_runtime_context(self._runtime_context, {"operation": "dispatch_policy"})
+        decision_key = str(context.get("group_message_id") or context.get("turn_id") or "")
+        return select_dispatch_policy(
+            get_agent_run_repository(),
+            context=context,
+            candidate_ids={row["employee_id"] for row in candidates},
+            decision_key=decision_key,
+        )
+
+    def _submit_dispatch_batch(self, *, group, task, work_order_id, assignments, branch_context=""):
+        from app.application.agent_orchestrator.dispatch_admission import (
+            EmployeeDispatchError,
+            submit_dispatch_batch,
+        )
+        from app.application.group_chat.employee_registry import _group_runtime_context
+
+        try:
+            context = _group_runtime_context(
+                self._runtime_context,
+                {"task": task, "work_order_id": work_order_id},
+            )
+            if branch_context:
+                context["branch_context"] = branch_context
+            return submit_dispatch_batch(
+                runtime_context=context,
+                task=task,
+                work_order_id=work_order_id,
+                assignments=assignments,
+            )
+        except EmployeeDispatchError as exc:
+            return {"execution_state": "blocked", "error_code": exc.code, "error": str(exc)}
+        except RECOVERABLE_ERRORS:
+            return {"execution_state": "blocked", "error_code": "dispatch_admission_unavailable"}
 
     _xiaoc_dispatch_assessment = staticmethod(GroupDiscussion.xiaoc_dispatch_assessment)
 
@@ -629,14 +743,17 @@ class AiGroupChatService:
         candidates: list[dict[str, Any]],
         discussion_turns: list[dict[str, str]],
         mentions: list[str] | None,
+        evidence: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
-        return await self._discussion_router.route_after_discussion(
+        result = await self._discussion_router.route_after_discussion(
             group=group,
             task=task,
             candidates=candidates,
             discussion_turns=discussion_turns,
             mentions=mentions,
+            evidence=evidence,
         )
+        return cast(tuple[list[dict[str, Any]], str], result)
 
     _public_group = staticmethod(ChatProjection.public_group)
 

@@ -1,0 +1,42 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, hypothesis-6.170.17, asyncio-1.5.0, mock-3.17.0, xdist-3.8.0, langsmith-0.16.3
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 23 items
+
+tests/test_application/test_capability_catalog.py::test_projection_preserves_execution_schema_and_cannot_mutate_authority PASSED [  4%]
+tests/test_application/test_capability_catalog.py::test_execution_projection_includes_only_supported_screen_actions PASSED [  8%]
+tests/test_application/test_capability_catalog.py::test_execution_screen_projection_rechecks_live_actor_authority PASSED [ 13%]
+tests/test_application/test_capability_catalog.py::test_discovery_uses_live_permissions_and_entity_scope PASSED [ 17%]
+tests/test_application/test_capability_catalog.py::test_platform_discovery_and_admission_share_current_approval_policy PASSED [ 21%]
+tests/test_application/test_capability_catalog.py::test_tenant_admin_cannot_discover_global_unit_product_upload_import PASSED [ 26%]
+tests/test_application/test_capability_catalog.py::test_discovery_never_accepts_unbound_identity[context0] PASSED [ 30%]
+tests/test_application/test_capability_catalog.py::test_discovery_never_accepts_unbound_identity[context1] PASSED [ 34%]
+tests/test_application/test_capability_catalog.py::test_expired_session_does_not_reuse_catalog PASSED [ 39%]
+tests/test_application/test_capability_catalog.py::test_employee_and_tenant_constraints_share_execution_gate PASSED [ 43%]
+tests/test_application/test_capability_catalog.py::test_aiopen_catalog_is_the_same_authority_and_routes_are_not_write_capabilities PASSED [ 47%]
+tests/test_application/test_capability_catalog.py::test_mcp_schema_and_exact_name_survive_all_projections PASSED [ 52%]
+tests/test_application/test_capability_catalog.py::test_duplicate_normalized_action_rejected_instead_of_overwriting PASSED [ 56%]
+tests/test_application/test_capability_catalog.py::test_provider_refresh_replaces_old_risk_and_removed_actions PASSED [ 60%]
+tests/test_application/test_capability_catalog.py::test_discovery_digest_binds_actor_narrowed_schema PASSED [ 65%]
+tests/test_application/test_capability_catalog.py::test_discovery_trace_uses_existing_provider_and_excludes_task_and_credential_bodies PASSED [ 69%]
+tests/test_application/test_capability_catalog.py::test_discovery_telemetry_failure_cannot_change_live_authorization[start] PASSED [ 73%]
+tests/test_application/test_capability_catalog.py::test_discovery_telemetry_failure_cannot_change_live_authorization[record] PASSED [ 78%]
+tests/test_application/test_capability_catalog.py::test_discovery_telemetry_failure_cannot_change_live_authorization[end] PASSED [ 82%]
+tests/test_application/test_capability_catalog.py::test_employee_lookup_rechecks_digest_install_and_live_permissions PASSED [ 86%]
+tests/test_application/test_capability_catalog.py::test_skill_discovery_is_live_metadata_and_cannot_grant_a_tool PASSED [ 91%]
+tests/test_application/test_capability_catalog.py::test_external_employee_projection_reuses_live_canonical_gate PASSED [ 95%]
+tests/test_application/test_capability_catalog.py::test_remote_health_is_actor_scoped_and_never_runs_inside_claim_lookup PASSED [100%]
+
+- generated xml file: /workspace/scratch/e89dc6386020/dispatch-live-capability-catalog.xml -
+============================= slowest 5 durations ==============================
+21.97s call     tests/test_application/test_capability_catalog.py::test_employee_lookup_rechecks_digest_install_and_live_permissions
+17.99s call     tests/test_application/test_capability_catalog.py::test_discovery_uses_live_permissions_and_entity_scope
+15.81s call     tests/test_application/test_capability_catalog.py::test_skill_discovery_is_live_metadata_and_cannot_grant_a_tool
+14.69s call     tests/test_application/test_capability_catalog.py::test_discovery_trace_uses_existing_provider_and_excludes_task_and_credential_bodies
+8.40s call     tests/test_application/test_capability_catalog.py::test_external_employee_projection_reuses_live_canonical_gate
+======================== 23 passed in 158.90s (0:02:38) ========================

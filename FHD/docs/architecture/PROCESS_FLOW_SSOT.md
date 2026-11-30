@@ -716,3 +716,136 @@ python -m pytest \
 [独立安全评审 P2](https://github.com/xcagi/XCMAX/pull/3809#discussion_r4736211247) 仍为未决：#3827 加强受信目录、push 身份及必需节点保留，但同路径测试内容哈希仍来自候选源码，不证明断言没有被削弱。该边界在 002 之前已存在，不能因归属较早或 CI 通过而宣布解决；保留原独立评审与主序列合入要求，不用自填豁免替代批准。
 
 建议验收指标保持原定义：不必要拆分率 ≤5%，必要子目标覆盖 100%，循环/非法依赖/越权拦截 100%，全局预算突破、重启后已提交任务丢失、已完成业务重复执行及父任务虚假成功均为 0，多层递归真实验收成功率 ≥95%。这些数字不是当前实测值。真实评估须预先冻结样本及成功标准，分母包含失败、阻塞和跳过；样本身份、代码提交、模型/路由、原任务与业务回执必须能逐一对应。缺样本或环境时保留未验，不以本地断言推导生产百分比。
+
+## 12. 能力发现与自主派工：48项施工与验收
+
+### 12.1 本轮身份、实现边界与组件归属
+
+本轮以 `main 6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc` 为原审计基线，从 #3809 的 `654e06268910c11e99ea452c68bc1a5a942418be` 开始，在独立分支 `codex/capability-autonomous-dispatch-20261130` 施工。收口时接续固定 #3809 `5668883b9837805997b2f0462abc481cdc51d9ca`，同时纳入 main `32193320f63fad22d77af4ed99a10b5857c55ec6` 的可信测试目录和上节既有层级任务合同。这里记录的是源码与定向自动回归证据，不把未合入候选、受控模型回复、SQLite 回归或自报成功写成正式生产验收。最终提交、CI 与部署身份必须分别核对。
+
+| 职责 | 继续使用的原组件 | 本轮薄适配 |
+|---|---|---|
+| 能力权威 | CapabilityCatalog、EmployeeDirectory、两处现有 SkillRegistry | 来源、可关联身份、规范化合同摘要、实时授权投影；不保存第二份可执行目录 |
+| 任务理解与执行 | Codex SDK、AgentToolExecutor、LangGraph | 一次严格需求合同提取；已授权原工具执行；模型得分不构成权限或资源承诺 |
+| 派工与持久化 | AgentTaskDispatcher、SQLAlchemy 原 Run/Task/queue/事件账本 | 原事务绑定、容量准入、预算切片、子任务、执行权代际与对账后同任务转交 |
+| 资源优化 | OR-Tools CP-SAT 9.15.6755 | 仅候选容量、资源、依赖或时限耦合时启用；候选集合互不相交且无跨任务约束时直接择优；保留时限/计划跨度检查，区分 optimal、feasible 与无解 |
+| 持续学习 | NeuroBus、OnlineLearner、Retort、现有 policy manifest/FileLock | 原 SQL 独立结果构造样本；候选、影子、精确摘要授权、灰度对照门、晋升和回退；本轮未运行企业灰度 |
+| 可观测性 | 应用已有 OpenTelemetry provider 与 TraceStore | 发现、选人、认领和执行的 span；来源/版本/合同摘要、父子任务与租约代际关联 |
+
+外部设备仅探测已经配置和授权的连接。Para 使用既有会话只读查询设备，桌面使用现有中继绑定和心跳；不尝试登录、猜测凭据或把在线心跳当作 CLI 已就绪。缺少可信容量、资格或等待时间时保留 unknown/空值；模型不能填成已验证。
+
+群聊已移除固定 Codex、Claude、Cursor、Trae 优先级。明确点名只限制候选范围，仍须提取需求并通过当前权限、资格与环境条件；广播也不意味着把完整任务复制给所有员工。每个子任务保留不同目标、输出、验收、依赖与资源键。复杂任务的最终 CP-SAT 选择写入原评分证据并由宿主封签，不把逐项第一名误记成全局选择。无共享候选、资源键、依赖与截止时间时，目标可分解，直接选取各任务评分最高且当前就绪的合格员工，标记 independent_optimal；这不是求解超时后的降级兜底，复杂问题的 UNKNOWN 仍保持阻塞。
+
+原预算切片绑定父子 Run，并在发布整批任务的同一事务中预留；SDK 嵌套执行沿原调用归属承接剩余额度，实际费用只记一次。排队报告不视为业务成功，群聊轮询只投影已提交原回执，不执行补跑。历史中继/CLI 消息仍可展示，但自动验收降为 needs_review；只有原 SQL 独立核验可产生新批次的成功验收。
+
+与上游层级任务接续后，原 SDK 的合法排队回执仍保留 `ok=False`。只有原 worker、call/step、SDK queue/request、作用域、冻结合同与预算能从原 SQL 相互证明时，宿主才为完整输出签发待回执证明；normalizer 保持 `success=False`，StepExecution 保存 `blocked/result_pending`，不新加不可重试标记。未知结果优先拒绝，已有 `non_retryable` 与人工对账标记不可被此分支清除。原绑定仅对有真实父子关系证明的等待祖先继续检查，不放宽自身阻塞、取消、暂停、租约或授权条件。
+
+实际消费者回归分别覆盖原员工 facade、真实 EmployeeAgent、原 worker/AgentToolExecutor、SDK gateway 排队、StepExecution 保存，以及后续 SDK 原队列认领与 `XiaoxBindingStore.create/check_current`。二级委派还须证明原 SDK calls 中的 primitive action 身份，预算和槽位均沿同一 assignment 的原回执归属，不借其他员工额度。父批次恢复用真实 scoped CSV、原审批、文件字节独立核验及 SQL 重开验证；原 observer、requeue 和 LangGraph 收口后，父 `tasks.query` 仍恰好一次，费用不增加。外部 provider/模型传输按测试边界受控，不计真实企业业务验收。
+
+SDK 原始 queued 输出在独立核验后仍保持不变。绩效及依赖投影只接受原宿主签封、调用/步骤绑定、合同/输出/核验摘要和明确关联父子 Run 的独立 SDK 业务读回；缺少这些证据时继续未决。费用从原直接调用加同 assignment 已结算子 SDK 记录读取，核对原模型/工具分项和父预算结算，不把 SDK 镜像 ToolCall 或父累计总额重复相加；缺失计时保持未知。缺少独立失败读回的 SDK failed 状态不构成可信负标签，仍按 inconclusive/unknown 保留。
+
+### 12.2 48项工程证据矩阵
+
+本表的 🟢 表示已有实现与对应定向回归入口及施工期证据，**不表示最终候选全部门禁通过，也不是生产验收通过**；🟠 表示仍有明确范围或证据缺口；⚪ 表示未取得实际验收证据。最终源码上完整退出与中断的测试范围分别记录于 §12.4；各项不能用“模块存在”替代消费者、事务或原业务结果证据。
+
+| 编号 | 本轮状态 | 实现与回归入口 | 剩余边界 |
+|---|---|---|---|
+| A01 | 🟢 | capability_catalog、employee_directory；test_capability_catalog、test_employee_directory_prompt_only | identity 与来源合同关联，执行仍核对原注册权威 |
+| A02 | 🟢 | ToolActionSpecV2 投影、DispatchRequirement/DispatchPlan | 限制、输入输出、风险、版本与条件来自原合同 |
+| A03 | 🟠 | 现有员工 manifest 的结构化 capabilities/requirements/limits | 自报资格与 verified_qualifications 分开；不能自动制造外部职业资格 |
+| A04 | 🟠 | contract_digest、capability_versions、dispatch.bound/dispatch_history 原事件 | 原派工可核对旧合同；完整市场包升级/降级/卸载操作历史仍属原安装器，未全部联调 |
+| A05 | 🟢 | capability_catalog 与现有工具/员工/技能注册来源 | 投影按调用方重新读取，无新注册中心 |
+| A06 | 🟠 | 原 employee.execute、super_employee.execute、MCP/MOD 工具入口 | 已有适配进入同一执行器；任意新 A2A 供应方和协议并未凭空实现 |
+| B01 | 🟢 | skill_registry、infrastructure.skills 自动扫描与更新/删除回归 | 安装文件变化重新读取，防止旧缓存假可用 |
+| B02 | 🟢 | EmployeeDirectory + live available_employees | 新员工由目录进入候选，不修改品牌派工代码 |
+| B03 | 🟠 | 现有外部 profile、Para 设备、MobileRelay 已授权绑定 | 无连接或凭据的远端不宣称可发现、可执行 |
+| B04 | 🟠 | health_status、设备心跳/状态、test_super_employee_components | 已区分在线/离线/停用/未知；所有远端进程的就绪和退化还需端到端证据 |
+| B05 | 🟠 | employee_capacity_snapshot 从同租户原 SQL 队列读取 | 并发余量/队列深度/未决数可读；实际等待时间、CPU/GPU/远端容量未知时不估成零 |
+| B06 | 🟢 | authorized_employee、claim、worker_dispatch_denial 每工具重验 | 撤权、停用、合同变化阻止新认领与宿主工具写入 |
+| C01 | 🟢 | discussion_router 严格 JSON Schema；test_autonomous_dispatch_selection | 受控回复验证合同边界；真实业务语义准确率见 H06 |
+| C02 | 🟢 | 声明能力 + semantic_scores + 重新加载权威候选 | 品牌、显示名和群聊旧快照不能授予能力 |
+| C03 | 🟢 | 有不同目标/输出/验收的多子任务；CP-SAT | 重复任务 ID/目标、未知依赖和环拒绝执行；多员工在同一层级树继续细化尚缺子树授权合同 |
+| C04 | 🟢 | rank 与 dispatch_admission 双重硬约束；执行前再验 | 租户、当前工具授权、已核验资格、环境不满足则拒绝 |
+| C05 | 🟢 | blocked 决策含排除原因/缺失能力，保留原用户需求 | 未形成有效合同不会启动员工；缺少能力不能用姓名兜底 |
+| C06 | 🟢 | 删除 heuristic 品牌/关键词决策；旧测试迁移为新合同负控 | UI 身份与历史适配别名可以保留，不参与能力评分 |
+| D01 | 🟢 | DispatchTargeting 分项评分与专业能力条件 | 自报成功不能提高核验质量项 |
+| D02 | 🟠 | employee_performance、原 SQL scope/version 查询 | 只接纳独立结果；SDK 原 queued 回执的成功路径已接通，可信失败读回尚未闭环，失败标志仍计 unknown、不作负样本 |
+| D03 | 🟠 | 实时容量 + 排队深度 + 当前可用替代者 | 未知等待时间不能构成截止时间保证 |
+| D04 | 🟠 | 原直接调用与同 assignment 已结算 SDK 费用、原调用耗时与已结束 SDK active_seconds | 费用单位来自原计量；耗时是累计活动时间，不是交付墙钟；缺失外部费用或计时保持未知 |
+| D05 | 🟢 | assignment_optimizer；真实 OR-Tools 多专业/资源冲突测试 | 有限候选和估计时间内优化，feasible 不冒充已证明全局最优 |
+| D06 | 🟢 | 排除理由、分项分数、最终 assignments、宿主封签、原事件 | SQL 保存原选择，投影消息不替代决策事实 |
+| E01 | 🟠 | 自动选择单员工或多专业子任务 | 群聊内“小C自行执行”与委派的统一模式策略未单独关闭 |
+| E02 | 🟢 | 冻结目标摘要、输入/输出/验收、资格与预算合同 | 参数变化须重新过原授权与合同校验 |
+| E03 | 🟢 | 原 SQL 发布事务 + parent_budget_reservation + SDK 预算承接 | 同事务失败全回滚；未知子结果不释放预留；真实 PostgreSQL 另验 |
+| E04 | 🟢 | 原队列 CAS、owner/execution_count/lease | 8线程竞争与双子结算等 SQLite 负控，不把 metadata 当分布式锁 |
+| E05 | 🟢 | 同批原队列、dispatch_resources、CP-SAT；12项真实 SQL 专项 | 依赖须原独立回执；共享资源在原认领事务互斥，未知持续占用；PostgreSQL advisory 路径待真实服务验收 |
+| E06 | 🟠 | 群聊批次进入原 AgentTaskDispatcher，#3809 原执行入口 | 所有入口的自动选人体验和真实远端联调未全部验收 |
+| F01 | 🟢 | 原异常、失联、撤权、超时与 unknown 分类；test_dispatch_pending_sdk | 入口断线不等于未发生副作用；未知明确需要对账 |
+| F02 | 🟠 | 原业务/SDK/远端回执核验与 unresolved_effects | 对端缺少稳定请求键与独立读回时保持阻塞，不能承诺自动查清所有结果 |
+| F03 | 🟠 | 宿主租约代际、业务写门、原队列回收 | 宿主已验证 fencing；任意远端进程的所有写入仍需相应执行端支持并联调 |
+| F04 | 🟠 | 原 dispatcher 有界恢复扫描 + live 发现/容量/绩效重评分 + 同 run CAS | 仅处理已无租约且已对账的员工授权、不可用、工具撤权或资格变化阻塞；余步须为 pending、低风险且幂等；暂停/取消、未知效果、需审批步骤、SDK 专用授权门及缺少重新匹配证据时继续阻塞 |
+| F05 | 🟢 | 同 run/task、原计划/附件/已完成步骤与不可改 assignment history | 只更换合法执行身份，不换目标、不重置代际 |
+| F06 | 🟠 | 原 LangGraph 余步、独立子回执、父 tasks.query 验收 | 未知外部写入或未重新授权的步骤不能自动恢复 |
+| G01 | 🟢 | 原工具/模型回执质量、原已结算子 SDK 计量、异常、证据摘要 | 缺失用量或计时保留未知；自报 success 无正样本，只有 failed 标志且无独立失败读回的 SDK 结果也不计负样本 |
+| G02 | 🟢 | 按 owner/tenant/MOD/能力版本的 SQL 派生绩效画像 | 不修改 manifest 资格或扩展授权范围 |
+| G03 | 🟠 | 同版本近期/历史独立成功率比较与退化降权 | 统计窗口和样本量公开；SDK 可信失败负样本、跨版本退化、员工级成本异常与多维质量波动尚未关闭 |
+| G04 | 🟢 | OnlineLearner SLSQP 正权重单纯形候选 | 只改评分权重，硬资格过滤始终生效 |
+| G05 | 🟢 | Retort 纯证据门、原 manifest、宿主 HMAC 分组/特征 | 10组独立影子、精确候选授权、10%灰度、只接纳原 SQL 独立核验结果的固定20/20对照门；未知留在原窗口，本轮为隔离 SQL 夹具验证 |
+| G06 | 🟢 | 原候选晋升与10组退化回退，源证据重验 | 原管理员/企业 owner 会话授权；CSRF、撤权、伪造角色/回执负控已测，未开展真实企业灰度 |
+| H01 | 🟢 | 原 OTel capability discovery span 与来源/版本/状态事件 | 原采样与导出生命周期不变；采样不替代原 SQL 审计 |
+| H02 | 🟢 | 原语义匹配/选择/claim/execute span 与 run/task/parent/epoch | 不记录授权令牌、任务全文或设备私有凭据 |
+| H03 | 🟠 | 独立成功率、成本/耗时、候选与队列指标 | 真实匹配准确率、长期资源利用率仍缺企业基准与运行观察 |
+| H04 | 🟢 | 卸载/撤权/版本变化/租约失效/重复认领/unknown/重启定向故障回归 | 受控故障证明相应边界，不代替实际供应方灾难演练 |
+| H05 | 🟠 | 真 SQLite 多连接/线程竞争、并发结算与资源不足回归 | PostgreSQL、多进程长时压力、全局饥饿与死锁演练未全部完成 |
+| H06 | ⚪ | 必须提交真实企业原目标、业务回执、独立验收与学习证据 | 本轮无真实企业执行授权/回执，未执行、不冒报通过 |
+
+### 12.3 T01–T12验收入口与证据限度
+
+| 场景 | 定向证据入口 | 本轮口径 |
+|---|---|---|
+| T01 安装新员工 | test_capability_catalog、test_employee_directory_prompt_only | 活目录自动进入候选；测试授权安装夹具 |
+| T02 卸载员工 | 同上及 test_autonomous_dispatch_selection | 模型提案后移除仍被再次发现检查拒绝 |
+| T03 撤销权限 | test_employee_dispatch_admission、test_dispatch_learning | 认领/工具边界阻断，策略发布权限也重验 |
+| T04 同能力择优 | test_autonomous_dispatch_selection、test_verified_result_feedback | 真实核验样本影响评分，改品牌名不改变优劣 |
+| T05 最优员工繁忙 | 同上及原 SQL queue 容量竞争 | 可选合格替代者；单任务可保存原排队合同，执行仍须原子取得容量 |
+| T06 多专业协作 | test_autonomous_dispatch_selection、test_employee_dispatch_admission | OR-Tools 真求解、不同子目标、父子原账本；多个 SDK 同树细化仍受原唯一 owner 阻断，真实多层交付另验 |
+| T07 竞争同一任务 | test_employee_dispatch_admission、原 task_execution_repository | owner/代际/唯一认领，未授权候选不能借高分进入 |
+| T08 执行中崩溃 | 原 stale_run_reconciler、worker_repository、安全转交与 test_dispatch_parent_recovery | 原 worker 恢复与换人接管分别取证；换人限 F04 的低风险幂等余步，不承诺任意崩溃任务均自动换人；未知写入待核对 |
+| T09 原结果未知 | test_employee_dispatch_admission、test_ai_group_chat_dispatch_reassign | 不重派、不释放资源、不把未知算训练成功 |
+| T10 预算不足 | test_dispatch_budget_slices、test_employee_dispatch_admission、test_dispatch_parent_recovery | 整批回滚、子预算不扩容、嵌套计费一次、旧快照不能返还额度 |
+| T11 长期退化 | test_verified_result_feedback、test_dispatch_learning | 隔离 SQL 独立核验历史驱动降权与对照回退；尚无线上长期运行证据 |
+| T12 退出重启 | 原 task/queue/repository 重启回归、test_dispatch_parent_recovery | 原身份/未决状态/预算继续存在；长时真实服务重启与外部进程联调未冒充通过 |
+
+48项当前工程状态为 **29项🟢、18项🟠、1项⚪**；D02 尚缺 SDK 的独立失败读回，G03 的现有成功率窗口不等同于完整跨版本、成本和质量退化检测。离线/影子阶段只校准实际被选员工的分数与独立结果标签，不推断未选员工的实际效果，也不构造反事实成功样本。
+
+本轮测试仅选择改动模块、直接消费者和必要安全负控。解释器为 Python 3.12.14；当前仓内 LangGraph 源码显式参与测试，OR-Tools 使用精确锁定版本。可选集成或缺少真实服务导致的 skip 不计通过。没有执行全仓测试，也不将局部通过数写成生产成熟度评分。
+
+上游 `0639d716` 的层级树以原 root Run 的唯一 owner 为规划权威；兄弟员工 SDK 不能仅凭 context 或 goal_node_id 取得子树修改权。当前批次支持独立专业子目标，若多个 SDK 均要求继续细化同一 root 的树，保留 `hierarchy_owned_by_ancestor` 明确阻塞。合法子树授权需要扩展既有 hierarchy 合同及原 CAS，并验证已发布节点、预算和权限继承；本轮不通过改变 root 身份或另建树绕过该边界。
+
+### 12.4 固定源码验证与集成缺口
+
+最终业务源码固定为 `f5f01e9019662ae827c66e633ae9e7d0a1a8caa0`。仅选择改动模块、直接消费者及必要安全负控，共63个 FHD 测试模块；没有执行全仓兜底测试。原始命令、环境、退出码、JUnit、112个源码/测试文件的运行前后摘要见 [验证汇总](../evidence/capability-dispatch-20261130/dispatch-validation.json)、[标准环境记录](../evidence/capability-dispatch-20261130/dispatch-final-manifest.json)及[补验记录](../evidence/capability-dispatch-20261130/dispatch-explicit-manifest.json)。文档与证据整理提交不改变这些业务源码摘要。
+
+| 完整退出的定向范围 | 模块数 | 通过 | 跳过 | 环境 |
+|---|---:|---:|---:|---|
+| 群聊与能力选择 | 8 | 810 | 0 | 标准插件自动加载 |
+| 实时能力目录 | 1 | 23 | 0 | 标准插件自动加载 |
+| 员工、技能与设备发现 | 6 | 111 | 0 | 标准插件自动加载 |
+| 派工预算与资源 | 8 | 147 | 0 | 标准插件自动加载 |
+| 原队列与 worker 权威 | 5 | 165 | 3 | 标准插件自动加载；3项真实 PostgreSQL 条件未满足 |
+| SDK 派工与父任务收口 | 2 | 8 | 0 | 显式必要插件 |
+| SDK 排队工具消费者 | 2 | 79 | 0 | 显式必要插件 |
+| 步骤恢复消费者 | 5 | 152 | 0 | 显式必要插件 |
+| 去重合计 | 37 | 1495 | 3 | 两种环境分别留证，不能合称标准环境全绿 |
+
+显式必要插件补验设置 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`，加载 `pytest_asyncio.plugin`、`anyio.pytest_plugin`、`pytest_mock`；测试断言不变，也没有降低追踪或未知结果防线。SDK gateway 5个模块、层级 SQL 权威6个模块、工具结果消费者4个模块、交接与独立结果6个模块、已核验学习5个模块，共26个模块，在标准环境与补验进程中均以 SIGKILL 中断，不能计通过。终止根因尚未证实；不能把系统信号归因为某一插件、内存不足或产品缺陷。补验不替代默认环境及受保护 CI。
+
+新增 SDK 闭环在上述完整8项中实际覆盖 queued→独立核验→依赖解锁、直接费用5与同 assignment 已结算子 SDK 费用2合计7、镜像/别名去重、SQL 重开以及损坏或缺失计量负控。分离的 Retort 正常安装包回归为17项通过、2项跳过，后者分别缺少显式隔离 Docker 镜像与 PostgreSQL；不混入 FHD 去重总数。MODstore 安装合同测试的 pytest 被现有 conftest 中 AnyIO/Starlette 警告即错误阻断，直接调用合同断言通过不等于 pytest/CI 通过。
+
+静态检查：63个改动 Python 文件 Ruff 检查及格式通过；40个生产文件在原 `mypy --follow-imports=silent` 口径通过。架构检查无新增违反项，原45项基线未放宽；依赖、CI workflow 生成头、文档 SSOT 和180个 NeuroBus 事件契约校验通过。7个既有大文件的精确 blob 增长请求校验通过，**请求仍待独立架构评审，校验不是批准**。
+
+收口时观察到 #3809 已前进至 `16af2ad845ac920a3cf41e3331cff41d8e29a20c`，main 已前进至 `9040851c28cd15bee32d57647ba0a6614590de36`；相对本轮固定接续点 `5668883b`，目标分支另有275个文件、23972行新增和2182行删除，尚未集成或验证。候选基于固定接续点保存可复核源码；不能将本节测试外推到最新目标分支。最新目标的受信测试目录仍有18个本轮路径未映射，详见 [集成与测试范围记录](../evidence/capability-dispatch-20261130/dispatch-upstream-scope-status.json)。候选追加的范围组不能自授受信资格，也不能用全仓测试绕过该门禁。
+
+### 12.5 关闭条件
+
+代码侧仍需把本节指出的模式选择、外部能力/资格/费用/等待时间、全入口联调和长时压力缺口分别取得证据。发布侧需要精确候选的受保护检查、架构复核、主序列合入和同 SHA 制品部署；PR 的受信测试范围必须来自目标分支已审定目录，候选本身不能给自己缩小检查范围。真实验收侧必须保留企业业务原始回执与独立核验，才能关闭 H06。上述任何一层未完成，都不得宣称48项已经生产验收通过。

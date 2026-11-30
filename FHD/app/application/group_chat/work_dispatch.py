@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from app.application.group_chat.dispatch_targeting import DispatchTargeting
@@ -12,11 +14,17 @@ from app.application.group_chat.protocols import ExecuteWork, MessageFactory, Me
 
 class WorkDispatch:
     def __init__(
-        self, messages: MessageStore, execute: ExecuteWork, make_row: MessageFactory
+        self,
+        messages: MessageStore,
+        execute: ExecuteWork,
+        make_row: MessageFactory,
+        *,
+        submit_batch: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.messages = messages
         self.execute = execute
         self.make_row = make_row
+        self.submit_batch = submit_batch
 
     async def dispatch_work(
         self,
@@ -78,18 +86,53 @@ class WorkDispatch:
                 ],
             )
         work_orders: list[dict[str, Any]] = []
-        for member in assignments:
-            report = await self.execute(
+        batch = None
+        if self.submit_batch is not None:
+            batch = await asyncio.to_thread(
+                self.submit_batch,
                 group=group,
-                member=member,
                 task=task,
-                assigned_task=str(member.get("assigned_task") or task),
-                assignment_focus=str(member.get("assignment_focus") or ""),
                 work_order_id=work_order_id,
-                user_id=user_id,
-                sender_name=sender_name,
+                assignments=assignments,
                 branch_context=branch_context,
             )
+        for member in assignments:
+            if batch is not None:
+                task_id = member["dispatch_contract"]["requirements"]["task_id"]
+                child_id = (batch.get("child_run_ids") or {}).get(task_id, "")
+                child = {"run_id": child_id} if child_id else {}
+                state = str(batch.get("execution_state") or "blocked")
+                report = {
+                    "work_order_id": work_order_id,
+                    "employee_id": member["employee_id"],
+                    "employee_name": member.get("name") or member["employee_id"],
+                    "task": member["assigned_task"],
+                    "original_task": task,
+                    "assignment_focus": member.get("assignment_focus", ""),
+                    "status": state,
+                    "success": False,
+                    "summary": "已登记原任务，等待授权或执行资源。"
+                    if child
+                    else str(batch.get("error") or batch.get("error_code") or "派工未准入。"),
+                    "risk": "结果须经原任务独立核验。",
+                    "raw": {
+                        **child,
+                        "parent_run_id": batch.get("parent_run_id", ""),
+                        "error_code": batch.get("error_code", ""),
+                    },
+                }
+            else:
+                report = await self.execute(
+                    group=group,
+                    member=member,
+                    task=task,
+                    assigned_task=str(member.get("assigned_task") or task),
+                    assignment_focus=str(member.get("assignment_focus") or ""),
+                    work_order_id=work_order_id,
+                    user_id=user_id,
+                    sender_name=sender_name,
+                    branch_context=branch_context,
+                )
             work_orders.append(report)
             row = self.make_row(
                 user_id=user_id,

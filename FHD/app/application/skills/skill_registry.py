@@ -8,6 +8,7 @@ injected into the planner rules, so unrelated guidance cannot leak into a turn.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,8 @@ class Skill:
     description: str
     triggers: tuple[str, ...]
     content: str
+    version: str = "unversioned"
+    content_digest: str = ""
 
 
 def _workspace_roots() -> list[Path]:
@@ -86,7 +89,17 @@ def _parse_skill(path: Path) -> Skill | None:
     content = body.strip()
     if not name or not content:
         return None
-    return Skill(name=name, description=description, triggers=triggers, content=content)
+    version = meta.get("version", "unversioned")
+    if not isinstance(version, (str, int, float)) or isinstance(version, bool):
+        return None
+    return Skill(
+        name=name,
+        description=description,
+        triggers=triggers,
+        content=content,
+        version=str(version)[:80],
+        content_digest=hashlib.sha256(raw).hexdigest(),
+    )
 
 
 def load_skills(roots: list[Path] | None = None) -> list[Skill]:

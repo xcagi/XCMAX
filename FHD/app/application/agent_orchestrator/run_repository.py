@@ -62,6 +62,17 @@ class AgentRunRepository(Protocol):
 
     def list_task_runs(self, *, user_id: str, task_id: str) -> list[AgentRun]: ...
 
+    def list_dispatch_history(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        mod_id: str,
+        employee_ids: set[str],
+        limit: int = 100,
+        before: tuple[str, str] | None = None,
+    ) -> list[AgentRun]: ...
+
     def list_task_runs_for_user(self, *, user_id: str) -> list[AgentRun]: ...
 
     def list_run_scopes(self, *, user_id: str) -> dict[str, list[tuple[str, str, str]]]: ...
@@ -286,6 +297,38 @@ class InMemoryAgentRunRepository:
             ]
         runs.sort(key=lambda run: (run.created_at, run.run_id))
         return runs
+
+    def list_dispatch_history(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        mod_id: str,
+        employee_ids: set[str],
+        limit: int = 100,
+        before: tuple[str, str] | None = None,
+    ) -> list[AgentRun]:
+        """Read a bounded page of original decisions in one authorization scope."""
+        from app.application.agent_orchestrator.run_knowledge import DISPATCH_PROTOCOL
+
+        if not user_id or not employee_ids or limit <= 0:
+            return []
+        with self._lock:
+            rows = []
+            for run in self._runs.values():
+                decision = run.metadata.get("dispatch_decision")
+                if (
+                    run.user_id == user_id
+                    and isinstance(decision, dict)
+                    and decision.get("protocol") == DISPATCH_PROTOCOL
+                    and decision.get("tenant_id") == tenant_id
+                    and decision.get("mod_id") == mod_id
+                    and decision.get("employee_id") in employee_ids
+                    and (before is None or (run.updated_at, run.run_id) < before)
+                ):
+                    rows.append(run)
+            rows.sort(key=lambda run: (run.updated_at, run.run_id), reverse=True)
+            return copy.deepcopy(rows[: min(limit, 200)])
 
     def list_task_runs_for_user(self, *, user_id: str) -> list[AgentRun]:
         wanted_user = str(user_id or "")

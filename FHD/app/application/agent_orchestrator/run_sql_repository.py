@@ -434,6 +434,7 @@ def preserve_run_evidence(
     allow_planning_replacement: bool = False,
     allow_verified_xiaox_recovery: bool = False,
     allow_checkpoint_recovery: bool = False,
+    allow_dispatch_reassignment: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     _validate_run_status(run.status)
@@ -445,6 +446,23 @@ def preserve_run_evidence(
         return
     _validate_run_status(previous.status)
     old = previous.metadata
+    if run.metadata.get("dispatch_batch") != old.get("dispatch_batch"):
+        raise LegacyTransitionError("the original dispatch child bindings are immutable")
+    for field in ("dispatch_contract", "dispatch_decision", "dispatch_history"):
+        if run.metadata.get(field) != old.get(field):
+            if not allow_dispatch_reassignment:
+                raise LegacyTransitionError(
+                    "the original dispatch contract and decision are immutable"
+                )
+    if (
+        not allow_dispatch_reassignment
+        and old.get("dispatch_decision")
+        and (
+            (run.metadata.get("runtime_context") or {}).get("employee_id")
+            != (old.get("runtime_context") or {}).get("employee_id")
+        )
+    ):
+        raise LegacyTransitionError("the original dispatch employee cannot change")
     settled_xiaox = bool(
         allow_verified_xiaox_recovery
         and previous.metadata.get("runtime_type") == "xiaox"
@@ -554,7 +572,14 @@ def preserve_run_evidence(
         if prior is not None:
             if any(
                 prior.get(key) != receipt.get(key)
-                for key in ("parent_task_id", "parent_run_id", "tenant_id", "employee_id")
+                for key in (
+                    "parent_task_id",
+                    "parent_run_id",
+                    "tenant_id",
+                    "employee_id",
+                    "budget_units",
+                    "contract_sha256",
+                )
             ):
                 raise ValueError("child result identity cannot change")
             if prior.get("status") in terminal:
@@ -778,6 +803,7 @@ class SQLAlchemyAgentRunRepository:
         allow_safe_retry: bool = False,
         allow_verified_xiaox_recovery: bool = False,
         checkpoint_recovery_at: str | None = None,
+        allow_dispatch_reassignment: bool = False,
     ) -> bool:
         from app.db.models.agent import AgentRunRecord
 
@@ -808,6 +834,7 @@ class SQLAlchemyAgentRunRepository:
                 allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
                 checkpoint_recovery_at=checkpoint_recovery_at,
                 require_requested_status=True,
+                allow_dispatch_reassignment=allow_dispatch_reassignment,
             )
         except LegacyTransitionError:
             return False
@@ -823,6 +850,7 @@ class SQLAlchemyAgentRunRepository:
         allow_verified_xiaox_recovery: bool = False,
         checkpoint_recovery_at: str | None = None,
         require_requested_status: bool = False,
+        allow_dispatch_reassignment: bool = False,
     ) -> None:
         """Lock then persist in the caller's transaction, preserving concurrent receipts."""
         from app.application.agent_orchestrator.business_harness import (
@@ -835,6 +863,12 @@ class SQLAlchemyAgentRunRepository:
         )
         record = db.get(AgentRunRecord, run.run_id, populate_existing=True)
         previous = self._record_to_run(record) if record is not None else None
+        if allow_dispatch_reassignment:
+            from app.application.agent_orchestrator.employee_reassignment import (
+                validate_dispatch_reassignment,
+            )
+
+            validate_dispatch_reassignment(db, run, previous)
         if checkpoint_recovery_at is not None:
             from app.application.agent_orchestrator.stale_run_reconciler import (
                 validate_checkpoint_recovery,
@@ -870,6 +904,7 @@ class SQLAlchemyAgentRunRepository:
             allow_planning_replacement=allow_planning_replacement,
             allow_verified_xiaox_recovery=allow_verified_xiaox_recovery,
             allow_checkpoint_recovery=checkpoint_recovery_at is not None,
+            allow_dispatch_reassignment=allow_dispatch_reassignment,
         )
         if catalog_fenced:
             # A signed permanent dispatch fence supersedes a previous failure;
@@ -890,6 +925,13 @@ class SQLAlchemyAgentRunRepository:
             original_output=original_output,
         )
         run_terminal_metrics.record_terminal_transition(run, previous, db)
+        from app.application.agent_orchestrator.dispatch_budget_projection import (
+            prepare_child_settlement,
+            project_dispatch_budget,
+        )
+
+        project_dispatch_budget(db, self, run, previous)
+        budget_parent = prepare_child_settlement(db, self, run, previous)
         run.touch()
         payload = json.dumps(run.to_dict(), ensure_ascii=False, default=str)
         if record is None:
@@ -918,6 +960,9 @@ class SQLAlchemyAgentRunRepository:
         # projection as well as the run so an older attempt cannot win last.
         existing_task = self._task_record_to_model(self._lock_task_record(db, task_from_run(run)))
         self._save_task_record(db, task_from_run(run, existing=existing_task))
+        if budget_parent is not None:
+            db.flush()
+            self.save_in_session(db, budget_parent)
 
     def get(self, run_id: str) -> AgentRun | None:
         self._ensure_schema()
@@ -1008,6 +1053,70 @@ class SQLAlchemyAgentRunRepository:
                 if isinstance(context, dict) and str(context.get("task_id") or "") == wanted_task:
                     runs.append(run)
             return runs
+
+    def list_dispatch_history(
+        self,
+        *,
+        user_id: str,
+        tenant_id: str,
+        mod_id: str,
+        employee_ids: set[str],
+        limit: int = 100,
+        before: tuple[str, str] | None = None,
+    ) -> list[AgentRun]:
+        """SQL scopes precede the bounded cursor; another tenant cannot evict evidence."""
+        from app.application.agent_orchestrator.run_knowledge import DISPATCH_PROTOCOL
+        from app.db.models.agent import AgentRunRecord
+
+        if not user_id or not employee_ids or limit <= 0:
+            return []
+        self._ensure_schema()
+        with self._session_scope(read_only=True) as db:
+            column = AgentRunRecord.payload_json
+            dialect = db.get_bind().dialect.name
+            if dialect == "sqlite":
+                payload = case((func.json_valid(column) == 1, column), else_="{}")
+
+                def field(key):
+                    return func.json_extract(payload, f"$.metadata.dispatch_decision.{key}")
+
+            elif dialect == "postgresql":
+                postgres_payload = sql_cast(
+                    case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON
+                )
+
+                def field(key):
+                    return func.json_extract_path_text(
+                        postgres_payload, "metadata", "dispatch_decision", key
+                    )
+
+            else:
+                raise ValueError(
+                    "dispatch history requires the supported SQLite or PostgreSQL store"
+                )
+            query = db.query(AgentRunRecord).filter(
+                AgentRunRecord.user_id == user_id,
+                field("protocol") == DISPATCH_PROTOCOL,
+                field("tenant_id") == tenant_id,
+                field("mod_id") == mod_id,
+                field("employee_id").in_(sorted(employee_ids)),
+            )
+            if before is not None:
+                query = query.filter(
+                    or_(
+                        AgentRunRecord.updated_at < before[0],
+                        and_(
+                            AgentRunRecord.updated_at == before[0],
+                            AgentRunRecord.run_id < before[1],
+                        ),
+                    )
+                )
+            records = (
+                query.order_by(AgentRunRecord.updated_at.desc(), AgentRunRecord.run_id.desc())
+                .limit(min(limit, 200))
+                .all()
+            )
+            return [run for row in records if (run := self._record_to_run(row)) is not None]
 
     def storage_identity(self) -> object:
         """Bind view caches to the actual database, including desktop DB switches."""

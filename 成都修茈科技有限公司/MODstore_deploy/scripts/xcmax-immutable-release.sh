@@ -430,6 +430,7 @@ else
   python3 -m venv "$DEPLOY_DIR/.venv"
   "$DEPLOY_DIR/.venv/bin/python" -m pip install -q --upgrade pip
   (cd "$DEPLOY_DIR" && .venv/bin/pip install -q \
+    "$BUILD_ROOT/FHD/packages/retort_dispatch_contracts" \
     "$BUILD_ROOT/packages/retort_engine" "$BUILD_ROOT/packages/xcagi_common" \
     "$BUILD_ROOT/FHD/packages/xcagi_langgraph_core" \
     "$BUILD_ROOT/FHD/packages/xcagi_langgraph_checkpoint" \
@@ -438,7 +439,7 @@ else
     "$BUILD_ROOT/FHD/packages/xcagi_langgraph_prebuilt" "$BUILD_ROOT/FHD/packages/xcagi_langgraph_sdk" \
     -e '.[web,knowledge,evolution-metrics,governance,llm-router]')
   "$DEPLOY_DIR/.venv/bin/python" -c \
-    'import langgraph.checkpoint.postgres; from modstore_server.integrations.repository_packages import load_repository_module; load_repository_module("retort_engine.intent_alignment"); load_repository_module("retort_engine.clarification"); load_repository_module("retort_engine.evolution_workflow"); load_repository_module("retort_engine.evolution_optimizer"); load_repository_module("xcagi_common.employee_pack")'
+    'import langgraph.checkpoint.postgres; import retort_dispatch_contracts; from modstore_server.integrations.repository_packages import load_repository_module; load_repository_module("retort_engine.intent_alignment"); load_repository_module("retort_engine.clarification"); load_repository_module("retort_engine.evolution_workflow"); load_repository_module("retort_engine.evolution_optimizer"); load_repository_module("xcagi_common.employee_pack")'
   mkdir -p "$BUILD_ROOT/.runtime-build"
   MODSTORE_ENV=production \
     MODSTORE_JWT_SECRET="$BUILD_JWT_SECRET" \

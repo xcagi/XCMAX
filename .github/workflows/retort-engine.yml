@@ -1,11 +1,11 @@
 name: retort-engine
 on:
   pull_request:
-    paths: ["packages/retort_engine/**", "FHD/packages/xcagi_langgraph_*/**", ".github/workflows/retort-engine.yml"]
+    paths: ["packages/retort_engine/**", "FHD/packages/xcagi_langgraph_*/**", "FHD/packages/retort_dispatch_contracts/**", ".github/workflows/retort-engine.yml"]
   push:
     branches: [main, develop, master]
     tags: ['**']
-    paths: ["packages/retort_engine/**", "FHD/packages/xcagi_langgraph_*/**", ".github/workflows/retort-engine.yml"]
+    paths: ["packages/retort_engine/**", "FHD/packages/xcagi_langgraph_*/**", "FHD/packages/retort_dispatch_contracts/**", ".github/workflows/retort-engine.yml"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -32,14 +32,14 @@ jobs:
         with:
           python-version: "3.11"
       - run: >-
-          python -m pip install -e 'packages/retort_engine[web,evolution]'
+          python -m pip install -e ./FHD/packages/retort_dispatch_contracts -e 'packages/retort_engine[web,evolution]'
           ./FHD/packages/xcagi_langgraph_core ./FHD/packages/xcagi_langgraph_checkpoint
           ./FHD/packages/xcagi_langgraph_checkpoint_backends/checkpoint-sqlite
           ./FHD/packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres
           ./FHD/packages/xcagi_langgraph_prebuilt ./FHD/packages/xcagi_langgraph_sdk
           pytest ruff mypy types-jsonschema
-      - run: python -m ruff check --target-version py310 packages/retort_engine
-      - run: python -m ruff format --check --target-version py310 packages/retort_engine
+      - run: python -m ruff check --target-version py310 packages/retort_engine FHD/packages/retort_dispatch_contracts
+      - run: python -m ruff format --check --target-version py310 packages/retort_engine FHD/packages/retort_dispatch_contracts
       - run: python -m mypy packages/retort_engine/retort_engine --no-error-summary
       - name: Bind the isolated container test image
         run: |

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import app.application.ai_group_chat_service as group_chat_module
 from app.application.ai_group_chat_service import AiGroupChatService
 from app.domain.enterprise_org_layers import resolve_enterprise_org_layer
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.dispatch_contracts import employee_profile, install_profile_loader, plan_reply
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
 
@@ -140,6 +142,9 @@ def make_completion(seen: list[dict] | None = None):
             seen.append({"system": messages[0]["content"], "user": messages[1]["content"]})
         # 回声出系统提示里的成员身份，便于断言"谁在回复"。
         system = messages[0]["content"]
+        if "小C的任务匹配步骤" in system:
+            data = json.loads(messages[-1]["content"])
+            return plan_reply(data["candidates"], data["task"])
         who = system.split("「", 2)[2].split("」", 1)[0] if system.count("「") >= 2 else "AI"
         return {"success": True, "content": f"{who} 收到", "error": ""}
 
@@ -154,14 +159,18 @@ def make_service(
     executor=None,
     runtime_context=None,
 ) -> AiGroupChatService:
-    return AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=make_completion(seen),
-        employee_executor_fn=executor,
-        department_loader=fake_enterprise_departments if mode == "enterprise" else fake_departments,
-        employee_loader=(employees if callable(employees) else (lambda: employees or [])),
-        mode=mode,
-        runtime_context=runtime_context,
+    return install_profile_loader(
+        AiGroupChatService(
+            storage_root=tmp_path,
+            completion_fn=make_completion(seen),
+            employee_executor_fn=executor,
+            department_loader=fake_enterprise_departments
+            if mode == "enterprise"
+            else fake_departments,
+            employee_loader=(employees if callable(employees) else (lambda: employees or [])),
+            mode=mode,
+            runtime_context=runtime_context,
+        )
     )
 
 
@@ -322,12 +331,14 @@ async def test_dispatch_message_creates_work_order_and_reports(tmp_path: Path):
     )
 
     assert [c["employee_id"] for c in calls] == ["e1", "e2"]
-    assert all(c["task"] == "整理本周客户转化数据" for c in calls)
+    assert len({c["task"] for c in calls}) == 2
+    assert all(c["input_data"]["original_task"] == "整理本周客户转化数据" for c in calls)
     assert all(c["user_id"] == 7 for c in calls)
     assert all(c["input_data"]["invoke_mode"] == "group_dispatch" for c in calls)
     assert all(c["input_data"]["branch"] == "mobile-group/clean-test" for c in calls)
     assert [m.get("kind") for m in result["messages"]] == [
         None,
+        "routing_decision",
         "work_order",
         "work_report",
         "work_report",
@@ -341,7 +352,7 @@ async def test_dispatch_message_creates_work_order_and_reports(tmp_path: Path):
     assert all("分支：mobile-group/clean-test" in m["body"] for m in reports)
     assert all("风险：" in m["body"] for m in reports)
     assert len(result["work_orders"]) == 2
-    assert len(svc.get_messages(user_id=7, group_id=gid)) == 4
+    assert len(svc.get_messages(user_id=7, group_id=gid)) == 5
 
 
 @pytest.mark.asyncio
@@ -393,509 +404,302 @@ async def test_dispatch_failure_reports_without_blocking_other_employees(tmp_pat
 
     reports = [m for m in result["messages"] if m.get("kind") == "work_report"]
     by_sender = {m["sender_id"]: m for m in reports}
-    assert by_sender["bad"]["status"] == "failed"
+    assert by_sender["bad"]["status"] == "unknown"
+    assert by_sender["bad"]["payload"]["reconciliation_required"] is True
     assert "工具不可用" in by_sender["bad"]["body"]
     assert by_sender["ok"]["status"] == "done"
     assert "已处理" in by_sender["ok"]["body"]
 
 
+def _development_group(service, *, user_id=9, employee_ids=None):
+    group = service.create_group(user_id=user_id, name="超级开发部")
+    for employee_id in employee_ids or (
+        "codex-super-employee",
+        "cursor-super-employee",
+        "claude-super-employee",
+    ):
+        service.add_member(
+            user_id=user_id,
+            group_id=group["id"],
+            member={"employee_id": employee_id, "name": employee_id},
+        )
+    return group
+
+
 @pytest.mark.asyncio
-async def test_super_development_group_discusses_routes_then_dispatches(tmp_path: Path):
-    completion_calls: list[dict[str, str]] = []
+async def test_super_development_group_extracts_one_contract_before_independent_execution(tmp_path):
+    completion_calls, calls = [], []
 
     async def completion(messages):
-        system = messages[0]["content"]
-        user = messages[1]["content"]
-        completion_calls.append({"system": system, "user": user})
-        if "群聊工作流调度器" in system:
-            return {
-                "success": True,
-                "content": (
-                    '{"target_employee_ids":["cursor-super-employee","codex-super-employee"],'
-                    '"rationale":"顶部输入框是移动端 UI 改动，Cursor 主改，Codex 补测试。"}'
-                ),
-                "error": "",
-            }
-        name = system.split("「")[-1].split("」", 1)[0]
-        return {
-            "success": True,
-            "content": f"{name}：先确认范围，再分流执行。",
-            "error": "",
-        }
+        completion_calls.append(messages)
+        request = json.loads(messages[-1]["content"])
+        # Interpret two independent objectives, using described identities.
+        return plan_reply(request["candidates"][:2], request["task"])
 
-    calls: list[dict] = []
-
-    def executor(employee_id: str, task: str, input_data: dict, user_id: int):
+    def executor(employee_id, task, input_data, user_id):
         calls.append(
-            {
-                "employee_id": employee_id,
-                "task": task,
-                "input_data": input_data,
-                "user_id": user_id,
-            }
+            {"employee_id": employee_id, "task": task, "input_data": input_data, "user_id": user_id}
         )
-        return {"success": True, "summary": f"{employee_id} 已接单"}
+        return {"success": True, "summary": "已交付独立输出", "status": "done"}
 
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=completion,
-        employee_executor_fn=executor,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
+    svc = install_profile_loader(
+        AiGroupChatService(
+            storage_root=tmp_path,
+            completion_fn=completion,
+            employee_executor_fn=executor,
+            department_loader=fake_departments,
+            employee_loader=lambda: [],
+        )
     )
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
-        },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-        {
-            "employee_id": "claude-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Claude",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
-
-    result = await svc.post_message(
-        user_id=9,
-        group_id=group["id"],
-        text="全链路优化发起群聊的顶部输入框、后端状态和验收反馈，多个模块需要分工",
-        dispatch=True,
-    )
-
-    kinds = [m.get("kind") for m in result["messages"]]
-    assert kinds == [
+    group = _development_group(svc)
+    task = "分析原始接口数据，并检查界面反馈，交付两份独立结果"
+    result = await svc.post_message(user_id=9, group_id=group["id"], text=task, dispatch=True)
+    assert len(completion_calls) == 1
+    assert "小C的任务匹配步骤" in completion_calls[0][0]["content"]
+    assert [row.get("kind") for row in result["messages"]] == [
         None,
-        "discussion",
-        "discussion",
-        "discussion",
-        "discussion",
         "routing_decision",
         "work_order",
         "work_report",
         "work_report",
     ]
-    discussion = [m for m in result["messages"] if m.get("kind") == "discussion"]
-    assert discussion[0]["sender_id"] == "xcagi-assistant"
-    assert discussion[0]["payload"]["phase"] == "pre_dispatch_assessment"
-    assert "小C先评估，再选负责人" in discussion[0]["body"]
-    assert {m["sender_id"] for m in discussion} == {
-        "xcagi-assistant",
-        "codex-super-employee",
-        "cursor-super-employee",
-        "claude-super-employee",
-    }
-    assert all(int(m["payload"]["round"]) <= 2 for m in discussion)
-    assert any("我判断这是" in m["body"] and "建议" in m["body"] for m in discussion[1:])
-    assert any("不要调用 CLI" in call["system"] for call in completion_calls)
-    assert [c["employee_id"] for c in calls] == [
-        "cursor-super-employee",
-        "codex-super-employee",
-    ]
-    assert "移动端体验" in calls[0]["task"]
-    assert "服务端链路" in calls[1]["task"]
+    assert len(calls) == 2 and len({call["task"] for call in calls}) == 2
+    assert all(call["input_data"]["original_task"] == task for call in calls)
+    assert all(call["input_data"]["dispatch_contract"]["requirements"]["outputs"] for call in calls)
     assert all(
-        "原始需求：全链路优化发起群聊的顶部输入框、后端状态和验收反馈，多个模块需要分工"
-        in c["task"]
-        for c in calls
+        call["input_data"]["dispatch_contract"]["requirements"]["acceptance"] for call in calls
     )
-    assert calls[0]["input_data"]["assigned_task"] == calls[0]["task"]
-    assert calls[1]["input_data"]["assigned_task"] == calls[1]["task"]
-    assert calls[0]["input_data"]["assignment_focus"] != calls[1]["input_data"]["assignment_focus"]
-    assert all(c["input_data"]["invoke_mode"] == "group_dispatch" for c in calls)
-    routing = [m for m in result["messages"] if m.get("kind") == "routing_decision"][0]
-    assert routing["payload"]["target_employee_ids"] == [
-        "cursor-super-employee",
-        "codex-super-employee",
-    ]
-    assert "Cursor 主改" in routing["body"]
+    assert all(call["input_data"]["invoke_mode"] == "group_dispatch" for call in calls)
+    decision = next(row for row in result["messages"] if row.get("kind") == "routing_decision")
+    assert decision["payload"]["discussion_rounds"] == 0
+    assert decision["payload"]["decision"]["status"] == "selected"
     assert len(result["work_orders"]) == 2
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_discussion_timeout_keeps_dispatch_moving(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_super_development_group_timeout_remains_blocked_without_keyword_fallback(
+    tmp_path, monkeypatch
 ):
     monkeypatch.setattr(group_chat_module, "SUPER_DISCUSSION_COMPLETION_TIMEOUT_SEC", 0.01)
+    calls = []
 
     async def slow_completion(messages):
         await asyncio.sleep(10)
-        return {"success": True, "content": "too late", "error": ""}
+        return {"success": True, "content": "late"}
 
-    calls: list[str] = []
-
-    def executor(employee_id: str, task: str, input_data: dict, user_id: int):
-        calls.append(employee_id)
-        return {"success": True, "summary": f"{employee_id} 已接单"}
-
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=slow_completion,
-        employee_executor_fn=executor,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
+    svc = install_profile_loader(
+        AiGroupChatService(
+            storage_root=tmp_path,
+            completion_fn=slow_completion,
+            employee_executor_fn=lambda *args: calls.append(args),
+            department_loader=fake_departments,
+            employee_loader=lambda: [],
+        )
     )
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
-        },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-        {
-            "employee_id": "claude-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Claude",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
-
+    group = _development_group(svc)
     result = await svc.post_message(
-        user_id=9,
-        group_id=group["id"],
-        text="简单任务：移动端派工链路测试",
-        dispatch=True,
+        user_id=9, group_id=group["id"], text="简单任务：移动端派工链路测试", dispatch=True
     )
-
-    bodies = [str(m.get("body") or "") for m in result["messages"]]
-    assert any("小C先评估，再选负责人" in body for body in bodies)
-    assert any("我判断这是" in body and "改动文件、命令和测试结果" in body for body in bodies)
-    assert all("按职责待命" not in body for body in bodies)
-    assert any("小C分工" in body for body in bodies)
-    assert calls == ["codex-super-employee"]
+    assert calls == []
+    assert not any(row.get("kind") in {"discussion", "work_report"} for row in result["messages"])
+    routing = next(row for row in result["messages"] if row.get("kind") == "routing_decision")
+    assert routing["status"] == "blocked"
+    assert routing["payload"]["decision"]["reason"] == "requirements_unavailable"
+    assert result["work_orders"][0]["status"] == "blocked"
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_replaces_placeholder_discussion(tmp_path: Path):
+async def test_super_development_group_placeholder_cannot_claim_a_valid_plan(tmp_path):
+    calls = []
+
     async def completion(messages):
-        system = messages[0]["content"]
-        if "群聊工作流调度器" in system:
-            return {
-                "success": True,
-                "content": (
-                    '{"target_employee_ids":["codex-super-employee"],'
-                    '"rationale":"简单任务，只派 Codex 一个负责人。"}'
-                ),
-                "error": "",
-            }
-        return {
-            "success": True,
-            "content": "收到，我按职责待命，等派工后给出执行结果。",
-            "error": "",
-        }
+        return {"success": True, "content": "收到，我按职责待命，等派工后给出执行结果。"}
 
-    def executor(employee_id: str, task: str, input_data: dict, user_id: int):
-        return {
-            "success": True,
-            "summary": "已修改 app/application/ai_group_chat_service.py；验证：pytest tests/test_application/test_ai_group_chat_service.py 通过。",
-        }
-
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=completion,
-        employee_executor_fn=executor,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
+    svc = install_profile_loader(
+        AiGroupChatService(
+            storage_root=tmp_path,
+            completion_fn=completion,
+            employee_executor_fn=lambda *args: calls.append(args),
+            department_loader=fake_departments,
+            employee_loader=lambda: [],
+        )
     )
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
-        },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
-
+    group = _development_group(svc)
     result = await svc.post_message(
-        user_id=9,
-        group_id=group["id"],
-        text="修复超级开发部任务讨论假讨论",
-        dispatch=True,
+        user_id=9, group_id=group["id"], text="修复派工进度反馈", dispatch=True
     )
-
-    discussion = [m for m in result["messages"] if m.get("kind") == "discussion"]
-    assert discussion
-    assert all("收到，我按职责待命，等派工后给出执行结果" not in m["body"] for m in discussion)
-    assert all("按职责待命" not in m["body"] for m in discussion)
-    assert any("我判断这是" in m["body"] and "负责人" in m["body"] for m in discussion)
+    assert calls == []
+    assert not any(row.get("kind") in {"discussion", "work_report"} for row in result["messages"])
+    routing = next(row for row in result["messages"] if row.get("kind") == "routing_decision")
+    assert routing["status"] == "blocked" and routing["payload"]["target_employee_ids"] == []
 
 
-def test_preferred_single_dispatch_target_prioritizes_dev_work_over_review_word():
+def test_preferred_employee_needs_an_existing_assignment_even_for_development_keywords():
     candidates = [
-        {"employee_id": "codex-super-employee", "name": "超级员工-Codex"},
-        {"employee_id": "cursor-super-employee", "name": "超级员工-Cursor"},
-        {"employee_id": "claude-super-employee", "name": "超级员工-Claude"},
+        employee_profile(name)
+        for name in ("codex-super-employee", "cursor-super-employee", "claude-super-employee")
     ]
-
-    selected = AiGroupChatService._preferred_single_dispatch_target(
-        candidates,
-        "修复超级开发部先讨论再派工和假阳性验收；回报必须包含 changed files 和 tests passed。",
+    assert (
+        AiGroupChatService._preferred_single_dispatch_target(
+            candidates, "修复派工和假阳性验收，回报 changed files 和 tests passed"
+        )
+        is None
     )
-
-    assert selected is not None
-    assert selected["employee_id"] == "codex-super-employee"
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_submits_each_employee_once_to_public_core(
-    tmp_path: Path,
-    trusted_actor,
+async def test_super_development_group_publishes_one_batch_through_the_original_sql_boundary(
+    tmp_path, trusted_actor, monkeypatch
 ):
     owner = trusted_actor(user_id=9, role="admin", tier="admin")
-    invocations: list[dict] = []
-    core_receipts: list[dict] = []
+    submitted = []
 
-    class PublicCoreBoundary:
-        def __init__(self, employee_id):
-            self.employee_id = employee_id
+    def submit_batch(**request):
+        submitted.append(request)
+        # Boundary fixture only: the actual SQL transaction is tested separately.
+        return {
+            "parent_run_id": "original-parent",
+            "execution_state": "waiting_approval",
+            "child_run_ids": {
+                row["dispatch_contract"]["requirements"][
+                    "task_id"
+                ]: f"original-{row['employee_id']}"
+                for row in request["assignments"]
+            },
+            "error_code": "",
+        }
 
-        def invoke(self, *, user_id, message, context):
-            invocations.append(
-                {
-                    "employee_id": self.employee_id,
-                    "user_id": user_id,
-                    "message": message,
-                    "context": context,
-                }
-            )
-            # Boundary fixture: the core registered the task, but has not approved
-            # or executed it. Actual SQL approval/relay coverage lives in its suite.
-            receipt = {
-                "agent_run_id": f"core-run-{self.employee_id}",
-                "task_id": f"core-task-{self.employee_id}",
-                "dispatch": {"accepted": False, "status": "waiting_approval"},
-                "assistant_message": {"body": "外部工具任务等待审批，尚未执行。"},
-                "approval": {
-                    "run_id": f"core-run-{self.employee_id}",
-                    "grant": {"scope": ["super_employee.execute"], "fixture": True},
-                },
-            }
-            core_receipts.append(receipt)
-            return receipt
-
-    def forbidden_relay():
-        raise AssertionError("Unapproved group tasks may only enter the public core")
-
-    async def completion(messages):
-        system = messages[0]["content"]
-        if "群聊工作流调度器" in system:
-            return {
-                "success": True,
-                "content": (
-                    '{"target_employee_ids":["codex-super-employee","cursor-super-employee",'
-                    '"claude-super-employee"],"rationale":"全员验证移动端派工链路。"}'
-                ),
-                "error": "",
-            }
-        return {"success": True, "content": "收到，先判断再派工。", "error": ""}
-
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=completion,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
-        runtime_context=owner.context,
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.dispatch_admission.submit_dispatch_batch", submit_batch
     )
-    svc._mobile_relay_service = forbidden_relay
-    svc._super_employee_service = PublicCoreBoundary
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
-        },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-        {
-            "employee_id": "claude-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Claude",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
 
+    class OriginalCoreOnly:
+        def invoke(self, **kwargs):
+            raise AssertionError("The group must publish a batch, not invoke each employee")
+
+        def list_messages(self, **kwargs):
+            return []
+
+    svc = make_service(tmp_path, runtime_context=owner.context)
+    svc._super_employee_service = lambda employee_id: OriginalCoreOnly()
+    group = _development_group(svc)
+    task = "分别分析、实现和核验三个独立输出"
     result = await svc.post_message(
         user_id=9,
         group_id=group["id"],
-        text="全链路移动端派工链路测试，多个模块一起验收",
+        text=task,
         dispatch=True,
         branch_context="mobile-group/relay-clean",
     )
-
-    expected = ["codex-super-employee", "cursor-super-employee", "claude-super-employee"]
-    assert [item["employee_id"] for item in invocations] == expected
-    assert all(item["user_id"] == owner.user_id for item in invocations)
-    reports = [m for m in result["messages"] if m.get("kind") == "work_report"]
-    assert [m["status"] for m in reports] == ["waiting_approval"] * 3
-    assert all(m["payload"]["success"] is False for m in reports)
-    assert [m["payload"]["raw"]["agent_run_id"] for m in reports] == [
-        f"core-run-{employee_id}" for employee_id in expected
-    ]
-    assert [m["payload"]["raw"]["agent_task_id"] for m in reports] == [
-        f"core-task-{employee_id}" for employee_id in expected
-    ]
-    for report, receipt in zip(reports, core_receipts, strict=True):
-        raw = report["payload"]["raw"]
-        assert raw["run_id"] == raw["agent_run_id"]
-        assert raw["approval"] == receipt["approval"]
-        assert raw["approval"] is not receipt["approval"]
-        assert raw["approval"]["grant"] is not receipt["approval"]["grant"]
-        receipt["approval"]["grant"]["scope"].append("changed-after-projection")
-        assert raw["approval"]["grant"]["scope"] == ["super_employee.execute"]
-    assert all(not m["payload"]["raw"]["task_id"] for m in reports)
-    assert all(m.get("kind") != "work_progress" for m in result["messages"])
-    messages = [item["message"] for item in invocations]
-    assert len(set(messages)) == 3
-    original_task = "全链路移动端派工链路测试，多个模块一起验收"
-    assert all(f"原始需求：{original_task}" in message for message in messages)
-    assert all(item["context"]["original_task"] == original_task for item in invocations)
-    assert all(item["context"]["branch"] == "mobile-group/relay-clean" for item in invocations)
-    assert {item["context"]["assignment_focus"] for item in invocations} == {
-        "服务端链路、数据状态、接口和自动化测试证据",
-        "移动端体验、前端交互和可见 UI 验证",
-        "方案拆解、风险评审、验收标准和最终收口",
+    assert len(submitted) == 1
+    request = submitted[0]
+    context = request["runtime_context"]
+    assert request["task"] == task
+    assert context["_actor_authorization"] == owner.context["_actor_authorization"]
+    assert context["group_id"] == group["id"]
+    assert context["group_message_id"] == result["messages"][0]["id"]
+    assert context["branch_context"] == "mobile-group/relay-clean"
+    assert len(request["assignments"]) == 3
+    assert (
+        len({row["dispatch_contract"]["requirements"]["task_id"] for row in request["assignments"]})
+        == 3
+    )
+    assert all(row["dispatch_contract"]["parent_goal_sha256"] for row in request["assignments"])
+    reports = [row for row in result["messages"] if row.get("kind") == "work_report"]
+    assert [row["status"] for row in reports] == ["waiting_approval"] * 3
+    assert all(row["payload"]["success"] is False for row in reports)
+    assert {row["payload"]["raw"]["run_id"] for row in reports} == {
+        f"original-{row['employee_id']}" for row in request["assignments"]
     }
-    assert len({item["context"]["turn_id"] for item in invocations}) == 3
-    for item in invocations:
-        assert item["context"]["_actor_authorization"] == owner.context["_actor_authorization"]
-        assert item["context"]["group_id"] == group["id"]
-        assert item["context"]["group_message_id"] == result["messages"][0]["id"]
-        assert item["context"]["mode"] == "task"
+    assert all(row["payload"]["raw"]["parent_run_id"] == "original-parent" for row in reports)
     persisted = [
-        m
-        for m in svc.get_messages(user_id=9, group_id=group["id"])
-        if m.get("kind") == "work_report"
+        row
+        for row in svc.get_messages(user_id=9, group_id=group["id"])
+        if row.get("kind") == "work_report"
     ]
-    assert [m["payload"]["raw"] for m in persisted] == [m["payload"]["raw"] for m in reports]
+    assert [row["payload"]["raw"] for row in persisted] == [
+        row["payload"]["raw"] for row in reports
+    ]
+    assert len(submitted) == 1
 
 
 @pytest.mark.asyncio
-async def test_super_development_group_projects_existing_core_receipt_as_immediate_progress(
-    tmp_path: Path,
-    trusted_actor,
+async def test_super_development_group_reads_original_sql_receipts_without_republishing(
+    tmp_path, trusted_actor, monkeypatch
 ):
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from tests.fixtures.dispatch_contracts import assignment
+
     owner = trusted_actor(user_id=9, role="admin", tier="admin")
-    invocations: list[dict] = []
-
-    class CoreReceiptProjection:
-        def invoke(self, *, user_id, message, context):
-            invocations.append({"user_id": user_id, "message": message, "context": context})
-            # Only exercise the group UI projection of an already-issued core receipt.
-            return {
-                "dispatch": {
-                    "task_id": "relay-task-progress",
-                    "request_id": "relay-task-progress",
-                    "status": "queued",
-                    "accepted": True,
-                    "dispatcher": "mobile_relay",
-                },
-                "assistant_message": {"body": "原核心任务已排队"},
+    repository = SQLAlchemyAgentRunRepository(session_factory=owner.factory)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+        lambda: repository,
+    )
+    svc = make_service(tmp_path, runtime_context=owner.context)
+    group = _development_group(svc, employee_ids=["specialist"])
+    parent = AgentRun(user_id="9", message="original objective", status="running")
+    child = AgentRun(user_id="9", message="independent output", status="running")
+    parent.metadata["runtime_context"] = {**owner.context, "group_id": group["id"]}
+    child.metadata["runtime_context"] = {
+        **owner.context,
+        "parent_run_id": parent.run_id,
+        "employee_id": "specialist",
+    }
+    child.metadata["dispatch_contract"] = assignment("specialist")["dispatch_contract"]
+    parent.metadata["dispatch_batch"] = {
+        "work_order_id": "original-work",
+        "children": {
+            "part-0": {
+                "run_id": child.run_id,
+                "employee_id": "specialist",
+                "budget_units": 2,
+                "contract_sha256": canonical_hash(child.metadata["dispatch_contract"]),
             }
-
-        def list_messages(self, *, user_id, limit):
-            assert user_id == owner.user_id
-            assert limit == 200
-            return []
-
-    class ReadOnlyRelay:
-        def get_task(self, *, user_id, task_id):
-            assert user_id == owner.user_id
-            assert task_id == "relay-task-progress"
-            return {"task_id": task_id, "status": "queued"}
-
-        def list_desktops(self, **_kwargs):
-            raise AssertionError("Group entry cannot select a new relay outside the core")
-
-        def create_task(self, **_kwargs):
-            raise AssertionError("Projecting a core receipt cannot submit another relay task")
-
-    async def completion(messages):
-        system = messages[0]["content"]
-        if "群聊工作流调度器" in system:
-            return {
-                "success": True,
-                "content": (
-                    '{"target_employee_ids":["codex-super-employee"],'
-                    '"rationale":"中等服务端任务，先派 Codex 一个负责人。"}'
-                ),
-                "error": "",
-            }
-        return {"success": True, "content": "先判断难度，再派一个负责人。", "error": ""}
-
-    svc = AiGroupChatService(
-        storage_root=tmp_path,
-        completion_fn=completion,
-        department_loader=fake_departments,
-        employee_loader=lambda: [],
-        runtime_context=owner.context,
-    )
-    svc._mobile_relay_service = ReadOnlyRelay
-    svc._super_employee_service = lambda _employee_id: CoreReceiptProjection()
-    group = svc.create_group(user_id=9, name="超级开发部")
-    for member in [
-        {
-            "employee_id": "codex-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Codex",
         },
-        {
-            "employee_id": "cursor-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Cursor",
-        },
-        {
-            "employee_id": "claude-super-employee",
-            "mod_id": "super-employee",
-            "name": "超级员工-Claude",
-        },
-    ]:
-        svc.add_member(user_id=9, group_id=group["id"], member=member)
-
-    result = await svc.post_message(
-        user_id=9,
-        group_id=group["id"],
-        text="中等难度：修复超级开发部派工进度回访体验",
-        dispatch=True,
+    }
+    repository.save(parent)
+    repository.save(child)
+    svc._append_messages(
+        [
+            svc._message_row(
+                user_id=9,
+                group_id=group["id"],
+                role="ai",
+                sender_id="specialist",
+                sender_name="specialist",
+                sender_avatar="",
+                body="已登记原任务",
+                kind="work_report",
+                status="queued",
+                work_order_id="original-work",
+                payload={"raw": {"run_id": child.run_id, "parent_run_id": parent.run_id}},
+            )
+        ]
     )
 
-    assert len(invocations) == 1
-    assert invocations[0]["user_id"] == owner.user_id
-    assert (
-        invocations[0]["context"]["_actor_authorization"] == owner.context["_actor_authorization"]
+    def forbidden(**kwargs):
+        raise AssertionError("Read-only progress must not create or advance a task")
+
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.dispatch_admission.submit_dispatch_batch", forbidden
     )
-    assert invocations[0]["context"]["mode"] == "task"
-    kinds = [m.get("kind") for m in result["messages"]]
-    assert "discussion" in kinds
-    assert "work_report" in kinds
-    assert "work_progress" in kinds
-    progress = next(m for m in result["messages"] if m.get("kind") == "work_progress")
-    assert progress["status"] == "queued"
-    assert "不需要你退出重进" in progress["body"]
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.orchestrator.AgentOrchestrator.execute_dispatched_run",
+        forbidden,
+    )
     messages = svc.get_messages(user_id=9, group_id=group["id"])
-    assert sum(1 for m in messages if m.get("kind") == "work_progress") == 1
+    progress = [row for row in messages if row.get("kind") == "work_progress"]
+    assert len(progress) == 1 and progress[0]["status"] == "running"
+    assert progress[0]["payload"]["raw"]["run_id"] == child.run_id
+    assert progress[0]["payload"]["raw"]["independently_verified"] is False
+    assert not any(row.get("kind") == "work_acceptance" for row in messages)
+    again = svc.get_messages(user_id=9, group_id=group["id"])
+    assert len([row for row in again if row.get("kind") == "work_progress"]) == 1
+    assert len(repository.list_recent()) == 2
+    assert repository.get(child.run_id).status == "running"
 
 
 @pytest.mark.asyncio
@@ -1130,7 +934,7 @@ def test_public_chat_body_removes_broken_markdown_links():
     assert "53b992e79ea7453bb7183761fe7d6568" not in body
 
 
-def test_append_relay_work_report_adds_acceptance_when_work_order_done(tmp_path: Path):
+def test_completed_relay_reports_remain_visible_but_require_independent_acceptance(tmp_path: Path):
     svc = make_service(tmp_path)
     group = svc.create_group(user_id=1, name="超级开发部")
     for member in [
@@ -1225,8 +1029,11 @@ def test_append_relay_work_report_adds_acceptance_when_work_order_done(tmp_path:
     acceptance = [m for m in messages if m.get("kind") == "work_acceptance"]
     assert len(acceptance) == 1
     assert acceptance[0]["sender_id"] == "xcagi-assistant"
-    assert acceptance[0]["status"] == "completed"
-    assert "可以验收" in acceptance[0]["body"]
+    assert acceptance[0]["status"] == "needs_review"
+    assert acceptance[0]["payload"]["independently_verified"] is False
+    assert "需要复核" in acceptance[0]["body"]
+    reports = [row for row in messages if row.get("kind") == "relay_work_report"]
+    assert len(reports) == 2 and all(row["status"] == "completed" for row in reports)
     assert "2/2 个负责人已完成" in acceptance[0]["body"]
     assert "不满意就直接说要谁补什么" in acceptance[0]["body"]
 

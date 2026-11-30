@@ -282,6 +282,97 @@ def test_leaf_budget_caps_existing_root_reservation_and_keeps_global_concurrency
     assert store.get(run.run_id).run.metadata["reserved_cost_units"] == 3
 
 
+def test_explicit_slices_share_hierarchy_budget_and_survive_sql_reopen(hierarchy_actor):
+    store, run, grant = make_binding(hierarchy_actor)
+    store.update(run.run_id, lambda parent, _: parent.metadata.update(ai_cost_budget_units=20))
+    revise(
+        store,
+        run,
+        grant,
+        revision(node("group", kind="composite", capability=None, budget_units=8)),
+    )
+    revise(store, run, grant, revision(node(), node("report"), parent="group", version=1))
+    first, created = claim(store, run, grant, cost_units=1, budget_units=2)
+    assert created
+    second, created = claim(
+        store,
+        run,
+        grant,
+        call_id="report-call",
+        goal_node_id="report",
+        cost_units=1,
+        budget_units=3,
+    )
+    assert created and second["child_task_id"] != first["child_task_id"]
+    reopened = XiaoxBindingStore(
+        SQLAlchemyAgentRunRepository(session_factory=hierarchy_actor.factory)
+    ).get(run.run_id)
+    assert reopened.run.metadata["reserved_cost_units"] == 5
+    assert reopened.run.metadata.get("ai_cost_units_total", 0) == 0
+    assert reopened.metadata["calls"]["model-one"] == first
+    assert reopened.metadata["calls"]["report-call"] == second
+    for call, units in ((first, 2), (second, 3)):
+        assert call["budget_units"] == call["reservation_units"] == units
+        assert call["hierarchy_parent_node_id"] == "group"
+        assert call["hierarchy_plan_version"] == 2
+
+
+def test_explicit_slice_cannot_exceed_leaf_budget_even_when_tool_cost_fits(hierarchy_actor):
+    store, run, grant = make_binding(hierarchy_actor)
+    store.update(run.run_id, lambda parent, _: parent.metadata.update(ai_cost_budget_units=20))
+    revise(store, run, grant, revision(node(budget_units=3)))
+    before = store.get(run.run_id).run.to_dict()
+    with pytest.raises(XiaoxBindingError) as error:
+        claim(store, run, grant, cost_units=1, budget_units=4)
+    assert error.value.code == "budget_exceeded"
+    assert store.get(run.run_id).run.to_dict() == before
+
+
+def test_explicit_slice_cannot_spend_ancestor_budget_reserved_by_another_leaf(hierarchy_actor):
+    store, run, grant = make_binding(hierarchy_actor)
+    store.update(run.run_id, lambda parent, _: parent.metadata.update(ai_cost_budget_units=20))
+    revise(
+        store,
+        run,
+        grant,
+        revision(node("group", kind="composite", capability=None, budget_units=5)),
+    )
+    revise(store, run, grant, revision(node(), node("report"), parent="group", version=1))
+    claim(store, run, grant, cost_units=1, budget_units=3)
+    before = store.get(run.run_id).run.to_dict()
+    with pytest.raises(XiaoxBindingError) as error:
+        claim(
+            store,
+            run,
+            grant,
+            call_id="report-call",
+            goal_node_id="report",
+            cost_units=1,
+            budget_units=3,
+        )
+    assert error.value.code == "budget_exceeded"
+    assert store.get(run.run_id).run.to_dict() == before
+
+
+@pytest.mark.parametrize("call_id", ["model-one", "new-sdk-id"])
+def test_issued_goal_explicit_slice_cannot_change_after_sql_reopen(hierarchy_actor, call_id):
+    store, run, grant = make_binding(hierarchy_actor)
+    store.update(run.run_id, lambda parent, _: parent.metadata.update(ai_cost_budget_units=20))
+    revise(store, run, grant, revision(node(budget_units=5)))
+    original, _ = claim(store, run, grant, cost_units=1, budget_units=3)
+    reopened = XiaoxBindingStore(
+        SQLAlchemyAgentRunRepository(session_factory=hierarchy_actor.factory)
+    )
+    before = reopened.get(run.run_id).run.to_dict()
+    with pytest.raises(XiaoxBindingError) as error:
+        claim(reopened, run, grant, call_id=call_id, cost_units=1, budget_units=4)
+    assert error.value.code == "call_conflict"
+    assert reopened.get(run.run_id).run.to_dict() == before
+    replay, created = claim(reopened, run, grant, call_id=call_id, cost_units=1, budget_units=3)
+    assert not created and replay == original
+    assert reopened.get(run.run_id).run.metadata["reserved_cost_units"] == 3
+
+
 def test_fresh_validator_rejects_refinement_without_committing_any_version(hierarchy_actor):
     store, run, grant = make_binding(hierarchy_actor)
     before = store.get(run.run_id).run.to_dict()

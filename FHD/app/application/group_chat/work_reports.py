@@ -139,8 +139,11 @@ class WorkReports:
         if any(status not in terminal for status in statuses):
             return None
         ok_count = sum(1 for status in statuses if status in {"completed", "done"})
-        all_ok = ok_count == len(ordered_finals)
-        acceptance_status = "completed" if all_ok else "needs_review"
+        # Historical relay text describes an employee's report, not independent
+        # business verification. New batches project acceptance from original
+        # SQL parent/child receipts in ProgressSync instead.
+        all_ok = False
+        acceptance_status = "needs_review"
         row = self.make_row(
             user_id=user_id,
             group_id=group_id,
@@ -163,6 +166,7 @@ class WorkReports:
                 "status": acceptance_status,
                 "total": len(ordered_finals),
                 "completed": ok_count,
+                "independently_verified": False,
                 "task_ids": expected_task_ids,
                 "branch_context": str(
                     (

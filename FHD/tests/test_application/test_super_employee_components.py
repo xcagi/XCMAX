@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -18,6 +19,7 @@ from app.application.super_employee import cli as cli_module
 from app.application.super_employee.cli import CliExecutionError, CliExecutor
 from app.application.super_employee.devices import DeviceSelection
 from app.application.super_employee.messages import MessageSynchronizer
+from app.application.super_employee.para import ParaClient
 from app.application.super_employee.profiles import CODEX_PROFILE
 from app.application.super_employee.protocols import CliPorts, MessageSyncPorts
 from app.application.super_employee_service import CLAUDE_PROFILE, SuperEmployeeService
@@ -214,6 +216,104 @@ def test_device_selection_needs_no_http_or_service_state(monkeypatch: pytest.Mon
     assert tier == 2
     assert [device["id"] for device in selected] == ["worker"]
     assert len(devices) == 3
+
+
+def test_health_discovery_reads_only_an_existing_scheduler_credential(monkeypatch) -> None:
+    seen = []
+    monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "https://para.test")
+    monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_TOKEN", "existing-session")
+
+    def handle(request):
+        seen.append((request.method, request.url.path))
+        assert request.headers["Authorization"] == "Bearer existing-session"
+        return httpx.Response(
+            200,
+            json={"devices": [{"id": "installed", "status": "online", "capabilities": {}}]},
+        )
+
+    monkeypatch.setattr(
+        ParaClient,
+        "default_http_client",
+        lambda self: httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    snapshots = {}
+    client = ParaClient(CODEX_PROFILE, token_cache={})
+    first = client.observe_devices(snapshots)
+    assert first["status"] == "observed"
+    assert first["devices"][0]["id"] == "installed"
+    first["devices"].clear()
+    assert client.observe_devices(snapshots)["devices"]
+    assert seen == [("GET", "/api/devices")]
+
+
+def test_health_discovery_never_creates_a_guest_session_or_probes_a_default(monkeypatch) -> None:
+    import os
+
+    for key in list(os.environ):
+        if (
+            "PARA_API_URL" in key
+            or "PARA_TOKEN" in key
+            or key in {"DEVFLEET_API_URL", "DEVFLEET_TOKEN"}
+        ):
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(ParaClient, "default_http_client", _unexpected)
+    client = ParaClient(CODEX_PROFILE, token_cache={})
+    assert client.observe_devices()["reason"] == "no_authorized_endpoint"
+    monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "https://para.test")
+    assert client.observe_devices()["reason"] == "no_existing_credential"
+    assert not client._token_cache
+
+
+@pytest.mark.parametrize("response", [httpx.Response(401, json={}), httpx.Response(200, json={})])
+def test_failed_health_observations_stay_unknown(monkeypatch, response) -> None:
+    monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_API_URL", "https://para.test")
+    monkeypatch.setenv("XCMAX_CODEX_SUPER_EMPLOYEE_PARA_TOKEN", "expired-session")
+    monkeypatch.setattr(
+        ParaClient,
+        "default_http_client",
+        lambda self: httpx.Client(transport=httpx.MockTransport(lambda request: response)),
+    )
+    result = ParaClient(CODEX_PROFILE, token_cache={}).observe_devices()
+    assert result["status"] == "unknown"
+    assert result["devices"] == []
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("idle", "available"),
+        ("running", "busy"),
+        ("not_installed", "disabled"),
+        ("error", "degraded"),
+        ("unrecognized", "unknown"),
+    ],
+)
+def test_remote_tool_health_requires_a_real_readiness_report(status, expected) -> None:
+    selection = DeviceSelection(CODEX_PROFILE)
+    device = {"status": "online", "tools": [{"toolName": "codex", "status": status}]}
+    assert selection.observe_health(device) == expected
+    assert (
+        selection.observe_health({"status": "online", "capabilities": {"codex_cli": True}})
+        == "unknown"
+    )
+    assert selection.observe_health({**device, "status": "offline"}) == "offline"
+
+
+def test_relay_heartbeat_distinguishes_transport_from_cli_readiness() -> None:
+    selection = DeviceSelection(CODEX_PROFILE)
+    now = datetime.now(UTC)
+    for last_seen, transport in [
+        (now.isoformat(), "online"),
+        ((now - timedelta(seconds=121)).isoformat(), "offline"),
+        ((now + timedelta(seconds=10)).isoformat(), "unknown"),
+        ("not-a-date", "unknown"),
+        (None, "unknown"),
+    ]:
+        result = selection.relay_health(
+            {"relay_id": "paired", "last_seen_at": last_seen}, observed_at=now
+        )
+        assert result["transport_status"] == transport
+        assert result["health_status"] == ("offline" if transport == "offline" else "unknown")
 
 
 def test_result_projection_uses_repository_without_fetching_or_running_cli(tmp_path: Path) -> None:

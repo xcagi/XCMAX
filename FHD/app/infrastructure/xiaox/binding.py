@@ -11,6 +11,7 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 from collections.abc import Callable, Iterator
@@ -77,6 +78,183 @@ class XiaoxBindingError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def dispatch_budget_units(contract: dict[str, Any]) -> int:
+    """Turn an explicit dispatch estimate into a bounded integer ledger slice."""
+    requirements = contract.get("requirements") or {}
+    if not isinstance(requirements, dict):
+        raise XiaoxBindingError("budget_slice_required", "派工预算合同格式无效")
+    explicit = requirements.get("budget_units")
+    value = explicit
+    if value is None:
+        value = requirements.get("estimated_cost_units")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+        or value < 0
+    ):
+        raise XiaoxBindingError("budget_slice_required", "派工需要明确的非负预算额度")
+    if explicit is not None and type(value) is not int:
+        raise XiaoxBindingError("invalid_cost", "预算额度必须是整数")
+    return math.ceil(value)
+
+
+def _dispatch_budget_scope(parent: AgentRun, child: AgentRun) -> None:
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+
+    if (
+        parent.run_id == child.run_id
+        or parent.user_id != child.user_id
+        or tenant_id_of_run(parent) != tenant_id_of_run(child)
+        or mod_id_of_run(parent) != mod_id_of_run(child)
+        or (child.metadata.get("runtime_context") or {}).get("parent_run_id") != parent.run_id
+    ):
+        raise XiaoxBindingError("owner_changed", "预算预留不属于原父子任务范围")
+
+
+def reserve_dispatch_budget(parent: AgentRun, children: list[AgentRun]) -> bool:
+    """Reserve batch slices on the original Run ledger inside the caller's SQL CAS.
+
+    The publication transaction must lock and save this parent and every child.
+    A child already in Xiaox's original call ledger keeps that existing owner.
+    No business or network callbacks run while these balances are changed.
+    """
+    from app.application.agent_runtime.verification_budget import verification_reserve
+    from app.domain.task_lifecycle.budget import (
+        apply_ai_budget_metadata,
+        budget_exceeded_payload,
+        extract_ai_cost_budget_units,
+    )
+
+    if len({child.run_id for child in children}) != len(children):
+        raise XiaoxBindingError("call_conflict", "同一子任务不能重复预留预算")
+    additions = []
+    calls = ((parent.metadata.get(_KEY) or {}).get("calls") or {}).values()
+    for child in children:
+        _dispatch_budget_scope(parent, child)
+        task_id = (child.metadata.get("task_context") or {}).get("task_id")
+        original_calls = [
+            call
+            for call in calls
+            if call.get("child_run_id") == child.run_id
+            or (task_id and call.get("child_task_id") == task_id)
+        ]
+        if original_calls:
+            if any(call.get("child_run_id") not in {"", child.run_id} for call in original_calls):
+                raise XiaoxBindingError("evidence_mismatch", "原调用已绑定其他子任务")
+            if child.metadata.get("parent_budget_reservation"):
+                raise XiaoxBindingError("evidence_mismatch", "子任务存在重复预算来源")
+            continue
+        contract = child.metadata.get("dispatch_contract")
+        if not isinstance(contract, dict):
+            raise XiaoxBindingError("budget_slice_required", "子任务缺少原派工预算合同")
+        units = dispatch_budget_units(contract)
+        if budget_exceeded_payload(child, scope="dispatch_child"):
+            raise XiaoxBindingError("budget_exceeded", "子任务预算契约无效或已超额")
+        existing_budget = extract_ai_cost_budget_units(child.metadata)
+        if existing_budget is not None:
+            units = min(units, existing_budget)
+        prior = child.metadata.get("parent_budget_reservation")
+        if prior is not None:
+            if not isinstance(prior, dict) or (
+                prior.get("parent_run_id"),
+                prior.get("budget_units"),
+            ) != (parent.run_id, units):
+                raise XiaoxBindingError("call_conflict", "原子任务预算预留不得改写")
+            continue
+        additions.append((child, units))
+    if not additions:
+        return False
+    reserve = int(parent.metadata.get("reserved_cost_units") or 0)
+    _, review_units = verification_reserve(parent.metadata.get(_KEY) or {})
+    amount = sum(units for _, units in additions)
+    if budget_exceeded_payload(
+        parent, additional_cost_units=reserve + review_units + amount, scope="dispatch_batch"
+    ):
+        raise XiaoxBindingError("budget_exceeded", "父任务预算不足，未预留或发布任何子任务")
+    for child, units in additions:
+        apply_ai_budget_metadata(child, {"ai_cost_budget_units": units})
+        child.metadata["parent_budget_reservation"] = {
+            "parent_run_id": parent.run_id,
+            "budget_units": units,
+            "remaining_units": units,
+            "accounted_units": 0,
+            "state": "held",
+        }
+    parent.metadata["reserved_cost_units"] = reserve + amount
+    return True
+
+
+def settle_dispatch_budget(parent: AgentRun, child: AgentRun) -> bool:
+    """Settle only the original child's durable costs under the same parent lock.
+
+    Unknown outcomes retain unspent reservations. Re-reading the same receipt
+    changes neither balance, and accounting is independent from success rewards.
+    """
+    from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
+    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
+    from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
+    from app.domain.task_lifecycle.results import execution_result_outcome_unknown
+
+    original = child.metadata.get("parent_budget_reservation")
+    if original is None:
+        return False
+    _dispatch_budget_scope(parent, child)
+    if not isinstance(original, dict) or original.get("parent_run_id") != parent.run_id:
+        raise XiaoxBindingError("evidence_mismatch", "预算回执与原父任务不一致")
+    prior = copy.deepcopy(original)
+    values = [
+        prior.get("budget_units"),
+        prior.get("remaining_units"),
+        prior.get("accounted_units"),
+        child.metadata.get("ai_cost_units_total", 0),
+        *[call.cost_units for call in child.tool_calls],
+        *[call.cost_units for call in child.llm_calls],
+    ]
+    if any(type(value) is not int or value < 0 for value in values):
+        raise XiaoxBindingError("evidence_mismatch", "原子任务计费回执无效")
+    if (
+        prior["remaining_units"] > prior["budget_units"]
+        or prior.get("state") not in {"held", "settled"}
+        or (prior["state"] == "settled" and prior["remaining_units"])
+    ):
+        raise XiaoxBindingError("evidence_mismatch", "原子任务预算预留余额无效")
+    amount = max(values[3], sum(values[4:]))
+    unknown = (
+        requires_retry_reconciliation(child)
+        or model_unsettled(child.metadata.get(_KEY) or {})
+        or bool(child.metadata.get("reserved_cost_units"))
+        or any(step.status in {"running", "retrying"} for step in child.steps)
+        or any(
+            execution_result_outcome_unknown(output, include_execution=True)
+            for output in [
+                child.final_output,
+                *[step.output for step in child.steps],
+                *[call.output for call in child.tool_calls],
+            ]
+        )
+    )
+    delta = max(amount - prior["accounted_units"], 0)
+    release = min(prior["remaining_units"], delta)
+    if child.status in AGENT_TERMINAL_STATES and not unknown:
+        release = prior["remaining_units"]
+        prior["state"] = "settled"
+    prior["remaining_units"] -= release
+    prior["accounted_units"] = max(amount, prior["accounted_units"])
+    if prior == original:
+        return False
+    reserved = int(parent.metadata.get("reserved_cost_units") or 0)
+    if release > reserved:
+        raise XiaoxBindingError("evidence_mismatch", "原父任务预算预留不足以结算此回执")
+    parent.metadata["reserved_cost_units"] = reserved - release
+    parent.metadata["ai_cost_units_total"] = (
+        int(parent.metadata.get("ai_cost_units_total") or 0) + delta
+    )
+    child.metadata["parent_budget_reservation"] = prior
+    refresh_ai_budget_metadata(parent)
+    return True
 
 
 def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -498,11 +676,12 @@ class XiaoxBindingStore:
 
         original = run
         seen = set()
+        waiting_child = None
         for _ in range(16):
             if run.run_id in seen:
                 raise XiaoxBindingError("owner_changed", "任务父子关联形成循环")
             seen.add(run.run_id)
-            self._validate_run_control(run)
+            self._validate_run_control(run, waiting_child=waiting_child)
             parent_id = str((run.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
             if not parent_id:
                 return
@@ -516,10 +695,12 @@ class XiaoxBindingStore:
                 )
             ):
                 raise XiaoxBindingError("owner_changed", "原父任务已丢失或归属发生变化")
-            run = parent
+            waiting_child, run = run, parent
         raise XiaoxBindingError("owner_changed", "任务父子关联层级超限")
 
-    def _validate_run_control(self, run: AgentRun) -> None:
+    def _validate_run_control(
+        self, run: AgentRun, *, waiting_child: AgentRun | None = None
+    ) -> None:
         if (
             run.metadata.get("non_retryable")
             or (run.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
@@ -533,6 +714,17 @@ class XiaoxBindingStore:
         if run.status in {"cancelled", "paused"}:
             raise XiaoxBindingError(run.status, "任务已取消或暂停")
         if run.status in AGENT_TERMINAL_STATES | {"blocked", "unknown"}:
+            from app.application.agent_orchestrator.dispatch_resources import (
+                dispatch_parent_binding,
+            )
+
+            if (
+                run.status == "blocked"
+                and (run.metadata.get("recovery") or {}).get("state") == "result_pending"
+                and waiting_child is not None
+                and dispatch_parent_binding(run, waiting_child)
+            ):
+                return  # Only its original, durably budgeted child may continue.
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
     def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:
@@ -926,6 +1118,7 @@ class XiaoxBindingStore:
         isolated_artifact: bool = False,
         goal_node_id: str = "",
         schema_digest: str | None = None,
+        budget_units: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
@@ -935,6 +1128,10 @@ class XiaoxBindingStore:
             raise XiaoxBindingError("invalid_cost", "工具计费契约无效")
         if not isinstance(goal_node_id, str) or len(goal_node_id) > 80:
             raise XiaoxBindingError("hierarchy_node_required", "任务目标标识无效")
+        if budget_units is not None and (
+            type(budget_units) is not int or budget_units < cost_units
+        ):
+            raise XiaoxBindingError("invalid_cost", "子任务预算额度必须覆盖工具计费契约")
         fingerprint = canonical_digest({"tool_id": tool_id, "action": action, "params": params})
         # Business identity belongs to the server. A fresh model call id must not
         # create a second copy of the same effect within the same authorized turn.
@@ -987,6 +1184,10 @@ class XiaoxBindingStore:
                         raise XiaoxBindingError(
                             "hierarchy_call_conflict", "目标已有原业务调用，不能更换内容或重复执行"
                         )
+                    if budget_units is not None and any(
+                        row.get("budget_units") != budget_units for row in issued
+                    ):
+                        raise XiaoxBindingError("call_conflict", "原业务操作已有不同预算额度")
                     if len(calls) >= 256:
                         raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
                     calls[call_id] = copy.deepcopy(issued[0])
@@ -1017,6 +1218,8 @@ class XiaoxBindingStore:
                     "reconciliation_required", "同一业务操作存在冲突的历史子任务，禁止重放"
                 )
             if existing is not None:
+                if budget_units is not None and existing.get("budget_units") != budget_units:
+                    raise XiaoxBindingError("call_conflict", "同一调用不得变更原预算额度")
                 return
             if len(calls) >= 256:
                 raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
@@ -1025,6 +1228,8 @@ class XiaoxBindingStore:
                     raise XiaoxBindingError(
                         "hierarchy_call_conflict", "同一业务效果不能充当另一目标的新执行回执"
                     )
+                if budget_units is not None and matches[0].get("budget_units") != budget_units:
+                    raise XiaoxBindingError("call_conflict", "原业务操作已有不同预算额度")
                 calls[call_id] = copy.deepcopy(matches[0])
                 return
             level = (run.metadata.get("runtime_context") or {}).get("execution_autonomy_level")
@@ -1064,10 +1269,24 @@ class XiaoxBindingStore:
                 )
             if any((c.get("receipt") or {}).get("pending_approval") for c in calls.values()):
                 raise XiaoxBindingError("waiting_user", "请先处理原业务任务的审批")
-            if any(
-                c.get("state") not in {"completed", "failed", "cancelled", "rejected", "blocked"}
-                for c in calls.values()
-            ):
+            unfinished = [
+                call
+                for call in calls.values()
+                if call.get("state")
+                not in {"completed", "failed", "cancelled", "rejected", "blocked"}
+            ]
+            # Independent read children may share the parent with explicit
+            # bounded slices. Writes still require the batch's durable resource
+            # admission; a model-proposed budget never proves independence.
+            concurrent_reads = (
+                budget_units is not None
+                and read_only
+                and all(
+                    call.get("read_only") is True and call.get("budget_slice_units") is not None
+                    for call in unfinished
+                )
+            )
+            if unfinished and not concurrent_reads:
                 raise XiaoxBindingError("call_in_progress", "原业务任务尚未结束，请先读取其回执")
             reserved = int(run.metadata.get("reserved_cost_units") or 0)
             from app.application.agent_runtime.verification_budget import verification_reserve
@@ -1075,7 +1294,9 @@ class XiaoxBindingStore:
             _, verification_cost = verification_reserve(metadata)
             if budget_exceeded_payload(
                 run,
-                additional_cost_units=reserved + cost_units + verification_cost,
+                additional_cost_units=reserved
+                + (cost_units if budget_units is None else budget_units)
+                + verification_cost,
                 scope="xiaox_child",
             ):
                 raise XiaoxBindingError("budget_exceeded", "父任务剩余预算不足，未创建业务任务")
@@ -1109,6 +1330,12 @@ class XiaoxBindingStore:
                 if cost_units > node_budget:
                     raise XiaoxBindingError("budget_exceeded", "子目标预算不足，未创建业务任务")
                 capacity = min(capacity, node_budget) if capacity is not None else node_budget
+            if budget_units is not None:
+                # A frozen slice also fits every ancestor's remaining envelope.
+                # Reject an oversized slice instead of silently changing its identity.
+                if capacity is not None and budget_units > capacity:
+                    raise XiaoxBindingError("budget_exceeded", "子目标预算不足，未创建业务任务")
+                capacity = budget_units
             # The active child receives only the execution envelope. Independent
             # final review keeps its earmark in the same original task budget.
             reservation = cost_units if capacity is None else capacity
@@ -1133,6 +1360,7 @@ class XiaoxBindingStore:
                 "reservation_state": "held",
                 "accounted_cost_units": 0,
                 "budget_units": capacity,
+                **({"budget_slice_units": budget_units} if budget_units is not None else {}),
                 **(
                     {
                         "goal_node_id": goal_node_id,

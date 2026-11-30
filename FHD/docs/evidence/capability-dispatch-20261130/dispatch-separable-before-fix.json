@@ -1,0 +1,93 @@
+{
+  "failed_head": "0cf8e05c8378cd4a1bebca9074a4ca76713ceb44",
+  "test": "tests/test_application/test_ai_group_chat_service.py::test_super_development_group_publishes_one_batch_through_the_original_sql_boundary",
+  "encrypted_messages_path": "/dev/shm/xcmax-dispatch-e89dc-final-group-chat-and-selection/fixtures/test_super_development_group_p1/tenants/1/ai_group_chat/messages.jsonl",
+  "encrypted_messages_sha256": "402de6d65ec44785dec0a158f066dd44e2225492bd45ef3c0aaeb733e114842c",
+  "reason": "assignment_unknown",
+  "tasks": {
+    "part-0": {
+      "candidates": [
+        {
+          "employee_id": "codex-super-employee",
+          "score": 0.875,
+          "busy": false,
+          "excluded_reasons": []
+        }
+      ],
+      "excluded": [
+        {
+          "employee_id": "cursor-super-employee",
+          "score": 0.325,
+          "busy": false,
+          "excluded_reasons": [
+            "capability_gap"
+          ]
+        },
+        {
+          "employee_id": "claude-super-employee",
+          "score": 0.325,
+          "busy": false,
+          "excluded_reasons": [
+            "capability_gap"
+          ]
+        }
+      ]
+    },
+    "part-1": {
+      "candidates": [
+        {
+          "employee_id": "cursor-super-employee",
+          "score": 0.875,
+          "busy": false,
+          "excluded_reasons": []
+        }
+      ],
+      "excluded": [
+        {
+          "employee_id": "codex-super-employee",
+          "score": 0.325,
+          "busy": false,
+          "excluded_reasons": [
+            "capability_gap"
+          ]
+        },
+        {
+          "employee_id": "claude-super-employee",
+          "score": 0.325,
+          "busy": false,
+          "excluded_reasons": [
+            "capability_gap"
+          ]
+        }
+      ]
+    },
+    "part-2": {
+      "candidates": [
+        {
+          "employee_id": "claude-super-employee",
+          "score": 0.875,
+          "busy": false,
+          "excluded_reasons": []
+        }
+      ],
+      "excluded": [
+        {
+          "employee_id": "codex-super-employee",
+          "score": 0.325,
+          "busy": false,
+          "excluded_reasons": [
+            "capability_gap"
+          ]
+        },
+        {
+          "employee_id": "cursor-super-employee",
+          "score": 0.325,
+          "busy": false,
+          "excluded_reasons": [
+            "capability_gap"
+          ]
+        }
+      ]
+    }
+  }
+}

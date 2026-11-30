@@ -15,7 +15,7 @@ from gepa import EvaluationBatch, optimize
 from gepa.core.adapter import GEPAAdapter
 from gepa.core.result import GEPAResult
 
-from retort_engine.evolution_contract import digest
+from retort_engine.evolution_contract import digest, validate_evaluation_partitions
 
 Trial = Callable[[dict[str, str], dict[str, Any]], dict[str, Any]]
 
@@ -74,25 +74,7 @@ def optimize_measured(
     run_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Keep the final holdout out of GEPA's candidate search and reflection."""
-    groups = [
-        {str(row.get("id") or "") for row in data}
-        for data in (trainset, valset, holdout)
-    ]
-    if (
-        any(not group for group in groups)
-        or any(
-            len(group) != len(data)
-            for group, data in zip(groups, (trainset, valset, holdout))
-        )
-        or any("" in group for group in groups)
-        or groups[0] & groups[1]
-        or groups[0] & groups[2]
-        or groups[1] & groups[2]
-        or any(len(data) > 100 for data in (trainset, valset, holdout))
-    ):
-        raise ValueError(
-            "separate nonempty training, validation and holdout tasks required"
-        )
+    validate_evaluation_partitions(trainset, valset, holdout)
     if not 4 <= max_metric_calls <= 300:
         raise ValueError("bounded GEPA evaluation budget required")
     if reflection_lm is None and proposer is None:

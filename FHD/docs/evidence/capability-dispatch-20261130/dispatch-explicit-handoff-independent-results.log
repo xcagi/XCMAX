@@ -1,0 +1,31 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: mock-3.17.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 197 items
+
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[None] PASSED [  0%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[owner] PASSED [  1%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[tenant] PASSED [  1%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[mod] PASSED [  2%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[parent] PASSED [  2%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[unbound] PASSED [  3%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_requires_same_owner_tenant_and_mod[self] PASSED [  3%]
+tests/test_application/test_employee_handoff_durability.py::test_child_attachment_snapshot_cannot_change_with_a_live_child_result PASSED [  4%]
+tests/test_application/test_employee_handoff_durability.py::test_child_projection_keeps_latest_control_over_a_pending_response[cancelled] PASSED [  4%]
+tests/test_application/test_employee_handoff_durability.py::test_child_projection_keeps_latest_control_over_a_pending_response[rejected] PASSED [  5%]
+tests/test_application/test_employee_handoff_durability.py::test_child_projection_keeps_latest_control_over_a_pending_response[paused] PASSED [  5%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[None] PASSED [  6%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[owner] PASSED [  6%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[tenant] PASSED [  7%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[mod] PASSED [  7%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[parent] PASSED [  8%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[missing] PASSED [  8%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_public_view_refreshes_bound_child_without_writing_or_replaying[read_error] PASSED [  9%]
+tests/test_application/test_employee_handoff_durability.py::test_parent_child_and_receipt_survive_repository_and_claim_memory_reentry PASSED [  9%]
+tests/test_application/test_employee_handoff_durability.py::test_same_operation_cannot_change_arguments_target_or_delegated_scope[change0] PASSED [ 10%]
+tests/test_application/test_employee_handoff_durability.py::test_same_operation_cannot_change_arguments_target_or_delegated_scope[change1] PASSED [ 10%]
+tests/test_application/test_employee_handoff_durability.py::test_same_operation_cannot_change_arguments_target_or_delegated_scope[change2] 

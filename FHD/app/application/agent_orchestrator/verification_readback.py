@@ -344,6 +344,27 @@ def verify_independent_result(
     *, run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Read server-selected evidence under the original authenticated task scope."""
+    if run.metadata.get("dispatch_batch"):
+        from app.application.agent_orchestrator.dispatch_batch import verify_dispatch_batch
+
+        receipt = verify_dispatch_batch(run, step, output, context)
+        if isinstance(receipt, dict):
+            return receipt
+        return _report(
+            "inconclusive", "dispatch_parent_receipt_invalid", "original_employee_dispatch_children"
+        )
+    if run.metadata.get("dispatch_contract") and (step.tool_id, step.action) == (
+        "employee",
+        "execute",
+    ):
+        from app.application.agent_orchestrator.dispatch_batch import verify_dispatched_sdk
+
+        if (receipt := verify_dispatched_sdk(run, step, output, context)) is not None:
+            if isinstance(receipt, dict):
+                return receipt
+            return _report(
+                "inconclusive", "dispatch_sdk_receipt_invalid", "original_employee_sdk_run"
+            )
     action = (step.tool_id, step.action)
     if action == ("super_employee", "execute"):
         from app.application.super_employee.canonical import verify_receipt

@@ -571,6 +571,10 @@ class AgentToolExecutor:
             )
         if validation.normalized_params is not None:
             params = validation.normalized_params
+        from app.application.agent_orchestrator.dispatch_admission import worker_dispatch_denial
+
+        if dispatch_denial := worker_dispatch_denial():
+            return _pre_dispatch_refusal(dispatch_denial)
         expected_schema = context.get("tool_schema_digest")
         if expected_schema is not None:
             from app.application.capability_catalog import authorized_tool_specs

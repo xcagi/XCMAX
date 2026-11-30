@@ -1,0 +1,30 @@
+{
+  "tested_base": "5668883b9837805997b2f0462abc481cdc51d9ca",
+  "candidate_code_head": "f5f01e9019662ae827c66e633ae9e7d0a1a8caa0",
+  "observed_target_head": "16af2ad845ac920a3cf41e3331cff41d8e29a20c",
+  "observed_main_head": "9040851c28cd15bee32d57647ba0a6614590de36",
+  "target_groups": 18,
+  "candidate_paths": 88,
+  "unmapped_by_latest_target": [
+    ".github/workflows/fhd-mac-control-contract.yml",
+    ".github/workflows/fhd-para-github-worker.yml",
+    ".github/workflows/retort-engine.yml",
+    ".github/workflows/xiaoc-life-native-pg.yml",
+    ".github/workflows/xiaoc-self-model-contract.yml",
+    "FHD/.github/workflows/mac-control-contract.yml",
+    "FHD/.github/workflows/para-github-worker.yml",
+    "FHD/app/application/skills/skill_registry.py",
+    "FHD/app/infrastructure/skills/__init__.py",
+    "FHD/app/mod_sdk/employee_directory.py",
+    "FHD/packages/retort_dispatch_contracts/pyproject.toml",
+    "FHD/packages/retort_dispatch_contracts/retort_dispatch_contracts/__init__.py",
+    "FHD/packages/retort_dispatch_contracts/retort_dispatch_contracts/py.typed",
+    "FHD/tests/fixtures/dispatch_contracts.py",
+    "packages/retort_engine/pyproject.toml",
+    "packages/retort_engine/retort_engine/evolution_contract.py",
+    "packages/retort_engine/retort_engine/evolution_optimizer.py",
+    "成都修茈科技有限公司/MODstore_deploy/scripts/xcmax-immutable-release.sh"
+  ],
+  "target_changes_since_tested_base": "275 files changed, 23972 insertions(+), 2182 deletions(-)",
+  "integration_with_latest_target_verified": false
+}

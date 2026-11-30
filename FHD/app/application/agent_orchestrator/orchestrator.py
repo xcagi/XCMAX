@@ -358,6 +358,16 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         run_id = f"run_{idempotency_key[:32]}"
 
         def replay(existing: AgentRun) -> AgentRun:
+            if context.get("dispatch_contract") is not None:
+                from app.application.agent_orchestrator.dispatch_admission import (
+                    bind_dispatch_contract,
+                )
+
+                bind_dispatch_contract(
+                    copy.deepcopy(existing),
+                    context["dispatch_contract"],
+                    selection=context.get("dispatch_selection"),
+                )
             # The immutable execution key already binds the original plan hash;
             # a validated planning answer may replace the current plan in this run.
             if (
@@ -407,13 +417,37 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         admitted = False
         try:
             self._apply_plan(run, plan, stable_step_ids=True)
+            if context.get("dispatch_contract") is not None:
+                from app.application.agent_orchestrator.dispatch_admission import (
+                    bind_dispatch_contract,
+                )
+
+                bind_dispatch_contract(
+                    run,
+                    context["dispatch_contract"],
+                    selection=context.get("dispatch_selection"),
+                )
             apply_ai_budget_metadata(run, dict(plan.metadata or {}), dict(runtime_context or {}))
             if persist:
-                published, admitted = self._repo.create_task_run(run, initial_only=False)
+                if auto_execute and run.metadata.get("dispatch_contract"):
+                    from app.application.agent_orchestrator.dispatch_admission import (
+                        publish_dispatch_run,
+                    )
+
+                    published, admitted = publish_dispatch_run(run, self._repo)
+                else:
+                    published, admitted = self._repo.create_task_run(run, initial_only=False)
                 if not admitted:
                     return replay(published)
                 run = published
             if auto_execute:
+                if run.metadata.get("dispatch_contract"):
+                    from app.application.agent_orchestrator.task_dispatcher import (
+                        notify_agent_task_dispatcher,
+                    )
+
+                    notify_agent_task_dispatcher()
+                    return run
                 self._execute_with_durable_lease(run, runtime_context=dict(runtime_context or {}))
             return checkpoint(run)
         except BOUNDARY_ERRORS:
@@ -820,6 +854,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         allowlist: list[str],
         message: str,
         plan: PlanGraph,
+        dispatch_contract: dict[str, Any] | None = None,
+        dispatch_selection: dict[str, Any] | None = None,
     ) -> AgentRun:
         """Start a child run that keeps the parent tenant and task, with the child's own tools."""
         from app.application.agent_orchestrator.tool_permission import (
@@ -838,6 +874,9 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
             parent_task_id=parent_task_id,
             parent_run_id=parent.run_id,
         )
+        if dispatch_contract is not None:
+            context["dispatch_contract"] = copy.deepcopy(dispatch_contract)
+            context["dispatch_selection"] = copy.deepcopy(dispatch_selection)
         child = self.start_run_from_plan(
             user_id=parent.user_id,
             message=message,

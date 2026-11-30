@@ -1,0 +1,9 @@
+{
+  "base": "5668883b9837805997b2f0462abc481cdc51d9ca",
+  "head": "a913f962c30e097a811402f2130baea12b3a58c6",
+  "trusted_groups": 17,
+  "candidate_groups": 18,
+  "trusted_groups_preserved_exactly": true,
+  "scope_evaluator_preserved_exactly": true,
+  "independent_review": "dispatch_audit read-only review of a913f962c30 found original budget and authorization guards preserved; this is not maintainer approval"
+}

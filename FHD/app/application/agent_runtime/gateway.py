@@ -291,6 +291,13 @@ def _insert_parent(
             record_state_transition(run, None, requested_status=run.status, session=db)
             record.payload_json = json.dumps(run.to_dict(), ensure_ascii=False)
             db.flush()  # The database primary key fences workers in other processes.
+            from app.application.agent_orchestrator.dispatch_admission import EmployeeDispatchError
+            from app.application.agent_orchestrator.dispatch_batch import admit_runtime_child_budget
+
+            try:
+                admit_runtime_child_budget(db, repository, run)
+            except EmployeeDispatchError as exc:
+                raise XiaoxBindingError(exc.code, str(exc)) from exc
             repository.save_in_session(db, run)
             if queue is not None:
                 queue.enqueue_in_session(db, run, requested_by=run.user_id)
@@ -424,6 +431,11 @@ async def run_runtime_task_async(
         ):
             raise XiaoxBindingError("invalid_request", "任务或完成模式无效")
         context, owner = _trusted_context(runtime_context)
+        # Automatic assignments must acquire the original SQL employee slot.
+        # Restoring an already queued request is handled by its existing worker.
+        dispatch_contract = (input_data or {}).get("dispatch_contract")
+        if dispatch_contract is not None and not run_id and not start_paused:
+            start_queued = True
         from app.domain.task_lifecycle.execution_mode import (
             CONTEXT_KEY,
             METADATA_KEY,
@@ -686,6 +698,20 @@ async def run_runtime_task_async(
                 stage_queued_request(parent, request_key, queued_payload)
             apply_task_context(parent, context)
             apply_ai_budget_metadata(parent, context)
+            if dispatch_contract is not None:
+                from app.application.agent_orchestrator.dispatch_admission import (
+                    EmployeeDispatchError,
+                    bind_dispatch_contract,
+                )
+
+                try:
+                    bind_dispatch_contract(
+                        parent,
+                        dispatch_contract,
+                        selection=(input_data or {}).get("dispatch_selection"),
+                    )
+                except EmployeeDispatchError as exc:
+                    raise XiaoxBindingError(exc.code, str(exc)) from exc
             if error := continuation_conversation_error(parent, context):
                 raise XiaoxBindingError("conversation_changed", error)
             parent, created = _insert_parent(repository, parent, queue=queue)

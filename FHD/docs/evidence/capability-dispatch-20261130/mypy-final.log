@@ -1,0 +1,40 @@
+MYPY BATCH 1
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 10 source files
+MYPY BATCH 2
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 10 source files
+MYPY BATCH 3
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 10 source files
+MYPY BATCH 4
+MYPY FILE app/application/skills/skill_registry.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/application/super_employee/devices.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/application/super_employee/para.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/infrastructure/skills/__init__.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/infrastructure/xiaox/binding.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/infrastructure/xiaox/tools.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/mod_sdk/employee_directory.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/neuro_bus/integrations/fastapi_integration.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/neuro_bus/routing/online_learner.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file
+MYPY FILE app/neuro_bus/routing/policy_paths.py
+pyproject.toml: note: unused section(s): module = ['alipay.*', 'apprise', 'apscheduler.schedulers.asyncio', 'barcode.*', 'cv2.*', 'docling.*', 'fastembed.*', 'faster_whisper.*', 'google.*', 'keyring.*', 'mem0.*', 'modstore_server.*', 'onnxruntime.*', 'paddleocr.*', 'pdf2image.*', 'playwright.*', 'prophet.*', 'pypdfium2.*', 'pypinyin.*', 'rapidocr_onnxruntime.*', 'semantic_router.*', 'sentence_transformers.*', 'shipment_document.*', 'sklearn.*', 'statsmodels.*', 'win32com.*', 'xlrd.*']
+Success: no issues found in 1 source file

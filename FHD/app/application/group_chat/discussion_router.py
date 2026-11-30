@@ -3,25 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Callable
 from typing import Any
 
+from pydantic import ValidationError
+
 from app.application.group_chat.constants import (
-    _SUPER_EMPLOYEE_IDS,
-    _XIAOC_ASSISTANT_ID,
     CONTEXT_TURNS,
-    MAX_RESPONDERS,
     SUPER_DISCUSSION_DEFAULT_ROUNDS,
     SUPER_DISCUSSION_MAX_ROUNDS,
     CompletionFn,
 )
-from app.application.group_chat.dispatch_targeting import DispatchTargeting
+from app.application.group_chat.dispatch_targeting import DispatchPlan, DispatchTargeting
 from app.application.group_chat.protocols import (
     MessageFactory,
     MessageStore,
     RouteDiscussion,
     SuperDiscussionReply,
 )
+from app.neuro_bus.tracer import traced
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -35,6 +37,9 @@ class GroupDiscussion:
         timeout: Callable[[], float],
         reply: SuperDiscussionReply,
         route: RouteDiscussion,
+        prepare: Callable[[DispatchPlan, list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+        policy: Callable[[list[dict[str, Any]]], tuple[dict[str, float] | None, dict[str, Any]]]
+        | None = None,
     ) -> None:
         self.messages = messages
         self.make_row = make_row
@@ -42,6 +47,8 @@ class GroupDiscussion:
         self.timeout = timeout
         self.reply = reply
         self.route = route
+        self.prepare = prepare
+        self.policy = policy
 
     async def run_super_discussion_then_route(
         self,
@@ -54,124 +61,44 @@ class GroupDiscussion:
         mentions: list[str] | None,
         persist: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        group_id = str(group.get("id") or "")
-        super_members = [
-            m for m in candidates if str(m.get("employee_id") or "") in _SUPER_EMPLOYEE_IDS
-        ][:3]
-        discussion_rows: list[dict[str, Any]] = []
-        discussion_turns: list[dict[str, str]] = []
-        rounds = GroupDiscussion.discussion_round_count()
-        assessment = GroupDiscussion.xiaoc_dispatch_assessment(task=task, candidates=candidates)
-        discussion_turns.append(
-            {
-                "employee_id": _XIAOC_ASSISTANT_ID,
-                "name": "小C助理",
-                "body": assessment,
-                "round": "0",
-            }
-        )
-        assessment_row = self.make_row(
-            user_id=user_id,
-            group_id=group_id,
-            role="ai",
-            sender_id=_XIAOC_ASSISTANT_ID,
-            sender_name="小C助理",
-            sender_avatar="",
-            body=assessment,
-            kind="discussion",
-            status="completed",
-            payload={
-                "round": 0,
-                "task": task,
-                "phase": "pre_dispatch_assessment",
-                "difficulty": DispatchTargeting.dispatch_difficulty(task),
-            },
-        )
-        discussion_rows.append(assessment_row)
-        if persist:
-            self.messages.append([assessment_row])
-        for round_index in range(1, rounds + 1):
-            for member in super_members:
-                content = await self.reply(
-                    group=group,
-                    member=member,
-                    task=task,
-                    history=history,
-                    discussion_turns=discussion_turns,
-                    round_index=round_index,
-                )
-                turn = {
-                    "employee_id": str(member.get("employee_id") or ""),
-                    "name": str(member.get("name") or member.get("employee_id") or ""),
-                    "body": content,
-                    "round": str(round_index),
-                }
-                discussion_turns.append(turn)
-                row = self.make_row(
-                    user_id=user_id,
-                    group_id=group_id,
-                    role="ai",
-                    sender_id=turn["employee_id"],
-                    sender_name=turn["name"],
-                    sender_avatar=str(member.get("avatar") or ""),
-                    body=content,
-                    kind="discussion",
-                    status="completed",
-                    payload={"round": round_index, "task": task, "phase": "pre_dispatch"},
-                )
-                discussion_rows.append(row)
-                if persist:
-                    self.messages.append([row])
+        # One semantic interpretation over the current authorized roster. The
+        # shared Codex gateway performs this call; there is no private agent loop.
+        evidence: dict[str, Any] = {}
         selected, rationale = await self.route(
             group=group,
             task=task,
             candidates=candidates,
-            discussion_turns=discussion_turns,
+            discussion_turns=[],
             mentions=mentions,
+            evidence=evidence,
         )
-        selected_names = "、".join(
-            str(m.get("name") or m.get("employee_id") or "") for m in selected
-        )
+        names = "、".join(str(m.get("name") or m.get("employee_id") or "") for m in selected)
         row = self.make_row(
             user_id=user_id,
-            group_id=group_id,
+            group_id=str(group.get("id") or ""),
             role="ai",
             sender_id="ai-group-dispatcher",
             sender_name="工作流调度",
             sender_avatar="",
-            body=DispatchTargeting.format_routing_decision_message(selected_names, rationale),
+            body=DispatchTargeting.format_routing_decision_message(names, rationale),
             kind="routing_decision",
             status="completed" if selected else "blocked",
             payload={
                 "task": task,
-                "target_employee_ids": [str(m.get("employee_id") or "") for m in selected],
-                "discussion_rounds": rounds,
+                "target_employee_ids": [m["employee_id"] for m in selected],
+                "discussion_rounds": 0,
                 "rationale": rationale,
+                "decision": evidence,
             },
         )
-        discussion_rows.append(row)
         if persist:
             self.messages.append([row])
-        return (discussion_rows, selected)
+        return [row], selected
 
     @staticmethod
     def xiaoc_dispatch_assessment(*, task: str, candidates: list[dict[str, Any]]) -> str:
-        difficulty = DispatchTargeting.dispatch_difficulty(task)
-        difficulty_label = {"simple": "简单", "medium": "中等", "large": "较大"}.get(
-            difficulty, "中等"
-        )
-        candidate_names = "、".join(
-            str(m.get("name") or m.get("employee_id") or "")
-            for m in candidates
-            if str(m.get("employee_id") or "") in _SUPER_EMPLOYEE_IDS
-        )
-        if difficulty == "simple":
-            strategy = "先讨论是否需要拆分；若无跨端风险，只选 1 个最合适负责人。"
-        elif difficulty == "large":
-            strategy = "先讨论模块边界和风险，再按职责拆给多人并行，避免多人做同一件事。"
-        else:
-            strategy = "先讨论工作量和风险，优先选 1 个负责人；只有跨端或需要复核时才加第 2 人。"
-        return f"【任务讨论】小C先评估，再选负责人。\n难度：{difficulty_label}\n候选：{candidate_names or '暂无超级员工'}\n策略：{strategy}"
+        names = "、".join(str(m.get("name") or m.get("employee_id") or "") for m in candidates)
+        return f"【任务讨论】根据任务目标、能力描述、当前授权与可核验绩效选择负责人。\n候选：{names or '暂无授权员工'}\n分工必须有独立目标、依赖及验收条件。"
 
     @staticmethod
     def discussion_round_count() -> int:
@@ -255,40 +182,13 @@ class GroupDiscussion:
         round_index: int,
         reason: str = "",
     ) -> str:
-        employee_id = str(member.get("employee_id") or "").strip()
-        me = str(member.get("name") or employee_id or "超级员工")
-        difficulty = DispatchTargeting.dispatch_difficulty(task)
-        difficulty_label = {"simple": "简单", "medium": "中等", "large": "较大"}.get(
-            difficulty, "中等"
+        name = str(member.get("name") or member.get("employee_id") or "员工")
+        description = str(member.get("description") or member.get("summary") or "暂无能力描述")
+        return (
+            f"{name}：当前声明能力为 {description}。任务匹配尚未完成，等待有效的执行合同。{reason}"[
+                :600
+            ]
         )
-        group_members = [
-            m
-            for m in group.get("members", [])
-            if isinstance(m, dict) and str(m.get("employee_id") or "") in _SUPER_EMPLOYEE_IDS
-        ]
-        preferred = DispatchTargeting.preferred_single_dispatch_target(
-            group_members or [member], task
-        )
-        preferred_name = str(
-            (preferred or {}).get("name") or (preferred or {}).get("employee_id") or me
-        )
-        focus = DispatchTargeting.super_employee_focus(employee_id, task)
-        if difficulty == "simple":
-            split_advice = f"不建议拆分，派 {preferred_name} 一个负责人就够，避免重复消耗。"
-        elif difficulty == "large":
-            split_advice = "建议按端侧、服务端、验收边界拆开并行，各自只做自己的部分。"
-        else:
-            split_advice = f"先派 {preferred_name} 主责推进；只有遇到跨端阻塞再加第二人。"
-        collaboration = {
-            "codex-super-employee": "我适合补服务端链路、接口状态和自动化测试证据。",
-            "cursor-super-employee": "我适合看移动端页面、交互细节和可见 UI 结果。",
-            "claude-super-employee": "我适合做验收口径、风险收口和是否需要拆分的判断。",
-            "trae-super-employee": "我适合承接 Trae 执行端、IDE 自动化和备用额度执行。",
-        }.get(employee_id, f"我适合负责{focus}。")
-        reason_line = f"（{reason}，走确定性讨论兜底）" if reason else ""
-        return f"{me}：我判断这是{difficulty_label}任务，{split_advice}{collaboration}如果派到我，我只处理这条边界，并在群里回报改动文件、命令和测试结果。{reason_line}"[
-            :600
-        ]
 
     @staticmethod
     def discussion_reply_is_placeholder(content: str) -> bool:
@@ -317,6 +217,7 @@ class GroupDiscussion:
             return True
         return any(k in text for k in generic_markers) and (not has_judgment)
 
+    @traced("dispatch.semantic_match")
     async def route_after_discussion(
         self,
         *,
@@ -325,50 +226,89 @@ class GroupDiscussion:
         candidates: list[dict[str, Any]],
         discussion_turns: list[dict[str, str]],
         mentions: list[str] | None,
+        evidence: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
+        evidence = evidence if evidence is not None else {}
+        evidence.update(status="blocked", reason="requirements_unavailable")
         candidates = DispatchTargeting.unique_dispatch_members(candidates)
-        if DispatchTargeting.is_broadcast_mention(task):
-            return (candidates[:MAX_RESPONDERS], "用户已明确广播，按当前候选成员执行。")
         explicit = DispatchTargeting.explicit_member_ids(candidates, task, mentions)
         if explicit:
-            selected = [m for m in candidates if str(m.get("employee_id") or "") in explicit]
-            return (
-                selected[:MAX_RESPONDERS],
-                "按用户点名派工。" if selected else "点名员工不在当前候选范围内，未执行。",
-            )
-        candidate_lines = "\n".join(
-            f"- {m.get('employee_id')}: {m.get('name')}，{m.get('summary')}" for m in candidates
-        )
-        discussion = "\n".join(
-            f"{turn.get('name')}：{turn.get('body')}" for turn in discussion_turns
-        )
-        system = "你是 XCAGI 群聊工作流调度器。请根据任务、候选员工和讨论，先判断工作量，再选择最少但足够的执行员工。简单任务只能选 1 人；中等任务优先 1 人、最多 2 人；大任务才多人并行，且不能让多人做同一件事。只输出 JSON，不要输出 Markdown。"
-        user_content = f"""【群】{group.get("name")}\n【任务】{task}\n【候选员工】\n{candidate_lines}\n【讨论】\n{discussion or "无"}\n\n输出格式：{{"difficulty":"simple|medium|large","target_employee_ids":["..."],"rationale":"一句话说明任务难度、为什么派这些人"}}"""
-        difficulty = DispatchTargeting.dispatch_difficulty(task)
+            candidates = [row for row in candidates if row["employee_id"] in explicit]
+        if not candidates:
+            return [], "当前没有满足授权和安装条件的候选员工。"
         try:
-            res = await asyncio.wait_for(
+            descriptions = [
+                {
+                    key: row.get(key)
+                    for key in (
+                        "employee_id",
+                        "name",
+                        "description",
+                        "summary",
+                        "capabilities",
+                        "requirements",
+                        "limits",
+                        "version",
+                        "health_status",
+                        "authorized_tool_ids",
+                        "verified_qualifications",
+                        "execution_environment",
+                    )
+                }
+                for row in candidates
+            ]
+            system = (
+                "你是小C的任务匹配步骤。根据候选员工的能力描述提取任务需求，"
+                "输出 JSON，严格遵守给定 Schema。不能按品牌或姓名假定能力，"
+                "不能授予权限或声称已执行。简单工作用一个 task；仅有明确独立目标才拆分，"
+                "每项写清 outputs、acceptance、depends_on、共享写资源 resource_keys。"
+                "capability_ids 与 required_tools 只能引用候选已有身份。"
+                "semantic_scores 按描述匹配给出 0 到 1 分，不能拿自报成功作评分。"
+                "预算及工时只是估计，执行仍受现有账本限制。\n"
+                + json.dumps(DispatchPlan.model_json_schema(), ensure_ascii=False)
+            )
+            response = await asyncio.wait_for(
                 self.complete(
                     [
                         {"role": "system", "content": system},
-                        {"role": "user", "content": user_content},
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {"task": task, "candidates": descriptions}, ensure_ascii=False
+                            ),
+                        },
                     ]
                 ),
                 timeout=self.timeout(),
             )
-            content = str(res.get("content") or "") if isinstance(res, dict) else ""
-            target_ids, rationale = DispatchTargeting.parse_routing_json(content, candidates)
-            if target_ids:
-                by_id = {str(m.get("employee_id") or ""): m for m in candidates}
-                selected = [by_id[eid] for eid in target_ids if eid in by_id]
-                if difficulty == "simple":
-                    selected = selected[:1]
-                if selected:
-                    return (selected[:MAX_RESPONDERS], rationale or "按讨论结论分流执行。")
+            if not isinstance(response, dict) or response.get("success") is not True:
+                return [], "任务能力识别未返回有效结果；原任务等待恢复，未按姓名兜底派工。"
+            text = str(response.get("content") or "").strip()
+            plan = DispatchPlan.model_validate_json(text[text.index("{") : text.rindex("}") + 1])
+            allowed_ids = {row["employee_id"] for row in candidates}
+            if any(set(need.semantic_scores) - allowed_ids for need in plan.tasks):
+                return [], "匹配结果包含当前授权候选之外的员工，已阻止派工。"
+            if self.prepare is not None:
+                candidates = await asyncio.to_thread(self.prepare, plan, candidates)
+            weights: dict[str, float] | None = None
+            receipt: dict[str, Any] = {}
+            if self.policy is not None:
+                weights, receipt = await asyncio.to_thread(self.policy, candidates)
+            assignments, decision = DispatchTargeting.assign_plan(
+                plan, candidates, weights=weights, policy_receipt=receipt
+            )
+            evidence.clear()
+            evidence.update(decision)
+            if not assignments:
+                return [], "能力或资源条件尚未满足：" + str(
+                    decision.get("reason") or decision["status"]
+                )
+            for assignment in assignments:
+                assignment["dispatch_contract"]["parent_goal_sha256"] = hashlib.sha256(
+                    task.encode()
+                ).hexdigest()
+            return assignments, plan.rationale or "按任务需求、独立核验绩效和当前容量择优。"
+        except (TimeoutError, ValueError, ValidationError):
+            return [], "任务能力合同未能完成或校验未通过，未启动执行。"
         except RECOVERABLE_ERRORS:
-            pass
-        selected = DispatchTargeting.heuristic_dispatch_targets(candidates, task)
-        names = "、".join(str(m.get("name") or m.get("employee_id") or "") for m in selected)
-        difficulty_label = {"simple": "简单任务", "medium": "中等任务", "large": "大任务"}.get(
-            difficulty, "任务"
-        )
-        return (selected, f"{difficulty_label}，按工作量和成员职责分工给：{names or '无'}。")
+            return [], "能力匹配服务暂不可用，原任务等待恢复。"

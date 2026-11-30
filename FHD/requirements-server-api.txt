@@ -17,6 +17,7 @@ filelock==4.2.4
 -e ./packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres
 -e ./packages/xcagi_langgraph_prebuilt
 -e ./packages/xcagi_langgraph_sdk
+-e ./packages/retort_dispatch_contracts
 
 fastapi>=0.136.1
 uvicorn[standard]>=0.27.0
@@ -54,6 +55,7 @@ av>=17.1,<18
 imageio-ffmpeg>=0.4.0
 
 SQLAlchemy>=2.0.0
+ortools==9.15.6755
 alembic>=1.13.0
 psycopg[binary]>=3.1.18
 pgvector>=0.2.5

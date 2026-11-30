@@ -1,0 +1,15 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: mock-3.17.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 107 items
+
+tests/test_agent_runtime_hierarchy_integration.py::test_three_level_refinement_executes_original_sql_children_once PASSED [  0%]
+tests/test_agent_runtime_hierarchy_integration.py::test_unexpanded_goal_cannot_self_report_success_or_loop_without_bound PASSED [  1%]
+tests/test_agent_runtime_hierarchy_integration.py::test_maximum_tree_feedback_keeps_exact_pending_ids_without_repeating_goal_prose PASSED [  2%]
+tests/test_agent_runtime_hierarchy_integration.py::test_cached_original_goal_review_cannot_cover_revised_pending_tree PASSED [  3%]
+tests/test_agent_runtime_hierarchy_integration.py::test_sql_verification_commit_rechecks_hierarchy_even_with_valid_original_review PASSED [  4%]
+tests/test_application/test_xiaox_goal_gateway_integration.py::test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent[False] 

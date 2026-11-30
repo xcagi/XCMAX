@@ -1,0 +1,529 @@
+{
+  "base": "5668883b9837805997b2f0462abc481cdc51d9ca",
+  "code_head": "f5f01e9019662ae827c66e633ae9e7d0a1a8caa0",
+  "counting_rule": "unchanged scripts/dev/check_net_deletion.py including generated banners and existing evidence exclusions",
+  "baseline_before": 2864194,
+  "current_maintained_lines": 2873556,
+  "baseline_increase": 9362,
+  "counted_change_from_fixed_base": 9362,
+  "categories": {
+    "documentation": 153,
+    "production_code": 5293,
+    "configuration_installation_governance": 114,
+    "tests": 3802
+  },
+  "files": [
+    {
+      "path": "FHD/CHANGELOG.md",
+      "category": "documentation",
+      "before": 1654,
+      "after": 1656,
+      "delta": 2
+    },
+    {
+      "path": "FHD/README.md",
+      "category": "documentation",
+      "before": 565,
+      "after": 569,
+      "delta": 4
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/business_write_guard.py",
+      "category": "production_code",
+      "before": 265,
+      "after": 299,
+      "delta": 34
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/dispatch_admission.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 512,
+      "delta": 512
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/dispatch_batch.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 489,
+      "delta": 489
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/dispatch_budget_projection.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 289,
+      "delta": 289
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/dispatch_resources.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 284,
+      "delta": 284
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/employee_reassignment.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 419,
+      "delta": 419
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/orchestrator.py",
+      "category": "production_code",
+      "before": 1853,
+      "after": 1892,
+      "delta": 39
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/result_verification.py",
+      "category": "production_code",
+      "before": 746,
+      "after": 749,
+      "delta": 3
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/run_audit_scope.py",
+      "category": "production_code",
+      "before": 192,
+      "after": 194,
+      "delta": 2
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/run_knowledge.py",
+      "category": "production_code",
+      "before": 139,
+      "after": 641,
+      "delta": 502
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/run_repository.py",
+      "category": "production_code",
+      "before": 546,
+      "after": 589,
+      "delta": 43
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
+      "category": "production_code",
+      "before": 1559,
+      "after": 1668,
+      "delta": 109
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/step_execution.py",
+      "category": "production_code",
+      "before": 618,
+      "after": 626,
+      "delta": 8
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/task_dispatcher.py",
+      "category": "production_code",
+      "before": 581,
+      "after": 619,
+      "delta": 38
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
+      "category": "production_code",
+      "before": 884,
+      "after": 913,
+      "delta": 29
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/tool_executor.py",
+      "category": "production_code",
+      "before": 1267,
+      "after": 1271,
+      "delta": 4
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/verification_cognition.py",
+      "category": "production_code",
+      "before": 412,
+      "after": 608,
+      "delta": 196
+    },
+    {
+      "path": "FHD/app/application/agent_orchestrator/verification_readback.py",
+      "category": "production_code",
+      "before": 659,
+      "after": 680,
+      "delta": 21
+    },
+    {
+      "path": "FHD/app/application/agent_runtime/gateway.py",
+      "category": "production_code",
+      "before": 874,
+      "after": 900,
+      "delta": 26
+    },
+    {
+      "path": "FHD/app/application/ai_group_chat_service.py",
+      "category": "production_code",
+      "before": 839,
+      "after": 956,
+      "delta": 117
+    },
+    {
+      "path": "FHD/app/application/capability_catalog.py",
+      "category": "production_code",
+      "before": 278,
+      "after": 674,
+      "delta": 396
+    },
+    {
+      "path": "FHD/app/application/group_chat/assignment_optimizer.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 119,
+      "delta": 119
+    },
+    {
+      "path": "FHD/app/application/group_chat/discussion_router.py",
+      "category": "production_code",
+      "before": 374,
+      "after": 314,
+      "delta": -60
+    },
+    {
+      "path": "FHD/app/application/group_chat/dispatch_learning.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 670,
+      "delta": 670
+    },
+    {
+      "path": "FHD/app/application/group_chat/dispatch_targeting.py",
+      "category": "production_code",
+      "before": 372,
+      "after": 488,
+      "delta": 116
+    },
+    {
+      "path": "FHD/app/application/group_chat/employee_execution.py",
+      "category": "production_code",
+      "before": 146,
+      "after": 150,
+      "delta": 4
+    },
+    {
+      "path": "FHD/app/application/group_chat/progress.py",
+      "category": "production_code",
+      "before": 347,
+      "after": 457,
+      "delta": 110
+    },
+    {
+      "path": "FHD/app/application/group_chat/protocols.py",
+      "category": "production_code",
+      "before": 206,
+      "after": 207,
+      "delta": 1
+    },
+    {
+      "path": "FHD/app/application/group_chat/work_dispatch.py",
+      "category": "production_code",
+      "before": 160,
+      "after": 203,
+      "delta": 43
+    },
+    {
+      "path": "FHD/app/application/group_chat/work_reports.py",
+      "category": "production_code",
+      "before": 316,
+      "after": 320,
+      "delta": 4
+    },
+    {
+      "path": "FHD/app/application/skills/skill_registry.py",
+      "category": "production_code",
+      "before": 135,
+      "after": 148,
+      "delta": 13
+    },
+    {
+      "path": "FHD/app/application/super_employee/devices.py",
+      "category": "production_code",
+      "before": 179,
+      "after": 226,
+      "delta": 47
+    },
+    {
+      "path": "FHD/app/application/super_employee/para.py",
+      "category": "production_code",
+      "before": 130,
+      "after": 201,
+      "delta": 71
+    },
+    {
+      "path": "FHD/app/infrastructure/skills/__init__.py",
+      "category": "production_code",
+      "before": 200,
+      "after": 211,
+      "delta": 11
+    },
+    {
+      "path": "FHD/app/infrastructure/xiaox/binding.py",
+      "category": "production_code",
+      "before": 1274,
+      "after": 1502,
+      "delta": 228
+    },
+    {
+      "path": "FHD/app/infrastructure/xiaox/tools.py",
+      "category": "production_code",
+      "before": 724,
+      "after": 732,
+      "delta": 8
+    },
+    {
+      "path": "FHD/app/mod_sdk/employee_directory.py",
+      "category": "production_code",
+      "before": 246,
+      "after": 343,
+      "delta": 97
+    },
+    {
+      "path": "FHD/app/neuro_bus/integrations/fastapi_integration.py",
+      "category": "production_code",
+      "before": 97,
+      "after": 144,
+      "delta": 47
+    },
+    {
+      "path": "FHD/app/neuro_bus/routing/online_learner.py",
+      "category": "production_code",
+      "before": 262,
+      "after": 311,
+      "delta": 49
+    },
+    {
+      "path": "FHD/app/neuro_bus/routing/policy_paths.py",
+      "category": "production_code",
+      "before": 36,
+      "after": 76,
+      "delta": 40
+    },
+    {
+      "path": "FHD/config/ci_test_scopes.json",
+      "category": "configuration_installation_governance",
+      "before": 635,
+      "after": 723,
+      "delta": 88
+    },
+    {
+      "path": "FHD/docs/architecture/PROCESS_FLOW_SSOT.md",
+      "category": "documentation",
+      "before": 718,
+      "after": 851,
+      "delta": 133
+    },
+    {
+      "path": "FHD/packages/retort_dispatch_contracts/pyproject.toml",
+      "category": "configuration_installation_governance",
+      "before": 0,
+      "after": 17,
+      "delta": 17
+    },
+    {
+      "path": "FHD/packages/retort_dispatch_contracts/retort_dispatch_contracts/__init__.py",
+      "category": "production_code",
+      "before": 0,
+      "after": 133,
+      "delta": 133
+    },
+    {
+      "path": "FHD/pyproject.toml",
+      "category": "configuration_installation_governance",
+      "before": 600,
+      "after": 604,
+      "delta": 4
+    },
+    {
+      "path": "FHD/requirements-server-api.txt",
+      "category": "configuration_installation_governance",
+      "before": 88,
+      "after": 90,
+      "delta": 2
+    },
+    {
+      "path": "FHD/requirements.txt",
+      "category": "configuration_installation_governance",
+      "before": 67,
+      "after": 69,
+      "delta": 2
+    },
+    {
+      "path": "FHD/tests/fixtures/dispatch_contracts.py",
+      "category": "tests",
+      "before": 0,
+      "after": 79,
+      "delta": 79
+    },
+    {
+      "path": "FHD/tests/test_application/test_ai_group_chat_components.py",
+      "category": "tests",
+      "before": 387,
+      "after": 397,
+      "delta": 10
+    },
+    {
+      "path": "FHD/tests/test_application/test_ai_group_chat_service.py",
+      "category": "tests",
+      "before": 2016,
+      "after": 1823,
+      "delta": -193
+    },
+    {
+      "path": "FHD/tests/test_application/test_ai_group_chat_service_branch_cov.py",
+      "category": "tests",
+      "before": 4121,
+      "after": 4129,
+      "delta": 8
+    },
+    {
+      "path": "FHD/tests/test_application/test_ai_group_chat_service_branch_cov2.py",
+      "category": "tests",
+      "before": 2291,
+      "after": 2118,
+      "delta": -173
+    },
+    {
+      "path": "FHD/tests/test_application/test_autonomous_dispatch_selection.py",
+      "category": "tests",
+      "before": 0,
+      "after": 436,
+      "delta": 436
+    },
+    {
+      "path": "FHD/tests/test_application/test_capability_catalog.py",
+      "category": "tests",
+      "before": 279,
+      "after": 579,
+      "delta": 300
+    },
+    {
+      "path": "FHD/tests/test_application/test_dispatch_budget_slices.py",
+      "category": "tests",
+      "before": 0,
+      "after": 248,
+      "delta": 248
+    },
+    {
+      "path": "FHD/tests/test_application/test_dispatch_learning.py",
+      "category": "tests",
+      "before": 0,
+      "after": 412,
+      "delta": 412
+    },
+    {
+      "path": "FHD/tests/test_application/test_dispatch_parent_recovery.py",
+      "category": "tests",
+      "before": 0,
+      "after": 175,
+      "delta": 175
+    },
+    {
+      "path": "FHD/tests/test_application/test_dispatch_pending_sdk.py",
+      "category": "tests",
+      "before": 0,
+      "after": 423,
+      "delta": 423
+    },
+    {
+      "path": "FHD/tests/test_application/test_dispatch_resources.py",
+      "category": "tests",
+      "before": 0,
+      "after": 415,
+      "delta": 415
+    },
+    {
+      "path": "FHD/tests/test_application/test_employee_dispatch_admission.py",
+      "category": "tests",
+      "before": 0,
+      "after": 976,
+      "delta": 976
+    },
+    {
+      "path": "FHD/tests/test_application/test_group_chat_organization_dispatch_guards.py",
+      "category": "tests",
+      "before": 105,
+      "after": 113,
+      "delta": 8
+    },
+    {
+      "path": "FHD/tests/test_application/test_skill_registry.py",
+      "category": "tests",
+      "before": 98,
+      "after": 111,
+      "delta": 13
+    },
+    {
+      "path": "FHD/tests/test_application/test_super_employee_components.py",
+      "category": "tests",
+      "before": 705,
+      "after": 805,
+      "delta": 100
+    },
+    {
+      "path": "FHD/tests/test_application/test_verified_result_feedback.py",
+      "category": "tests",
+      "before": 204,
+      "after": 486,
+      "delta": 282
+    },
+    {
+      "path": "FHD/tests/test_application/test_xiaox_hierarchy_binding.py",
+      "category": "tests",
+      "before": 439,
+      "after": 530,
+      "delta": 91
+    },
+    {
+      "path": "FHD/tests/test_employee_directory_prompt_only.py",
+      "category": "tests",
+      "before": 89,
+      "after": 142,
+      "delta": 53
+    },
+    {
+      "path": "FHD/tests/test_infrastructure/test_skills_init.py",
+      "category": "tests",
+      "before": 242,
+      "after": 291,
+      "delta": 49
+    },
+    {
+      "path": "packages/retort_engine/README.md",
+      "category": "documentation",
+      "before": 102,
+      "after": 116,
+      "delta": 14
+    },
+    {
+      "path": "packages/retort_engine/retort_engine/evolution_optimizer.py",
+      "category": "production_code",
+      "before": 210,
+      "after": 192,
+      "delta": -18
+    },
+    {
+      "path": "成都修茈科技有限公司/MODstore_deploy/scripts/xcmax-immutable-release.sh",
+      "category": "configuration_installation_governance",
+      "before": 967,
+      "after": 968,
+      "delta": 1
+    },
+    {
+      "path": "成都修茈科技有限公司/MODstore_deploy/tests/test_immutable_release_contract.py",
+      "category": "tests",
+      "before": 761,
+      "after": 851,
+      "delta": 90
+    }
+  ],
+  "authorization": "用户本轮48项施工需求授权实现；源码增长独立架构评审仍待完成，非自批准。"
+}

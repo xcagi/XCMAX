@@ -37,7 +37,9 @@ def test_private_delivery_migration_uses_persistent_library_and_stopped_window()
     assert 'LIBRARY_DIR="${MODMAN_LIBRARY:-${RUNTIME_DIR%/}/library}"' in script
     assert "MODMAN_LIBRARY=%s" in script
     preflight = script.index("migrate_delivery_state true")
-    stop = script.index("systemctl stop modstore.service modstore-scheduler.service", preflight)
+    stop = script.index(
+        "systemctl stop modstore.service modstore-scheduler.service", preflight
+    )
     copied = script.index("migrate_delivery_state false", stop)
     promote = script.index('ln -s "$FINAL_ROOT" "${CURRENT_LINK}.next"')
     final_verify = script.rindex("verify_fixed_release_approval", 0, stop)
@@ -53,7 +55,9 @@ def test_private_delivery_migration_uses_persistent_library_and_stopped_window()
     assert "legacy_library=Path(previous_library)" in helper
 
 
-@pytest.mark.parametrize("external", [False, True], ids=["release-library", "stable-library"])
+@pytest.mark.parametrize(
+    "external", [False, True], ids=["release-library", "stable-library"]
+)
 def test_delivery_library_selector_preserves_existing_stable_root(tmp_path, external):
     script = release_source()
     start = script.index("select_library_target() {")
@@ -102,7 +106,9 @@ def _compiler_probe(release: Path, node: str) -> subprocess.CompletedProcess[str
 @pytest.fixture
 def compiler_release(tmp_path: Path) -> tuple[Path, str, Path]:
     node = shutil.which("node")
-    assert node, "the release contract requires Node.js and locked frontend dependencies"
+    assert node, (
+        "the release contract requires Node.js and locked frontend dependencies"
+    )
     node = str(Path(node).resolve())
     platform = subprocess.run(
         [node, "-p", 'process.platform + "-" + process.arch'],
@@ -118,7 +124,9 @@ def compiler_release(tmp_path: Path) -> tuple[Path, str, Path]:
     # Copy the real locked JS loader and this machine's native binary. No install,
     # stubs, writes to shared node_modules, or execution of deployment actions.
     for name in ("esbuild", f"@esbuild/{platform}"):
-        shutil.copytree(source / "node_modules" / name, frontend / "node_modules" / name)
+        shutil.copytree(
+            source / "node_modules" / name, frontend / "node_modules" / name
+        )
     return tmp_path / "release", node, frontend / "node_modules/@esbuild" / platform
 
 
@@ -133,7 +141,9 @@ def test_runtime_mod_compiler_executes_locked_native_bundle_without_outputs(
     lock = json.loads((release / "FHD/frontend/package-lock.json").read_text())
     assert receipt["runtime_mod_compiler"] == "ready"
     assert receipt["esbuild"] == lock["packages"]["node_modules/esbuild"]["version"]
-    assert sorted(str(path.relative_to(release)) for path in release.rglob("*")) == before
+    assert (
+        sorted(str(path.relative_to(release)) for path in release.rglob("*")) == before
+    )
 
 
 @pytest.mark.parametrize("fault", ["missing_optional", "invalid_native", "wrong_lock"])
@@ -163,7 +173,9 @@ def test_runtime_mod_compiler_rejects_unusable_release(
     assert expected_error in result.stderr
 
 
-def test_private_mod_compiler_is_retained_and_verified_before_release_promotion() -> None:
+def test_private_mod_compiler_is_retained_and_verified_before_release_promotion() -> (
+    None
+):
     script = release_source()
     install = script.index('npm ci --prefix "$BUILD_ROOT/FHD/frontend"')
     prepared_probe = script.index('verify_runtime_mod_compiler "$BUILD_ROOT"')
@@ -188,14 +200,17 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
 
     assert "XCMAX_TARGET_SHA must be a full 40-character commit SHA" in script
-    assert 'git -C "$SOURCE_ROOT" -c tar.umask=0002 archive --format=tar "$TARGET_SHA"' in script
+    assert (
+        'git -C "$SOURCE_ROOT" -c tar.umask=0002 archive --format=tar "$TARGET_SHA"'
+        in script
+    )
     assert 'git get-tar-commit-id < "$SOURCE_ARCHIVE"' in script
-    assert script.index('fail "release archive differs from the signed artifact"') < script.index(
-        'tar -xf "$SOURCE_ARCHIVE"'
-    )
-    assert script.index('fail "prepared release differs from the signed artifact"') < script.index(
-        "applying database migrations"
-    )
+    assert script.index(
+        'fail "release archive differs from the signed artifact"'
+    ) < script.index('tar -xf "$SOURCE_ARCHIVE"')
+    assert script.index(
+        'fail "prepared release differs from the signed artifact"'
+    ) < script.index("applying database migrations")
     assert 'PRODUCT_VERSION="$PREVIOUS_VERSION"' in script
     assert 'verify_health_identity "$SCHEDULER_HEALTH_URL" "$PREVIOUS_SHA"' in script
     assert '"$PREVIOUS_RELEASE_ID"; then' in script
@@ -218,8 +233,13 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     assert script.index('migrate_env_file "$ENV_FILE"') < script.index(
         "import fastapi, litellm, pytest, pytest_cov, uvicorn, modstore_server.app"
     )
-    assert 'BUILD_JWT_SECRET="$(read_env_value "$ENV_FILE" MODSTORE_JWT_SECRET)"' in script
-    assert 'BUILD_DATABASE_URL="$(read_env_value "$ENV_FILE" MODSTORE_DATABASE_URL)"' in script
+    assert (
+        'BUILD_JWT_SECRET="$(read_env_value "$ENV_FILE" MODSTORE_JWT_SECRET)"' in script
+    )
+    assert (
+        'BUILD_DATABASE_URL="$(read_env_value "$ENV_FILE" MODSTORE_DATABASE_URL)"'
+        in script
+    )
     assert 'BUILD_DATABASE_URL="$(read_env_value "$ENV_FILE" DATABASE_URL)"' in script
     assert "MODSTORE_ENV=production" in script
     assert 'MODSTORE_JWT_SECRET="$BUILD_JWT_SECRET"' in script
@@ -227,6 +247,8 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     assert "MODSTORE_INSECURE_EMPTY_JWT" not in script
     assert ".[web,knowledge,evolution-metrics,governance,llm-router]" in script
     assert '"$BUILD_ROOT/packages/retort_engine"' in script
+    assert '"$BUILD_ROOT/FHD/packages/retort_dispatch_contracts"' in script
+    assert "import retort_dispatch_contracts" in script
     assert '"$BUILD_ROOT/packages/xcagi_common"' in script
     assert (
         "retort-engine[evolution]>=0.4.0,<0.5"
@@ -238,8 +260,14 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     )
     assert 'load_repository_module("retort_engine.evolution_workflow")' in script
     assert "alembic>=1.16,<2" in pyproject["project"]["optional-dependencies"]["web"]
-    assert "pandas>=2.0" in pyproject["project"]["optional-dependencies"]["evolution-metrics"]
-    assert "import fastapi, litellm, pytest, pytest_cov, uvicorn, modstore_server.app" in script
+    assert (
+        "pandas>=2.0"
+        in pyproject["project"]["optional-dependencies"]["evolution-metrics"]
+    )
+    assert (
+        "import fastapi, litellm, pytest, pytest_cov, uvicorn, modstore_server.app"
+        in script
+    )
     assert "Environment=MODSTORE_BUS=rabbitmq" not in script
     assert "npm ci --no-audit --legacy-peer-deps --ignore-scripts" in script
     assert "node scripts/install-native-bindings.mjs" in script
@@ -247,7 +275,11 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     media = script.index(
         '"$RUNTIME_NODE_BIN" "$BUILD_ROOT/scripts/dev/materialize_media_assets.mjs" marketing'
     )
-    assert script.index("npm run build") < media < script.index('chmod -R a-w "$BUILD_ROOT"')
+    assert (
+        script.index("npm run build")
+        < media
+        < script.index('chmod -R a-w "$BUILD_ROOT"')
+    )
     assert '|| fail "cannot reconstruct checksum-pinned public site media"' in script
     assert (
         'MODSTORE_DATABASE_URL="$BUILD_DATABASE_URL" .venv/bin/python scripts/upgrade_database.py'
@@ -292,7 +324,10 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     assert "XCMAX_MONOREPO_ROOT=%s" in script
     assert "MODSTORE_CAPABILITY_PROPOSAL_REPO=%s" in script
     assert 'GITHUB_REPOSITORY_SLUG="${XCMAX_GITHUB_REPOSITORY:-}"' in script
-    assert 'CLI_LAUNCHER_PATH="${XCMAX_CLI_LAUNCHER_PATH:-/usr/local/bin/xcmax-terminal}"' in script
+    assert (
+        'CLI_LAUNCHER_PATH="${XCMAX_CLI_LAUNCHER_PATH:-/usr/local/bin/xcmax-terminal}"'
+        in script
+    )
     assert "install_cli_launcher" in script
     assert 'exec "${CURRENT_LINK}/${MODSTORE_SUBDIR}/.venv/bin/python"' in script
     assert "verify_cli_identity" in script
@@ -302,13 +337,18 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
     assert "verify_customer_value_reconciler" in script
     assert "customer value reconciler did not prove" in script
     reconciler_gate = script[
-        script.index("verify_customer_value_reconciler()") : script.index("PREVIOUS_SHA=")
+        script.index("verify_customer_value_reconciler()") : script.index(
+            "PREVIOUS_SHA="
+        )
     ]
     assert 'assert payload.get("ok") is True' not in reconciler_gate
     assert 'assert isinstance(payload.get("jobs"), list)' in reconciler_gate
     assert 'assert job.get("state") == "healthy"' in reconciler_gate
     assert 'RELEASES_TO_KEEP="${XCMAX_RELEASES_TO_KEEP:-4}"' in script
-    assert 'prune_releases "$CURRENT_ROOT_BEFORE_BUILD" "$RELEASES_DIR/$TARGET_SHA"' in script
+    assert (
+        'prune_releases "$CURRENT_ROOT_BEFORE_BUILD" "$RELEASES_DIR/$TARGET_SHA"'
+        in script
+    )
     assert 'prune_releases "$FINAL_ROOT" "$PREVIOUS_ROOT"' in script
     payment_restart = script.index(
         "systemctl restart modstore-payment.service",
@@ -323,17 +363,24 @@ def test_immutable_release_is_exact_sha_atomic_and_rolls_back() -> None:
         "resolve_java_home", script.index("PAYMENT_SERVICE_PRESENT=0")
     ) < script.index("mvn -B -q -DskipTests package")
 
-    source_ci = yaml.safe_load((ROOT / ".github/workflows/ci-backend-python.yml").read_text())
+    source_ci = yaml.safe_load(
+        (ROOT / ".github/workflows/ci-backend-python.yml").read_text()
+    )
     published_ci = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/modstore-ci-backend-python.yml").read_text()
     )
     source_java_job = source_ci["jobs"]["java-payment-test"]
     published_java_job = published_ci["jobs"]["java-payment-test"]
-    assert source_java_job["defaults"]["run"]["working-directory"] == "java_payment_service"
+    assert (
+        source_java_job["defaults"]["run"]["working-directory"]
+        == "java_payment_service"
+    )
     assert published_java_job["defaults"]["run"]["working-directory"] == (
         "成都修茈科技有限公司/MODstore_deploy/java_payment_service"
     )
-    assert any(step.get("run") == "mvn -B test package" for step in source_java_job["steps"])
+    assert any(
+        step.get("run") == "mvn -B test package" for step in source_java_job["steps"]
+    )
 
     payment_config = yaml.safe_load(
         (ROOT / "java_payment_service/src/main/resources/application.yml").read_text()
@@ -354,12 +401,18 @@ def test_stopped_service_resolves_current_release_catalog(tmp_path: Path) -> Non
     persistent = tmp_path / "runtime/catalog"
     release_env = tmp_path / "modstore-release.env"
     sha = "a" * 40
-    release_env.write_text(f"MODSTORE_GIT_SHA={sha}\nMODSTORE_CATALOG_DIR={persistent}\n")
+    release_env.write_text(
+        f"MODSTORE_GIT_SHA={sha}\nMODSTORE_CATALOG_DIR={persistent}\n"
+    )
     command = [sys.executable, "-", "0", str(fallback), str(release_env), sha]
-    result = subprocess.run(command, input=probe, text=True, capture_output=True, check=True)
+    result = subprocess.run(
+        command, input=probe, text=True, capture_output=True, check=True
+    )
     assert result.stdout.strip() == str(persistent)
     command[-1] = "b" * 40
-    stale = subprocess.run(command, input=probe, text=True, capture_output=True, check=True)
+    stale = subprocess.run(
+        command, input=probe, text=True, capture_output=True, check=True
+    )
     assert stale.stdout.strip() == str(fallback)
 
 
@@ -381,7 +434,9 @@ def test_release_retention_prunes_only_verified_sha_directories(
     for position, sha in enumerate(shas, start=1):
         release = releases / sha
         release.mkdir()
-        (release / ".xcmax-release.json").write_text(json.dumps({"git_sha": sha}), encoding="utf-8")
+        (release / ".xcmax-release.json").write_text(
+            json.dumps({"git_sha": sha}), encoding="utf-8"
+        )
         os.utime(release, (position, position))
 
     malformed_sha = "f" * 40
@@ -459,7 +514,10 @@ def test_release_retention_rejects_unsafe_limit(tmp_path: Path) -> None:
     )
 
     assert result.returncode != 0
-    assert "XCMAX_RELEASES_TO_KEEP must be an integer greater than or equal to 2" in result.stderr
+    assert (
+        "XCMAX_RELEASES_TO_KEEP must be an integer greater than or equal to 2"
+        in result.stderr
+    )
 
 
 def test_production_workflow_requires_manually_orchestrated_exact_sha() -> None:
@@ -473,11 +531,19 @@ def test_production_workflow_requires_manually_orchestrated_exact_sha() -> None:
         assert "workflow_run" not in trigger
         assert trigger["workflow_dispatch"]["inputs"]["git_sha"]["required"] is True
         assert (
-            trigger["workflow_dispatch"]["inputs"]["preserve_release_history"]["default"] is False
+            trigger["workflow_dispatch"]["inputs"]["preserve_release_history"][
+                "default"
+            ]
+            is False
         )
-        assert trigger["workflow_dispatch"]["inputs"]["security_scan_run_id"]["required"] is True
         assert (
-            trigger["workflow_dispatch"]["inputs"]["previous_security_scan_run_id"]["required"]
+            trigger["workflow_dispatch"]["inputs"]["security_scan_run_id"]["required"]
+            is True
+        )
+        assert (
+            trigger["workflow_dispatch"]["inputs"]["previous_security_scan_run_id"][
+                "required"
+            ]
             is True
         )
         deploy = workflow["jobs"]["deploy"]
@@ -505,7 +571,9 @@ def test_production_workflow_requires_manually_orchestrated_exact_sha() -> None:
         assert "actions/upload-artifact@v4" in rendered
         assert "actions/download-artifact@v8" in rendered
         assert "XCMAX_SIGNED_ARTIFACT_SHA256" in rendered
-        assert rendered.index("--finalize") < rendered.index("modstore-deployment-correlation")
+        assert rendered.index("--finalize") < rendered.index(
+            "modstore-deployment-correlation"
+        )
         assert (
             "modstore-release-admission-${{ needs.admission.outputs.signed_run_attempt }}"
             in rendered
@@ -524,7 +592,9 @@ def test_production_workflow_requires_manually_orchestrated_exact_sha() -> None:
 def test_receipt_source_attestation_executes_strict_identity_checks(
     tmp_path: Path,
 ) -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/prod-deploy-receipt.yml").read_text())
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/prod-deploy-receipt.yml").read_text()
+    )
     published = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/modstore-prod-deploy-receipt.yml").read_text()
     )
@@ -539,7 +609,11 @@ def test_receipt_source_attestation_executes_strict_identity_checks(
         "FHD/scripts/dev/publish_modstore.py",
     ):
         assert marker in rendered
-    script = next(s["run"] for s in workflow["jobs"]["receipt"]["steps"] if s.get("id") == "source")
+    script = next(
+        s["run"]
+        for s in workflow["jobs"]["receipt"]["steps"]
+        if s.get("id") == "source"
+    )
     product, controller = "a" * 40, "b" * 40
     canonical = {"id": 12, "path": ".github/workflows/modstore-prod-deploy.yml"}
     source = dict(
@@ -625,7 +699,9 @@ def test_receipt_source_attestation_executes_strict_identity_checks(
                 "GITHUB_OUTPUT": str(output),
                 "GITHUB_REPOSITORY": "owner/repo",
                 "SOURCE_WORKFLOW_ID": "34",
-                "SOURCE_WORKFLOW_ATTEMPT": "1" if field == "stale-event-attempt" else "2",
+                "SOURCE_WORKFLOW_ATTEMPT": "1"
+                if field == "stale-event-attempt"
+                else "2",
             },
         )
         assert (result.returncode == 0) == (field in (None, "signed", "legacy")), (
@@ -636,9 +712,13 @@ def test_receipt_source_attestation_executes_strict_identity_checks(
             assert f"merge_sha={product}\n" in output.read_text()
 
 
-def test_corp_site_deploy_uses_canonical_vhost_and_fails_closed_on_public_smoke() -> None:
+def test_corp_site_deploy_uses_canonical_vhost_and_fails_closed_on_public_smoke() -> (
+    None
+):
     updater = (ROOT / "scripts/xcmax-site-auto-update.sh").read_text(encoding="utf-8")
-    workflow = (REPO_ROOT / ".github/workflows/corp-site-deploy.yml").read_text(encoding="utf-8")
+    workflow = (REPO_ROOT / ".github/workflows/corp-site-deploy.yml").read_text(
+        encoding="utf-8"
+    )
 
     canonical_vhost = "/etc/nginx/conf.d/xiu-ci.com.conf"
     assert canonical_vhost in updater
@@ -656,8 +736,12 @@ def test_corp_site_deploy_uses_canonical_vhost_and_fails_closed_on_public_smoke(
 
 def test_corp_site_deploy_publishes_and_verifies_world_will_ticker() -> None:
     updater = (ROOT / "scripts/xcmax-site-auto-update.sh").read_text(encoding="utf-8")
-    workflow = (REPO_ROOT / ".github/workflows/corp-site-deploy.yml").read_text(encoding="utf-8")
-    homepage = (REPO_ROOT / "成都修茈科技有限公司/index.html").read_text(encoding="utf-8")
+    workflow = (REPO_ROOT / ".github/workflows/corp-site-deploy.yml").read_text(
+        encoding="utf-8"
+    )
+    homepage = (REPO_ROOT / "成都修茈科技有限公司/index.html").read_text(
+        encoding="utf-8"
+    )
     visualization = (REPO_ROOT / "成都修茈科技有限公司/visualization.html").read_text(
         encoding="utf-8"
     )
@@ -670,7 +754,9 @@ def test_corp_site_deploy_publishes_and_verifies_world_will_ticker() -> None:
     assert '"${GIT_SITE}/world-will-ticker.css"' in workflow
     assert "https://xiu-ci.com/world-will-ticker.js" in workflow
     assert "https://xiu-ci.com/world-will-ticker.css" in workflow
-    assert "grep -F -q '/api/public/action-board' /tmp/xc-world-will-ticker.js" in workflow
+    assert (
+        "grep -F -q '/api/public/action-board' /tmp/xc-world-will-ticker.js" in workflow
+    )
     for page in (homepage, visualization):
         assert 'href="/world-will-ticker.css?v=20260729a"' in page
         assert 'src="/world-will-ticker.js?v=20260729a"' in page
@@ -728,7 +814,9 @@ def test_fixed_release_guard_rejects_production_advance(tmp_path: Path) -> None:
     (fake_bin / "curl").chmod(0o755)
     script = release_source()
     start = script.index("verify_fixed_release_approval() {")
-    guard = script[start : script.index('\nif [[ -n "${XCMAX_RELEASE_CONTROLLER_SHA', start)]
+    guard = script[
+        start : script.index('\nif [[ -n "${XCMAX_RELEASE_CONTROLLER_SHA', start)
+    ]
     for deployed, running, expected in [
         (previous, previous, 0),
         (target, target, 0),
@@ -736,7 +824,9 @@ def test_fixed_release_guard_rejects_production_advance(tmp_path: Path) -> None:
         (previous, controller, 1),
     ]:
         (current / ".xcmax-release.json").write_text(json.dumps({"git_sha": deployed}))
-        (current / "health.json").write_text(json.dumps({"ok": True, "git_sha": running}))
+        (current / "health.json").write_text(
+            json.dumps({"ok": True, "git_sha": running})
+        )
         result = subprocess.run(
             [
                 "bash",

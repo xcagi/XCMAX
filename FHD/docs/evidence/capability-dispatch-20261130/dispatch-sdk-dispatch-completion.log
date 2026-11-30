@@ -1,0 +1,14 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, hypothesis-6.170.17, asyncio-1.5.0, mock-3.17.0, xdist-3.8.0, langsmith-0.16.3
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 8 items
+
+tests/test_application/test_dispatch_parent_recovery.py::test_parent_queries_before_children_then_recovers_without_another_call PASSED [ 12%]
+tests/test_application/test_dispatch_pending_sdk.py::test_real_worker_keeps_original_sdk_receipt_pending_and_starts_child PASSED [ 25%]
+tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[copy_call] PASSED [ 37%]
+tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[copy_scope] 

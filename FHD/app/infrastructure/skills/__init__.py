@@ -4,10 +4,14 @@ Skills 注册与管理服务
 提供技能的注册、发现和调用接口
 """
 
+import hashlib
 import logging
-import os
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from threading import RLock
+from typing import Any, cast
+
+import yaml
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -17,9 +21,12 @@ logger = logging.getLogger(__name__)
 class SkillRegistry:
     """技能注册表"""
 
-    def __init__(self):
+    def __init__(self, skills_dir: Path | None = None):
         self._skills: dict[str, dict[str, Any]] = {}
         self._initialized = False
+        self._skills_dir = skills_dir
+        self._disk_ids: set[str] = set()
+        self._lock = RLock()
 
     def register(self, skill_id: str, skill_info: dict[str, Any]) -> None:
         """
@@ -35,102 +42,106 @@ class SkillRegistry:
                 - keywords: 触发关键词列表
                 - parameters: 参数定义
         """
-        self._skills[skill_id] = skill_info
+        with self._lock:
+            self._skills[skill_id] = deepcopy(skill_info)
+            self._disk_ids.discard(skill_id)
         logger.info("技能注册成功: %s - %s", skill_id, skill_info.get("name", ""))
 
     def get(self, skill_id: str) -> dict[str, Any] | None:
         """获取技能信息"""
-        return self._skills.get(skill_id)
+        with self._lock:
+            if self._initialized:
+                self.initialize()
+            return deepcopy(self._skills.get(skill_id))
 
     def list_all(self) -> list[dict[str, Any]]:
         """列出所有已注册的技能"""
-        return [
-            {
-                "id": skill_id,
-                "name": info.get("name", ""),
-                "description": info.get("description", ""),
-                "keywords": info.get("keywords", []),
-                "category": info.get("category", "general"),
-            }
-            for skill_id, info in self._skills.items()
-        ]
+        with self._lock:
+            if self._initialized:
+                self.initialize()
+            return [
+                {
+                    "id": skill_id,
+                    "name": info.get("name", ""),
+                    "description": info.get("description", ""),
+                    "keywords": deepcopy(info.get("keywords", [])),
+                    "category": info.get("category", "general"),
+                    "version": info.get("version", "unversioned"),
+                    "content_digest": info.get("content_digest", ""),
+                }
+                for skill_id, info in self._skills.items()
+            ]
 
     def find_by_keyword(self, keyword: str) -> list[str]:
         """根据关键词查找技能"""
-        matched = []
-        for skill_id, info in self._skills.items():
-            keywords = info.get("keywords", [])
-            if any(keyword.lower() in kw.lower() for kw in keywords):
-                matched.append(skill_id)
-        return matched
+        return [
+            info["id"]
+            for info in self.list_all()
+            if any(keyword.lower() in kw.lower() for kw in info["keywords"] if isinstance(kw, str))
+        ]
 
     def initialize(self) -> None:
-        """初始化技能注册表"""
-        if self._initialized:
-            return
-
-        skills_dir = Path(__file__).parent
-        if not skills_dir.exists():
-            logger.warning("Skills目录不存在: %s", skills_dir)
-            self._initialized = True
-            return
-
-        for skill_folder in skills_dir.iterdir():
-            if not skill_folder.is_dir():
-                continue
-
-            skill_id = skill_folder.name
-            skill_md = skill_folder / "SKILL.md"
-
-            if not skill_md.exists():
-                continue
-
+        """Refresh the original registry atomically; removed/invalid files disappear."""
+        with self._lock:
+            skills_dir = self._skills_dir or Path(__file__).parent
+            discovered: dict[str, dict[str, Any]] = {}
             try:
-                with open(skill_md, encoding="utf-8") as f:
-                    content = f.read()
-
-                metadata = self._parse_skill_md(content)
-                if metadata:
-                    metadata["module_path"] = str(skill_folder)
-                    self.register(skill_id, metadata)
-                    logger.info("加载技能定义: %s", skill_id)
-            except RECOVERABLE_ERRORS as e:
-                logger.error("加载技能失败 %s: %s", skill_id, e)
-
-        self._initialized = True
+                folders = sorted(skills_dir.iterdir()) if skills_dir.exists() else []
+            except OSError:
+                folders = []
+            for skill_folder in folders:
+                skill_md = skill_folder / "SKILL.md"
+                if skill_folder.is_symlink() or skill_md.is_symlink() or not skill_md.is_file():
+                    continue
+                try:
+                    with open(skill_md, "rb") as stream:
+                        raw = stream.read(64 * 1024 + 1)
+                    if len(raw) > 64 * 1024:
+                        continue
+                    metadata = self._parse_skill_md(raw.decode("utf-8"))
+                    if metadata:
+                        discovered[skill_folder.name] = {
+                            **metadata,
+                            "module_path": str(skill_folder),
+                            "content_digest": hashlib.sha256(raw).hexdigest(),
+                        }
+                except (OSError, UnicodeError) as error:
+                    logger.warning("加载技能失败 %s: %s", skill_folder.name, error)
+            self._skills = {
+                **{key: value for key, value in self._skills.items() if key not in self._disk_ids},
+                **discovered,
+            }
+            self._disk_ids = set(discovered)
+            self._initialized = True
 
     def _parse_skill_md(self, content: str) -> dict[str, Any] | None:
         """解析SKILL.md文件，提取元数据"""
-        lines = content.strip().split("\n")
-        metadata = {"keywords": [], "category": "general"}
-
-        if not lines or not lines[0].startswith("---"):
+        text = content.strip()
+        if not text.startswith("---\n"):
             return None
-
-        in_frontmatter = True
-        frontmatter_lines = []
-
-        for line in lines[1:]:
-            if in_frontmatter:
-                if line.strip() == "---":
-                    in_frontmatter = False
-                    continue
-                frontmatter_lines.append(line)
-            else:
-                break
-
-        for line in frontmatter_lines:
-            if ":" in line:
-                key, value = line.split(":", 1)
-                key = key.strip().lower()
-                value = value.strip().strip('"').strip("'")
-
-                if key == "name":
-                    metadata["name"] = value
-                elif key == "description":
-                    metadata["description"] = value
-
-        description_section = "\n".join(lines[len(frontmatter_lines) + 2 :])
+        front, separator, description_section = text[4:].partition("\n---")
+        if not separator:
+            return None
+        try:
+            parsed = yaml.safe_load(front)
+        except (yaml.YAMLError, RecursionError):
+            return None
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("name"), str)
+            or not parsed["name"].strip()
+        ):
+            return None
+        version = parsed.get("version", "unversioned")
+        if not isinstance(version, (str, int, float)) or isinstance(version, bool):
+            return None
+        metadata: dict[str, Any] = {
+            "name": parsed["name"].strip(),
+            "description": str(parsed.get("description") or ""),
+            "version": str(version),
+            "category": str(parsed.get("category") or "general"),
+            "keywords": [],
+        }
         if "When to Use This Skill" in description_section:
             section = description_section.split("When to Use This Skill")[1].split("#")[0]
             triggers = []

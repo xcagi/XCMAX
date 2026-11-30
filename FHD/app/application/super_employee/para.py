@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any
 
 import httpx
 
-from .common import DEFAULT_PARA_API_URL
+from . import common
+from .common import DEFAULT_PARA_API_URL, _utc_now
 from .profiles import SuperEmployeeToolProfile
 from .protocols import JsonObject, ParaPorts
 
@@ -22,13 +25,21 @@ class ParaClient:
     def __init__(
         self,
         profile: SuperEmployeeToolProfile,
-        ports: ParaPorts,
-        decode: Callable[[httpx.Response], JsonObject],
-        token_cache: dict[tuple[str, str], tuple[str, float]],
-        token_ttl: Callable[[], float],
+        ports: ParaPorts | None = None,
+        decode: Callable[[httpx.Response], JsonObject] | None = None,
+        token_cache: dict[tuple[str, str], tuple[str, float]] | None = None,
+        token_ttl: Callable[[], float] | None = None,
     ) -> None:
-        self._p, self._ports, self._decode = profile, ports, decode
-        self._token_cache, self._token_ttl = token_cache, token_ttl
+        self._p = profile
+        self._decode = decode or self.json_response
+        self._token_cache = common._PARA_TOKEN_CACHE if token_cache is None else token_cache
+        self._token_ttl = token_ttl or (lambda: common._PARA_TOKEN_TTL)
+        self._ports = ports or ParaPorts(
+            client=self.default_http_client,
+            api_url=self.para_api_url,
+            token=self.para_token,
+            request=self.para_request,
+        )
 
     def default_http_client(self) -> httpx.Client:
         timeout = float(
@@ -53,7 +64,8 @@ class ParaClient:
             return ""
         return value
 
-    def para_token(self, client: httpx.Client, api_url: str) -> str:
+    def existing_token(self, api_url: str) -> str:
+        """Read configured or unexpired credentials without creating a guest session."""
         token = (
             os.environ.get(f"{self._p.env_super_prefix}_PARA_TOKEN")
             or os.environ.get("MODSTORE_PARA_TOKEN")
@@ -66,6 +78,65 @@ class ParaClient:
         cached = self._token_cache.get(cache_key)
         if cached and cached[1] > time.time():
             return cached[0]
+        return ""
+
+    def observe_devices(
+        self, snapshots: dict[tuple[str, str], JsonObject] | None = None
+    ) -> JsonObject:
+        """Read only an already configured/authenticated scheduler; never log in.
+
+        The caller may share a snapshot within one catalog projection. Nothing is
+        persisted, and missing/failed observations never mean a device is ready.
+        """
+        observation: JsonObject = {
+            "source": "ParaClient:/api/devices",
+            "observed_at": _utc_now(),
+            "status": "unknown",
+            "devices": [],
+        }
+        api_url = self._ports.api_url()
+        configured = any(
+            os.environ.get(key)
+            for key in (
+                f"{self._p.env_super_prefix}_PARA_API_URL",
+                "MODSTORE_PARA_API_URL",
+                "DEVFLEET_API_URL",
+            )
+        )
+        cached = self._token_cache.get((api_url, self._p.env_super_prefix))
+        if not api_url or not (configured or (cached and cached[1] > time.time())):
+            return {**observation, "reason": "no_authorized_endpoint"}
+        observation["endpoint_digest"] = hashlib.sha256(api_url.encode()).hexdigest()
+        token = self.existing_token(api_url)
+        if not token:
+            return {**observation, "reason": "no_existing_credential"}
+        key = (api_url, token)
+        if snapshots is not None and key in snapshots:
+            return deepcopy(snapshots[key])
+        try:
+            with self._ports.client() as client:
+                client.timeout = httpx.Timeout(2.0)
+                client.follow_redirects = False
+                body = self._ports.request(client, api_url, token, "GET", "/api/devices")
+            devices = body.get("devices")
+            if not isinstance(devices, list):
+                observation["reason"] = "invalid_device_response"
+            else:
+                observation.update(
+                    status="observed", devices=devices[:64], truncated=len(devices) > 64
+                )
+        except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError):
+            # Request failure does not prove the executor itself is offline.
+            observation["reason"] = "observation_unavailable"
+        if snapshots is not None:
+            snapshots[key] = deepcopy(observation)
+        return observation
+
+    def para_token(self, client: httpx.Client, api_url: str) -> str:
+        token = self.existing_token(api_url)
+        if token:
+            return token
+        cache_key = (api_url, self._p.env_super_prefix)
         resp = client.post(f"{api_url}/api/auth/guest", json={})
         body = self._decode(resp)
         if resp.status_code >= 400:

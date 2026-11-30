@@ -106,7 +106,7 @@ jobs:
       - name: Install the existing business replay dependencies
         if: matrix.os == 'ubuntu-22.04'
         run: |
-          python -m pip install -e "$GITHUB_WORKSPACE/packages/retort_engine" \
+          python -m pip install -e "$GITHUB_WORKSPACE/FHD/packages/retort_dispatch_contracts" -e "$GITHUB_WORKSPACE/packages/retort_engine" \
             -e "$GITHUB_WORKSPACE/packages/xcagi_common" \
             -e "$GITHUB_WORKSPACE/成都修茈科技有限公司/MODstore_deploy[governance]"
       - name: Verify private training with the real CLI and native sandbox

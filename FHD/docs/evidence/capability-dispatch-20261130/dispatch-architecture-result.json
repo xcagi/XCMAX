@@ -1,0 +1,9 @@
+{
+  "head": "f5f01e9019662ae827c66e633ae9e7d0a1a8caa0",
+  "args": [
+    "/workspace/scratch/39d27c963833/venv/bin/python",
+    "scripts/arch_fitness.py"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 3.31
+}

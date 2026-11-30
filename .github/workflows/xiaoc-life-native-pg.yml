@@ -67,7 +67,7 @@ jobs:
             "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_checkpoint_backends/checkpoint-postgres" \
             "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_prebuilt" \
             "$GITHUB_WORKSPACE/FHD/packages/xcagi_langgraph_sdk" \
-            -e "$GITHUB_WORKSPACE/packages/retort_engine" \
+            -e "$GITHUB_WORKSPACE/FHD/packages/retort_dispatch_contracts" -e "$GITHUB_WORKSPACE/packages/retort_engine" \
             -e "$GITHUB_WORKSPACE/packages/xcagi_common" -e ".[web,dev,governance]" "$pytest_pin"
 
       - name: Check formatting without weakening original gates

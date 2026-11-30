@@ -1,0 +1,254 @@
+{
+  "head": "f5f01e9019662ae827c66e633ae9e7d0a1a8caa0",
+  "files": [
+    "app/application/agent_orchestrator/business_write_guard.py",
+    "app/application/agent_orchestrator/dispatch_admission.py",
+    "app/application/agent_orchestrator/dispatch_batch.py",
+    "app/application/agent_orchestrator/dispatch_budget_projection.py",
+    "app/application/agent_orchestrator/dispatch_resources.py",
+    "app/application/agent_orchestrator/employee_reassignment.py",
+    "app/application/agent_orchestrator/orchestrator.py",
+    "app/application/agent_orchestrator/result_verification.py",
+    "app/application/agent_orchestrator/run_audit_scope.py",
+    "app/application/agent_orchestrator/run_knowledge.py",
+    "app/application/agent_orchestrator/run_repository.py",
+    "app/application/agent_orchestrator/run_sql_repository.py",
+    "app/application/agent_orchestrator/step_execution.py",
+    "app/application/agent_orchestrator/task_dispatcher.py",
+    "app/application/agent_orchestrator/task_execution_sql_repository.py",
+    "app/application/agent_orchestrator/tool_executor.py",
+    "app/application/agent_orchestrator/verification_cognition.py",
+    "app/application/agent_orchestrator/verification_readback.py",
+    "app/application/agent_runtime/gateway.py",
+    "app/application/ai_group_chat_service.py",
+    "app/application/capability_catalog.py",
+    "app/application/group_chat/assignment_optimizer.py",
+    "app/application/group_chat/discussion_router.py",
+    "app/application/group_chat/dispatch_learning.py",
+    "app/application/group_chat/dispatch_targeting.py",
+    "app/application/group_chat/employee_execution.py",
+    "app/application/group_chat/progress.py",
+    "app/application/group_chat/protocols.py",
+    "app/application/group_chat/work_dispatch.py",
+    "app/application/group_chat/work_reports.py",
+    "app/application/skills/skill_registry.py",
+    "app/application/super_employee/devices.py",
+    "app/application/super_employee/para.py",
+    "app/infrastructure/skills/__init__.py",
+    "app/infrastructure/xiaox/binding.py",
+    "app/infrastructure/xiaox/tools.py",
+    "app/mod_sdk/employee_directory.py",
+    "app/neuro_bus/integrations/fastapi_integration.py",
+    "app/neuro_bus/routing/online_learner.py",
+    "app/neuro_bus/routing/policy_paths.py"
+  ],
+  "batches": [
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/agent_orchestrator/business_write_guard.py",
+        "app/application/agent_orchestrator/dispatch_admission.py",
+        "app/application/agent_orchestrator/dispatch_batch.py",
+        "app/application/agent_orchestrator/dispatch_budget_projection.py",
+        "app/application/agent_orchestrator/dispatch_resources.py",
+        "app/application/agent_orchestrator/employee_reassignment.py",
+        "app/application/agent_orchestrator/orchestrator.py",
+        "app/application/agent_orchestrator/result_verification.py",
+        "app/application/agent_orchestrator/run_audit_scope.py",
+        "app/application/agent_orchestrator/run_knowledge.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 3.26,
+      "peak_child_rss_kib_cumulative": 380848
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/agent_orchestrator/run_repository.py",
+        "app/application/agent_orchestrator/run_sql_repository.py",
+        "app/application/agent_orchestrator/step_execution.py",
+        "app/application/agent_orchestrator/task_dispatcher.py",
+        "app/application/agent_orchestrator/task_execution_sql_repository.py",
+        "app/application/agent_orchestrator/tool_executor.py",
+        "app/application/agent_orchestrator/verification_cognition.py",
+        "app/application/agent_orchestrator/verification_readback.py",
+        "app/application/agent_runtime/gateway.py",
+        "app/application/ai_group_chat_service.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 3.78,
+      "peak_child_rss_kib_cumulative": 382448
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/capability_catalog.py",
+        "app/application/group_chat/assignment_optimizer.py",
+        "app/application/group_chat/discussion_router.py",
+        "app/application/group_chat/dispatch_learning.py",
+        "app/application/group_chat/dispatch_targeting.py",
+        "app/application/group_chat/employee_execution.py",
+        "app/application/group_chat/progress.py",
+        "app/application/group_chat/protocols.py",
+        "app/application/group_chat/work_dispatch.py",
+        "app/application/group_chat/work_reports.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 4.86,
+      "peak_child_rss_kib_cumulative": 382448
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/skills/skill_registry.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 2.75,
+      "peak_child_rss_kib_cumulative": 127624
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/super_employee/devices.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 1.95,
+      "peak_child_rss_kib_cumulative": 134144
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/super_employee/para.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 1.29,
+      "peak_child_rss_kib_cumulative": 134388
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/infrastructure/skills/__init__.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.83,
+      "peak_child_rss_kib_cumulative": 134388
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/infrastructure/xiaox/binding.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 3.65,
+      "peak_child_rss_kib_cumulative": 366296
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/infrastructure/xiaox/tools.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 3.98,
+      "peak_child_rss_kib_cumulative": 366296
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/mod_sdk/employee_directory.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 2.12,
+      "peak_child_rss_kib_cumulative": 366296
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/neuro_bus/integrations/fastapi_integration.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 2.04,
+      "peak_child_rss_kib_cumulative": 366296
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/neuro_bus/routing/online_learner.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.75,
+      "peak_child_rss_kib_cumulative": 366296
+    },
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/neuro_bus/routing/policy_paths.py"
+      ],
+      "exit_code": 0,
+      "elapsed_seconds": 0.74,
+      "peak_child_rss_kib_cumulative": 366296
+    }
+  ],
+  "complete": true,
+  "earlier_incomplete_batches": [
+    {
+      "args": [
+        "/workspace/scratch/39d27c963833/venv/bin/python",
+        "-m",
+        "mypy",
+        "--follow-imports=silent",
+        "app/application/skills/skill_registry.py",
+        "app/application/super_employee/devices.py",
+        "app/application/super_employee/para.py",
+        "app/infrastructure/skills/__init__.py",
+        "app/infrastructure/xiaox/binding.py",
+        "app/infrastructure/xiaox/tools.py",
+        "app/mod_sdk/employee_directory.py",
+        "app/neuro_bus/integrations/fastapi_integration.py",
+        "app/neuro_bus/routing/online_learner.py",
+        "app/neuro_bus/routing/policy_paths.py"
+      ],
+      "exit_code": -9,
+      "elapsed_seconds": 4.22,
+      "peak_child_rss_kib_cumulative": 382448
+    }
+  ]
+}

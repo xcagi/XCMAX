@@ -145,6 +145,7 @@ def make_service(
     completion_fn=None,
     department_loader=None,
     runtime_context=None,
+    dispatch_candidate_loader=None,
 ) -> AiGroupChatService:
     return AiGroupChatService(
         storage_root=tmp_path,
@@ -155,6 +156,7 @@ def make_service(
         employee_loader=(employees if callable(employees) else (lambda: employees or [])),
         mode=mode,
         runtime_context=runtime_context,
+        dispatch_candidate_loader=dispatch_candidate_loader,
     )
 
 
@@ -828,13 +830,13 @@ class TestIsBroadcastMention:
 class TestShouldRunSuperDiscussion:
     """_should_run_super_discussion 的分支覆盖。"""
 
-    def test_should_run_super_discussion_false_when_zero_super(self):
+    def test_all_employee_types_require_contract_selection(self):
         members = [{"employee_id": "e1"}, {"employee_id": "e2"}]
-        assert AiGroupChatService._should_run_super_discussion(members) is False
+        assert AiGroupChatService._should_run_super_discussion(members) is True
 
-    def test_should_run_super_discussion_false_when_one_super(self):
+    def test_mixed_employee_roster_requires_contract_selection(self):
         members = [{"employee_id": "codex-super-employee"}, {"employee_id": "e2"}]
-        assert AiGroupChatService._should_run_super_discussion(members) is False
+        assert AiGroupChatService._should_run_super_discussion(members) is True
 
     def test_should_run_super_discussion_true_when_two_supers(self):
         members = [
@@ -937,74 +939,31 @@ class TestParseRoutingJson:
 
 
 class TestHeuristicDispatchTargets:
-    """_heuristic_dispatch_targets 的分支覆盖。"""
+    """Retired keyword paths cannot select brands or duplicate the user's work."""
 
-    def test_heuristic_dispatch_targets_cursor_for_ui_keywords(self):
-        candidates = [
-            {"employee_id": "cursor-super-employee", "name": "Cursor"},
-            {"employee_id": "codex-super-employee", "name": "Codex"},
-        ]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "修改输入框样式")
-        assert any(m["employee_id"] == "cursor-super-employee" for m in result)
-
-    def test_heuristic_dispatch_targets_codex_for_backend_keywords(self):
-        candidates = [
-            {"employee_id": "cursor-super-employee", "name": "Cursor"},
-            {"employee_id": "codex-super-employee", "name": "Codex"},
-        ]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "修复后端接口")
-        assert any(m["employee_id"] == "codex-super-employee" for m in result)
-
-    def test_heuristic_dispatch_targets_claude_for_arch_keywords(self):
-        candidates = [
-            {"employee_id": "claude-super-employee", "name": "Claude"},
-            {"employee_id": "codex-super-employee", "name": "Codex"},
-        ]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "架构评审方案")
-        assert any(m["employee_id"] == "claude-super-employee" for m in result)
-
-    def test_heuristic_dispatch_targets_falls_back_to_super_members(self):
-        candidates = [
-            {"employee_id": "cursor-super-employee", "name": "Cursor"},
-            {"employee_id": "e1", "name": "普通员工"},
-        ]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "无关键词任务")
-        assert result[0]["employee_id"] == "cursor-super-employee"
-
-    def test_heuristic_dispatch_targets_falls_back_to_all_candidates(self):
-        candidates = [
-            {"employee_id": "e1", "name": "普通1"},
-            {"employee_id": "e2", "name": "普通2"},
-        ]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "无关键词")
-        assert len(result) <= MAX_RESPONDERS
-        assert result[0] in candidates
-
-    def test_heuristic_dispatch_targets_empty_candidates(self):
-        result = AiGroupChatService._heuristic_dispatch_targets([], "任何任务")
-        assert result == []
-
-    def test_heuristic_dispatch_targets_multiple_keywords_match(self):
+    @pytest.mark.parametrize(
+        "task",
+        [
+            "修改输入框样式",
+            "修复后端接口",
+            "架构评审方案",
+            "无关键词任务",
+            "UI 接口架构",
+            "android 页面",
+            "python 测试覆盖",
+        ],
+    )
+    def test_keyword_or_brand_alone_never_creates_an_assignment(self, task):
         candidates = [
             {"employee_id": "cursor-super-employee", "name": "Cursor"},
             {"employee_id": "codex-super-employee", "name": "Codex"},
             {"employee_id": "claude-super-employee", "name": "Claude"},
+            {"employee_id": "new-specialist", "name": "专业员工"},
         ]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "UI 接口架构")
-        ids = {m["employee_id"] for m in result}
-        assert "cursor-super-employee" in ids
-        assert "codex-super-employee" in ids
-        assert "claude-super-employee" in ids
+        assert AiGroupChatService._heuristic_dispatch_targets(candidates, task) == []
 
-    def test_heuristic_dispatch_targets_android_keyword(self):
-        candidates = [{"employee_id": "cursor-super-employee", "name": "Cursor"}]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "android 页面")
-        assert result[0]["employee_id"] == "cursor-super-employee"
-
-    def test_heuristic_dispatch_targets_python_keyword(self):
-        candidates = [{"employee_id": "codex-super-employee", "name": "Codex"}]
-        result = AiGroupChatService._heuristic_dispatch_targets(candidates, "python 测试覆盖")
-        assert result[0]["employee_id"] == "codex-super-employee"
+    def test_empty_candidates_remain_empty(self):
+        assert AiGroupChatService._heuristic_dispatch_targets([], "任何任务") == []
 
 
 class TestFormatRoutingDecisionMessage:
@@ -1024,11 +983,11 @@ class TestFormatRoutingDecisionMessage:
     def test_format_routing_decision_message_empty_targets_no_rationale(self):
         result = AiGroupChatService._format_routing_decision_message("", "")
         assert "没有找到可执行负责人" in result
-        assert "候选员工为空" in result
+        assert "能力或资源条件尚未满足" in result
 
     def test_format_routing_decision_message_no_rationale_uses_default(self):
         result = AiGroupChatService._format_routing_decision_message("小销", "")
-        assert "按任务类型和成员能力分流" in result
+        assert "任务合同与当前授权能力" in result
 
 
 class TestFormatWorkOrderMessage:
@@ -2095,15 +2054,15 @@ class TestPickDispatchTargets:
 
     def test_pick_dispatch_targets_truncates_to_max(self, tmp_path: Path):
         svc = make_service(tmp_path)
-        members = [{"employee_id": f"e{i}"} for i in range(MAX_RESPONDERS + 5)]
+        members = [{"employee_id": f"e{i}"} for i in range(69)]
         result = svc._pick_dispatch_targets(members, "hello", None)
-        assert len(result) == MAX_RESPONDERS
+        assert len(result) == 64
 
     def test_pick_dispatch_targets_broadcast_truncates_to_max(self, tmp_path: Path):
         svc = make_service(tmp_path)
-        members = [{"employee_id": f"e{i}"} for i in range(MAX_RESPONDERS + 5)]
+        members = [{"employee_id": f"e{i}"} for i in range(69)]
         result = svc._pick_dispatch_targets(members, "@all", None)
-        assert len(result) == MAX_RESPONDERS
+        assert len(result) == 64
 
 
 class TestExplicitMemberIds:
@@ -2217,7 +2176,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "改动文件、命令和测试结果" in result
+        assert "等待有效的执行合同" in result
         assert "按职责待命" not in result
 
     @pytest.mark.asyncio
@@ -2237,7 +2196,7 @@ class TestSuperDiscussionReply:
             round_index=1,
         )
         assert "暂时不能参与讨论" in result
-        assert "我判断这是" in result
+        assert "任务匹配尚未完成" in result
 
     @pytest.mark.asyncio
     async def test_super_discussion_reply_no_success_returns_error(self, tmp_path: Path):
@@ -2255,7 +2214,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "改动文件、命令和测试结果" in result
+        assert "等待有效的执行合同" in result
         assert "按职责待命" not in result
         assert "模型错误" in result
 
@@ -2275,7 +2234,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "改动文件、命令和测试结果" in result
+        assert "等待有效的执行合同" in result
         assert "按职责待命" not in result
 
     @pytest.mark.asyncio
@@ -2294,7 +2253,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "改动文件、命令和测试结果" in result
+        assert "等待有效的执行合同" in result
         assert "按职责待命" not in result
 
     @pytest.mark.asyncio
@@ -2313,7 +2272,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "改动文件、命令和测试结果" in result
+        assert "等待有效的执行合同" in result
         assert "按职责待命" not in result
 
     @pytest.mark.asyncio
@@ -2350,7 +2309,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "我判断这是" in result
+        assert "任务匹配尚未完成" in result
         assert "模型回复过于空泛" in result
 
     @pytest.mark.asyncio
@@ -2369,7 +2328,7 @@ class TestSuperDiscussionReply:
             discussion_turns=[],
             round_index=1,
         )
-        assert "我判断这是" in result
+        assert "任务匹配尚未完成" in result
         assert "模型回复过于空泛" in result
 
 
@@ -2378,153 +2337,187 @@ class TestSuperDiscussionReply:
 # ---------------------------------------------------------------------------
 
 
+def _routing_candidates():
+    return [
+        {
+            "employee_id": employee_id,
+            "name": employee_id,
+            "authorized": True,
+            "enabled": True,
+            "health_status": "unknown",
+            "contract_digest": "installed-v1",
+            "version": "1",
+            "capability_id": f"employee.{employee_id}.execute",
+            "capabilities": [{"key": "analysis", "description": "核对业务事实"}],
+            "authorized_tool_ids": [],
+            "verified_qualifications": [],
+            "execution_environment": [],
+        }
+        for employee_id in ("e1", "e2")
+    ]
+
+
+def _routing_completion(*, rationale="因为", required_qualification=False, seen=None):
+    async def completion(messages):
+        request = json.loads(messages[-1]["content"])
+        if seen is not None:
+            seen.append(request)
+        scores = {
+            row["employee_id"]: 0.95 if row["employee_id"] == "e1" else 0.8
+            for row in request["candidates"]
+        }
+        plan = {
+            "tasks": [
+                {
+                    "task_id": "inspect",
+                    "goal": "检查原始业务事实",
+                    "capability_ids": ["analysis"],
+                    "semantic_scores": scores,
+                    "qualifications": ["verified-license"] if required_qualification else [],
+                    "outputs": ["事实清单"],
+                    "acceptance": ["逐项引用原始回执"],
+                    "estimated_cost_units": 3,
+                }
+            ],
+            "rationale": rationale,
+        }
+        return {"success": True, "content": json.dumps(plan)}
+
+    return completion
+
+
 class TestRouteAfterDiscussion:
-    """_route_after_discussion 的分支覆盖。"""
+    """The model interprets requirements; live profiles and constraints select the executor."""
 
     @pytest.mark.asyncio
-    async def test_route_after_discussion_broadcast_returns_candidates(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
+    async def test_broadcast_does_not_duplicate_one_task_across_the_roster(self, tmp_path):
+        candidates, seen = _routing_candidates(), []
+        svc = make_service(
+            tmp_path,
+            completion_fn=_routing_completion(seen=seen),
+            dispatch_candidate_loader=lambda context: candidates,
+        )
         selected, rationale = await svc._route_after_discussion(
             group={"name": "g"},
-            task="@所有人 做",
+            task="@所有人 检查事实",
             candidates=candidates,
             discussion_turns=[],
             mentions=None,
         )
-        assert selected == candidates
-        assert "明确广播" in rationale
+        assert len(selected) == 1 and selected[0]["employee_id"] == "e1"
+        assert selected[0]["dispatch_contract"]["requirements"]["outputs"] == ["事实清单"]
+        assert selected[0]["dispatch_contract"]["parent_goal_sha256"]
+        assert len(seen[0]["candidates"]) == 2 and rationale == "因为"
 
     @pytest.mark.asyncio
-    async def test_route_after_discussion_explicit_mention_returns_candidates(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
+    @pytest.mark.parametrize("required_qualification", [False, True])
+    async def test_explicit_employee_still_needs_semantic_and_qualification_checks(
+        self, tmp_path, required_qualification
+    ):
+        candidates, seen = _routing_candidates(), []
+        svc = make_service(
+            tmp_path,
+            completion_fn=_routing_completion(
+                required_qualification=required_qualification, seen=seen
+            ),
+            dispatch_candidate_loader=lambda context: candidates,
+        )
         selected, rationale = await svc._route_after_discussion(
             group={"name": "g"},
-            task="做",
+            task="检查事实",
             candidates=candidates,
             discussion_turns=[],
-            mentions=["e1"],
+            mentions=["e2"],
         )
-        assert selected == candidates[:1]
-        assert "点名派工" in rationale
+        assert [row["employee_id"] for row in seen[0]["candidates"]] == ["e2"]
+        assert [row["employee_id"] for row in selected] == (
+            [] if required_qualification else ["e2"]
+        )
+        if required_qualification:
+            assert "条件尚未满足" in rationale
 
     @pytest.mark.asyncio
-    async def test_route_after_discussion_llm_returns_valid_json(self, tmp_path: Path):
-        async def completion(messages):
-            return {
-                "success": True,
-                "content": '{"target_employee_ids": ["e1"], "rationale": "因为"}',
-                "error": "",
-            }
-
-        svc = make_service(tmp_path, completion_fn=completion)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
-        selected, rationale = await svc._route_after_discussion(
-            group={"name": "g"},
-            task="做",
-            candidates=candidates,
-            discussion_turns=[],
-            mentions=None,
-        )
-        assert len(selected) == 1
-        assert selected[0]["employee_id"] == "e1"
-        assert rationale == "因为"
-
-    @pytest.mark.asyncio
-    async def test_route_after_discussion_llm_returns_empty_falls_back_to_heuristic(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        "response",
+        [
+            None,
+            "not-a-dict",
+            {},
+            {"success": False},
+            {"success": True, "content": "not json"},
+            {"success": True, "content": '{"target_employee_ids": ["e1"]}'},
+            {"success": True, "content": '{"tasks": []}'},
+        ],
+    )
+    async def test_invalid_or_legacy_model_answer_never_falls_back_to_a_brand(
+        self, tmp_path, response
     ):
         async def completion(messages):
-            return {"success": True, "content": '{"target_employee_ids": []}', "error": ""}
+            return response
 
-        svc = make_service(tmp_path, completion_fn=completion)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
+        candidates = _routing_candidates()
+        svc = make_service(
+            tmp_path, completion_fn=completion, dispatch_candidate_loader=lambda context: candidates
+        )
         selected, rationale = await svc._route_after_discussion(
             group={"name": "g"},
-            task="做",
+            task="修复后端接口",
             candidates=candidates,
             discussion_turns=[],
             mentions=None,
         )
-        assert len(selected) >= 1
-        assert "按" in rationale and "职责分工" in rationale
+        assert selected == [] and rationale
 
     @pytest.mark.asyncio
-    async def test_route_after_discussion_llm_exception_falls_back_to_heuristic(
-        self, tmp_path: Path
-    ):
+    @pytest.mark.parametrize("error", [OSError("LLM 不可用"), TimeoutError("timeout")])
+    async def test_model_unavailability_leaves_the_original_task_blocked(self, tmp_path, error):
         async def completion(messages):
-            raise OSError("LLM 不可用")
+            raise error
 
         svc = make_service(tmp_path, completion_fn=completion)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
         selected, rationale = await svc._route_after_discussion(
             group={"name": "g"},
-            task="做",
-            candidates=candidates,
+            task="检查事实",
+            candidates=_routing_candidates(),
             discussion_turns=[],
             mentions=None,
         )
-        assert len(selected) >= 1
-        assert "按" in rationale and "职责分工" in rationale
+        assert selected == [] and rationale
 
     @pytest.mark.asyncio
-    async def test_route_after_discussion_llm_returns_invalid_json_falls_back(self, tmp_path: Path):
-        async def completion(messages):
-            return {"success": True, "content": "not json at all", "error": ""}
-
-        svc = make_service(tmp_path, completion_fn=completion)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
+    async def test_model_scores_do_not_override_revoked_live_authority(self, tmp_path):
+        candidates = _routing_candidates()
+        revoked = [{**row, "authorized": False} for row in candidates]
+        svc = make_service(
+            tmp_path,
+            completion_fn=_routing_completion(),
+            dispatch_candidate_loader=lambda context: revoked,
+        )
         selected, rationale = await svc._route_after_discussion(
             group={"name": "g"},
-            task="做",
+            task="检查事实",
             candidates=candidates,
             discussion_turns=[],
             mentions=None,
         )
-        assert len(selected) >= 1
-        assert "按" in rationale and "职责分工" in rationale
+        assert selected == [] and "条件尚未满足" in rationale
 
     @pytest.mark.asyncio
-    async def test_route_after_discussion_llm_returns_non_dict_falls_back(self, tmp_path: Path):
-        async def completion(messages):
-            return "not-a-dict"
-
-        svc = make_service(tmp_path, completion_fn=completion)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
+    async def test_valid_plan_without_rationale_gets_an_evidence_based_explanation(self, tmp_path):
+        candidates = _routing_candidates()
+        svc = make_service(
+            tmp_path,
+            completion_fn=_routing_completion(rationale=""),
+            dispatch_candidate_loader=lambda context: candidates,
+        )
         selected, rationale = await svc._route_after_discussion(
             group={"name": "g"},
-            task="做",
+            task="检查事实",
             candidates=candidates,
             discussion_turns=[],
             mentions=None,
         )
-        assert len(selected) >= 1
-        assert "按" in rationale and "职责分工" in rationale
-
-    @pytest.mark.asyncio
-    async def test_route_after_discussion_llm_returns_no_rationale_uses_default(
-        self, tmp_path: Path
-    ):
-        async def completion(messages):
-            return {
-                "success": True,
-                "content": '{"target_employee_ids": ["e1"]}',
-                "error": "",
-            }
-
-        svc = make_service(tmp_path, completion_fn=completion)
-        candidates = [{"employee_id": "e1"}, {"employee_id": "e2"}]
-        selected, rationale = await svc._route_after_discussion(
-            group={"name": "g"},
-            task="做",
-            candidates=candidates,
-            discussion_turns=[],
-            mentions=None,
-        )
-        assert len(selected) == 1
-        assert "按讨论结论分流" in rationale
+        assert len(selected) == 1 and "独立核验绩效" in rationale
 
 
 # ---------------------------------------------------------------------------
@@ -2654,7 +2647,14 @@ class TestDispatchWork:
             return {"success": True, "summary": "done"}
 
         svc = make_service(tmp_path, executor=executor)
-        members = [{"employee_id": "e1", "name": "小销"}]
+        members = [
+            {
+                "employee_id": "e1",
+                "name": "小销",
+                "assigned_task": "做任务",
+                "dispatch_contract": {"employee_id": "e1", "requirements": {"task_id": "work"}},
+            }
+        ]
         messages, work_orders = await svc._dispatch_work(
             group={"id": "g1"},
             members=members,
@@ -2673,7 +2673,13 @@ class TestDispatchWork:
             return {"success": True, "summary": "done"}
 
         svc = make_service(tmp_path, executor=executor)
-        members = [{"employee_id": "e1"}]
+        members = [
+            {
+                "employee_id": "e1",
+                "assigned_task": "做任务",
+                "dispatch_contract": {"employee_id": "e1", "requirements": {"task_id": "work"}},
+            }
+        ]
         messages, work_orders = await svc._dispatch_work(
             group={"id": "g1"},
             members=members,
@@ -2708,7 +2714,7 @@ class TestExecuteEmployeeWork:
         assert result["summary"] == "完成了"
 
     @pytest.mark.asyncio
-    async def test_execute_employee_work_exception_returns_failed(self, tmp_path: Path):
+    async def test_execute_employee_work_exception_keeps_effect_unknown(self, tmp_path: Path):
         def executor(employee_id, task, input_data, user_id):
             raise OSError("工具不可用")
 
@@ -2724,7 +2730,9 @@ class TestExecuteEmployeeWork:
             sender_name="我",
         )
         assert result["success"] is False
-        assert result["status"] == "failed"
+        assert result["status"] == "unknown"
+        assert result["reconciliation_required"] is True
+        assert "回收执行权" in result["risk"]
         assert "工具不可用" in result["summary"]
 
     @pytest.mark.asyncio

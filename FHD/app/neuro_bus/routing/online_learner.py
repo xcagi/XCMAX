@@ -15,7 +15,11 @@ from app.neuro_bus.routing.policy_nn import (
     get_policy,
     save_policy_state_dict,
 )
-from app.neuro_bus.routing.policy_paths import resolve_policy_file, writable_policies_dir
+from app.neuro_bus.routing.policy_paths import (
+    resolve_policy_file,
+    update_policy_manifest,
+    writable_policies_dir,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,62 @@ class OnlineLearner:
 
     reward = sla_hit * 0.6 + success * 0.4
     """
+
+    @staticmethod
+    def fit_dispatch_weights(
+        trainset: list[dict[str, Any]],
+        valset: list[dict[str, Any]],
+        *,
+        baseline: dict[str, float],
+    ) -> dict[str, Any]:
+        """Fit only observed employees, detached from every active policy.
+
+        This is outcome calibration, not a counterfactual business-success claim.
+        The caller seals an independent holdout and authorizes any later traffic.
+        """
+        import numpy as np
+        from scipy.optimize import minimize  # type: ignore[import-untyped]
+
+        keys = ("match", "verified_quality", "capacity", "efficiency")
+        initial = np.asarray([baseline[key] for key in keys], dtype=float)
+        if (
+            set(baseline) != set(keys)
+            or not np.isfinite(initial).all()
+            or (initial <= 0).any()
+            or abs(float(initial.sum()) - 1) > 1e-8
+        ):
+            raise ValueError("four positive normalized dispatch weights required")
+
+        def arrays(rows):
+            if not rows or any(type(row.get("success")) is not bool for row in rows):
+                raise ValueError("independently verified binary outcomes required")
+            matrix = np.asarray([[row["features"][key] for key in keys] for row in rows])
+            if not np.isfinite(matrix).all() or ((matrix < 0) | (matrix > 1)).any():
+                raise ValueError("invalid dispatch feature vector")
+            return matrix, np.asarray([int(row["success"]) for row in rows])
+
+        train, labels = arrays(trainset)
+        validation, expected = arrays(valset)
+        fitted = minimize(
+            lambda weights: float(np.mean((train @ weights - labels) ** 2)),
+            initial.copy(),
+            method="SLSQP",
+            bounds=[(max(0.01, weight - 0.15), min(0.9, weight + 0.15)) for weight in initial],
+            constraints={"type": "eq", "fun": lambda weights: weights.sum() - 1},
+            options={"maxiter": 100, "ftol": 1e-10},
+        )
+        if not fitted.success or not np.isfinite(fitted.x).all():
+            raise ValueError("dispatch calibration did not converge")
+        weights = {key: float(value) for key, value in zip(keys, fitted.x)}
+        baseline_loss = float(np.mean((validation @ initial - expected) ** 2))
+        candidate_loss = float(np.mean((validation @ fitted.x - expected) ** 2))
+        return {
+            "weights": weights,
+            "validation_baseline_brier": baseline_loss,
+            "validation_candidate_brier": candidate_loss,
+            "improved": candidate_loss < baseline_loss - 1e-6,
+            "automatically_applied": False,
+        }
 
     def __init__(
         self,
@@ -193,17 +253,6 @@ class OnlineLearner:
 
     def _update_manifest(self, version: str, weights_path: Path) -> None:
         """更新 manifest.json：追加新版本，设置 active_version。"""
-        # 读取走 userData→bundle 回退；写入必须落可写目录（桌面 bundle 只读）
-        manifest_file = _manifest_path()
-        write_file = resolve_policy_file("manifest.json", for_write=True)
-        try:
-            if manifest_file.is_file():
-                manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            else:
-                manifest = {"active_version": "0", "policies": []}
-        except RECOVERABLE_ERRORS:
-            manifest = {"active_version": "0", "policies": []}
-
         sha256 = self._compute_sha256(weights_path)
         trained_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -214,14 +263,14 @@ class OnlineLearner:
             "trained_at": trained_at,
         }
 
-        # 移除同版本旧条目（幂等）
-        manifest["policies"] = [
-            p for p in manifest.get("policies", []) if str(p.get("version")) != version
-        ]
-        manifest["policies"].append(new_entry)
-        manifest["active_version"] = version
+        def update(manifest):
+            manifest["policies"] = [
+                p for p in manifest.get("policies", []) if str(p.get("version")) != version
+            ]
+            manifest["policies"].append(new_entry)
+            manifest["active_version"] = version
 
-        write_file.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        update_policy_manifest(update)
 
     @staticmethod
     def _compute_sha256(path: Path) -> str:

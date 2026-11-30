@@ -1,0 +1,37 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, hypothesis-6.170.17, asyncio-1.5.0, mock-3.17.0, xdist-3.8.0, langsmith-0.16.3
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 79 items
+
+tests/test_application/test_xiaox_queued_runtime.py::test_qualification_receipt_only_claims_not_started_when_certain[False] PASSED [  1%]
+tests/test_application/test_xiaox_queued_runtime.py::test_qualification_receipt_only_claims_not_started_when_certain[True] PASSED [  2%]
+tests/test_application/test_xiaox_queued_runtime.py::test_claimed_queue_worker_settles_chat_without_a_view[completed] PASSED [  3%]
+tests/test_application/test_xiaox_queued_runtime.py::test_claimed_queue_worker_settles_chat_without_a_view[interrupted] PASSED [  5%]
+tests/test_application/test_xiaox_queued_runtime.py::test_claimed_queue_worker_settles_chat_without_a_view[old_history] PASSED [  6%]
+tests/test_application/test_xiaox_queued_runtime.py::test_claimed_queue_worker_settles_chat_without_a_view[old_dedup] PASSED [  7%]
+tests/test_application/test_xiaox_queued_runtime.py::test_http_queue_request_and_worker_turn_have_separate_stable_identities[False] PASSED [  8%]
+tests/test_application/test_xiaox_queued_runtime.py::test_http_queue_request_and_worker_turn_have_separate_stable_identities[True] PASSED [ 10%]
+tests/test_application/test_xiaox_queued_runtime.py::test_queue_admission_needs_no_qualification_but_worker_still_requires_it[False] PASSED [ 11%]
+tests/test_application/test_xiaox_queued_runtime.py::test_queue_admission_needs_no_qualification_but_worker_still_requires_it[True] PASSED [ 12%]
+tests/test_application/test_xiaox_queued_runtime.py::test_failed_queue_insert_rolls_back_the_parent_admission[False] PASSED [ 13%]
+tests/test_application/test_xiaox_queued_runtime.py::test_failed_queue_insert_rolls_back_the_parent_admission[True] PASSED [ 15%]
+tests/test_application/test_xiaox_queued_runtime.py::test_control_after_claim_does_not_let_generation_zero_start[pause] PASSED [ 16%]
+tests/test_application/test_xiaox_queued_runtime.py::test_control_after_claim_does_not_let_generation_zero_start[cancel] PASSED [ 17%]
+tests/test_application/test_xiaox_queued_runtime.py::test_revoked_actor_is_rechecked_before_starting_a_queued_runtime PASSED [ 18%]
+tests/test_application/test_xiaox_queued_runtime.py::test_pause_before_worker_admission_can_resume_without_discarding_the_parent PASSED [ 20%]
+tests/test_application/test_xiaox_queued_runtime.py::test_expired_claim_cannot_admit_a_turn_and_fresh_claim_recovers_generation_zero PASSED [ 21%]
+tests/test_application/test_xiaox_queued_runtime.py::test_lost_queue_finish_reads_returned_runtime_result_without_another_turn[False] PASSED [ 22%]
+tests/test_application/test_xiaox_queued_runtime.py::test_lost_queue_finish_reads_returned_runtime_result_without_another_turn[True] PASSED [ 24%]
+tests/test_application/test_xiaox_queued_runtime.py::test_lost_worker_with_unconfirmed_receipt_never_replays[model] PASSED [ 25%]
+tests/test_application/test_xiaox_queued_runtime.py::test_lost_worker_with_unconfirmed_receipt_never_replays[business] PASSED [ 26%]
+tests/test_application/test_xiaox_queued_runtime.py::test_lost_worker_with_unconfirmed_receipt_never_replays[admitted] PASSED [ 27%]
+tests/test_application/test_xiaox_queued_runtime.py::test_pending_child_result_parks_the_queue_instead_of_reporting_worker_failure PASSED [ 29%]
+tests/test_application/test_xiaox_queued_runtime.py::test_yielded_queue_wait_is_persisted_before_the_same_parent_is_requeued[running] PASSED [ 30%]
+tests/test_application/test_xiaox_queued_runtime.py::test_yielded_queue_wait_is_persisted_before_the_same_parent_is_requeued[claimed] PASSED [ 31%]
+tests/test_application/test_xiaox_queued_runtime.py::test_active_parent_requeue_requires_its_original_yielded_queue[lease] PASSED [ 32%]
+tests/test_application/test_xiaox_queued_runtime.py::test_active_parent_requeue_requires_its_original_yielded_queue[effect] 

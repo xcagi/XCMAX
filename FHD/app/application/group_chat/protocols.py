@@ -94,6 +94,7 @@ class RouteDiscussion(Protocol):
         candidates: list[dict[str, Any]],
         discussion_turns: list[dict[str, str]],
         mentions: list[str] | None,
+        evidence: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], str]: ...
 
 

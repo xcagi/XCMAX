@@ -34,6 +34,8 @@ faster-whisper>=1.0.0
 av>=17.1,<18
 imageio-ffmpeg>=0.4.0
 SQLAlchemy>=2.0.0
+ortools==9.15.6755
+-e ./packages/retort_dispatch_contracts
 alembic>=1.13.0
 psycopg[binary]>=3.1.18
 pgvector>=0.2.5

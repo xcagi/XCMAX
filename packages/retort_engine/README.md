@@ -14,6 +14,20 @@ checkouts can resolve the same local package; a missing or broken engine keeps
 the existing governance gate closed. The CLI/UI remain separate author tools;
 this dependency does not add them to the FHD host startup.
 
+Install from the same repository checkout before using the CLI or governance extra:
+
+```bash
+python -m pip install -e ./FHD/packages/retort_dispatch_contracts \
+  -e './packages/retort_engine[web,evolution]'
+```
+
+The shared `retort-dispatch-contracts`
+0.1.0 source is supplied explicitly; it is not resolved from a public index.
+This Apache-2.0 package contains only held-out evaluation contracts reused by
+Retort and host dispatch. Existing SciPy (BSD-3-Clause, locked by each host)
+provides calibration/statistical primitives; no second learner or task store is
+installed. Release/CI install commands include both local packages.
+
 - Main project: local folder.
 - Absorption source: GitHub URL or local folder.
 - Workflow: collect evidence, ask PaiBi LLM to score with the Retort prompt, clone/read the external project, generate absorption tasks, run the real `retort apply-absorption` CLI to change project code, then require another completed PaiBi LLM deep review before any score is shown.

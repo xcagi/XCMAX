@@ -1,0 +1,26 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: mock-3.17.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 8 items
+
+tests/test_application/test_dispatch_parent_recovery.py::test_parent_queries_before_children_then_recovers_without_another_call PASSED [ 12%]
+tests/test_application/test_dispatch_pending_sdk.py::test_real_worker_keeps_original_sdk_receipt_pending_and_starts_child PASSED [ 25%]
+tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[copy_call] PASSED [ 37%]
+tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[copy_scope] PASSED [ 50%]
+tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[unknown] PASSED [ 62%]
+tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[tamper] PASSED [ 75%]
+tests/test_application/test_dispatch_pending_sdk.py::test_arbitrary_queued_ok_false_has_no_admission_proof PASSED [ 87%]
+tests/test_application/test_dispatch_pending_sdk.py::test_independently_finished_sdk_releases_dependency_and_teaches_original_employee[business] PASSED [100%]
+
+- generated xml file: /workspace/scratch/e89dc6386020/dispatch-explicit-sdk-dispatch-completion.xml -
+============================= slowest 5 durations ==============================
+8.06s call     tests/test_application/test_dispatch_pending_sdk.py::test_independently_finished_sdk_releases_dependency_and_teaches_original_employee[business]
+5.32s call     tests/test_application/test_dispatch_parent_recovery.py::test_parent_queries_before_children_then_recovers_without_another_call
+3.53s setup    tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[tamper]
+3.50s setup    tests/test_application/test_dispatch_pending_sdk.py::test_independently_finished_sdk_releases_dependency_and_teaches_original_employee[business]
+3.30s setup    tests/test_application/test_dispatch_pending_sdk.py::test_pending_proof_never_launders_another_call_or_unknown_result[copy_scope]
+============================== 8 passed in 37.63s ==============================

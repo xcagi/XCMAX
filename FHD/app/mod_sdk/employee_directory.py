@@ -11,7 +11,12 @@ Python 运行时的员工（如导入的对话型专家）一并纳入目录；�
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
+import sys
+from copy import deepcopy
 from typing import Any
 
 from app.application.employee_runtime.loader import candidate_pack_ids, list_installed_pack_records
@@ -103,6 +108,84 @@ def _has_explicit_system_prompt(manifest: dict[str, Any]) -> bool:
     return bool(str(agent.get("system_prompt") or "").strip())
 
 
+def _manifest_profile(manifest: dict[str, Any], pack_id: str) -> dict[str, Any]:
+    """Project declarations, never infer live health, capacity or account grants."""
+    from app.application.employee_runtime.tool_scope import _explicit_allowlist, is_read_only
+    from app.domain.employee.capability import parse_capabilities
+
+    employee = manifest.get("employee")
+    employee = employee if isinstance(employee, dict) else {}
+    config = manifest.get("employee_config_v2")
+    config = config if isinstance(config, dict) else {}
+    actions = config.get("actions")
+    actions = actions if isinstance(actions, dict) else {}
+    native = actions.get("direct_python")
+    native = native if isinstance(native, dict) else {}
+    requirements = employee.get("requirements", manifest.get("requirements"))
+    requirements = requirements if isinstance(requirements, dict) else {}
+    limits = employee.get("limits", manifest.get("limits"))
+    version = str(
+        manifest.get("version") or _manifest_identity(manifest).get("version") or "unknown"
+    )
+
+    def strings(value: Any) -> list[str]:
+        return (
+            list(
+                dict.fromkeys(
+                    item.strip() for item in value if isinstance(item, str) and item.strip()
+                )
+            )
+            if isinstance(value, list)
+            else []
+        )
+
+    return {
+        "capability_id": f"employee.{pack_id}.execute",
+        "version": version,
+        "contract_digest": hashlib.sha256(
+            json.dumps(
+                manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
+        ).hexdigest(),
+        "capabilities": [
+            {"key": cap.key, "label": cap.label, "description": cap.description}
+            for cap in parse_capabilities(manifest)
+        ],
+        "qualifications": strings(employee.get("qualifications")),
+        "verified_qualifications": [],
+        "execution_environment": [sys.platform, os.name, "local", "direct_python"],
+        "declared_tool_ids": _explicit_allowlist(config, manifest),
+        "tool_scope_read_only": is_read_only(manifest, config),
+        "requirements": {
+            "permissions": strings(requirements.get("permissions")),
+            "environment": strings(requirements.get("environment")),
+        },
+        "limits": deepcopy(limits) if isinstance(limits, dict) else {},
+        "input_schema": deepcopy(native.get("input_schema"))
+        if isinstance(native.get("input_schema"), dict)
+        else {},
+        "output_schema": deepcopy(native.get("output_schema"))
+        if isinstance(native.get("output_schema"), dict)
+        else {},
+        "risk": "unknown",
+        "enabled": all(
+            value.get("enabled", True) is True for value in (manifest, employee, config)
+        ),
+        "source": {
+            "kind": "employee_pack",
+            "id": pack_id,
+            "version": version,
+            "authority": "EmployeeDirectory",
+        },
+        "profile_evidence": "installed_manifest_declaration",
+        "capacity": {
+            "remaining_concurrency": None,
+            "queue_depth": None,
+            "estimated_wait_seconds": None,
+        },
+    }
+
+
 def build_employee_directory(
     include_prompt_only: bool = False,
     *,
@@ -118,8 +201,13 @@ def build_employee_directory(
     """
     from app.mod_sdk.employee_specialized_tools_employee_map import EMPLOYEE_TOOLS
     from app.mod_sdk.employee_ssot import load_enterprise_employees, normalize_enterprise_layer_id
-    from app.mod_sdk.employee_tool_registry import build_employee_tools_status
+    from app.mod_sdk.employee_tool_registry import (
+        build_employee_tools_status,
+        invalidate_employee_tool_cache,
+    )
 
+    # Rebuild the existing projection, including edits/removals outside an installer.
+    invalidate_employee_tool_cache()
     status = build_employee_tools_status()
     tools = {
         str(row.get("pack_id") or ""): row
@@ -136,7 +224,7 @@ def build_employee_directory(
 
     employees: list[dict[str, Any]] = []
     for pack_id, tool in tools.items():
-        if not pack_id:
+        if not pack_id or pack_id not in records:
             continue
         if not (include_admin or include_management) and any(
             EMPLOYEE_TOOLS.get(candidate) for candidate in candidate_pack_ids(pack_id)
@@ -154,10 +242,17 @@ def build_employee_directory(
         )
         if not runtime_ok and not prompt_only:
             continue
+        try:
+            profile = _manifest_profile(manifest, pack_id)
+        except (TypeError, ValueError):
+            logger.warning("employee manifest cannot form a stable contract: %s", pack_id)
+            continue
+        enabled = profile["enabled"] and tool.get("enabled", True) is True
         identity = _manifest_identity(manifest)
         area = str(identity.get("area") or "").strip() or _roster_area_for_employee(pack_id)
         employees.append(
             {
+                **profile,
                 "pack_id": pack_id,
                 "label": _display_label(manifest, pack_id),
                 "description": _description(manifest),
@@ -172,6 +267,8 @@ def build_employee_directory(
                 "prompt_only": prompt_only,
                 "runtime_kind": "direct_python" if runtime_ok else "prompt_only",
                 "handlers": handlers,
+                "enabled": enabled,
+                "health_status": "unknown" if enabled else "disabled",
             }
         )
     employees.sort(key=lambda row: (row["label"], row["pack_id"]))

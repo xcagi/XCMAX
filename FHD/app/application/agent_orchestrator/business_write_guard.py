@@ -53,6 +53,40 @@ def recheck_worker_claim():
         pass
 
 
+def read_worker_run():
+    """Read the original server-held worker run, never a caller-supplied run ID."""
+    claim = _claim.get()
+    if claim is None:
+        return None
+    recheck_worker_claim()
+    repository, execution, _ = claim
+    run = repository.get(execution.run_id)
+    if run is None:
+        from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+
+        raise WorkerLeaseLost("the claimed task no longer exists")
+    return run
+
+
+def worker_run_in_session(db):
+    """Use an existing publication transaction to fence its server-held ancestor."""
+    claim = _claim.get()
+    if claim is None:
+        return None
+    repository, execution, owner = claim
+    with repository.transaction(read_only=True) as owning:
+        if owning.get_bind() is not db.get_bind():
+            raise WorkerLeaseLost("worker publication must use the original HOST database")
+    _lock_claim(db, execution, owner)
+    from app.db.models.agent import AgentRunRecord
+
+    db.query(AgentRunRecord).filter_by(run_id=execution.run_id).update(
+        {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+    )
+    record = db.get(AgentRunRecord, execution.run_id, populate_existing=True)
+    return repository._record_to_run(record) if record else None
+
+
 def owns_handoff_read(context, tool_id, action, params):
     """Bind a registered child read to the original worker's durable ancestors.
 

@@ -240,3 +240,52 @@ class TestGetSkillRegistry:
             reg2 = get_skill_registry()
             assert reg1 is reg2
         skills_mod._skill_registry = old
+
+
+def test_initialized_registry_refreshes_disk_and_preserves_registered_skills(tmp_path):
+    registry = SkillRegistry(tmp_path)
+    registry.register("manual", {"name": "Manual", "keywords": ["original"]})
+    registry.initialize()
+    folder = tmp_path / "new-specialist"
+    folder.mkdir()
+    path = folder / "SKILL.md"
+    path.write_text("---\nname: Specialist\nversion: 1.0\n---\nBody", encoding="utf-8")
+    original = registry.get("new-specialist")
+    assert original["version"] == "1.0"
+    path.write_text("---\nname: Specialist\nversion: 2.0\n---\nChanged", encoding="utf-8")
+    changed = registry.get("new-specialist")
+    assert changed["version"] == "2.0"
+    assert changed["content_digest"] != original["content_digest"]
+    changed["name"] = "forged"
+    assert registry.get("new-specialist")["name"] == "Specialist"
+    exposed = next(row for row in registry.list_all() if row["id"] == "manual")
+    exposed["keywords"].append("forged")
+    assert registry.find_by_keyword("forged") == []
+    path.unlink()
+    assert registry.get("new-specialist") is None
+    assert [row["id"] for row in registry.list_all()] == ["manual"]
+
+
+@pytest.mark.parametrize("content", [b"\xff", b"x" * 65537, b"---\nname: [bad\n---\nBody"])
+def test_invalid_upgrade_removes_previous_skill(tmp_path, content):
+    folder = tmp_path / "skill"
+    folder.mkdir()
+    path = folder / "SKILL.md"
+    path.write_text("---\nname: Skill\n---\nBody", encoding="utf-8")
+    registry = SkillRegistry(tmp_path)
+    registry.initialize()
+    assert registry.get("skill") is not None
+    path.write_bytes(content)
+    assert registry.get("skill") is None
+
+
+def test_disk_registry_does_not_follow_external_symlinks(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text("---\nname: Outside\n---\nBody", encoding="utf-8")
+    root = tmp_path / "skills"
+    root.mkdir()
+    (root / "linked").symlink_to(outside, target_is_directory=True)
+    registry = SkillRegistry(root)
+    registry.initialize()
+    assert registry.list_all() == []

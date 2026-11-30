@@ -1,9 +1,9 @@
 """测试 ai_group_chat_service 的补充分支覆盖（第二批）。
 
 覆盖目标（第一批 test_ai_group_chat_service_branch_cov.py 未覆盖的方法与分支）：
-- _dispatch_difficulty: large_markers / simple_markers / 长度边界 / medium
-- _preferred_single_dispatch_target: 各关键词组合 / 空候选 / 兜底
-- _build_dispatch_assignments: should_split / 非 split / 空成员
+- _dispatch_difficulty: 关键词与长度不能替代任务合同
+- _preferred_single_dispatch_target: 已冻结合同 / 空候选 / 禁止品牌兜底
+- _build_dispatch_assignments: 合同身份 / 独立子任务 / 空成员
 - _super_employee_focus: 各 employee_id / 测试关键词 / 默认
 - _format_assigned_task: 各 employee_id / 未知 employee_id
 - _chat_friendly_summary: 代码块 / markdown / 长度截断 / 空文本
@@ -150,323 +150,149 @@ def _make_super_members() -> list[dict]:
 
 
 class TestDispatchDifficultyEdge:
-    """_dispatch_difficulty 的补充分支覆盖。"""
+    """Keyword and length shortcuts never create a dispatch decision."""
 
-    def test_dispatch_difficulty_large_with_full_chain(self):
-        assert AiGroupChatService._dispatch_difficulty("全链路重构") == "large"
-
-    def test_dispatch_difficulty_large_with_entire_set(self):
-        assert AiGroupChatService._dispatch_difficulty("整套架构") == "large"
-
-    def test_dispatch_difficulty_large_with_multi_platform(self):
-        assert AiGroupChatService._dispatch_difficulty("多端并行") == "large"
-
-    def test_dispatch_difficulty_large_with_large_scale(self):
-        assert AiGroupChatService._dispatch_difficulty("大规模重构") == "large"
-
-    def test_dispatch_difficulty_large_with_multiple_modules(self):
-        assert AiGroupChatService._dispatch_difficulty("多个模块一起工作") == "large"
-
-    def test_dispatch_difficulty_simple_with_small_bug(self):
-        assert AiGroupChatService._dispatch_difficulty("小bug 修复") == "simple"
-
-    def test_dispatch_difficulty_simple_with_small_bug_space(self):
-        assert AiGroupChatService._dispatch_difficulty("小 bug 修复") == "simple"
-
-    def test_dispatch_difficulty_simple_with_copy(self):
-        assert AiGroupChatService._dispatch_difficulty("复制文案") == "simple"
-
-    def test_dispatch_difficulty_simple_with_delete(self):
-        assert AiGroupChatService._dispatch_difficulty("删除文件") == "simple"
-
-    def test_dispatch_difficulty_simple_with_long_press(self):
-        assert AiGroupChatService._dispatch_difficulty("长按手势") == "simple"
-
-    def test_dispatch_difficulty_simple_with_style(self):
-        assert AiGroupChatService._dispatch_difficulty("样式调整") == "simple"
-
-    def test_dispatch_difficulty_simple_with_small_issue(self):
-        assert AiGroupChatService._dispatch_difficulty("小问题") == "simple"
-
-    def test_dispatch_difficulty_simple_with_short_text(self):
-        assert AiGroupChatService._dispatch_difficulty("短任务") == "simple"
-
-    def test_dispatch_difficulty_simple_with_exact_90_chars(self):
-        text = "a" * 90
-        assert AiGroupChatService._dispatch_difficulty(text) == "simple"
-
-    def test_dispatch_difficulty_medium_with_long_text_no_markers(self):
-        text = "a" * 91
-        assert AiGroupChatService._dispatch_difficulty(text) == "medium"
-
-    def test_dispatch_difficulty_medium_with_no_markers(self):
-        text = (
-            "这是一个中等复杂度的任务描述，没有命中任何关键词，需要超过九十字符才能进入中等难度分级"
-            * 3
-        )
-        assert AiGroupChatService._dispatch_difficulty(text) == "medium"
-
-    def test_dispatch_difficulty_empty_string(self):
-        assert AiGroupChatService._dispatch_difficulty("") == "simple"
-
-    def test_dispatch_difficulty_none(self):
-        assert AiGroupChatService._dispatch_difficulty(None) == "simple"
-
-    def test_dispatch_difficulty_large_takes_precedence_over_simple(self):
-        assert AiGroupChatService._dispatch_difficulty("全链路小问题") == "large"
+    @pytest.mark.parametrize(
+        "task",
+        [
+            "全链路重构",
+            "整套架构",
+            "多端并行",
+            "小bug 修复",
+            "复制文案",
+            "删除文件",
+            "长按手势",
+            "样式调整",
+            "a" * 90,
+            "a" * 91,
+            "",
+            None,
+        ],
+    )
+    def test_difficulty_waits_for_a_real_task_contract(self, task):
+        assert AiGroupChatService._dispatch_difficulty(task) == "unassessed"
 
 
-# ---------------------------------------------------------------------------
-# _preferred_single_dispatch_target
-# ---------------------------------------------------------------------------
+def _assigned_member(employee_id="analyst", task_id="analysis", goal="独立分析目标"):
+    return {
+        "employee_id": employee_id,
+        "name": employee_id,
+        "assignment_focus": goal,
+        "assigned_task": goal,
+        "dispatch_contract": {
+            "version": 1,
+            "employee_id": employee_id,
+            "employee_digest": "installed-v1",
+            "required_tools": [],
+            "requirements": {"task_id": task_id, "goal": goal},
+        },
+    }
 
 
 class TestPreferredSingleDispatchTargetEdge:
-    """_preferred_single_dispatch_target 的补充分支覆盖。"""
-
-    def test_preferred_empty_candidates_returns_none(self):
-        assert AiGroupChatService._preferred_single_dispatch_target([], "任务") is None
-
-    def test_preferred_arch_keywords_returns_claude(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "架构方案")
-        assert result["employee_id"] == "claude-super-employee"
-
-    def test_preferred_review_keywords_returns_claude(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "评审验收")
-        assert result["employee_id"] == "claude-super-employee"
-
-    def test_preferred_planning_keywords_returns_claude(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "规划路由")
-        assert result["employee_id"] == "claude-super-employee"
-
-    def test_preferred_dispatch_keywords_returns_claude(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "分流")
-        assert result["employee_id"] == "claude-super-employee"
-
-    def test_preferred_android_only_returns_cursor(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "android 页面")
-        assert result["employee_id"] == "cursor-super-employee"
-
-    def test_preferred_mobile_only_returns_cursor(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "移动端手机")
-        assert result["employee_id"] == "cursor-super-employee"
-
-    def test_preferred_compose_kotlin_returns_cursor(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "compose kotlin")
-        assert result["employee_id"] == "cursor-super-employee"
-
-    def test_preferred_ui_ux_returns_cursor(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "ui ux 体验")
-        assert result["employee_id"] == "cursor-super-employee"
-
-    def test_preferred_android_with_backend_returns_codex(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(
-            candidates, "android 后端接口"
+    @pytest.mark.parametrize("task", ["架构方案", "android 页面", "UI 接口", "普通任务", "", None])
+    def test_no_vendor_or_keyword_fallback_without_contract(self, task):
+        assert (
+            AiGroupChatService._preferred_single_dispatch_target(_make_super_members(), task)
+            is None
         )
-        assert result["employee_id"] == "codex-super-employee"
 
-    def test_preferred_android_with_api_returns_codex(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "移动端 api")
-        assert result["employee_id"] == "codex-super-employee"
-
-    def test_preferred_android_with_pytest_returns_codex(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(
-            candidates, "手机 pytest 测试"
+    def test_single_existing_assignment_is_projected_without_reselection(self):
+        assigned = _assigned_member("new-specialist")
+        assert (
+            AiGroupChatService._preferred_single_dispatch_target(
+                [*_make_super_members(), assigned], "架构方案"
+            )
+            == assigned
         )
-        assert result["employee_id"] == "codex-super-employee"
 
-    def test_preferred_default_returns_codex(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "普通任务")
-        assert result["employee_id"] == "codex-super-employee"
+    def test_multiple_assignments_cannot_collapse_into_one_employee(self):
+        members = [_assigned_member("first"), _assigned_member("second", "second", "另一目标")]
+        assert AiGroupChatService._preferred_single_dispatch_target(members, "工作") is None
 
-    def test_preferred_falls_back_to_first_super_employee(self):
-        candidates = [
-            {"employee_id": "other-emp", "name": "Other"},
-            {"employee_id": "cursor-super-employee", "name": "Cursor"},
-        ]
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "普通任务")
-        assert result["employee_id"] == "cursor-super-employee"
-
-    def test_preferred_falls_back_to_first_candidate(self):
-        candidates = [
-            {"employee_id": "other-emp1", "name": "Other1"},
-            {"employee_id": "other-emp2", "name": "Other2"},
-        ]
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "普通任务")
-        assert result["employee_id"] == "other-emp1"
-
-    def test_preferred_empty_task(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, "")
-        assert result["employee_id"] == "codex-super-employee"
-
-    def test_preferred_none_task(self):
-        candidates = _make_super_members()
-        result = AiGroupChatService._preferred_single_dispatch_target(candidates, None)
-        assert result["employee_id"] == "codex-super-employee"
-
-
-# ---------------------------------------------------------------------------
-# _build_dispatch_assignments
-# ---------------------------------------------------------------------------
+    def test_empty_candidates_remain_empty(self):
+        assert AiGroupChatService._preferred_single_dispatch_target([], "工作") is None
 
 
 class TestBuildDispatchAssignmentsEdge:
-    """_build_dispatch_assignments 的补充分支覆盖。"""
+    def test_empty_members_remain_empty(self):
+        assert AiGroupChatService._build_dispatch_assignments("工作", []) == []
 
-    def test_build_assignments_empty_members(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        result = svc._build_dispatch_assignments("任务", [])
-        assert result == []
+    def test_names_cannot_create_uncontracted_work(self):
+        assert AiGroupChatService._build_dispatch_assignments("工作", _make_super_members()) == []
+        assert (
+            AiGroupChatService._build_dispatch_assignments("工作", [{"employee_id": "analyst"}])
+            == []
+        )
 
-    def test_build_assignments_single_member_no_split(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        members = [{"employee_id": "e1", "name": "员工1"}]
-        result = svc._build_dispatch_assignments("任务", members)
-        assert len(result) == 1
-        assert result[0]["assignment_focus"] == "主负责人"
-        assert result[0]["assigned_task"] == "任务"
-
-    def test_build_assignments_multiple_non_super_members_no_split(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        members = [
-            {"employee_id": "e1", "name": "员工1"},
-            {"employee_id": "e2", "name": "员工2"},
+    def test_distinct_tasks_can_share_an_employee_without_losing_work(self):
+        members = [_assigned_member(), _assigned_member(task_id="report", goal="交付独立报告")]
+        result = AiGroupChatService._build_dispatch_assignments("工作", members)
+        assert [row["dispatch_contract"]["requirements"]["task_id"] for row in result] == [
+            "analysis",
+            "report",
         ]
-        result = svc._build_dispatch_assignments("任务", members)
-        assert len(result) == 2
-        for r in result:
-            assert r["assignment_focus"] == "主负责人"
-            assert r["assigned_task"] == "任务"
+        assert [row["assigned_task"] for row in result] == ["独立分析目标", "交付独立报告"]
+        result[0]["dispatch_contract"]["requirements"]["task_id"] = "caller-change"
+        assert members[0]["dispatch_contract"]["requirements"]["task_id"] == "analysis"
 
-    def test_build_assignments_two_super_members_triggers_split(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        members = _make_super_members()[:2]
-        result = svc._build_dispatch_assignments("任务", members)
-        assert len(result) == 2
-        for r in result:
-            assert "assignment_focus" in r
-            assert "assigned_task" in r
-            assert "任务" in r["assigned_task"]
+    @pytest.mark.parametrize("violation", ["duplicate_task", "wrong_employee", "missing_task"])
+    def test_conflicting_or_incomplete_contracts_do_not_dispatch(self, violation):
+        first, second = _assigned_member(), _assigned_member("reviewer", "review", "审查输出")
+        if violation == "duplicate_task":
+            second["dispatch_contract"]["requirements"]["task_id"] = "analysis"
+        elif violation == "wrong_employee":
+            second["dispatch_contract"]["employee_id"] = "other"
+        else:
+            second["dispatch_contract"]["requirements"].pop("task_id")
+        assert AiGroupChatService._build_dispatch_assignments("工作", [first, second]) == []
 
-    def test_build_assignments_three_super_members_triggers_split(self, tmp_path: Path):
-        svc = make_service(tmp_path)
-        members = _make_super_members()
-        result = svc._build_dispatch_assignments("任务", members)
-        assert len(result) == 3
-        focuses = {r["assignment_focus"] for r in result}
-        assert len(focuses) == 3
-
-    def test_build_assignments_mixed_super_and_non_super_no_split(self, tmp_path: Path):
-        svc = make_service(tmp_path)
+    def test_assignments_are_bounded_by_the_existing_execution_limit(self):
         members = [
-            {"employee_id": "codex-super-employee", "name": "Codex"},
-            {"employee_id": "e1", "name": "普通员工"},
+            _assigned_member(task_id=str(i), goal=f"目标 {i}") for i in range(MAX_RESPONDERS + 1)
         ]
-        result = svc._build_dispatch_assignments("任务", members)
-        assert len(result) == 2
-        for r in result:
-            assert r["assignment_focus"] == "主负责人"
-
-
-# ---------------------------------------------------------------------------
-# _super_employee_focus
-# ---------------------------------------------------------------------------
+        assert (
+            len(AiGroupChatService._build_dispatch_assignments("工作", members)) == MAX_RESPONDERS
+        )
 
 
 class TestSuperEmployeeFocusEdge:
-    """_super_employee_focus 的补充分支覆盖。"""
-
-    def test_super_employee_focus_cursor(self):
-        result = AiGroupChatService._super_employee_focus("cursor-super-employee", "任务")
-        assert "移动端" in result or "前端" in result
-
-    def test_super_employee_focus_codex(self):
-        result = AiGroupChatService._super_employee_focus("codex-super-employee", "任务")
-        assert "服务端" in result or "接口" in result
-
-    def test_super_employee_focus_claude(self):
-        result = AiGroupChatService._super_employee_focus("claude-super-employee", "任务")
-        assert "方案" in result or "验收" in result
-
-    def test_super_employee_focus_other_with_test_keyword(self):
-        result = AiGroupChatService._super_employee_focus("other-emp", "测试任务")
-        assert "验收" in result
-
-    def test_super_employee_focus_other_with_acceptance_keyword(self):
-        result = AiGroupChatService._super_employee_focus("other-emp", "验收任务")
-        assert "验收" in result
-
-    def test_super_employee_focus_other_no_keywords(self):
-        result = AiGroupChatService._super_employee_focus("other-emp", "普通任务")
-        assert "职责" in result
-
-    def test_super_employee_focus_empty_task(self):
-        result = AiGroupChatService._super_employee_focus("other-emp", "")
-        assert "职责" in result
-
-    def test_super_employee_focus_none_task(self):
-        result = AiGroupChatService._super_employee_focus("other-emp", None)
-        assert "职责" in result
-
-
-# ---------------------------------------------------------------------------
-# _format_assigned_task
-# ---------------------------------------------------------------------------
+    @pytest.mark.parametrize(
+        "employee_id",
+        [
+            "cursor-super-employee",
+            "codex-super-employee",
+            "claude-super-employee",
+            "new-specialist",
+        ],
+    )
+    @pytest.mark.parametrize("task", ["测试任务", "验收任务", "普通任务", "", None])
+    def test_focus_references_the_contract_without_inventing_brand_specialties(
+        self, employee_id, task
+    ):
+        assert (
+            AiGroupChatService._super_employee_focus(employee_id, task) == "按已冻结子任务合同执行"
+        )
 
 
 class TestFormatAssignedTaskEdge:
-    """_format_assigned_task 的补充分支覆盖。"""
-
-    def test_format_assigned_task_cursor(self):
+    @pytest.mark.parametrize(
+        "employee_id",
+        [
+            "cursor-super-employee",
+            "codex-super-employee",
+            "claude-super-employee",
+            "new-specialist",
+        ],
+    )
+    @pytest.mark.parametrize("focus", ["分析原始数据", ""])
+    def test_task_text_preserves_goal_and_explicit_scope(self, employee_id, focus):
         result = AiGroupChatService._format_assigned_task(
-            original_task="原始任务", employee_id="cursor-super-employee", focus="移动端"
-        )
-        assert "移动端" in result
-        assert "原始任务" in result
-        assert "移动端/前端" in result
-
-    def test_format_assigned_task_codex(self):
-        result = AiGroupChatService._format_assigned_task(
-            original_task="原始任务", employee_id="codex-super-employee", focus="服务端"
-        )
-        assert "服务端" in result
-        assert "原始任务" in result
-        assert "服务端/接口" in result
-
-    def test_format_assigned_task_claude(self):
-        result = AiGroupChatService._format_assigned_task(
-            original_task="原始任务", employee_id="claude-super-employee", focus="方案"
-        )
-        assert "方案" in result
-        assert "原始任务" in result
-        assert "验收口径" in result
-
-    def test_format_assigned_task_unknown_employee(self):
-        result = AiGroupChatService._format_assigned_task(
-            original_task="原始任务", employee_id="unknown-emp", focus="普通"
-        )
-        assert "普通" in result
-        assert "原始任务" in result
-        assert "职责范围" in result
-
-    def test_format_assigned_task_empty_focus(self):
-        result = AiGroupChatService._format_assigned_task(
-            original_task="原始任务", employee_id="codex-super-employee", focus=""
+            original_task="原始任务", employee_id=employee_id, focus=focus
         )
         assert "原始任务" in result
+        assert focus in result
+        assert "本合同范围" in result and "原始回执" in result
 
 
 # ---------------------------------------------------------------------------
@@ -1279,7 +1105,7 @@ class TestAppendWorkAcceptanceIfReadyEdge:
         result = svc._append_work_acceptance_if_ready(user_id=1, group_id="g1", work_order_id="wo1")
         assert result is None
 
-    def test_append_acceptance_all_completed(self, tmp_path: Path):
+    def test_all_completed_relay_reports_do_not_prove_independent_acceptance(self, tmp_path: Path):
         svc = make_service(tmp_path)
         work_order = {
             "id": "msg1",
@@ -1334,7 +1160,8 @@ class TestAppendWorkAcceptanceIfReadyEdge:
         result = svc._append_work_acceptance_if_ready(user_id=1, group_id="g1", work_order_id="wo1")
         assert result is not None
         assert result["kind"] == "work_acceptance"
-        assert result["status"] == "completed"
+        assert result["status"] == "needs_review"
+        assert result["payload"]["independently_verified"] is False
 
     def test_append_acceptance_some_failed(self, tmp_path: Path):
         svc, work_order = _setup_shared_0(tmp_path)

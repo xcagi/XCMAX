@@ -1,0 +1,36 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /workspace/scratch/39d27c963833/venv/bin/python
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /workspace/scratch/e89dc6386020/XCMAX/FHD
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, hypothesis-6.170.17, asyncio-1.5.0, mock-3.17.0, xdist-3.8.0, langsmith-0.16.3
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 102 items
+
+tests/test_application/test_browser_tool.py::test_registered_executor_persists_bound_screenshot_download_and_receipt PASSED [  0%]
+tests/test_application/test_browser_tool.py::test_observe_uses_authenticated_tenant_policy_without_write_approval PASSED [  1%]
+tests/test_application/test_browser_tool.py::test_undelivered_download_keeps_downloadable_receipt_and_blocks_reexecution[zip] PASSED [  2%]
+tests/test_application/test_browser_tool.py::test_undelivered_download_keeps_downloadable_receipt_and_blocks_reexecution[bin] PASSED [  3%]
+tests/test_application/test_browser_tool.py::test_undelivered_download_keeps_downloadable_receipt_and_blocks_reexecution[storage] PASSED [  4%]
+tests/test_application/test_browser_tool.py::test_receipt_storage_failure_preserves_actual_execution_and_never_repeats PASSED [  5%]
+tests/test_application/test_browser_tool.py::test_effects_require_exact_consumed_approval_before_runtime[missing] PASSED [  6%]
+tests/test_application/test_browser_tool.py::test_effects_require_exact_consumed_approval_before_runtime[wrong-action] PASSED [  7%]
+tests/test_application/test_browser_tool.py::test_effects_require_exact_consumed_approval_before_runtime[wrong-digest] PASSED [  8%]
+tests/test_application/test_browser_tool.py::test_effects_require_exact_consumed_approval_before_runtime[unconsumed] PASSED [  9%]
+tests/test_application/test_browser_tool.py::test_registered_dispatch_cannot_skip_the_executor_authority_scope PASSED [ 10%]
+tests/test_application/test_browser_tool.py::test_model_parameters_cannot_override_tenant_or_browser_operator_policy[extra0] PASSED [ 11%]
+tests/test_application/test_browser_tool.py::test_model_parameters_cannot_override_tenant_or_browser_operator_policy[extra1] PASSED [ 12%]
+tests/test_application/test_browser_tool.py::test_model_parameters_cannot_override_tenant_or_browser_operator_policy[extra2] PASSED [ 13%]
+tests/test_application/test_browser_tool.py::test_missing_tenant_origin_policy_prevents_runtime PASSED [ 14%]
+tests/test_application/test_browser_tool.py::test_upload_resolves_only_verified_owned_artifacts[owned] PASSED [ 15%]
+tests/test_application/test_browser_tool.py::test_upload_resolves_only_verified_owned_artifacts[foreign-user] PASSED [ 16%]
+tests/test_application/test_browser_tool.py::test_upload_resolves_only_verified_owned_artifacts[foreign-tenant] PASSED [ 17%]
+tests/test_application/test_browser_tool.py::test_upload_resolves_only_verified_owned_artifacts[corrupt] PASSED [ 18%]
+tests/test_application/test_browser_tool.py::test_upload_resolves_only_verified_owned_artifacts[oversize] PASSED [ 19%]
+tests/test_application/test_browser_tool.py::test_invalid_runtime_artifacts_block_success_and_are_not_replayed[escape] PASSED [ 20%]
+tests/test_application/test_browser_tool.py::test_invalid_runtime_artifacts_block_success_and_are_not_replayed[symlink] PASSED [ 21%]
+tests/test_application/test_browser_tool.py::test_invalid_runtime_artifacts_block_success_and_are_not_replayed[digest] PASSED [ 22%]
+tests/test_application/test_browser_tool.py::test_invalid_runtime_artifacts_block_success_and_are_not_replayed[oversize] PASSED [ 23%]
+tests/test_application/test_browser_tool.py::test_action_callback_rechecks_cancelled_run_before_next_effect PASSED [ 24%]
+tests/test_application/test_catalog_product_edits.py::test_real_http_approval_effect_receipt_and_no_replay 

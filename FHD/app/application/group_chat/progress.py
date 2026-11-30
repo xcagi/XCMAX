@@ -32,6 +32,116 @@ class ProgressSync:
         self.append_report = append_report
         self.make_row = make_row
 
+    def sync_dispatch_progress_for_group(
+        self, *, user_id: int, group_id: str, runtime_context: dict[str, Any]
+    ) -> None:
+        """Project original SQL run receipts; polling never advances or replays work."""
+        from app.application.agent_orchestrator.dispatch_batch import dispatch_binding_matches
+        from app.application.agent_orchestrator.run_knowledge import _dispatch_outcome
+        from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+        from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+        from app.application.group_chat.storage import group_row_visible
+        from app.infrastructure.auth.agent_mod_scope import _bound_actor
+
+        if not runtime_context:
+            return
+        try:
+            actor = _bound_actor(runtime_context)
+            if str(actor.id) != str(user_id):
+                return
+            rows = [
+                row
+                for row in self.messages.read()
+                if str(row.get("user_id")) == str(user_id)
+                and str(row.get("group_id")) == group_id
+                and group_row_visible(row)
+            ]
+            repository = get_agent_run_repository()
+            tenant = str(runtime_context.get("tenant_id") or "")
+            mod = str((runtime_context.get("_mod_authorization") or {}).get("mod_id") or "")
+            seen = {
+                ((row.get("payload") or {}).get("raw") or {}).get("run_id"): row
+                for row in rows
+                if row.get("kind") in {"work_progress", "work_acceptance"}
+            }
+            for report in [row for row in rows if row.get("kind") == "work_report"][-64:]:
+                raw = (report.get("payload") or {}).get("raw") or {}
+                if not raw.get("parent_run_id") or not raw.get("run_id"):
+                    continue
+                parent = repository.get(str(raw["parent_run_id"]))
+                child = repository.get(str(raw["run_id"]))
+                if parent is None or child is None:
+                    continue
+                if any(
+                    run.user_id != str(user_id)
+                    or tenant_id_of_run(run) != tenant
+                    or mod_id_of_run(run) != mod
+                    for run in (parent, child)
+                ):
+                    continue
+                batch = parent.metadata.get("dispatch_batch") or {}
+                bindings = batch.get("children") or {}
+                if (parent.metadata.get("runtime_context") or {}).get("group_id") != group_id:
+                    continue
+                if batch.get("work_order_id") != report.get("work_order_id") or not any(
+                    binding.get("run_id") == child.run_id
+                    and binding.get("employee_id") == report.get("sender_id")
+                    and dispatch_binding_matches(child, binding)
+                    for binding in bindings.values()
+                ):
+                    continue
+                child_verified = _dispatch_outcome(child) is True
+                parent_verified = _dispatch_outcome(parent) is True
+                for run, verified, is_parent in (
+                    (child, child_verified, False),
+                    (parent, parent_verified, True),
+                ):
+                    if is_parent and not verified:
+                        continue
+                    state = (
+                        "completed"
+                        if verified
+                        else "verifying"
+                        if run.status == "completed"
+                        else run.status
+                    )
+                    previous = seen.get(run.run_id)
+                    if previous and previous.get("status") == state:
+                        continue
+                    row = self.make_row(
+                        user_id=user_id,
+                        group_id=group_id,
+                        role="ai",
+                        sender_id="ai-group-dispatcher"
+                        if is_parent
+                        else str(report.get("sender_id") or ""),
+                        sender_name="工作流调度"
+                        if is_parent
+                        else str(report.get("sender_name") or "负责人"),
+                        sender_avatar="",
+                        work_order_id=str(report.get("work_order_id") or ""),
+                        kind="work_acceptance" if is_parent else "work_progress",
+                        status=state,
+                        body="原任务及全部子任务已通过独立核验。"
+                        if is_parent
+                        else "子任务已通过独立核验。"
+                        if verified
+                        else f"原子任务状态：{state}，等待原任务回执与独立核验。",
+                        payload={
+                            "status": state,
+                            "success": verified,
+                            "raw": {
+                                "run_id": run.run_id,
+                                "parent_run_id": parent.run_id,
+                                "independently_verified": verified,
+                            },
+                        },
+                    )
+                    self.messages.append([row])
+                    seen[run.run_id] = row
+        except RECOVERABLE_ERRORS:
+            return
+
     def sync_relay_progress_for_group(self, *, user_id: int, group_id: str) -> None:
         """Append human-readable relay progress while the desktop executor works.
 

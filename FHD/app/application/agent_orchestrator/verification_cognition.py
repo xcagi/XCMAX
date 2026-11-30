@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 from contextlib import contextmanager
 
 from sqlalchemy import select
@@ -10,6 +11,195 @@ from app.application.agent_orchestrator.business_action_ledger import canonical_
 from app.application.agent_orchestrator.run_audit_scope import _result_scope
 from app.application.agent_orchestrator.verification_readback import _report
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+_DISPATCH_PENDING = "_dispatch_pending_receipt"
+_DISPATCH_SCOPE_KEYS = (
+    "user_id",
+    "tenant_id",
+    "mod_id",
+    "active_mod_id",
+    "employee_id",
+    "workspace_id",
+    "_actor_authorization",
+    "_mod_authorization",
+    "_credential_authorization",
+    "session_id",
+    "conversation_id",
+    "_conversation_revision",
+)
+
+
+def dispatch_pending_receipt(output: dict, *, step=None, context: dict | None = None) -> bool:
+    """Authenticate an original child admission, never a business success or a grant."""
+    from app.infrastructure.auth.agent_mod_scope import actor_binding_is_sealed
+
+    receipt = output.get(_DISPATCH_PENDING)
+    if not isinstance(receipt, dict):
+        return False
+    try:
+        return bool(
+            receipt.get("protocol") == "xcagi.dispatch-pending.v1"
+            and actor_binding_is_sealed(receipt)
+            and hmac.compare_digest(
+                str(receipt.get("output_sha256") or ""),
+                canonical_hash(
+                    {key: value for key, value in output.items() if key != _DISPATCH_PENDING}
+                ),
+            )
+            and (
+                context is None
+                or (
+                    all(
+                        str(context.get(key) or "") == str(receipt.get(key) or "")
+                        for key in (
+                            "run_id",
+                            "step_id",
+                            "node_id",
+                            "call_id",
+                            "user_id",
+                            "tenant_id",
+                        )
+                    )
+                    and receipt.get("authority_sha256")
+                    == canonical_hash({key: context.get(key) for key in _DISPATCH_SCOPE_KEYS})
+                )
+            )
+            and (
+                step is None
+                or (
+                    (step.tool_id, step.action) == ("employee", "execute")
+                    and step.step_id == receipt.get("step_id")
+                    and canonical_hash(step.params) == receipt.get("input_sha256")
+                )
+            )
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _seal_dispatch_pending(step, output: dict, context: dict) -> dict | None:
+    """Read the original SQL call, SDK request and reserved slice before sealing a wait."""
+    from app.application.agent_orchestrator.dispatch_admission import check_dispatch_contract
+    from app.application.agent_orchestrator.dispatch_resources import dispatch_parent_binding
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_runtime.gateway import public_runtime_result
+    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.results import execution_result_envelopes
+    from app.infrastructure.auth.agent_mod_scope import _actor_proof, _bound_actor
+
+    if (step.tool_id, step.action) != ("employee", "execute"):
+        return None
+    envelopes = list(execution_result_envelopes(output, include_execution=True))
+    sdk = [row for row in envelopes if row.get("runtime") == "xiaox" and row.get("run_id")]
+    if (
+        len(sdk) != 1
+        or sdk[0].get("execution_state") != "queued"
+        or sdk[0].get("ok") is not False
+        or any(row.get("error") or row.get("error_code") for row in envelopes)
+    ):
+        return None
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        return None
+    try:
+        actor = _bound_actor(context)
+        parent = repository.get(str(context.get("run_id") or ""))
+        child = repository.get(str(sdk[0]["run_id"]))
+        if parent is None or child is None or str(actor.id) != parent.user_id:
+            return None
+        parent_scope, child_scope = _result_scope(parent), _result_scope(child)
+        if parent_scope is None or child_scope != parent_scope:
+            return None
+        original = next((row for row in parent.steps if row.step_id == step.step_id), None)
+        call = next(
+            (row for row in parent.tool_calls if row.call_id == context.get("call_id")), None
+        )
+        child_context = child.metadata.get("runtime_context") or {}
+        saved = (parent.metadata.get("child_results") or {}).get(child.run_id) or {}
+        pending = child.metadata.get("_xiaox_queued_request") or {}
+        request = (child.metadata.get("runtime_requests") or {}).get(
+            pending.get("request_key")
+        ) or {}
+        if (
+            parent.status != "running"
+            or parent.metadata.get("non_retryable")
+            or child.metadata.get("non_retryable")
+            or (child.metadata.get("recovery") or {}).get("state")
+            == "manual_reconciliation_required"
+            or child.status in {"unknown", "failed", "cancelled", "rejected"}
+            or child.metadata.get("runtime_type") != "xiaox"
+            or dispatch_parent_binding(parent, child) != "assignment"
+            or check_dispatch_contract(parent)
+            or original is None
+            or original.status != "running"
+            or (original.node_id, original.tool_id, original.action, original.params)
+            != (step.node_id, step.tool_id, step.action, step.params)
+            or call is None
+            or call.status != "running"
+            or (call.step_id, call.node_id, call.tool_id, call.action, call.params)
+            != (step.step_id, step.node_id, step.tool_id, step.action, step.params)
+            or not call.metadata.get("verification_contract")
+            or any(
+                child_context.get(key) != context.get(key)
+                for key in ("run_id", "step_id", "node_id", "call_id")
+            )
+            or any(
+                (parent.metadata.get("runtime_context") or {}).get(key) != context.get(key)
+                for key in (
+                    "_actor_authorization",
+                    "_mod_authorization",
+                    "_credential_authorization",
+                )
+            )
+            or str(context.get("user_id")) != parent.user_id
+            or str(context.get("tenant_id") or "") != parent_scope[1]
+            or not pending.get("request_key")
+            or not request.get("digest")
+            or request.get("turn_id") != child_context.get("turn_id")
+            or sdk[0]
+            not in (
+                public_runtime_result(request.get("result") or {}),
+                public_runtime_result((saved.get("final_output") or {}).get("xiaox_result") or {}),
+            )
+        ):
+            return None
+        with repository.transaction(read_only=True) as db:
+            queued = db.get(AgentTaskExecutionRecord, child.run_id)
+            if (
+                queued is None
+                or (queued.user_id, queued.tenant_id, queued.task_id)
+                != (
+                    child.user_id,
+                    parent_scope[1],
+                    child.metadata["task_context"]["task_id"],
+                )
+                or queued.state in {"unknown", "failed", "cancelled", "rejected"}
+            ):
+                return None
+        normalized = {**output, "success": False, "retryable": False}
+        receipt = {
+            "protocol": "xcagi.dispatch-pending.v1",
+            **{
+                key: str(context.get(key) or "")
+                for key in ("run_id", "step_id", "node_id", "call_id", "user_id", "tenant_id")
+            },
+            "mod_id": parent_scope[2],
+            "authority_sha256": canonical_hash(
+                {key: context.get(key) for key in _DISPATCH_SCOPE_KEYS}
+            ),
+            "child_run_id": child.run_id,
+            "request_key": pending["request_key"],
+            "request_sha256": request["digest"],
+            "input_sha256": canonical_hash(call.params),
+            "contract_sha256": canonical_hash(child.metadata["dispatch_contract"]),
+            "budget_units": child.metadata["parent_budget_reservation"]["budget_units"],
+            "output_sha256": canonical_hash(normalized),
+        }
+        receipt["proof"] = _actor_proof(receipt)
+        return {**normalized, _DISPATCH_PENDING: receipt}
+    except (PermissionError,) + RECOVERABLE_ERRORS:
+        return None
 
 
 def plan_admission_receipt(output: dict) -> bool:
@@ -103,6 +293,12 @@ def normalize_tool_execution_result(step, output: dict, context: dict) -> dict:
             "retryable": False,
             "reconciliation_required": True,
         }
+    if _DISPATCH_PENDING in output:
+        if dispatch_pending_receipt(output, step=step, context=context):
+            return output
+        output = {key: value for key, value in output.items() if key != _DISPATCH_PENDING}
+    if (admitted := _seal_dispatch_pending(step, output, context)) is not None:
+        return admitted
     if verified_employee_admission(step, output, context):
         return output
     # Only scoped readback admits a plan receipt, regardless of its action.

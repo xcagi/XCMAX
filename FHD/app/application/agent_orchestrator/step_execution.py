@@ -32,6 +32,7 @@ from app.application.agent_orchestrator.task_background import task_execution_co
 from app.application.agent_orchestrator.task_context import ensure_run_trace
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.agent_orchestrator.verification_cognition import (
+    dispatch_pending_receipt,
     normalize_tool_execution_result,
     verified_plan_admission,
 )
@@ -218,7 +219,8 @@ class StepExecution:
             self.usage.refresh_run_cost_metadata(run)
             denial = budget_exceeded_payload(
                 run,
-                additional_cost_units=int(getattr(spec, "cost_units", 0) or 0),
+                additional_cost_units=int(getattr(spec, "cost_units", 0) or 0)
+                + int(run.metadata.get("reserved_cost_units") or 0),
                 scope=f"{step.tool_id}.{step.action}",
             )
             if denial is not None:
@@ -282,9 +284,15 @@ class StepExecution:
         requires_reconciliation = execution_result_requires_reconciliation(
             step.output
         ) and not verified_plan_admission(step, step.output, ctx)
-        if requires_reconciliation or (
-            step.output.get("retryable") is False
-            and (step.output.get("success") is not True or step.tool_id == "catalog_products_v1")
+        acknowledged_sdk = dispatch_pending_receipt(step.output, step=step, context=ctx)
+        if not acknowledged_sdk and (
+            requires_reconciliation
+            or (
+                step.output.get("retryable") is False
+                and (
+                    step.output.get("success") is not True or step.tool_id == "catalog_products_v1"
+                )
+            )
         ):
             run.metadata["non_retryable"] = True
         if requires_reconciliation:

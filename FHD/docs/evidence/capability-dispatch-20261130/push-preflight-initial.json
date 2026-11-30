@@ -1,0 +1,11 @@
+{
+  "head": "ed4ab3197e7f43f9d1036960a070e96c907a54e2",
+  "args": [
+    "/workspace/scratch/39d27c963833/venv/bin/python",
+    "scripts/dev/push_preflight.py",
+    "--fix"
+  ],
+  "exit_code": 0,
+  "elapsed_seconds": 14.63,
+  "output": "[preflight] changelog          OK   CHANGELOG.md「## Unreleased」已有新增说明\n[preflight] capability-center  OK   能力中心页面与目录一致\n[preflight] net-deletion       OK   基线已显式抬升 2848285 → 2873556（note 已写原因，PR 正文须同步说明）\n[preflight] 全部通过，可以 push / 开 PR\n"
+}
