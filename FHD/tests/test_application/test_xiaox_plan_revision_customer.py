@@ -49,6 +49,7 @@ def _exercise_business_replacement(
     actor=None,
     customer_name="闭环验收客户",
     fail_replacement=False,
+    replacement_failure_mode="no_effect",
 ):
     from app.application.agent_orchestrator import tool_executor
     from app.db.models import (
@@ -289,14 +290,80 @@ def _exercise_business_replacement(
         assert waiting.status == "waiting_user"
         assert_business_count(0)
         if fail_replacement:
+            assert replacement_failure_mode in {"no_effect", "unknown", "qc_rejected"}
+            from app.application.customer_creation_receipt import CUSTOMER_CREATE_RECEIPTS
+            from app.domain.task_lifecycle.control import SessionBook
+            from app.domain.task_lifecycle.results import execution_result_outcome_unknown
+
+            actual_dispatch = tool_executor.execute_registered_workflow_tool
+            actual_read = SessionBook.get
+            written, unavailable_reads = [], []
+
+            def dispatch_then_lose_receipt(tool, action, arguments):
+                output = actual_dispatch(tool, action, arguments)
+                if (tool, action) == (tool_id, write_action):
+                    assert output["success"] is True, output
+                    data = output.get("data") or {}
+                    customer_id = output.get("id", data.get("id"))
+                    assert type(customer_id) is int
+                    written.append(customer_id)
+                    if replacement_failure_mode == "unknown":
+                        # The real transaction committed. Only its response is
+                        # lost; the original executor must preserve uncertainty.
+                        raise ConnectionError("injected response loss after the real business write")
+                return output
+
+            def lose_independent_readback(book, module, tenant, task_id):
+                receipt = actual_read(book, module, tenant, task_id)
+                if (
+                    module == CUSTOMER_CREATE_RECEIPTS
+                    and str(tenant) == str(actor.tenant_id)
+                    and written
+                    and receipt.get("customer_id") == written[0]
+                ):
+                    # Read the original SQL proof, then lose that read response.
+                    # The production verifier determines its own refusal; no
+                    # accepted/failed verification report is supplied by the test.
+                    unavailable_reads.append(task_id)
+                    raise ConnectionError("injected independent receipt readback loss")
+                return receipt
+
             with monkeypatch.context() as injection:
-                injection.setattr(tool_executor, "_validate_local_mutation_input", reject_first)
+                if replacement_failure_mode == "no_effect":
+                    injection.setattr(tool_executor, "_validate_local_mutation_input", reject_first)
+                else:
+                    assert inventory is False, "these fault ports bind the original customer receipt"
+                    injection.setattr(
+                        tool_executor, "execute_registered_workflow_tool", dispatch_then_lose_receipt
+                    )
+                    if replacement_failure_mode == "qc_rejected":
+                        injection.setattr(SessionBook, "get", lose_independent_readback)
                 completed = approve(failed.run_id)
-            assert completed.status == "failed", (completed.error, completed.final_output)
-            assert execution_result_proven_not_executed(completed.tool_calls[-1].output)
+            latest_call = completed.tool_calls[-1]
+            if replacement_failure_mode == "no_effect":
+                assert completed.status == "failed", (completed.error, completed.final_output)
+                assert execution_result_proven_not_executed(latest_call.output)
+            else:
+                assert completed.status == "blocked", (completed.error, completed.final_output)
+                assert len(written) == 1
+                assert not execution_result_proven_not_executed(latest_call.output)
+                assert latest_call.metadata["verification"]["accepted"] is False
+                if replacement_failure_mode == "unknown":
+                    assert execution_result_outcome_unknown(latest_call.output, include_execution=True)
+                    assert completed.metadata["recovery"]["state"] == "manual_reconciliation_required"
+                    assert latest_call.status == "failed"
+                else:
+                    assert unavailable_reads
+                    assert latest_call.status == "completed"
+                    assert latest_call.output["success"] is True
+                    assert latest_call.metadata["verification"]["status"] == "inconclusive"
+                    assert latest_call.metadata["verification"]["code"] == "result_receipt_unavailable"
+                [row] = store.receipt_snapshot(parent.run_id)
+                assert not receipt_verified(row), row
+                assert queue.claim("forbidden-business-replay", lease_seconds=30) is None
             assert completed.tool_calls[0].to_dict() == original_call
             assert len(completed.tool_calls) == 3
-            assert_business_count(0)
+            assert_business_count(0 if replacement_failure_mode == "no_effect" else 1)
             assert repository.get(parent.run_id).status == "running"
             return SimpleNamespace(
                 actor=actor, repository=repository, parent=parent, failed=failed,
