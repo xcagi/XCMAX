@@ -16,6 +16,7 @@ from app.application.group_chat.protocols import (
     MessageFactory,
     MessageStore,
 )
+from app.application.group_chat.work_dispatch import GROUP_CONTRACT_PROTOCOL
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
@@ -57,6 +58,7 @@ class ProgressSync:
             row
             for row in rows
             if str(row.get("kind") or "") == "work_report"
+            and (row.get("payload") or {}).get("protocol") != GROUP_CONTRACT_PROTOCOL
             and ChatFormatting.report_relay_task_id(row)
             and (ChatFormatting.report_relay_task_id(row) not in final_task_ids)
         ]
@@ -142,6 +144,7 @@ class ProgressSync:
             row
             for row in rows
             if str(row.get("kind") or "") == "work_report"
+            and (row.get("payload") or {}).get("protocol") != GROUP_CONTRACT_PROTOCOL
             and str(row.get("sender_id") or "") in _SUPER_EMPLOYEE_IDS
             and ChatFormatting.report_relay_task_id(row)
             and (ChatFormatting.report_relay_task_id(row) not in final_task_ids)

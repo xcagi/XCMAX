@@ -264,8 +264,9 @@ def test_stopped_diagnostic_import_cannot_start_scan_after_restart(monkeypatch):
 def _stub_recovery_scans(monkeypatch, first, *, real_feedback=False):
     """Keep the real dispatcher and control only external readback latency."""
     delivered = threading.Event()
-    counts = dict.fromkeys(("goal", "verification", "outcome", "xiaox", "delivery"), 0)
+    counts = dict.fromkeys(("cancel", "goal", "verification", "outcome", "xiaox", "delivery"), 0)
     scans = (
+        ("cancel", "agent_orchestrator.run_lifecycle", "reconcile_cancelled_subtasks"),
         ("goal", "agent_runtime.goal_verification_task", "enqueue_pending_goal_verifications"),
         (
             "verification",
@@ -312,6 +313,7 @@ def test_stalled_recovery_does_not_block_other_original_receipts(monkeypatch):
         dispatcher._recover_outcomes()
         assert entered.wait(timeout=2)
         assert delivered.wait(timeout=2), "one stalled observer starved independent recovery"
+        assert "cancel_propagation" in dispatcher.snapshot()["recovery_observers"]
         for _ in range(5):
             dispatcher._recover_outcomes()
         assert counts == dict.fromkeys(counts, 1), (

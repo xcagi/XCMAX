@@ -323,9 +323,25 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any] | None = None,
         auto_execute: bool = True,
         persist: bool = True,
+        execution_queue: Any = None,
     ) -> AgentRun:
         if auto_execute and not persist:
             raise ValueError("未持久化的任务不能执行")
+        if execution_queue is not None:
+            from app.application.agent_orchestrator.run_sql_repository import (
+                SQLAlchemyAgentRunRepository,
+            )
+            from app.application.agent_orchestrator.worker_repository import (
+                assert_shared_task_storage,
+            )
+
+            if (
+                auto_execute
+                or not persist
+                or not isinstance(self._repo, SQLAlchemyAgentRunRepository)
+            ):
+                raise ValueError("后台计划必须通过原 SQL 任务和执行队列准入")
+            assert_shared_task_storage(self._repo, execution_queue)
 
         def checkpoint(value: AgentRun) -> AgentRun:
             return cast("AgentRun", self._repo.save(value)) if persist else value
@@ -409,16 +425,39 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         try:
             self._apply_plan(run, plan, stable_step_ids=True)
             apply_ai_budget_metadata(run, dict(plan.metadata or {}), dict(runtime_context or {}))
+            from app.application.agent_orchestrator.subtask_contracts import (
+                prepare_subtask_contract,
+            )
+
+            prepare_subtask_contract(run, self._repo.get)
             if persist:
-                published, admitted = self._repo.create_task_run(run, initial_only=False)
+                if execution_queue is not None:
+                    run.metadata["dispatch"] = {
+                        "state": "queued",
+                        "approved_step_id": "",
+                        "requested_by": run.user_id,
+                        "queued_at": utc_now_iso(),
+                    }
+                    run.add_event("task.queued", "原计划与执行队列已原子登记")
+                    published, admitted = self._repo.create_task_run(
+                        run, initial_only=False, queue=execution_queue
+                    )
+                else:
+                    published, admitted = self._repo.create_task_run(run, initial_only=False)
                 if not admitted:
                     return replay(published)
                 run = published
             if auto_execute:
-                self._execute_with_durable_lease(run, runtime_context=dict(runtime_context or {}))
+                self._execute_with_durable_lease(
+                    run, runtime_context=dict(run.metadata.get("runtime_context") or {})
+                )
             return checkpoint(run)
         except BOUNDARY_ERRORS:
             logger.exception("agent run from plan failed")
+            if execution_queue is not None:
+                # Task, Run, parent link and queue share one admission commit.
+                # A failed enqueue must not leave an independently runnable row.
+                raise
             run.status = "failed"
             run.error = _INTERNAL_RUN_ERROR
             run.add_event("run.failed", "Agent run 失败", {"error_code": _INTERNAL_RUN_ERROR})
@@ -436,7 +475,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         approval_request_id: str = "",
         runtime_context: dict[str, Any] | None = None,
     ) -> AgentRun | None:
-        run: AgentRun | None = self._repo.get(run_id)
+        run: AgentRun | None = getattr(self._repo, "get_for_execution", self._repo.get)(run_id)
         if run is None or run.status in AGENT_TERMINAL_STATES | {"unknown", "paused"}:
             return run
         waiting_step = self._find_waiting_step(run, approved_step_id=approved_step_id)
@@ -688,7 +727,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         runtime_context: dict[str, Any] | None = None,
     ) -> AgentRun | None:
         """Apply a validated answer to the durable graph, then resume LangGraph once."""
-        run = self._repo.get(run_id)
+        run = getattr(self._repo, "get_for_execution", self._repo.get)(run_id)
         if run is None or run.status != "waiting_user":
             return cast("AgentRun | None", run)
         if str(answered_by or "") != run.user_id:
@@ -948,15 +987,23 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
 
     @staticmethod
     def _apply_approval_risk_policy(plan: PlanGraph) -> None:
-        """Persist approval elevations in the graph itself before hashing or execution."""
+        """Freeze host approval and scoped-reader policy before hashing the graph."""
+        from app.application.agent_orchestrator.verification_workbook import trusted_workbook_reader
+
         metadata = plan.metadata if isinstance(plan.metadata, dict) else {}
         required = metadata.get("approval_required_node_ids")
-        if not isinstance(required, list):
-            return
-        required_ids = {str(value) for value in required if str(value)}
+        required_ids = (
+            {str(value) for value in required if str(value)}
+            if isinstance(required, list)
+            else set()
+        )
         for node in plan.nodes:
             if node.node_id in required_ids:
                 node.risk = "high"
+            elif (node.tool_id, node.action) == ("employee", "execute") and trusted_workbook_reader(
+                node.params
+            ):
+                node.risk, node.idempotent = "low", True
 
     @staticmethod
     def _step_from_node(node: WorkflowNode) -> AgentStep:
@@ -1470,6 +1517,11 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                     self._mark_budget_exceeded(run, step, budget, node_outputs=outputs)
                     return {"success": False, "error_code": "budget_exceeded", "message": run.error}
                 self._execute_step(run, step, runtime_context=runtime_context, node_outputs=outputs)
+                if run.status == "blocked":
+                    # A frozen-contract denial is a host fence. Preserve the
+                    # original task instead of offering it to business repair.
+                    stopped_for_interaction = True
+                    return {**dict(step.output), "success": False, "retryable": False}
                 from app.application.agent_orchestrator.result_verification import (
                     step_verification_blocked,
                 )

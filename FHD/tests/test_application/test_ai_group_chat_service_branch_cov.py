@@ -57,6 +57,7 @@ from app.mod_sdk import assistant_ssot
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
+from tests.test_application.test_ai_group_chat_components import install_presentation_dispatch
 
 
 def _shared_setup_append_relay_work_report_0(group, case_value_1, case_value_2, case_value_3):
@@ -146,7 +147,7 @@ def make_service(
     department_loader=None,
     runtime_context=None,
 ) -> AiGroupChatService:
-    return AiGroupChatService(
+    service = AiGroupChatService(
         storage_root=tmp_path,
         completion_fn=completion_fn or make_completion(seen),
         employee_executor_fn=executor,
@@ -156,6 +157,7 @@ def make_service(
         mode=mode,
         runtime_context=runtime_context,
     )
+    return install_presentation_dispatch(service) if executor is not None else service
 
 
 # ---------------------------------------------------------------------------

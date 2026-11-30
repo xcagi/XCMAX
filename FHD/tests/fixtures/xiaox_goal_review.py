@@ -48,6 +48,26 @@ def receipt(name="first", *, read_only=True):
             "status": "completed",
             "success": True,
             "verified": True,
+            # Controlled domain input, not an integration-test business readback.
+            # Completion still needs a complete source report, not a bare flag.
+            "verification": {
+                "status": "verified",
+                "accepted": True,
+                "steps": [
+                    {
+                        "status": "verified",
+                        "accepted": True,
+                        "checks": [
+                            {
+                                "check_id": "controlled_original_receipt",
+                                "source": "controlled_host_receipt",
+                                "status": "passed",
+                                "evidence": {"target": name, "read_only": read_only},
+                            }
+                        ],
+                    }
+                ],
+            },
             "tool_calls": [{"output": {"success": True, "data": {"target": name}}}],
         },
     }

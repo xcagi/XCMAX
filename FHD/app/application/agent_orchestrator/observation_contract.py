@@ -22,6 +22,7 @@ from app.domain.task_lifecycle.observation import Observation as Observation
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_pending_state,
+    verification_supports_business_completion,
 )
 
 _SOURCES = frozenset({"model", "tool", "environment", "user"})
@@ -325,6 +326,7 @@ def record_tool_observation(
             "business_effect_verified": bool(
                 verified_success
                 and report.get("status") == "verified"
+                and verification_supports_business_completion(report)
                 and any(
                     (check.get("evidence") or {}).get("business_effect_verified") is True
                     or (check.get("evidence") or {}).get("business_execution_verified") is True

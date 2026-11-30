@@ -15,12 +15,116 @@ STATE_DIMENSION_FIELDS = (
 )
 
 
+def verification_supports_business_completion(report: Any) -> bool:
+    """Qualify original verifier evidence after its host integrity checks.
+
+    This pure scope check does not authenticate a report or replace readback.
+    An accepted transport/admission receipt may settle its original operation,
+    but cannot attest a business goal. A summary may contain host control steps;
+    those are not business evidence and cannot qualify a summary by themselves.
+    """
+    if not isinstance(report, dict) or ("accepted" in report and report["accepted"] is not True):
+        return False
+    if "steps" in report:
+        steps = report["steps"]
+        if (
+            report.get("status") not in ("verified", "not_required")
+            or not isinstance(steps, list)
+            or not steps
+            or any(not isinstance(step, dict) for step in steps)
+        ):
+            return False
+        business_steps = [
+            step
+            for step in steps
+            if not (
+                step.get("status") == "not_required"
+                and step.get("code") == "host_control_answer_confirmed"
+                and step.get("accepted") is True
+                and isinstance(step.get("checks"), list)
+                and step["checks"]
+                and all(
+                    isinstance(check, dict)
+                    and check.get("source") == "host_confirmation_event"
+                    and check.get("status") == "passed"
+                    and isinstance(check.get("evidence"), dict)
+                    and bool(check["evidence"])
+                    for check in step["checks"]
+                )
+            )
+        ]
+        return bool(business_steps) and all(
+            verification_supports_business_completion(step) for step in business_steps
+        )
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    if report.get("status") == "not_required":
+        # The original host may finish an explicitly read-only action after
+        # checking its frozen output schema. Its caller has already checked the
+        # original read_only contract; this shape grants no independent write
+        # proof and is distinct from transport/admission/control observations.
+        if report.get("code") != "read_only_output_contract_checked" or len(checks) != 1:
+            return False
+        check = checks[0]
+        if not isinstance(check, dict):
+            return False
+        schema_evidence = check.get("evidence")
+        digest = schema_evidence.get("schema_sha256") if isinstance(schema_evidence, dict) else None
+        return bool(
+            set(check) == {"check_id", "status", "source", "evidence"}
+            and check.get("check_id") == "output_schema"
+            and check.get("status") == "passed"
+            and check.get("source") == "host_tool_contract"
+            and isinstance(schema_evidence, dict)
+            and set(schema_evidence) == {"schema_sha256"}
+            and isinstance(digest, str)
+            and len(digest) == 64
+            and all(char in "0123456789abcdef" for char in digest)
+        )
+    if report.get("status") != "verified":
+        return False
+    for check in checks:
+        if not isinstance(check, dict):
+            return False
+        source, evidence = check.get("source"), check.get("evidence")
+        if (
+            check.get("status") != "passed"
+            or not isinstance(source, str)
+            or not source.strip()
+            or source == "super_employee_outbox"
+            or not isinstance(evidence, dict)
+            or not evidence
+            or any(
+                key in evidence
+                and (
+                    not isinstance(evidence[key], str)
+                    or evidence[key] in {"external_tool_receipt", "task_admission"}
+                )
+                for key in ("scope", "completion_scope")
+            )
+            or any(
+                key in evidence and evidence[key] is not True
+                for key in ("business_effect_verified", "business_execution_verified")
+            )
+        ):
+            return False
+    return True
+
+
 def goal_receipt_evidence(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:
     """Copy business facts without binding the mutable phase display to their digest."""
     operation = {key: copy.deepcopy(row.get(key)) for key in ("tool_id", "action", "params")}
     raw = row.get("receipt")
     receipt = copy.deepcopy(raw) if isinstance(raw, dict) else {}
     receipt.pop("state_dimensions", None)
+    # Omit only a derived view matching the already bound execution facts.
+    # Contradictory flags and every original execution fact stay in the digest.
+    no_effect_failure = receipt.get("status") == "failed" and (
+        execution_result_proven_not_executed(receipt)
+    )
+    if receipt.get("definitive_failure") is no_effect_failure:
+        receipt.pop("definitive_failure", None)
     return operation, receipt, isinstance(raw, dict)
 
 

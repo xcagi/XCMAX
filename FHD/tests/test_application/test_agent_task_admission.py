@@ -730,9 +730,22 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
         ]
         with factory() as db:
             assert db.query(AgentRunRecord).count() == (1 if parent is None else 2)
-            task = db.query(AgentTaskRecord).one()
-            assert task.active_run_id == (parent.run_id if scope == "child" else runs[0].run_id)
+            tasks = db.query(AgentTaskRecord).all()
+            assert len(tasks) == (2 if scope == "child" else 1)
+            task = next(row for row in tasks if row.active_run_id == runs[0].run_id)
             assert task.attempt == (2 if scope == "continuation" else 1)
+            if scope == "child":
+                original = next(row for row in tasks if row.active_run_id == parent.run_id)
+                assert original.task_id == "existing-task" and original.attempt == 1
+                assert task.task_id != original.task_id
+            elif scope == "continuation":
+                assert task.task_id == "existing-task"
+        if parent is not None:
+            contract = setup.get(runs[0].run_id).metadata["subtask_contract"]
+            assert contract["parent_run_id"] == parent.run_id
+            assert contract["relation"] == (
+                "continuation" if scope == "continuation" else "subtask"
+            )
         assert setup.get(runs[0].run_id).status == "completed"
     finally:
         engine.dispose()

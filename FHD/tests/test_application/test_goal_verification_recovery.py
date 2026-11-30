@@ -971,8 +971,17 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
                     child.to_dict(), ensure_ascii=False
                 )
         else:
+            import json
+
+            from app.db.models.agent import AgentRunRecord
+
+            # Frozen child identity cannot change through ordinary save. Corrupt
+            # the original row explicitly to test the independent recovery read.
             child.metadata["runtime_context"]["parent_run_id"] = "another-original-parent"
-            state.repository.save(child)
+            with state.actor.factory.begin() as db:
+                db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(
+                    child.to_dict(), ensure_ascii=False
+                )
     elif tamper == "intent":
         import json
 

@@ -50,6 +50,58 @@ def task_id(job: EmployeeCronJob, context: dict[str, Any]) -> str:
     )
 
 
+def cron_task_correlation(run: AgentRun, context: dict[str, Any], plan: Any) -> bool:
+    """Recognize the original host cron identity, never a caller's source flag."""
+    occurrence = run.metadata.get("cron_occurrence")
+    original = run.metadata.get("runtime_context") or {}
+    task = run.metadata.get("task_context") or {}
+    if (
+        not isinstance(occurrence, dict)
+        or set(occurrence) != {"job_id", "employee_id", "scheduled_for"}
+        or not all(isinstance(value, str) and value for value in occurrence.values())
+        or plan is None
+        or plan.metadata.get("source") != SOURCE
+        or len(plan.nodes) != 1
+        or len(run.steps) != 1
+    ):
+        return False
+    try:
+        if datetime.fromisoformat(occurrence["scheduled_for"]).tzinfo is None:
+            return False
+    except ValueError:
+        return False
+    # Same frozen series/occurrence derivation as scheduler_canonical._candidate.
+    identity = (
+        "employee_cron_"
+        + canonical_hash(
+            [
+                str(original.get("tenant_id")),
+                run.user_id,
+                occurrence["job_id"],
+                occurrence["employee_id"],
+            ]
+        )[:40]
+    )
+    key = canonical_hash([identity, occurrence["scheduled_for"]])
+    node, step = plan.nodes[0], run.steps[0]
+    return bool(
+        original.get("source") == SOURCE
+        and str(original.get("user_id")) == run.user_id
+        and original.get("task_id") == task.get("task_id") == identity
+        and plan.plan_id == run.plan_id == f"employee-cron-{key}"
+        and original.get("turn_id") == original.get("idempotency_key") == key
+        and all(
+            original.get(field) == context.get(field) == identity
+            for field in ("conversation_id", "session_id")
+        )
+        and (node.node_id, node.tool_id, node.action) == ("employee", "employee", "execute")
+        and node.params.get("employee_id") == occurrence["employee_id"]
+        and (step.node_id, step.tool_id, step.action, step.params)
+        == (node.node_id, node.tool_id, node.action, node.params)
+        and run.metadata.get("task_request_fingerprint") == canonical_hash(node.params)
+    )
+
+
 def _assert_context(context: dict[str, Any]) -> None:
     if validate_actor_context(context) is not None:
         raise UnifiedTaskConflictError("定时任务需要有效的原账号授权，不能使用请求中的身份声明")

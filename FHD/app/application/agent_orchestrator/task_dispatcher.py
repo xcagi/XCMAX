@@ -144,6 +144,7 @@ class AgentTaskDispatcher:
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
         self._goal_verification_cursor: dict[str, str] = {}
+        self._cancel_propagation_cursor: dict[str, str] = {}
         self._feedback_status: dict[str, object] = {}
         self._feedback_started_at = 0.0
         self._feedback_completed_at = 0.0
@@ -355,6 +356,12 @@ class AgentTaskDispatcher:
         if self._stop.is_set():
             return
         scans = (
+            (
+                "cancel_propagation",
+                "app.application.agent_orchestrator.run_lifecycle",
+                "reconcile_cancelled_subtasks",
+                self._cancel_propagation_cursor,
+            ),
             (
                 "goal_verification",
                 "app.application.agent_runtime.goal_verification_task",

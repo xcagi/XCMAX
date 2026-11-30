@@ -38,8 +38,9 @@ def test_unrelated_cycle_does_not_block_valid_collaboration():
     graph.add("unrelated", ["unrelated"])
     plan = EmployeeOrchestrator(graph).build_plan("lead", "review", include_root=False)
     assert plan is not None
-    assert [node.node_id for node in plan.nodes] == ["warehouse", "sales", "finance"]
-    assert plan.nodes[1].depends_on == ["warehouse"]
+    assert [node.params["employee_id"] for node in plan.nodes] == ["warehouse", "sales", "finance"]
+    assert plan.nodes[1].depends_on == [plan.nodes[0].node_id]
+    assert all(node.node_id != node.params["employee_id"] for node in plan.nodes)
 
 
 def _completed_run(plan):
@@ -51,7 +52,7 @@ def _completed_run(plan):
             params=dict(node.params),
             depends_on=node.depends_on,
             status="completed",
-            output={"success": True, "employee_id": node.node_id},
+            output={"success": True, "employee_id": node.params["employee_id"]},
         )
         for node in plan.nodes
     ]
@@ -135,7 +136,11 @@ def test_failed_child_preserves_completed_collaboration_receipts():
     run.status = "failed"
     failed = run.steps[1]
     failed.status = "failed"
-    failed.output = {"success": False, "employee_id": failed.node_id, "error": "read failed"}
+    failed.output = {
+        "success": False,
+        "employee_id": failed.params["employee_id"],
+        "error": "read failed",
+    }
     run.final_output["node_outputs"][failed.node_id] = dict(failed.output)
 
     result = _project_collaboration_result("lead", plan, run)
@@ -143,8 +148,9 @@ def test_failed_child_preserves_completed_collaboration_receipts():
     assert result["success"] is False and result["independent_verified"] is False
     assert result["status"] == "failed"
     assert result["partial_completion"] is True
-    assert result["completed_node_ids"] == ["finance", "warehouse"]
-    assert result["remaining_node_ids"] == ["sales"]
+    task_ids = plan.metadata["employee_task_ids"]
+    assert result["completed_node_ids"] == sorted([task_ids["finance"], task_ids["warehouse"]])
+    assert result["remaining_node_ids"] == [task_ids["sales"]]
     assert result["node_outputs"] == {
         step.node_id: step.output for step in run.steps if step.status == "completed"
     }
@@ -199,16 +205,17 @@ def test_employee_collaboration_sql_runtime_retains_success_after_sibling_failur
     ]
     assert len(calls) == 2
     assert stored is not None and stored.status == "failed"
-    assert {step.node_id: step.status for step in stored.steps} == {
+    assert {step.params["employee_id"]: step.status for step in stored.steps} == {
         "warehouse": "failed",
         "sales": "pending",
         "finance": "completed",
     }, [(step.node_id, step.output, step.error) for step in stored.steps]
     assert result["success"] is False and result["partial_completion"] is True
-    assert result["completed_node_ids"] == ["finance"]
-    assert result["remaining_node_ids"] == ["sales", "warehouse"]
+    task_ids = {step.params["employee_id"]: step.node_id for step in stored.steps}
+    assert result["completed_node_ids"] == [task_ids["finance"]]
+    assert result["remaining_node_ids"] == sorted([task_ids["sales"], task_ids["warehouse"]])
     assert result["node_outputs"] == {
-        "finance": {
+        task_ids["finance"]: {
             "success": True,
             "employee_id": "finance",
             "message": "read complete",

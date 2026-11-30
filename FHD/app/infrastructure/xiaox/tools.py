@@ -134,6 +134,15 @@ class XiaoxToolBridge:
         self.run_id = run_id
 
     def _check_gate(self, binding: XiaoxBinding, spec: ToolActionSpecV2, params: dict) -> None:
+        from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
+        from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+        try:
+            check_subtask_execution(
+                binding.run, self.store.repository.get, action=f"{spec.tool_id}.{spec.action}"
+            )
+        except SubtaskContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
         from app.application.enterprise_cognition.execution import validate_goal_action
         from app.application.enterprise_cognition.goals import GoalBindingError
 

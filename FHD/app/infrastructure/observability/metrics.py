@@ -158,6 +158,7 @@ _DIAGNOSTIC_SCAN_TIME = Gauge(
 )
 _RECOVERY_KINDS = frozenset(
     {
+        "cancel_propagation",
         "goal_verification",
         "verification",
         "outcome",

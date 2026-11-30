@@ -84,6 +84,7 @@
         "FHD/tests/test_application/test_stale_run*.py",
         "FHD/tests/test_application/test_state_dimension*.py",
         "FHD/tests/test_application/test_step_*.py",
+        "FHD/tests/test_application/test_subtask_contract*.py",
         "FHD/tests/test_application/test_super_employee*.py",
         "FHD/tests/test_application/test_task_*.py",
         "FHD/tests/test_application/test_terminal_metric*.py",

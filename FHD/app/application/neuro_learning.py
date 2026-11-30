@@ -111,7 +111,10 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         task_from_run,
         tenant_id_of_run,
     )
-    from app.domain.task_lifecycle.results import execution_result_error
+    from app.domain.task_lifecycle.results import (
+        execution_result_error,
+        verification_supports_business_completion,
+    )
     from app.neuro_bus.routing.features import build_routing_features
 
     run = _record_to_run(record)
@@ -141,7 +144,9 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         quality.get("status") == "PASS"
         and quality.get("metrics", {}).get("verified_business_receipts", 0) > 0
         if quality is not None
-        else report.get("accepted") is True and report.get("independently_verified_steps", 0) > 0
+        else report.get("accepted") is True
+        and report.get("independently_verified_steps", 0) > 0
+        and verification_supports_business_completion(report)
     )
     verified = completed and independent and not execution_result_error(run.final_output)
     # A confirmed tool failure is a negative outcome. Unknown execution, model

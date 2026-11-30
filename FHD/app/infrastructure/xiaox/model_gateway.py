@@ -623,9 +623,17 @@ def _claim(
                     429, "Remaining model calls are reserved for independent verification"
                 )
             held = int(run.metadata.get("reserved_cost_units") or 0)
+            from app.application.agent_orchestrator.subtask_contracts import (
+                unaccounted_child_budget,
+            )
+
+            child_commitments = unaccounted_child_budget(run, store.repository.get)
             if budget_exceeded_payload(
                 run,
-                additional_cost_units=held + reserve + (0 if verification_job else reserved_cost),
+                additional_cost_units=held
+                + child_commitments
+                + reserve
+                + (0 if verification_job else reserved_cost),
                 scope="xiaox_model",
             ):
                 raise HTTPException(402, "Task model budget is insufficient")

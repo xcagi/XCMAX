@@ -475,7 +475,8 @@ def test_lost_claim_without_child_cannot_be_replayed(bridge_setup):
 
 @pytest.mark.parametrize("bound", [False, True])
 def test_original_child_receipt_never_follows_a_replacement_attempt(bridge_setup, bound):
-    from app.db.models.agent import AgentRunRecord
+    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
     setup = bridge_setup
@@ -495,8 +496,29 @@ def test_original_child_receipt_never_follows_a_replacement_attempt(bridge_setup
     replacement.run_id = AgentRun(user_id=original.user_id, message="replacement").run_id
     replacement.events = []  # A different run cannot reuse the original event identities.
     replacement.metadata["task_context"]["attempt"] = 2
-    setup.store.repository.save(replacement)
+    with pytest.raises(SubtaskContractError):
+        setup.store.repository.save(replacement)
+    # Model a pre-contract damaged historical ledger directly. The public
+    # repository correctly refuses to manufacture this replacement attempt.
     with setup.actor.factory.begin() as db:
+        record = db.get(AgentRunRecord, original.run_id)
+        db.add(
+            AgentRunRecord(
+                run_id=replacement.run_id,
+                user_id=record.user_id,
+                status=record.status,
+                intent=record.intent,
+                plan_id=record.plan_id,
+                message=record.message,
+                payload_json=json.dumps(replacement.to_dict(), ensure_ascii=False),
+                created_at=record.created_at,
+                updated_at=record.updated_at,
+            )
+        )
+        task = db.query(AgentTaskRecord).filter_by(active_run_id=original.run_id).one()
+        task.active_run_id = replacement.run_id
+        task.attempt = 2
+        task.run_count = 2
         db.query(AgentRunRecord).filter_by(run_id=original.run_id).delete()
     if not bound:
         setup.store.update(

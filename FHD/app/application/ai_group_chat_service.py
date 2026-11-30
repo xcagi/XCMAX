@@ -253,9 +253,7 @@ class AiGroupChatService:
             messages, providers, lambda **kw: self.append_relay_work_report(**kw), make_row
         )
         self._work_reports = WorkReports(groups, messages, progress_sources, make_row)
-        self._work_dispatch = WorkDispatch(
-            messages, lambda **kw: self._execute_employee_work(**kw), make_row
-        )
+        self._work_dispatch = WorkDispatch(messages, make_row, runtime_context=runtime_context)
         self._discussion_router = GroupDiscussion(
             messages,
             make_row,
@@ -434,6 +432,7 @@ class AiGroupChatService:
         return self._conversation.get_messages(user_id=user_id, group_id=group_id, limit=limit)
 
     def _sync_relay_progress_for_group(self, *, user_id: int, group_id: str) -> None:
+        self._work_dispatch.sync_contract_progress_for_group(user_id=user_id, group_id=group_id)
         return self._progress.sync_relay_progress_for_group(user_id=user_id, group_id=group_id)
 
     @_with_bound_tenant

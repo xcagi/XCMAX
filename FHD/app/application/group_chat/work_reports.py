@@ -15,6 +15,7 @@ from app.application.group_chat.protocols import (
     ProgressSources,
 )
 from app.application.group_chat.storage import GroupChatRepository
+from app.application.group_chat.work_dispatch import GROUP_CONTRACT_PROTOCOL
 
 
 class WorkReports:
@@ -49,6 +50,16 @@ class WorkReports:
         if group is None:
             return None
         work_order_id = str(context.get("work_order_id") or "")
+        if any(
+            row.get("kind") == "work_order"
+            and row.get("work_order_id") == work_order_id
+            and str(row.get("user_id")) == str(user_id)
+            and row.get("group_id") == group_id
+            and (row.get("payload") or {}).get("protocol") == GROUP_CONTRACT_PROTOCOL
+            for row in self.messages.read()
+        ):
+            # Contract work orders are projected from SQL by WorkDispatch.
+            return None
         existing = self.relay_report_message(user_id=user_id, group_id=group_id, task_id=task_id)
         if existing is not None:
             self.append_work_acceptance_if_ready(
@@ -120,6 +131,12 @@ class WorkReports:
         if existing is not None:
             return ChatProjection.public_message(existing)
         work_order = next((row for row in rows if str(row.get("kind") or "") == "work_order"), None)
+        if (
+            work_order
+            and (work_order.get("payload") or {}).get("protocol") == GROUP_CONTRACT_PROTOCOL
+        ):
+            # New contract acceptance is produced only by the SQL projection.
+            return None
         initial_reports = [
             row
             for row in rows

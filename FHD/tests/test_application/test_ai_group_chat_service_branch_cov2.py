@@ -42,6 +42,7 @@ from app.application.ai_group_chat_service import (
 )
 from tests.pure_builders import department_catalog as fake_departments
 from tests.pure_builders import enterprise_department_catalog as fake_enterprise_departments
+from tests.test_application.test_ai_group_chat_components import install_presentation_dispatch
 
 
 def _setup_shared_0(tmp_path):
@@ -114,7 +115,7 @@ def make_service(
     completion_fn=None,
     department_loader=None,
 ) -> AiGroupChatService:
-    return AiGroupChatService(
+    service = AiGroupChatService(
         storage_root=tmp_path,
         completion_fn=completion_fn or make_completion(seen),
         employee_executor_fn=executor,
@@ -123,6 +124,7 @@ def make_service(
         employee_loader=(employees if callable(employees) else (lambda: employees or [])),
         mode=mode,
     )
+    return install_presentation_dispatch(service) if executor is not None else service
 
 
 def _make_super_members() -> list[dict]:

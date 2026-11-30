@@ -321,6 +321,16 @@ class XiaoxBindingStore:
                     mod_id_of_run(parent_run),
                 ) != (run.user_id, tenant_id_of_run(run), mod_id_of_run(run)):
                     raise XiaoxBindingError("owner_changed", "原父任务归属或控制状态不可核验")
+                if current.metadata.get("subtask_contract"):
+                    from app.application.agent_orchestrator.subtask_contracts import (
+                        validate_subtask_binding,
+                    )
+                    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+                    try:
+                        validate_subtask_binding(current, parent_run)
+                    except SubtaskContractError as exc:
+                        raise XiaoxBindingError(exc.code, str(exc)) from exc
                 current = parent_run
             else:
                 raise XiaoxBindingError("owner_changed", "任务父子关联层级超限")
@@ -482,6 +492,15 @@ class XiaoxBindingStore:
             if "runtime_config" in metadata and metadata["runtime_config"] != config:
                 raise XiaoxBindingError("runtime_changed", "在途任务不能更换运行时或模型配置")
             normalized = sorted(set(allowed_actions)) if allowed_actions is not None else None
+            from app.application.agent_orchestrator.subtask_contracts import (
+                contract_allowed_actions,
+            )
+            from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+            try:
+                normalized = contract_allowed_actions(run, normalized)
+            except SubtaskContractError as exc:
+                raise XiaoxBindingError(exc.code, str(exc)) from exc
             if "allowed_actions" in metadata and metadata["allowed_actions"] != normalized:
                 raise XiaoxBindingError("owner_changed", "续跑不能改变原工具授权范围")
             metadata.update(
@@ -503,8 +522,14 @@ class XiaoxBindingStore:
         return XiaoxGrant(binding, tokens["mcp"], tokens["model"])
 
     def _validate_control(self, run: AgentRun) -> None:
+        from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
         from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+        from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
+        try:
+            check_subtask_execution(run, self.repository.get)
+        except SubtaskContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
         original = run
         seen = set()
         for _ in range(16):
@@ -659,8 +684,13 @@ class XiaoxBindingStore:
         )
         observation = _tool_observation(name, result)
         outcome = canonical_digest([name, observation])
-        observed_args = {k: v for k, v in arguments.items() if k != "goal_node_id"}
-        record = build_observation_record(name, observed_args, result, observation)
+        # Goal routing is checked by claim_call; changing it is not business progress.
+        record = build_observation_record(
+            name,
+            {key: value for key, value in arguments.items() if key != "goal_node_id"},
+            result,
+            observation,
+        )
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
             from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
@@ -1009,12 +1039,16 @@ class XiaoxBindingStore:
             ):
                 raise XiaoxBindingError("call_in_progress", "原业务任务尚未结束，请先读取其回执")
             reserved = int(run.metadata.get("reserved_cost_units") or 0)
+            from app.application.agent_orchestrator.subtask_contracts import (
+                unaccounted_child_budget,
+            )
             from app.application.agent_runtime.verification_budget import verification_reserve
 
             _, verification_cost = verification_reserve(metadata)
+            child_commitments = unaccounted_child_budget(run, self.repository.get)
             if budget_exceeded_payload(
                 run,
-                additional_cost_units=reserved + cost_units + verification_cost,
+                additional_cost_units=reserved + child_commitments + cost_units + verification_cost,
                 scope="xiaox_child",
             ):
                 raise XiaoxBindingError("budget_exceeded", "父任务剩余预算不足，未创建业务任务")
@@ -1026,12 +1060,14 @@ class XiaoxBindingStore:
                     int(budget)
                     - int(run.metadata.get("ai_cost_units_total") or 0)
                     - reserved
+                    - child_commitments
                     - verification_cost,
                     0,
                 )
             )
             if node.get("budget_units") is not None:
-                assert plan is not None
+                if plan is None:
+                    raise XiaoxBindingError("hierarchy_node_required", "子目标预算缺少原目标计划")
                 remaining = dict(node["budget_scope_limits"])
                 original_calls = {row["child_task_id"]: row for row in calls.values()}
                 plan_nodes = plan["nodes"]

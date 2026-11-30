@@ -216,6 +216,63 @@ def test_changed_bound_evidence_is_not_a_positive_label(ledger, monkeypatch, sta
     ]
 
 
+@pytest.mark.parametrize(
+    "scope", ["external_tool_receipt", "task_admission", "super_employee_outbox"]
+)
+def test_limited_completion_keeps_source_ack_without_a_business_label(ledger, monkeypatch, scope):
+    from app.application.agent_orchestrator.result_verification import verify_step_result
+    from tests.fixtures.result_verification import _passed
+
+    store, factory = ledger
+    run = verified_run(monkeypatch)
+    # A synthetic verifier report exercises the real SQL learning consumer.
+    # It proves neither a production external action nor its business result.
+    limited = _passed()
+    if scope == "super_employee_outbox":
+        limited["checks"][0]["source"] = scope
+    else:
+        limited["checks"][0]["evidence"]["completion_scope"] = scope
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_: copy.deepcopy(limited),
+    )
+    assert (
+        verify_step_result(
+            run=run,
+            step=run.steps[0],
+            call=run.tool_calls[0],
+            context=run.metadata["runtime_context"],
+        )["accepted"]
+        is True
+    )
+    bind_decision(store, run)
+    save_run(factory, run)
+    result = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+    assert result["eligible"] is False
+    assert result["reason"] == "independent_result_unavailable"
+    sample = rows(factory)[-1]
+    assert sample["reward"] is sample["success"] is None
+    assert sample["extra"]["independent"] is False
+    assert sample["extra"]["routing_attribution"] == "verified"
+    assert not service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)[
+        "inserted"
+    ]
+    with factory() as db:
+        assert db.get(AgentRunRecord, run.run_id).status == "completed"
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(TaskLifecycleIdempotency)
+                .where(
+                    TaskLifecycleIdempotency.module == storage.SOURCE_MODULE,
+                    TaskLifecycleIdempotency.tenant_id == run.user_id,
+                    TaskLifecycleIdempotency.idem_key == run.run_id,
+                )
+            )
+            == 1
+        )
+
+
 @pytest.mark.parametrize("status", ["completed", "succeeded"])
 def test_native_trace_self_report_cannot_bypass_independent_readback(ledger, monkeypatch, status):
     from app.application.agent_orchestrator.run_trace_quality import grade_trace

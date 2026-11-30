@@ -29,6 +29,7 @@ from app.application.agent_orchestrator.runtime_context import (
 from app.application.agent_orchestrator.task_background import task_execution_context
 from app.application.agent_orchestrator.task_execution_models import AgentTaskExecution, _task_id_of
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
+from app.application.agent_orchestrator.verification_integrity import verified_execution_frontier
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
 from app.domain.task_lifecycle.results import (
     execution_result_error,
@@ -217,7 +218,7 @@ def _can_settle_queue(
             for key in ("xiaox_runtime", "codex_runtime")
         )
         and verification_report(run).get("accepted") is True
-        and all(step.status in {"completed", "skipped"} for step in run.steps)
+        and verified_execution_frontier(run)
         and not safe_continuation_error(run)
         and set(body.get("effects") or [])
         <= {step.step_id for step in run.steps if step.status == "completed"}
@@ -421,7 +422,12 @@ def reverify_run(
     if (
         report.get("accepted") is True
         and any(pending_execution_receipt(call.output) for call in calls)
-        and all(step.status in {"completed", "skipped"} for step in run.steps)
+        and verified_execution_frontier(run)
+        and not run.metadata.get("reserved_cost_units")
+        and not any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
         and (run.metadata.get("recovery") or {}).get("state") == "result_pending"
     ):
         # Only the original accepted effects are settled. Their immutable raw
@@ -452,7 +458,7 @@ def reverify_run(
 
 
 def verification_can_finalize(run: AgentRun) -> bool:
-    """Finalization may revisit the graph only when every action is already done."""
+    """Resume the original graph after every executed action has independent evidence."""
     from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
 
     context = run.metadata.get("runtime_context") or {}
@@ -481,7 +487,7 @@ def verification_can_finalize(run: AgentRun) -> bool:
         and run.steps
         and run.metadata.get("verification_queue_state") != "unknown"
         and report.get("accepted") is True
-        and all(step.status in {"completed", "skipped"} for step in run.steps)
+        and verified_execution_frontier(run)
         and all(
             not execution_result_error(verified_step_output(run, step))
             for step in run.steps

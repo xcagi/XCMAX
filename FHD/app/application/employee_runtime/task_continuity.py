@@ -557,6 +557,11 @@ class TaskContinuityRuntime:
                     "continuity_parent_unavailable", "原父任务身份无法核验，未启动子任务"
                 )
             context["parent_run_id"] = parent_id
+            from app.application.agent_orchestrator.task_context import task_context_of
+
+            parent_task = task_context_of(parent)
+            context["parent_task_id"] = parent_task["task_id"]
+            context["root_run_id"] = parent_task["root_run_id"]
         run = orchestrator.start_run_from_plan(
             user_id=str(context["user_id"]), message=text, plan=plan, runtime_context=context
         )
@@ -612,6 +617,7 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
     from app.application.agent_orchestrator.run_audit_scope import child_result_state
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+    from app.domain.task_lifecycle.results import verification_supports_business_completion
 
     if run is None:
         return _failure("continuity_run_unavailable", "原任务已不可用")
@@ -620,6 +626,7 @@ def _project_run(run: Any, employee_id: str) -> dict[str, Any]:
     completed = (
         run.status == "completed"
         and verified.get("accepted") is True
+        and verification_supports_business_completion(verified)
         and business.get("success") is True
     )
     state = child_result_state(run)

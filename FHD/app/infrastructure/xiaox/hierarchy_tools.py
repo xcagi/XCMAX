@@ -185,6 +185,83 @@ def _hierarchy_strategy_history(
     return history
 
 
+def _task_workspace_parent_context(
+    child: Any, parent: Any, context: dict[str, Any]
+) -> dict[str, Any]:
+    """Project only a proven host-created task workspace onto its original parent."""
+    from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
+    from app.application.agent_orchestrator.unified_task import _request_fingerprint
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+    original = child.metadata.get("runtime_context") or {}
+    ancestor = parent.metadata.get("runtime_context") or {}
+    plan = child.metadata.get("plan") or {}
+    request = child.metadata.get("task_request")
+    task_id = (child.metadata.get("task_context") or {}).get("task_id")
+    nodes = plan.get("nodes") or []
+    generated = {
+        key: ancestor.get(key)
+        for key in ("conversation_id", "workspace_id")
+        if original.get(key) != ancestor.get(key)
+    }
+    if (
+        (plan.get("metadata") or {}).get("source") != "unified_task_api"
+        or not isinstance(request, dict)
+        or not isinstance(task_id, str)
+        or not task_id
+        or original.get("task_id") != task_id
+        or not generated
+        or any(
+            prior not in (None, "") or original.get(key) != task_id or context.get(key) != task_id
+            for key, prior in generated.items()
+        )
+        or (
+            "workspace_id" in generated and (original.get("workspace") or ancestor.get("workspace"))
+        )
+        or (
+            "conversation_id" in generated
+            and (
+                any(
+                    source.get("session_id")
+                    or source.get("history")
+                    or "_conversation_revision" in source
+                    for source in (original, ancestor, context)
+                )
+                or child.metadata.get("_xiaox_history")
+                or parent.metadata.get("_xiaox_history")
+            )
+        )
+        or len(nodes) != 1
+        or len(child.steps) != 1
+    ):
+        return context
+    step = child.steps[0]
+    if (
+        request != {key: getattr(step, key) for key in ("tool_id", "action", "risk", "idempotent")}
+        or step.tool_id == "conversation_history"
+        or any(
+            nodes[0].get(key) != getattr(step, key)
+            for key in ("node_id", "tool_id", "action", "params")
+        )
+        or child.metadata.get("task_request_fingerprint")
+        != _request_fingerprint(step.tool_id, step.action, step.params)
+    ):
+        return context
+    try:
+        validate_subtask_binding(child, parent)
+    except SubtaskContractError as exc:
+        raise XiaoxBindingError(exc.code, str(exc)) from exc
+    # The child already passed _same_owner unchanged. Only these host-generated
+    # correlation fields differ from its parent; authority stays identical.
+    projected = dict(context)
+    for key in generated:
+        if key in ancestor:
+            projected[key] = ancestor[key]
+        else:
+            projected.pop(key, None)
+    return projected
+
+
 def narrow_hierarchy_actions(
     context: dict[str, Any],
     actions: list[str] | None,
@@ -222,18 +299,12 @@ def narrow_hierarchy_actions(
     narrowed = set(actions) if actions is not None else None
     context_keys: set[str] | None = None
     seen: set[str] = set()
+    comparison_context = context
     for _ in range(16):
         if current.run_id in seen:
             raise XiaoxBindingError("owner_changed", "员工父子任务关系形成循环")
         seen.add(current.run_id)
-        try:
-            _same_owner(current, context, owner, ancestor=True)
-        except XiaoxBindingError as exc:
-            # Ownership and credential checks run first. Canonical Cron uses
-            # its SQL series ID for correlation, without a chat history. Only
-            # that proven host identity can explain a missing chat revision.
-            if exc.code != "conversation_changed" or not _non_chat_cron_scope(current, context):
-                raise
+        _same_owner(current, comparison_context, owner, ancestor=True)
         parent_id = str((current.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
         if not parent_id:
             break
@@ -301,24 +372,7 @@ def narrow_hierarchy_actions(
                 context_keys = (
                     set(selected) if context_keys is None else context_keys & set(selected)
                 )
-        # The canonical task API gives non-chat children an addressable task
-        # workspace. It is not a new conversation or delegated scope. Only
-        # unwrap that SQL-proven server default after checking the child above;
-        # real parent scopes and every actor/session seal remain exact.
-        task_id = (current.metadata.get("task_context") or {}).get("task_id")
-        if (
-            task_id
-            and (current.metadata.get("plan") or {}).get("metadata", {}).get("source")
-            == "unified_task_api"
-            and current.metadata.get("task_request")
-        ):
-            parent_context = parent.metadata.get("runtime_context") or {}
-            for field, alias in (("conversation_id", "session_id"), ("workspace_id", "workspace")):
-                if (
-                    not str(parent_context.get(field) or parent_context.get(alias) or "").strip()
-                    and context.get(field) == task_id
-                ):
-                    context = {**context, field: parent_context.get(field)}
+        comparison_context = _task_workspace_parent_context(current, parent, comparison_context)
         current = parent
     else:
         raise XiaoxBindingError("owner_changed", "员工父子任务关系超过宿主边界")
@@ -334,55 +388,6 @@ def narrow_hierarchy_actions(
         return gate(tool_id, action, params)
 
     return sorted(effective), restricted if gate is not None else None, selected_keys
-
-
-def _non_chat_cron_scope(run: Any, incoming: dict[str, Any]) -> bool:
-    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-
-    context = run.metadata.get("runtime_context") or {}
-    occurrence = run.metadata.get("cron_occurrence") or {}
-    plan = run.metadata.get("plan") or {}
-    nodes = plan.get("nodes") or []
-    if (
-        context.get("source") != "employee_cron"
-        or (plan.get("metadata") or {}).get("source") != "employee_cron"
-        or any("_conversation_revision" in value for value in (context, incoming))
-        or context.get("history")
-        or incoming.get("history")
-        or run.metadata.get("_xiaox_history")
-        or not all(occurrence.get(key) for key in ("job_id", "employee_id", "scheduled_for"))
-        or len(nodes) != 1
-        or len(run.steps) != 1
-    ):
-        return False
-    # Recompute the existing scheduler's series and occurrence identities from
-    # persisted host fields; request flags and similarly named sessions are not
-    # evidence that a task is a non-chat Cron occurrence.
-    identifier = (
-        "employee_cron_"
-        + canonical_hash(
-            [
-                str(context.get("tenant_id")),
-                str(context.get("user_id")),
-                occurrence["job_id"],
-                occurrence["employee_id"],
-            ]
-        )[:40]
-    )
-    key = canonical_hash([identifier, occurrence["scheduled_for"]])
-    node, step = nodes[0], run.steps[0]
-    params = node.get("params") or {}
-    return bool(
-        (run.metadata.get("task_context") or {}).get("task_id") == identifier
-        and context.get("session_id") == context.get("conversation_id") == identifier
-        and context.get("turn_id") == context.get("idempotency_key") == key
-        and plan.get("plan_id") == f"employee-cron-{key}"
-        and (node.get("tool_id"), node.get("action")) == ("employee", "execute")
-        and params.get("employee_id") == occurrence["employee_id"]
-        and run.metadata.get("task_request_fingerprint") == canonical_hash(params)
-        and (step.node_id, step.tool_id, step.action, step.params)
-        == tuple(node.get(field) for field in ("node_id", "tool_id", "action", "params"))
-    )
 
 
 def scoped_hierarchy_data(

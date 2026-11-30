@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
-from typing import cast
+from typing import Any, cast
 
 from sqlalchemy import JSON, String, Table, and_, case, func, literal, or_
 from sqlalchemy import cast as sql_cast
@@ -710,13 +710,45 @@ class SQLAlchemyAgentRunRepository:
             self.save_in_session(db, run)
         return self.get(run.run_id) or copy.deepcopy(run)
 
-    def create_task_run(self, run: AgentRun, *, initial_only: bool = True) -> tuple[AgentRun, bool]:
+    def get_for_execution(self, run_id: str) -> AgentRun | None:
+        """Adopt pristine legacy children only before their original execution starts."""
+        run = self.get(run_id)
+        if (
+            run is not None
+            and run.status in {"queued", "waiting_user"}
+            and (run.metadata.get("runtime_context") or {}).get("parent_run_id")
+            and not run.metadata.get("subtask_contract")
+        ):
+            from app.application.agent_orchestrator.subtask_contract_migration import (
+                migrate_unstarted_subtask,
+            )
+
+            return migrate_unstarted_subtask(self, run_id)
+        return run
+
+    def create_task_run(
+        self, run: AgentRun, *, initial_only: bool = True, queue: Any = None
+    ) -> tuple[AgentRun, bool]:
         """Publish once; False admits an exact attempt/child under its existing task."""
+        from app.application.agent_orchestrator.subtask_contract_sql import lock_subtask_parent
+        from app.application.agent_orchestrator.subtask_contracts import prepare_subtask_contract
+
+        if queue is not None:
+            from app.application.agent_orchestrator.worker_repository import (
+                assert_shared_task_storage,
+            )
+
+            assert_shared_task_storage(self, queue)
+            if run.status != "queued":
+                raise ValueError("只有已准入且尚未执行的原任务可以首次入队")
+        if self.get(run.run_id) is None:
+            prepare_subtask_contract(run, self.get)
         if not initial_only:
             from app.db.models.agent import AgentRunRecord
 
             try:
                 with self.transaction() as db:
+                    lock_subtask_parent(db, run)
                     self._lock_task_record(db, task_from_run(run))
                     record = db.get(AgentRunRecord, run.run_id)
                     if record is not None:
@@ -728,6 +760,10 @@ class SQLAlchemyAgentRunRepository:
                             raise ValueError("任务账本缺少执行记录")
                         return current, False
                     self.save_in_session(db, run)
+                    if queue is not None:
+                        queue.enqueue_in_session(
+                            db, run, requested_by=run.user_id, require_new=True
+                        )
             except IntegrityError:
                 # Distinct task scopes can race on the same deterministic run ID.
                 # The unique run row wins; the losing transaction creates nothing.
@@ -737,6 +773,7 @@ class SQLAlchemyAgentRunRepository:
                 return current, False
             return copy.deepcopy(run), True
         with self.transaction() as db:
+            lock_subtask_parent(db, run)
             created = self._insert_task_record(db, task_from_run(run))
             if not created:
                 from app.db.models.agent import AgentRunRecord, AgentTaskRecord
@@ -756,6 +793,8 @@ class SQLAlchemyAgentRunRepository:
                     raise ValueError("任务账本缺少执行记录")
                 return current, False
             self.save_in_session(db, run)
+            if queue is not None:
+                queue.enqueue_in_session(db, run, requested_by=run.user_id, require_new=True)
         return copy.deepcopy(run), True
 
     def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
@@ -773,7 +812,34 @@ class SQLAlchemyAgentRunRepository:
             )
 
     def save_control_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
-        return valid_control_update(run, previous) and self.save_if_unchanged(run, previous)
+        if not valid_control_update(run, previous):
+            return False
+        from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord
+
+        control = run.metadata.get("control") or {}
+        with self.transaction() as db:
+            # Command publication takes this same fence. A newer pause/resume
+            # must not be overwritten by an earlier cancellation observation.
+            db.query(AgentRunRecord).filter_by(run_id=run.run_id).update(
+                {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+            )
+            command = (
+                db.query(AgentTaskCommandRecord)
+                .filter_by(run_id=run.run_id)
+                .order_by(
+                    AgentTaskCommandRecord.created_at.desc(),
+                    AgentTaskCommandRecord.command_id.desc(),
+                )
+                .first()
+            )
+            if (
+                command is None
+                or command.command_id != control.get("command_id")
+                or command.action != ("cancel" if run.status == "cancelled" else "pause")
+                or command.status not in {"requested", "applied"}
+            ):
+                return False
+            return self.save_if_unchanged_in_session(db, run, previous)
 
     def save_stream_tool_audit_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         return valid_stream_tool_audit_update(run, previous) and self.save_if_unchanged(
@@ -794,6 +860,10 @@ class SQLAlchemyAgentRunRepository:
 
         if run.run_id != previous.run_id:
             return False
+        if run.metadata.get("subtask_contract") != previous.metadata.get("subtask_contract"):
+            from app.application.agent_orchestrator.subtask_contract_sql import lock_subtask_parent
+
+            lock_subtask_parent(db, run)
         record = db.get(AgentRunRecord, previous.run_id)
         if record is None:
             return False
@@ -839,13 +909,23 @@ class SQLAlchemyAgentRunRepository:
         from app.application.agent_orchestrator.business_harness import (
             ensure_terminal_business_result,
         )
+        from app.application.agent_orchestrator.subtask_contract_sql import (
+            bind_new_subtask,
+            preserve_subtask_contract,
+            publish_subtask_revision,
+        )
         from app.db.models.agent import AgentRunRecord
+
+        if db.get(AgentRunRecord, run.run_id) is None:
+            bind_new_subtask(db, self, run)
 
         db.query(AgentRunRecord).filter(AgentRunRecord.run_id == run.run_id).update(
             {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
         )
         record = db.get(AgentRunRecord, run.run_id, populate_existing=True)
         previous = self._record_to_run(record) if record is not None else None
+        if preserve_subtask_contract(run, previous, allow_revision=allow_planning_replacement):
+            publish_subtask_revision(db, self, run, previous)
         if checkpoint_recovery_at is not None:
             from app.application.agent_orchestrator.stale_run_reconciler import (
                 validate_checkpoint_recovery,

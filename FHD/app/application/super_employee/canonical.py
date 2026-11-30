@@ -36,6 +36,19 @@ _CONTEXT_FIELDS = (
     "_conversation_revision",
     "parent_run_id",
     "parent_task_id",
+    "root_run_id",
+    "root_task_id",
+    "run_id",
+    "step_id",
+    "node_id",
+    "idempotency_key",
+    "workspace_root",
+    "workspace_path",
+    "workspace_id",
+    "worktree_path",
+    "cwd",
+    "workspace_isolation",
+    "workspace",
 )
 _OPTIONS = (
     "mode",
@@ -222,6 +235,9 @@ def submit(
             plan=plan,
             runtime_context=trusted,
         )
+    from app.application.agent_orchestrator.task_context import task_context_of
+
+    task_id = task_context_of(run)["task_id"]
     output = run.steps[0].output if run.steps else {}
     result = copy.deepcopy(output.get("external_receipt") or {})
     state = {"waiting_user": "waiting_approval"}.get(run.status, run.status)

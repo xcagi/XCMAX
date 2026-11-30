@@ -15,6 +15,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
+    verification_supports_business_completion,
 )
 
 ClassifiedRunStatus = Literal["blocked", "waiting_user", "running", "failed", "completed"]
@@ -178,6 +179,7 @@ def receipt_verified(row: dict[str, Any]) -> bool:
         and receipt_state(row) == "completed"
         and receipt.get("success") is True
         and receipt.get("verified") is True
+        and verification_supports_business_completion(receipt.get("verification"))
         and not execution_result_error(receipt)
     )
 

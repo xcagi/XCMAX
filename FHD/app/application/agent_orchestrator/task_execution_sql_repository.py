@@ -346,8 +346,20 @@ class SQLAlchemyTaskExecutionRepository:
         self._ensure_schema()
         current = str(now or utc_now_iso())
         expires = _deadline(current, lease_seconds)
+        from app.application.agent_orchestrator.subtask_contract_migration import (
+            block_unmigrated_candidate,
+            migrate_queued_subtasks,
+        )
+
+        migration_denials = migrate_queued_subtasks(
+            self, run_id=run_id, tenant_id=tenant_id, now=current
+        )
         with self._session_scope() as db:
-            from app.db.models.agent import AgentTaskExecutionRecord
+            from sqlalchemy import inspect
+
+            from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+
+            has_runs = inspect(db.connection()).has_table(AgentRunRecord.__tablename__)
 
             eligible = or_(
                 AgentTaskExecutionRecord.state == "queued",
@@ -380,6 +392,20 @@ class SQLAlchemyTaskExecutionRepository:
             book = SessionBook(db)
             self._expire_approvals(db, book, current)
             for candidate in candidates:
+                if (
+                    candidate.state == "queued"
+                    and has_runs
+                    and block_unmigrated_candidate(
+                        db,
+                        self,
+                        candidate,
+                        book,
+                        migration_denials,
+                        current=current,
+                        owner_id=owner_id,
+                    )
+                ):
+                    continue
                 recovered = candidate.state in LEASED_STATES
                 previous = str(candidate.state)
                 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS

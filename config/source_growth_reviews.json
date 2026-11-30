@@ -16,37 +16,37 @@
     "FHD/app/application/agent_orchestrator/orchestrator.py": {
       "base_file": "FHD/app/application/agent_orchestrator/orchestrator.py",
       "base_blob": "f3045779e77df06af1ad0cde0c78ca722bd20446",
-      "head_blob": "abb5b87889f3f0a3fab4f6ece3355b0dcf6160f3",
+      "head_blob": "94ac7ba6368124a429eaff4e81019e5afabc404b",
       "before_lines": 1851,
-      "after_lines": 1853,
-      "reason": "沿主线任务准入契约保留原工具回执的统一恢复判断，并将纯费用规则导入领域层的同一实现。本记录是本次必要源码增长的评审请求，不代表架构批准。",
+      "after_lines": 1893,
+      "reason": "沿主线任务准入契约保留原工具回执的统一恢复判断，并将纯费用规则导入领域层的同一实现。本记录是本次必要源码增长的评审请求，不代表架构批准。 003将原PlanGraph、任务、父关联与现有队列首次入队置于同一SQL准入事务，重复派发读取原回执，失败整体回滚。",
       "boundary": "继续使用原AgentOrchestrator和LangGraph；不新增调度循环或状态权威。",
       "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
+      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "63d88824b33691f87a4b9a750a309061ecc0b323",
-      "head_blob": "6ae42d039296c6dbff33a0263a8c98d6fe0d9c13",
+      "head_blob": "cc306e7eaf2768c9520d8dabfaa26716c7708b39",
       "before_lines": 1420,
-      "after_lines": 1563,
-      "reason": "保留原层级、事件序列与独立核验事务，补入迁移证据不可变检查及repair_source_node_ids原调用身份保护；沿原SQL提交原子激活，不增加第二状态库。 本记录是精确源码增长评审请求，不代表人工架构批准。",
+      "after_lines": 1643,
+      "reason": "保留原层级、事件序列与独立核验事务，补入迁移证据不可变检查及repair_source_node_ids原调用身份保护；沿原SQL提交原子激活，不增加第二状态库。 本记录是精确源码增长评审请求，不代表人工架构批准。 003此前候选的对应记录（不替代本次合解后验证）：在原四维状态、模型及原生轮次回执保护中，追加层级计划、根归属、原调用和修订事件的同事务CAS约束；普通陈旧快照不能抹除计划或释放预算。 本登记为精确源码增长评审请求，不代表人工架构批准。 003在原父任务锁下发布冻结合同和双向关联，校验原预算、修订及控制CAS；群工单首次入队与原任务同事务，普通save不能重写合同。",
       "boundary": "SQLAlchemy原run/task/events事务；迁移身份和计划提交必须同一CAS，旧快照不得删除或改写新事实。",
       "validation": "af844ad 冻结候选的迁移/前向修复/检查点核心10模块246 passed、20 PostgreSQL skipped，78文件运行前后SHA-256一致；其他两批被SIGKILL中断，不计通过。实际隔离业务写入、失败历史保留及独立核验包含在通过范围；正式精确SHA CI、PostgreSQL与人工评审另验。",
-      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。",
+      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
       "base_blob": "57424a289fdd4ae9775557a52fd854ce2bac2f84",
-      "head_blob": "235b0f2bcb290b6712678ff3b9bc1dc0436e7106",
+      "head_blob": "983cb81145e771e3ca1c236b3a2700206a076f7b",
       "before_lines": 844,
-      "after_lines": 884,
+      "after_lines": 910,
       "reason": "审批到期的原SQL事务归回现有队列仓储，共享run身份及timeout投影进入原队列模型；删除独立task_approval_expiry模块。保留原enqueue的同会话入口，使Cron原任务与等待审批队列一次提交；不增加队列或兼容层。本记录仅申请精确源码增长评审。",
       "boundary": "原审批到期保持run-before-queue锁顺序、条件UPDATE、SAVEPOINT、原run CAS与rollback；Cron复用enqueue_waiting_approval_in_session，不在该方法内提交事务，外层失败统一回滚。 保留主线#3814的require_new首次入队、唯一键竞争拒绝及flush约束；原首次队列与run双CAS仍同事务提交。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
@@ -58,7 +58,7 @@
       "reason": "组合006的操作故障分类、Retry-After和持久重试截止时间，保留 #3809 对未知副作用与写调用不自动重放的门禁；净增36行（1267→1303）只为让恢复策略与原执行结果一致。",
       "boundary": "重试继续经过原工具授权、预算、幂等、期限与审计边界；只有已分类的瞬时只读故障获得重试资格。未知副作用转独立对账，权限或永久错误停止，不新建执行器或扩大写操作重放权限。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
@@ -70,19 +70,19 @@
       "reason": "绑定现役员工与外部执行工具的原权限范围，维持真实主体与租户拒绝边界。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "复用原工具注册和授权规则，不扩大客户端自报的权限。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_process.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_process.py",
-      "base_blob": "d70ef0cc6b375114cb58bfd8050a105b26559b94",
-      "head_blob": "52f762d6c551d1ffda4a6b54d2daf7ab94377b6f",
-      "before_lines": 1002,
-      "after_lines": 1020,
+      "base_blob": "52f762d6c551d1ffda4a6b54d2daf7ab94377b6f",
+      "head_blob": "c9d673f7cc8ef0e9b129ccd7e9e6273750111036",
+      "before_lines": 1020,
+      "after_lines": 1027,
       "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；跨进程工具继承原宿主身份、租约代际与截止时间，回执归属保持。 本登记不是人工架构批准。",
       "boundary": "仍复用原spawn和HOST租约；不从runtime参数取得授权，不混用Mod业务库。ELT和catalog专用claim优先，避免通用恢复覆盖ELT检查点标志。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
       "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_spec.py": {
@@ -99,14 +99,14 @@
     },
     "FHD/app/application/agent_orchestrator/tool_spec_data/input_schemas.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_spec_data/input_schemas.py",
-      "base_blob": "5dae15e601a42cc00930f9cacf1c45ed4366f3ae",
-      "head_blob": "715a42575bc6fa7d0ba87841e1fb0a1957448b50",
-      "before_lines": 1285,
-      "after_lines": 1301,
+      "base_blob": "df43087642f412f64b8f027d25ddcf8634ff6fda",
+      "head_blob": "08e20ff8367121c8605d800de1e741af215bf120",
+      "before_lines": 1220,
+      "after_lines": 1228,
       "reason": "Excel读取、结构和聚合参数沿现役catalog_excel单一来源投影；保留原生分页、原件摘要和无表头参数。导出路径后缀正则补全文件名前缀，使现役host fullmatch与JSON Schema均接受正常CSV/XLSX文件名。",
       "boundary": "仅现有ToolSpec合同适配；导出仍仅CSV/XLSX，不修改通用校验器、授权、审批或现役执行链。",
       "validation": "修复前正式CI中的真实审批导出回归因正常customers.csv被preflight拒绝失败；修复后该完整数据库、审批、导出、文件回读回归1 passed/14.47s。test_tool_spec_v2全模块80 passed/9.82s，覆盖全注册表样例及两种验证器同时拒绝非法摘要和后缀；最终同HEAD正式CI继续取证。 根分支9f0245c7b对本轮受影响模块与真实审批导出回读统一验证274 passed/1 skipped（62.42s）；跳过项明确为缺客户原件，不计客户验收。",
-      "follow_up": "这是用户要求将3695集成后合入main所需的精确源码增长评审请求；提交后继续核对当前base/head/blob及正式CI。记录不是人工评审通过，后续同责变动继续归现役模块。",
+      "follow_up": "这是用户要求将3695集成后合入main所需的精确源码增长评审请求；提交后继续核对当前base/head/blob及正式CI。记录不是人工评审通过，后续同责变动继续归现役模块。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_spec_data/output_schemas.py": {
@@ -166,19 +166,19 @@
       "reason": "Pass the trusted task complexity and repository owner/tenant/Mod scope into existing account routing and freeze qualified fallback identities.",
       "boundary": "Only the existing agent_runtime entry point changes; explicit settings and recovered original task routes retain authority.",
       "validation": "Real SQLite gateway identity, paused start, duplicate request and frozen recovery cases pass in the 1923-case affected FHD scope. This record requests human architecture review; it is not approval.",
-      "follow_up": "Continue moving independent account policy out of the gateway while preserving authenticated admission before any paid qualification.",
+      "follow_up": "Continue moving independent account policy out of the gateway while preserving authenticated admission before any paid qualification. 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "c6b7021cc2924916c064e9adcea9fdd8313b6e8b",
-      "head_blob": "08ee4e37c98c3fcd3d7d5f5e7a8717ee666828e5",
+      "head_blob": "513273b01ea970db25c9dbab15833217793839fe",
       "before_lines": 1527,
-      "after_lines": 1652,
-      "reason": "保留A02原ReAct、预算、观察及核验收敛，在原入口的新模型请求之前恢复已准备迁移，并把显式失败替代纳入原层级反馈。 本记录是精确源码增长评审请求，不代表人工架构批准。",
+      "after_lines": 1689,
+      "reason": "保留A02原ReAct、预算、观察及核验收敛，在原入口的新模型请求之前恢复已准备迁移，并把显式失败替代纳入原层级反馈。 本记录是精确源码增长评审请求，不代表人工架构批准。 003群原生回归复现持久结果withheld与返回ready漂移；原发布事务先挂已核验结果再推导四维状态，consumer原SQL回执比较不放宽。",
       "boundary": "复用原SDK与原绑定生命周期；恢复不能新购模型请求、重置预算或重复派发已登记业务。",
       "validation": "af844ad 冻结候选的迁移/前向修复/检查点核心10模块246 passed、20 PostgreSQL skipped，78文件运行前后SHA-256一致；其他两批被SIGKILL中断，不计通过。实际隔离业务写入、失败历史保留及独立核验包含在通过范围；正式精确SHA CI、PostgreSQL与人工评审另验。",
-      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。",
+      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_tool_lifecycle.py": {
@@ -244,13 +244,13 @@
     "FHD/app/application/ai_group_chat_service.py": {
       "base_file": "FHD/app/application/ai_group_chat_service.py",
       "base_blob": "9b8a3c0922ec519b742f7dfc64a83d7f305d2d3e",
-      "head_blob": "4334464445fe3b0c9573b93943f9ad3508eec20c",
+      "head_blob": "79b36a18ce1758c1c30697db734d3d6ae7a3d8bd",
       "before_lines": 834,
-      "after_lines": 839,
-      "reason": "群聊沿原Runtime与原子任务恢复，结果只投影原run的执行、审批、核验与交付事实。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
+      "after_lines": 838,
+      "reason": "群聊沿原Runtime与原子任务恢复，结果只投影原run的执行、审批、核验与交付事实。 本记录是本次必要源码增长的评审请求，不代表架构批准。 003群工单读取原SQL合同任务及独立核验进度，外部CLI回执不能被群消息提升为业务完成。",
       "boundary": "群聊不持有第二执行循环，不将外部回复声明视为成功回执。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/dataset_rag/document_lifecycle.py": {
@@ -262,7 +262,7 @@
       "reason": "保留005对自动知识源更新的来源授权和原文档快照约束；净增26行（938→964）用于写前核对 source authority、版本及提交期 guard，防止观察期间撤权或文档并发修改后仍落旧结果。",
       "boundary": "继续使用原文档、chunk、向量索引与锁内提交链路；仅为同一文档写入增加来源授权和快照比较，不新建正文存储或来源账本。既有内容独立核验、租户隔离与失败回滚职责保留。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/dataset_rag_app_service.py": {
@@ -274,7 +274,7 @@
       "reason": "保留005的授权自动刷新薄接线；对原文档做深复制、重新取得来源授权并在提交前复核，未变正文也必须比较原快照。净增32行（2150→2182），批量扫描改为复用原有界来源刷新入口。",
       "boundary": "原知识库服务仍负责来源刷新和文档投影，source_sync复用同一存储及访问上下文；租户身份不能由扫描参数改写。总扫描限额、停止信号、请求预算和迟到写入栅栏不产生第二调度器或第二任务账本。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/elt/attendance_pipeline.py": {
@@ -466,7 +466,7 @@
       "reason": "外部开发员工接回原审批任务，保留原调用、加密中继及原会话流式回执。 本记录是本次必要源码增长的评审请求，不代表架构批准。",
       "boundary": "原外部执行原语保持；重读、超时和取消不派发新工具。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/tools/workflow_tools/excel_analysis.py": {
@@ -543,10 +543,10 @@
     },
     "FHD/app/domain/shared_services/tools_workflow_elt.py": {
       "base_file": "FHD/app/domain/shared_services/tools_workflow_elt.py",
-      "base_blob": "243f7d384f14c665b901478807c9a176ee683177",
-      "head_blob": "52ced26bb85639773c46fb82246e5dcab84bf680",
-      "before_lines": 2193,
-      "after_lines": 2194,
+      "base_blob": "52ced26bb85639773c46fb82246e5dcab84bf680",
+      "head_blob": "2bb056de4c7a129631ce2f534f90891d5051e85d",
+      "before_lines": 2194,
+      "after_lines": 2199,
       "reason": "原后端烟测的并发导入终结场景暴露：EltConflict 为既有业务冲突类型，但异常集合收紧后未在原终结边界接住。本次仅显式纳入该类型，复用原事务收尾路径，生产代码净增1行。 后续同一公开head的mypy拒绝异常tuple星号展开，等价改为tuple相加，捕获类型与生产行数均不变。",
       "boundary": "保持现役SQLAlchemy事务、原任务和执行证据归属；不恢复通用RuntimeError捕获，不重放未知或已部分写入的业务，不增加执行入口。",
       "validation": "原真实SQL并发终结回归未改断言，修前失败；修后五个相关原完整模块共454项通过、零跳过。正式公开集成head仍须通过原后端、覆盖率与mutation门禁，历史运行不替代最终CI。",
@@ -556,13 +556,13 @@
     "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
       "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
       "base_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
-      "head_blob": "c9866011c39b31c8c3350130b1f12c5d06171261",
+      "head_blob": "b31f2dcfbf0d2f40f7e578432ee0c1ce37a2624b",
       "before_lines": 900,
-      "after_lines": 911,
-      "reason": "原目标核验证据保留失败及替代成功，只对宿主修复关系绑定且原SQL证明未执行的来源排除重复效果冲突；其余原证据和拒绝逻辑不变。 本记录是精确源码增长评审请求，不代表人工架构批准。",
+      "after_lines": 913,
+      "reason": "原目标核验证据保留失败及替代成功，只对宿主修复关系绑定且原SQL证明未执行的来源排除重复效果冲突；其余原证据和拒绝逻辑不变。 本记录是精确源码增长评审请求，不代表人工架构批准。 003在原完整证据核验后限制业务完成资格；仅准确可重算的展示字段从摘要副本去除，原execution与修复来源始终保留。",
       "boundary": "调用已有execution_migration纯证据条件；不忽略未知/成功来源或跨run回执，独立目标核验仍是完成必要条件。",
       "validation": "af844ad 冻结候选的迁移/前向修复/检查点核心10模块246 passed、20 PostgreSQL skipped，78文件运行前后SHA-256一致；其他两批被SIGKILL中断，不计通过。实际隔离业务写入、失败历史保留及独立核验包含在通过范围；正式精确SHA CI、PostgreSQL与人工评审另验。",
-      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。",
+      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/fastapi_routes/ai_open.py": {
@@ -640,25 +640,25 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "12ae6fd186920ff1c31cd0d2606e57c9d18bfe81",
-      "head_blob": "e5582a41991b09444c7a2885772ab8c1643c6540",
+      "head_blob": "169691958e9b7627d69d0e4c12c48f418dcf95cd",
       "before_lines": 838,
-      "after_lines": 1220,
+      "after_lines": 1256,
       "reason": "原计划修订改为持久prepare/commit适配，原claim保留工具去重并校验修复来源，新repair不得借别的失败重放已成功操作；预算累计回原来源链。 本记录是精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "保留上游ToolStuckDetector和原授权、审批、租约、回执与SQL CAS；代次与到期在锁内复核，原已登记调用继续复用。",
       "validation": "af844ad 冻结候选的迁移/前向修复/检查点核心10模块246 passed、20 PostgreSQL skipped，78文件运行前后SHA-256一致；其他两批被SIGKILL中断，不计通过。实际隔离业务写入、失败历史保留及独立核验包含在通过范围；正式精确SHA CI、PostgreSQL与人工评审另验。",
-      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。",
+      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/model_gateway.py": {
       "base_file": "FHD/app/infrastructure/xiaox/model_gateway.py",
       "base_blob": "beff622ae4b51e4efc970fedc6138cc4f451e2e3",
-      "head_blob": "e6129180348e3cd209763f6074897ce6388cf50b",
+      "head_blob": "e45ef530e34919fd306774e8a6fe9a2e0c7b1d51",
       "before_lines": 1536,
-      "after_lines": 1939,
+      "after_lines": 1947,
       "reason": "在原模型请求组落实严格JSON、终止原因、SSE顺序/工具分片一致性、能力资格和物理尝试计量；未知响应先原请求对账，完成通知只在原执行结算提交后发布。 本登记仅为A02精确源码增长评审请求，不代表人工架构或推广批准。",
       "boundary": "原请求、原结算与原账号路径不变；未知模型费用不授权下一次调用。 仅已知文本的启发式预算；远端模板、媒体及密文的真实token成本仍UNVERIFIED。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/tools.py": {
@@ -754,7 +754,7 @@
       "reason": "保留005对stream.resync_required的原运行快照恢复；净增26行（1155→1181）用于隔离旧stream回调、去重事件并从权威快照重建当前会话轨迹，避免断线补传与迟到事件混入新会话。",
       "boundary": "复用现有AuthenticatedEventStream、agentRunsApi、当前会话身份和事件投影；重同步只观察原run，不提交业务任务。401/403继续停止观察，原客户端运行及执行账本不新增第二份事实源。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/frontend/src/composables/useVoiceCall.ts": {
@@ -934,7 +934,7 @@
       "reason": "009沿现有promptfoo/Retort能力训练链增加考试发现、已有执行面筛选及source/model/endpoint身份冻结；净增183行（1097→1280）。缺凭据或考试前提保持BLOCKED，训练自报分数不能替代独立原始证据。",
       "boundary": "复用既有promptfoo、SRT、语料文件锁、双臂结果封存及Retort审批；discover只选择已有考试面并限制候选和案例数量。封存重查模型配置和源码身份，不新增评分器、业务调度器或自动发布权。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/customer_service_orchestrator_merged.py": {
@@ -1030,7 +1030,7 @@
       "reason": "Carry explicit native response_format through the existing Chat DTO and billable call without changing legacy absent-format idempotency.",
       "boundary": "Validation delegates to the existing jsonschema component before payment; unsupported protocols/stream modes reject rather than silently downgrade.",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/llm_billed_chat.py": {
@@ -1042,7 +1042,7 @@
       "reason": "Preserve explicit structured-output format throughout the original billing, request-id and completion flow.",
       "boundary": "Reuse original wallet holds and SQL request records; schema changes conflict on the same request key and explicit formats use one upstream attempt.",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/llm_litellm_router.py": {
@@ -1054,7 +1054,7 @@
       "reason": "Bind Redis cooldown deployment identity to the actual provider/model/endpoint/credential and force explicit format calls to one attempt.",
       "boundary": "Reuse pinned LiteLLM Router and its existing Redis integration; stable HMAC identifiers do not expose credentials, ordinary calls retain prior retry policy.",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/market_auth_api_merged.py": {
@@ -1114,7 +1114,7 @@
       "reason": "009在原训练候选创建边界增加exam_identity.source_sha与请求source_sha一致性检查；净增5行（892→897），防止把不同源码上的考试封存归到当前候选。",
       "boundary": "只收紧既有Retort候选准入，继续使用原bundle、案例哈希、SQL及审批消费合同；缺或错绑考试身份不取得发布权，不为NN学习候选伪造审批，不新建候选账本。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/strategic_portfolio_runtime.py": {
@@ -1204,13 +1204,13 @@
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
       "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
       "base_blob": "a8cad611794af6c81209f1e63ec067c6d1360004",
-      "head_blob": "a2c3638751bd1ce11c8eed7d970feadc341aa3fc",
+      "head_blob": "dba5b2b04a99ecb4dbc67407bd0cda22a149ea54",
       "before_lines": 788,
-      "after_lines": 827,
+      "after_lines": 840,
       "reason": "原队列继续管理租约、CAS和恢复；迟到失败不能改写规范终态及原回执，纯结果投影已回归现有领域模块。 本登记仅为A02精确源码增长评审请求，不代表人工架构或推广批准。",
       "boundary": "复用原queue/run/task和SessionBook；任一写失败整体回滚，未决effect、旧lease、当前撤权不续派。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 003此前候选的对应记录（不替代本次合解后验证）：请原负责人按本条精确base/head blob审查002与#3809接缝及职责边界；沿既有主序列完成独立架构评审和最终提交必要CI，不以本登记、模型估计或本地通过替代批准及真实验收。 003集成现纳入#3809的99fc8fc6，精确比较基线为main32193320；本条blob已按当前候选重算，旧测试说明不自动适用于新候选。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_runtime/goal_verifier.py": {
@@ -1234,19 +1234,19 @@
       "reason": "006为原经营结果扫描增加可选 submit 回调，净增21行（787→808），使原任务独立读回进入现有Dispatcher的有界名额，单个阻塞读回不拖停同类候选；组合保留 #3809 的原任务/CAS合同。",
       "boundary": "只提交原run_id绑定的recover_terminal_outcome，默认同步入口兼容；原SQL观察令牌、经营结果和权限核验继续唯一。线程提交不创建业务任务、不复制账本、不替换仍存活的原操作。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_dispatcher.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_dispatcher.py",
       "base_blob": "35502159a7b08cc3ef6607c14c1c21df0f9742bc",
-      "head_blob": "2457b8ca4c1bb4ea2f4a256b90a7b650fa203ff9",
+      "head_blob": "a98d0fa32e0d126109331f05ecda1b69713df24f",
       "before_lines": 571,
-      "after_lines": 924,
+      "after_lines": 931,
       "reason": "原dispatcher的分类观察器分别有界运行，可取消操作共享单调截止时间，不可取消回调占用原槽，诊断和学习失败不阻塞其它恢复类别。 本登记仅为A02精确源码增长评审请求，不代表人工架构或推广批准。",
       "boundary": "业务派发、租约和任务账本仍归原执行内核；反馈与遥测只注册到同一 observer map，原诊断保持独立。每类扫描、读回名额、停止总预算和停止代次均有界，不另建调度器，不在活线程未结束时替换原操作。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_runtime/configuration.py": {
@@ -1258,7 +1258,7 @@
       "reason": "吸收原模型路由资格及丢失ACK对账；证书、请求身份与原证据摘要绑定，纯资格规则已归原policy，锁与持久配置仍归此模块。 本登记仅为A02精确源码增长评审请求，不代表人工架构或推广批准。",
       "boundary": "Keep the existing account setup lock, qualification files and signed routes; task candidate selection is extracted into model_routing and this module remains below 40000 bytes.",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_runtime/goal_verification_task.py": {
@@ -1277,7 +1277,7 @@
       "reason": "原模型回执对账冻结scope、endpoint与reconciled_response；将#3808有效原请求查询接入#3809现役原生调用账本，未知状态禁止盲重发。本登记仅请求精确源码增长评审。",
       "boundary": "只读取和校验原请求/回执，沿原SQL CAS保存核验结果及公开观测；不新增供应商回放、模型执行器、任务权威或预算系统。",
       "validation": "本轮范围合同、SQL/真实子进程恢复、模型协议、终态、层级和scope组合日志已分别保留；最终候选按不可变源码树及精确SHA运行联合回归和必要CI。阶段数量不相加，缺PG、真实供应商或完整依赖的用例仍未验，不以此登记代替真实验收。",
-      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。",
+      "follow_up": "请原负责人按可信main 322f1fab3a83d6f1309c237bfd794a2535f64590 与本条精确base/head blob复核职责、授权、事务及恢复边界；沿原主序列和独立架构评审执行，本登记不授予批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422",
       "base_file": "FHD/app/infrastructure/xiaox/receipt_projection.py",
       "base_blob": "2477dd15c622d8cf1fc65c6874f5ddea9c27a0f0",
@@ -1294,8 +1294,32 @@
       "reason": "在现有层级修订合同中增加显式replacements及来源继承：原失败历史不改写，原依赖解析到后继，权限、上下文、预算和资源沿原修复链只收窄。 本记录是精确源码增长评审请求，不代表人工架构批准。",
       "boundary": "沿Pydantic及原任务树纯域校验；不增加调度循环，不接受在途/未知/成功来源，不用计划完成替代独立目标核验。",
       "validation": "af844ad 冻结候选的迁移/前向修复/检查点核心10模块246 passed、20 PostgreSQL skipped，78文件运行前后SHA-256一致；其他两批被SIGKILL中断，不计通过。实际隔离业务写入、失败历史保留及独立核验包含在通过范围；正式精确SHA CI、PostgreSQL与人工评审另验。",
-      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。",
+      "follow_up": "请原负责人按main 9040851c28cd15bee32d57647ba0a6614590de36和本条精确base/head blob复核；继续原主序列及独立架构评审，登记本身不授予合并或推广批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。",
       "review_owner": "@42433422"
+    },
+    "FHD/app/application/agent_orchestrator/result_verification.py": {
+      "base_file": "FHD/app/application/agent_orchestrator/result_verification.py",
+      "base_blob": "23c2ace841f99a65d898764fb5ff9f2e1f874449",
+      "head_blob": "4576a0df26a88ccaa6c9a351d4ec2d2334ba6c2f",
+      "before_lines": 714,
+      "after_lines": 837,
+      "reason": "在原步骤核验入口区分任务受理与已核验业务交付，按原SQL员工任务和冻结合同回读真实结果，拒绝缓存成功或外层自然语言充当业务证据。",
+      "boundary": "沿用原独立读回、ToolCall与goal_verifier；只做验收作用域与原始身份适配，不新增验收执行器或结果事实源。",
+      "review_owner": "@42433422",
+      "validation": "003本地按实际合同、原SQL准入、权限、业务回执和恢复边界验证；最终范围联合回归及精确SHA的必要CI须另行核对，早期失败与环境未验保持原记录。",
+      "follow_up": "请原负责人按本条精确base/head blob独立复核职责、授权和恢复边界；保留主序列及原CI要求，本增长登记不是人工架构批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。"
+    },
+    "FHD/app/application/agent_orchestrator/run_lifecycle.py": {
+      "base_file": "FHD/app/application/agent_orchestrator/run_lifecycle.py",
+      "base_blob": "a55fdb5ff5547f6c3c31dc4c940178139db36208",
+      "head_blob": "a9bcad181211a06e6cc6f0763e00668f8723d293",
+      "before_lines": 582,
+      "after_lines": 925,
+      "reason": "在原控制命令和生命周期中保存有界父子取消遍历进度，恢复原合同与同任务下一attempt；真实历史及会话版本仍参与恢复授权。",
+      "boundary": "取消进度进入原AgentTaskCommand记录，现有dispatcher继续处理；控制CAS和原SQL父子关系保持唯一，不新增恢复队列或调度器。",
+      "review_owner": "@42433422",
+      "validation": "003本地按实际合同、原SQL准入、权限、业务回执和恢复边界验证；最终范围联合回归及精确SHA的必要CI须另行核对，早期失败与环境未验保持原记录。",
+      "follow_up": "请原负责人按本条精确base/head blob独立复核职责、授权和恢复边界；保留主序列及原CI要求，本增长登记不是人工架构批准。 本次003合解对照main c97818cf35a35f6f9c19f8931cfe06eb0889fe32及已纳入的#3809 053e75551e；以上身份字段对应当前源码，历史阶段测试不自动成为本候选通过证据。"
     }
   }
 }

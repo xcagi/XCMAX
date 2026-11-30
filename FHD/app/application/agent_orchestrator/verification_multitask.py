@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-from app.application.agent_orchestrator.verification_readback import _report
+from app.application.agent_orchestrator.verification_readback import _report, _scope_matches
 from app.application.employee_runtime.task_continuity import (
     SOURCE,
     _public_task,
@@ -479,6 +479,7 @@ def verify_canonical_employee_completion(
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
     from app.application.employee_runtime.agent import restore_xiaox_employee_gate
     from app.application.employee_runtime.task_continuity import CANONICAL_PROTOCOL, _project_run
+    from app.domain.task_lifecycle.results import verification_supports_business_completion
     from app.infrastructure.workspace import workspace_root
 
     source = "canonical_employee_run"
@@ -495,6 +496,77 @@ def verify_canonical_employee_completion(
     workspace = workspace_root()
     payload = employee_payload(step.params)
     operation = str(payload.get("continuity_action") or "start")
+    parent = repository.get(run.run_id)
+    if parent is None:
+        return _report("inconclusive", "employee_original_run_unavailable", source)
+    saved_step = next((row for row in parent.steps if row.step_id == step.step_id), None)
+    saved_call = latest_step_call(parent, saved_step) if saved_step is not None else None
+    if (
+        saved_step is None
+        or saved_call is None
+        or not _scope_matches(parent, step, call, context)
+        or any(
+            getattr(saved_step, key) != getattr(step, key)
+            for key in ("step_id", "node_id", "tool_id", "action", "params")
+        )
+        or any(
+            getattr(saved_call, key) != getattr(call, key)
+            for key in (
+                "call_id",
+                "step_id",
+                "node_id",
+                "tool_id",
+                "action",
+                "params",
+                "output",
+                "status",
+            )
+        )
+        or saved_step.output != saved_call.output
+        or saved_call.output != output
+        or not saved_call.metadata.get("verification_contract")
+        or saved_call.metadata.get("verification_contract")
+        != call.metadata.get("verification_contract")
+        or saved_call.metadata.get("verification_output_sha256") != canonical_hash(output)
+        or call.metadata.get("verification_output_sha256") != canonical_hash(output)
+    ):
+        return _report("failed", "employee_original_call_changed", source)
+    parent_plan = (parent.metadata.get("plan") or {}).get("metadata") or {}
+    assignment_task_id = ""
+    if parent_plan.get("assignment_protocol") == "employee.assignments.v1":
+        from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
+        from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+        assignment = (parent_plan.get("assignment_contracts") or {}).get(step.node_id) or {}
+        try:
+            contract = validate_subtask_binding(child, parent)
+        except SubtaskContractError:
+            return _report("failed", "employee_assignment_contract_changed", source)
+        if (
+            assignment.get("task_id") != step.node_id
+            or assignment.get("employee_id") != employee
+            or assignment.get("objective") != step.params.get("task")
+            or contract.task_id != step.node_id
+            or ((parent.metadata.get("child_results") or {}).get(child.run_id) or {}).get(
+                "contract_digest"
+            )
+            != contract.digest
+        ):
+            return _report("failed", "employee_assignment_contract_changed", source)
+        assignment_task_id = step.node_id
+    projected = _project_run(child, employee)
+    original_admission = False
+    if assignment_task_id and operation == "start" and data != projected:
+        # Original dispatch remains an immutable admission receipt after its
+        # child progresses. Only the same frozen SQL call may observe that child.
+        original_admission = bool(
+            data.get("execution_state") == "waiting_approval"
+            and data.get("business_success") is False
+            and all(
+                data.get(key) == projected.get(key)
+                for key in ("source", "employee_id", "task_id", "agent_run_id", "plan_id")
+            )
+        )
     if (
         binding.get("employee_continuity_protocol") != CANONICAL_PROTOCOL
         or binding.get("source") != SOURCE
@@ -521,7 +593,7 @@ def verify_canonical_employee_completion(
         or binding.get("workspace_sha256")
         != (call.metadata.get("verification_contract") or {}).get("workspace_sha256")
         or child.metadata.get("plan_sha256") != canonical_hash(plan)
-        or data != _project_run(child, employee)
+        or (data != projected and not original_admission)
     ):
         return _report("failed", "employee_original_scope_changed", source)
     if operation == "start":
@@ -562,7 +634,7 @@ def verify_canonical_employee_completion(
     actions, gate = restore_xiaox_employee_gate(employee, original)
     if actions != binding.get("runtime_allowed_actions"):
         return _report("inconclusive", "result_read_permission_unavailable", source)
-    if child.status != "completed" or data.get("business_success") is not True:
+    if child.status != "completed":
         from app.application.agent_orchestrator.run_audit_scope import child_result_state
 
         # Starting an original plan can finish admission while its separately
@@ -592,8 +664,24 @@ def verify_canonical_employee_completion(
             current_child_status="waiting_approval",
             admission_verified=True,
             business_effect_verified=False,
+            **({"assignment_task_id": assignment_task_id} if assignment_task_id else {}),
         )
+    if assignment_task_id:
+        from app.application.agent_orchestrator.run_audit_scope import (
+            _independently_verified_child,
+        )
+        from app.domain.task_lifecycle.subtask_contract import validate_contract_output
+
+        try:
+            validate_contract_output(contract, child.final_output)
+        except SubtaskContractError:
+            return _report("failed", "employee_assignment_output_changed", source)
+        if not _independently_verified_child(
+            copy.deepcopy(child), repository.get, contracted=True, require_business_completion=False
+        ):
+            return _report("inconclusive", "employee_original_receipt_unverified", source)
     checks = []
+    business_verified = True
     for original_step in child.steps:
         original_call = latest_step_call(child, original_step)
         current = {
@@ -618,9 +706,30 @@ def verify_canonical_employee_completion(
         )
         if checked.get("accepted") is not True:
             return _report("inconclusive", "employee_original_receipt_unverified", source)
+        business_verified = business_verified and verification_supports_business_completion(checked)
         checks.extend(checked["checks"])
     if not checks:
         return _report("inconclusive", "employee_original_receipt_unverified", source)
+    if not business_verified:
+        external_only = any(
+            check.get("source") == "super_employee_outbox"
+            or (check.get("evidence") or {}).get("completion_scope") == "external_tool_receipt"
+            for check in checks
+        )
+        report = _report(
+            "inconclusive",
+            "external_receipt_only" if external_only else "employee_business_result_unverified",
+            source,
+            task_id=child.run_id,
+            parent_run_id=str(original.get("parent_run_id") or ""),
+            employee_id=employee,
+            current_child_status="completed",
+            business_effect_verified=False,
+            external_receipt_verified=external_only,
+            scope="external_tool_receipt" if external_only else "original_execution_receipts",
+        )
+        report["checks"].extend(checks)
+        return report
     report = _report(
         "verified",
         "result_verified",
@@ -631,6 +740,11 @@ def verify_canonical_employee_completion(
         plan_sha256=child.metadata["plan_sha256"],
         business_effect_verified=True,
         scope="original_execution_receipts",
+        **(
+            {"assignment_task_id": assignment_task_id, "verified_delivery": projected}
+            if assignment_task_id
+            else {}
+        ),
     )
     report["checks"].extend(checks)
     return report

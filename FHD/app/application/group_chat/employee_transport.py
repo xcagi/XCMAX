@@ -15,6 +15,131 @@ from app.application.group_chat.protocols import (
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 
+def submit_super_employee_assignment(
+    employee_id: str, task: str, input_data: dict[str, Any], context: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Adapt a host-known employee to its original SQL external-tool child."""
+    from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.task_context import task_context_of
+    from app.application.super_employee.canonical import external_service, submit
+    from app.application.super_employee.profiles import (
+        CLAUDE_PROFILE,
+        CODEX_PROFILE,
+        CURSOR_PROFILE,
+        TRAE_PROFILE,
+    )
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    profile = next(
+        (
+            item
+            for item in (CODEX_PROFILE, CLAUDE_PROFILE, CURSOR_PROFILE, TRAE_PROFILE)
+            if item.employee_id == employee_id
+        ),
+        None,
+    )
+    if profile is None:
+        return None
+    parent = get_agent_run_repository().get(str(context.get("run_id") or ""))
+    step = (
+        next((row for row in parent.steps if row.step_id == context.get("step_id")), None)
+        if parent
+        else None
+    )
+    call = (
+        next(
+            (row for row in reversed(parent.tool_calls) if step and row.step_id == step.step_id),
+            None,
+        )
+        if parent
+        else None
+    )
+    if (
+        parent is None
+        or step is None
+        or call is None
+        or parent.status != "running"
+        or step.status != "running"
+        or call.status != "running"
+        or call.call_id != context.get("call_id")
+        or (call.step_id, call.node_id, call.tool_id, call.action, call.params)
+        != (step.step_id, step.node_id, step.tool_id, step.action, step.params)
+        or step.node_id != context.get("node_id")
+        or (step.tool_id, step.action) != ("employee", "execute")
+        or step.params.get("employee_id") != employee_id
+        or step.params.get("task") != task
+        or (step.params.get("input") or {}) != input_data
+        or str(parent.user_id) != str(context.get("user_id"))
+        or authorization_scope_hash(parent.metadata.get("runtime_context") or {})
+        != authorization_scope_hash(context)
+        # An approval scope may survive same-user session renewal. A running
+        # parent's call still belongs to its exact frozen authorization seal.
+        or any(
+            (parent.metadata.get("runtime_context") or {}).get(key) != context.get(key)
+            for key in ("_actor_authorization", "_mod_authorization", "_credential_authorization")
+        )
+    ):
+        return {
+            "success": False,
+            "error_code": "employee_parent_required",
+            "message": "超级员工派工缺少原持久父任务",
+        }
+    identity = task_context_of(parent)
+    trusted = dict(context)
+    trusted.pop("_tool_approval_scope", None)
+    trusted.update(
+        parent_run_id=parent.run_id,
+        parent_task_id=identity["task_id"],
+        root_run_id=identity["root_run_id"],
+        employee_id=employee_id,
+        request_id=canonical_digest([parent.run_id, step.node_id, employee_id]),
+        mode="task",
+        source="mobile_ai_group" if input_data.get("group_id") else "employee_runtime",
+    )
+    trusted.update(
+        {
+            key: copy.deepcopy(input_data[key])
+            for key in (
+                "group_id",
+                "group_name",
+                "work_order_id",
+                "original_task",
+                "assigned_task",
+                "assignment_focus",
+                "branch",
+                "branch_context",
+            )
+            if key in input_data
+        }
+    )
+    result = submit(
+        external_service(profile.tool_name),
+        user_id=int(parent.user_id),
+        message=task,
+        context=trusted,
+    )
+    state = str(result.get("execution_state") or "blocked")
+    completed = state == "completed" and result.get("success") is True
+    admitted = state in {"waiting_approval", "queued", "running"}
+    data = {
+        **result,
+        "employee_id": employee_id,
+        "status": "waiting_user" if state == "waiting_approval" else state,
+        "validation_scope": "canonical_agent_run",
+        "business_success": False,
+        "success": completed or admitted,
+    }
+    return {
+        "success": completed or admitted,
+        "employee_id": employee_id,
+        "data": data,
+        "execution_state": state,
+        "retryable": False,
+        "message": "超级员工原任务已登记；业务结果以独立验收为准",
+    }
+
+
 class EmployeeTransport:
     def __init__(
         self,

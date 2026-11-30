@@ -352,6 +352,29 @@ class EmployeeAgent:
                 maybe_continue_employee_task,
             )
 
+            if "assignments" in payload:
+                if (
+                    not isinstance(payload["assignments"], list)
+                    or scoped_workbook
+                    or is_interactive_chat_payload(payload)
+                    or is_collaboration_context_payload(payload)
+                    or trusted_context.get("_employee_assignment_plan") is True
+                    or continuity_requested(task, payload)
+                ):
+                    return {
+                        "success": False,
+                        "error_code": "employee_assignment_scope_denied",
+                        "message": "拆分提案不能与只读上下文、专用制表、续跑或已有拆分混用",
+                    }
+                from app.application.employee_runtime.orchestrator import EmployeeOrchestrator
+
+                return EmployeeOrchestrator().run_with_dependencies(
+                    employee_id,
+                    task,
+                    assignments=payload["assignments"],
+                    runtime_context=trusted_context,
+                )
+
             if not scoped_workbook and continuity_requested(task, payload):
                 from app.application.employee_runtime.agent_runner import (
                     _xiaox_employee_tool_scope,

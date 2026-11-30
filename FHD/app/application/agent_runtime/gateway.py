@@ -39,6 +39,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 )
 from app.domain.task_lifecycle.agent_runtime_results import base_runtime_result
 from app.domain.task_lifecycle.budget import apply_ai_budget_metadata
+from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 from app.infrastructure.llm.response_completion import required_model_capabilities
 from app.infrastructure.xiaox.binding import (
@@ -151,7 +152,15 @@ def _same_owner(
         key for key in _CONTEXT_COMPARISON if not ancestor or key not in _EMPLOYEE_CONTEXT
     )
     for key in fields:
-        if original.get(key) != incoming.get(key):
+        before, after = original.get(key), incoming.get(key)
+        matches = (
+            str(before) == str(after)
+            if key in {"user_id", "tenant_id"}
+            and type(before) in {str, int}
+            and type(after) in {str, int}
+            else before == after
+        )
+        if not matches:
             raise XiaoxBindingError("owner_changed", "原任务的身份、会话或员工范围已变化")
     merge_runtime_context(run, {key: incoming[key] for key in fields if key in incoming})
     _bound_actor(original)
@@ -164,7 +173,10 @@ def _same_owner(
             raise XiaoxBindingError("owner_changed", "原调用凭据无法核验") from exc
         if not credential_current:
             raise XiaoxBindingError("owner_changed", "原调用凭据已撤销、过期或授权范围已变化")
-    if error := continuation_conversation_error(run, original):
+    conversation = (
+        {**original, "history": incoming["history"]} if incoming.get("history") else original
+    )
+    if error := continuation_conversation_error(run, conversation):
         raise XiaoxBindingError("conversation_changed", error)
 
 
@@ -196,6 +208,9 @@ def _insert_parent(
 
     try:
         with repository.transaction() as db:
+            from app.application.agent_orchestrator.subtask_contract_sql import bind_new_subtask
+
+            bind_new_subtask(db, repository, run)
             record = AgentRunRecord(
                 run_id=run.run_id,
                 user_id=run.user_id,
@@ -351,6 +366,7 @@ async def run_runtime_task_async(
 
         mode = normalize_mode(context.get(CONTEXT_KEY))
         actions = _actions(allowed_actions)
+        employee_catalogue_bound = actions is not None
         repository = _repository or get_agent_run_repository()
         if not isinstance(repository, SQLAlchemyAgentRunRepository):
             raise XiaoxBindingError("durable_storage_required", "运行需要持久化任务仓储")
@@ -608,6 +624,7 @@ async def run_runtime_task_async(
                 ),
                 **{METADATA_KEY: mode},
                 runtime_allowed_actions=actions,
+                runtime_employee_catalogue_bound=employee_catalogue_bound,
                 _xiaox_system_prompt=system_prompt,
                 _xiaox_input_data=copy.deepcopy(input_data),
                 _xiaox_history=copy.deepcopy(history),
@@ -801,11 +818,16 @@ async def run_runtime_task_async(
             except RECOVERABLE_ERRORS:
                 pass  # Preserve cancellation; durable coordinator receipts remain authoritative.
         raise
-    except (AgentModAuthorizationError, RuntimePolicyError, XiaoxBindingError) as exc:
+    except (
+        AgentModAuthorizationError,
+        RuntimePolicyError,
+        XiaoxBindingError,
+        SubtaskContractError,
+    ) as exc:
         result = _failure(
             getattr(exc, "code", "runtime_policy_blocked"), str(exc), run_id=resolved_id
         )
-        if isinstance(exc, RuntimePolicyError) and not admitted:
+        if isinstance(exc, (RuntimePolicyError, SubtaskContractError)) and not admitted:
             result["execution_state"] = "blocked"
         if isinstance(exc, RuntimeSetupError):
             result.update(

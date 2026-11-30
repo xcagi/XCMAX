@@ -101,6 +101,7 @@ def trusted_runtime_context(raw: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "runtime_effective_model_route",
         "authorized_model_routes",
         "runtime_type",
+        "runtime_employee_catalogue_bound",
     ):
         context.pop(key, None)
     if "desktop_navigation" in context:

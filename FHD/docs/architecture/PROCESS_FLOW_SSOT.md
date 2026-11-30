@@ -2,7 +2,7 @@
 
 > **本文件为 XCMAX「工作流程 + 交付流程」的唯一真相源（SSOT）**，供 AGI 编排（Agent Orchestrator / Workflow Engine / NeuroBus 事件驱动）消费。
 > 本文件约束跨组件职责与迁移验收；账号授权、事件、版本和发布仍分别服从已登记领域的规范。实现现状以指定提交的源码与实际回执为证，文档不能覆盖运行事实。
-> 最后更新：2026-11-30（本轮 §2.1–2.2 执行入口、状态、回执与恢复收敛）· 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
+> 最后更新：2026-11-30（本轮 §2.1–2.2 执行入口、状态、回执与恢复收敛；§11 登记 003 子任务执行合同候选及未闭合项）· 登记：[SSOT_INDEX.md](../SSOT_INDEX.md)（领域 `process-flow`）。§2.2 保留集成候选的执行入口与回执契约，§2.3 保留企业认知候选；其他业务域未重新验收。§9 的 2026-11-21 源码核查基线为 [main@171418352d24667a7123b6556c55bad445ef3440](https://github.com/42433422/XCMAX/commit/171418352d24667a7123b6556c55bad445ef3440)，当时的开放候选身份见 §9.3。
 
 ---
 
@@ -33,6 +33,8 @@
 新聊天、语音/compat 聊天、员工对话与协作上下文、群聊模型回复、agent 型员工和自然语言 `/api/agent/runs` 共用 `agent_runtime.gateway` 与固定本地 Codex `0.171.0`。独立路由同时绑定已验收的请求别名、实际响应模型和网关协议；禁止故障转移与响应身份纳入资格，LiteLLM 路径逐次核对原始零重试/零换模计数，标准 Responses 不盲发非标准参数。新任务的配置或独立模型资格证缺失时明确阻断；已经持久化的计划、审批和澄清仍在原任务恢复。只读回复保留空工具范围；群聊子请求绑定已保存的原消息，不能以客户端字段扩权。
 
 宿主首次保存原请求、约束、授权附件及来源摘要，不先生成完整计划。Codex `0.171.0` 是唯一通用模型工具循环：发现能力、取得完整 ToolSpec 与 `schema_digest`、执行当前动作、观察原回执、继续或纠正。原 SQL 任务和 AgentOrchestrator 为动作登记子任务，审批绑定原参数与工具合同；正式业务图继续由 LangGraph 处理依赖、分支和检查点。通用 Planner、整图修复、执行前覆盖审核、员工/浏览器第二模型循环与 `execute_plan` 均已移除。
+
+003 候选让模型通过现役 `employee.execute` 的 `input.assignments` 提交结构化拆分；宿主校验后交给原 SQL 与 LangGraph 执行。同一员工可承担多个不同 task_id，依赖按任务引用，业务完成须读取原独立证据。能力边界、原审批和未闭合项见 §11；该入口不恢复已退役的 JSON 员工调度循环。
 
 A01 的外围入口只适配身份、输入和回执，不拥有独立重派循环。管理端员工只调用一次原适配器；开发 CLI 验收失败保留第一次输出与工作树，不自动再次执行。附件兼容入口只读取当前账号已授权工件的固定预览，文件语义与动作选择仍交同一 Runtime；新上传继续由原附件准入核对归属与内容摘要。
 
@@ -941,3 +943,140 @@ python -m pytest \
 可信 main 尚漏列 `checkpoint_bridge.py` 和 `response_completion.py`，原 CI 选集会明确拒绝；补充需经既有独立治理 PR #3836 正常合入 main，产品候选不能自授权。旧候选的 PostgreSQL 作业及其任何失败均保留原身份，修复后必须由新候选实际重跑。新类型收窄、治理记录或测试隔离改动不回写为上述旧候选已经验证了未来源码。
 
 随后显式收窄原修复来源的 `child_run_id` 字符串类型，迁移纯域与真实前向修复两模块 **64 passed，15.49 秒**，受测文件摘要一致；该模块原 mypy 配置检查通过，不关闭类型错误。旧 PG 作业的员工准入失败另定位为不同测试复用 tenant 7 的进程熔断状态：仅在原 `admin_employee` fixture 隔离测试状态，生产熔断和同例重放断言不变。按原顺序包含前序负控与全部原失败的 **47 项通过，37.73 秒**；实际请求、认证和 SQL 使用隔离 SQLite，员工传输仍是原明确夹具，真实 PG 必须由新 CI 重跑。这两段与前述结果有重叠，不相加成全套总数。
+
+## 14. 003 子任务执行合同：候选实现与验收边界
+
+### 14.1 基线与唯一执行链
+
+本轮以 [main `6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc`](https://github.com/xcagi/XCMAX/tree/6c3ab14903fe52d2f63c265352b3d6ca2a8e36dc) 和 [#3809 候选 `654e06268910c11e99ea452c68bc1a5a942418be`](https://github.com/xcagi/XCMAX/tree/654e06268910c11e99ea452c68bc1a5a942418be) 为施工基线，补充此前 48 项设计的实际接线与回归证据。§10 保留其当时的审计身份。本节记录当前集成候选，不表示已合入 main、已部署或已完成真实企业考试；最终身份与测试结果以该集成 PR 的精确提交、CI 和运行回执为准。
+
+集成保留 #3809 后续层级、身份和受信范围修复，继续合解至 `053e75551e1e6079158ccf7624699211eacabebb` 与 main `c97818cf35a35f6f9c19f8931cfe06eb0889fe32`。§11–13 的层级拆分、A02、观察、模型预算和执行迁移仍走原主干；本节只登记003增量。目标树节点与执行 task/run 分别绑定；合同原目标摘要不随正常层级执行进度变化，完成证据另核对当前层级摘要。合解后的精确候选需重新验证接缝，之前提交的测试不自动继承。
+
+执行继续使用 Codex SDK；正式依赖与检查点继续使用原 LangGraph；合同复用 Pydantic 和 JSON Schema；合同、修订、父子关联及可信回执进入现有 SQLAlchemy `AgentTask/AgentRun` 账本。原 `AgentToolExecutor`、审批和工具幂等账本负责动作，`goal_verifier` 与原业务读回决定验收，Redis、预算与 OpenTelemetry 沿用现有入口。此次增加的是这些组件之间的合同适配，没有新增独立 Runtime、调度器、执行器或任务事实源。
+
+模型拆分提案只描述目标、输入、依赖、能力要求、交付 Schema 和验收条件。宿主生成 task/run/parent/root、员工及 owner/tenant/Mod 绑定，冻结内容摘要，在同一原 SQL 发布事务中登记子任务与父关联。模型不能通过提案指定新的授权身份。所需能力必须属于当前所选员工已核定的动作；每代 native grant 受冻结 `allowed_actions` 限制，恢复保留原员工范围而不能扩大任务权限。注册表中其余动作自动进入禁项，现役工具权限与审批仍是授权依据。
+
+交付封套与业务交付分别校验：native 使用原 SDK `output_schema`，验证原 `xiaox_result.output` 内的 JSON；PlanGraph 验证原 `node_outputs`。外层额外添加 `report` 字段不能证明业务交付。父任务读取同一子 run、原 call 摘要、模型结算、业务事实和独立目标报告；缓存快照、`completed` 字符串及员工自报成功均不构成可信完成。
+
+新 SQL 子任务在创建、排队恢复、执行前和已接入的业务事务提交边界校验合同。历史 JSON 连续任务仅保留只读查询与审计。历史 SQL 子任务只有在原身份、计划、授权和未发生执行的事实均满足迁移条件时，才能沿原事务取得首版合同；已执行或结果未知的旧任务保留原证据并先对账，普通 `save` 不能伪造迁移或修订。
+
+群聊工作派发复用原 `EmployeeOrchestrator` 形成一个父 PlanGraph；原工单身份绑定同一 SQL task/run。任务、父子关联和执行队列在原事务中同时发布，只有原 dispatcher 执行与恢复。群消息、旧执行回调和员工自填工作报告均不能替代原 SQL 验收。 群超级员工派发同时比较原父任务的权限摘要与完整授权凭据；相同权限摘要的新会话不得借用旧运行任务的步骤身份。原生员工的完成读取原 parent step/call、子合同、业务回执和目标报告；原步骤动作、调用身份、冻结验收契约、输出或摘要被替换时拒绝旧成功结果。超级员工 CLI/outbox 的完成仅证明外部调用回执，不能自动提升为独立业务目标完成。 合解后群原生正例复现持久化前状态投影与返回投影不一致，现原发布事务先挂载同份已核验结果再推导四维状态；父任务仍精确比较原SQL业务封套，未忽略交付状态。
+
+共享纯资格规则 `verification_supports_business_completion` 在原身份、合同、call、输出及证据摘要校验之后使用，覆盖父结果、native回执、目标证据、群交付、员工目录、观察和成功反馈；它不替代原独立核验。限定外部/准入回执及混合证据不能产生业务成功。原只读动作通过精确宿主输出Schema报告可保持完成，但不冒充独立写结果；真实财务行读回和原文件内容摘要继续作为各自范围的证据。
+
+同任务续办使用合同 `relation=continuation`，保留 task_id，严格接续已停止的前一 attempt；重新派发读取原 run。父取消进度保存在原控制命令中，现有 dispatcher 按有界批次继续遍历原父子关系，进程重启不能丢掉未传播的取消；已被新控制命令取代的旧取消不能覆盖原状态。原 worker 的租约只能传到宿主当前派发的步骤，逐级核对 SQL 合同、反向关联和原队列代际，不能凭同 owner 或调用参数借用父租约。
+
+集成同时处理原层级上下文的宿主 task/workspace 自动补值与真正会话的区别，保留会话版本、原 SQL 身份和历史完整性检查；定时任务只接受原调度器生成的非聊天身份。工作簿只读风险策略在冻结计划前归一化；native 验收预算按实际准入期限首次冻结，后续恢复不能通过较大配置重新扩额。
+
+### 14.2 48 项逐项证据索引
+
+状态口径：🟢 表示本候选在所列源码和本地场景中已有较完整实现；🟠 表示部分接入并明确保留缺口；🔴 表示明确缺失；⚪ 表示对应验收证据不足。状态不代表全入口覆盖率、生产成功率或成熟度分。下表测试文件均位于 `tests/test_application/`，协议测试例外位于 `tests/test_domain/`。
+
+主要源码为 [领域合同](../../app/domain/task_lifecycle/subtask_contract.py)、[宿主准备与执行门禁](../../app/application/agent_orchestrator/subtask_contracts.py)、[SQL 准入与保存约束](../../app/application/agent_orchestrator/subtask_contract_sql.py)、[受信澄清修订](../../app/application/agent_orchestrator/subtask_contract_revisions.py)、[员工拆分适配](../../app/application/employee_runtime/orchestrator.py)、[子任务证据投影](../../app/application/agent_orchestrator/run_audit_scope.py)、[原 canonical 子任务读回](../../app/application/agent_orchestrator/verification_multitask.py) 与 [写事务门禁](../../app/application/agent_orchestrator/business_write_guard.py)。
+
+#### A. 统一子任务合同协议
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.01 | 统一子任务合同模型 | 🟠 | `SubtaskContract` 接入原 SQL、计划和 native 子任务入口；`test_subtask_contract_admission.py`、`test_subtask_contract_native.py`。尚未据此宣称所有部署入口覆盖率 100%。 |
+| 003.02 | 统一任务身份 | 🟢 | 宿主生成并校验 task/run/parent/root；原 SQL 同事务发布双向关联；`test_subtask_contract_admission.py` 的继承、孙任务及重开仓储场景。 |
+| 003.03 | 分离任务与员工身份 | 🟢 | `assignment_task_ids` 与 employee_id 独立，同一员工多个节点和独立子 run；`test_subtask_contract_planning.py`、`test_subtask_contract_admission.py`。 |
+| 003.04 | 自动生成合同 | 🟠 | 模型可提交 `input.assignments`，宿主自动转换并冻结；`test_subtask_contract_planning.py`。真实模型在企业复杂目标上的拆分质量仍需 T01/T10。 |
+| 003.05 | 合同自动校验 | 🟢 | 严格类型、有限 JSON、Schema、本地引用、身份、动作及预算边界自动拒绝；`test_subtask_contract.py`、`test_subtask_contract_admission.py`。远端 Schema 引用不自动获取。 |
+| 003.06 | 合同版本与冻结 | 🟢 | 摘要链、原合同历史和原澄清 CAS 修订；普通保存不能修改或删除合同；`test_subtask_contract.py`、`test_subtask_contract_admission.py`。修订只开放已核准的原答复变化。 |
+
+#### B. 目标与执行边界
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.07 | 子任务目标定义 | 🟠 | 完整保留 objective、验收条件和父目标摘要；协议/拆分测试覆盖字段。领域目标是否充分可测量仍依赖提案和原目标核验，未取得真实模型质量证据。 |
+| 003.08 | 父任务目标继承 | 🟠 | 当前父目标及祖先目标、受信答复变化会阻断旧合同；`test_subtask_contract_admission.py`。摘要绑定不等于自动证明任意自然语言子目标均获父目标授权。 |
+| 003.09 | 自动识别执行范围 | 🟠 | 保留提案 `in_scope/out_of_scope`，宿主补充身份、工作区与工具范围；`test_subtask_contract_native.py` 覆盖大目录。任意业务职责边界的语义识别待验。 |
+| 003.10 | 禁止事项自动生成 | 🟠 | 从现役 ToolSpec 目录生成未授权动作禁项，沿原风险与审批门禁；native 能力负控和 `test_subtask_contract_write_fence.py`。跨外部系统的全部高风险副作用仍须真实考试。 |
+| 003.11 | 目标变更治理 | 🟠 | 原 owner 澄清可安全修订，父/祖先目标变化自动使旧合同失效；准入测试覆盖。任意新目标的受影响合同计算、自动重新规划及重新授权尚未闭合。 |
+| 003.12 | 自适应任务规模 | 🟢 | 提案支持 1–256 个独立任务，无至少三个任务或三个员工限制；`test_subtask_contract_planning.py` 覆盖 1、2、9、256。256 是有界输入上限，真实规模选择质量归 T01。 |
+
+#### C. 输入输出与交付合同
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.13 | 结构化输入协议 | 🟠 | 冻结输入、Schema 与原 ToolSpec 参数校验，引用按原节点解析；协议及准入测试。默认合同输入 Schema 仍为通用对象，领域专用输入约束依赖具体 ToolSpec/提案。 |
+| 003.14 | 输入来源绑定 | 🟠 | 父目标、宿主输入摘要、原 task/call 和既有附件来源可回查；准入、native 测试。未新增覆盖所有文件和外部数据库的统一来源登记器。 |
+| 003.15 | 输入自动准备 | 🟠 | 原上下文、员工依赖和 `param_references` 准备已知输入；`test_subtask_contract_planning.py`。任意外部资料自动收集仍依赖现役能力与模型提案。 |
+| 003.16 | 结构化输出协议 | 🟠 | 封套与 `delivery_schema` 分离，native JSON/原节点输出独立校验；`test_subtask_contract_delivery.py`。未声明业务 Schema 的通用任务保留原封套合同，不能等同所有业务输出均已结构化。 |
+| 003.17 | 交付物自动登记 | 🟠 | 沿用原 artifact 身份、文件摘要和业务记录 ID，不新增制品事实源；原 artifact 回归及 native 证据测试。任意外部制品的登记覆盖待验。 |
+| 003.18 | 输出自动映射 | 🟠 | 任务引用转换为宿主 task_id，下游只消费原独立核验的 `verified_delivery`；`test_subtask_contract_planning.py`、`test_subtask_contract_assignment_completion.py`。未声明引用的任意语义映射仍需模型给出。 |
+
+#### D. 执行者与授权合同
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.19 | 所需能力自动识别 | 🟠 | 提案 `required_capabilities` 必须属于当前所选员工实际动作；`test_subtask_contract_native.py` 覆盖不存在、越权和未绑定范围。任务能力推导质量尚未通过真实模型考试。 |
+| 003.20 | 执行者自动匹配 | 🟠 | 注册 employee.list/query 复用当前安装与权限目录，提供原员工动作交集、同 owner/tenant/Mod 的有界 SQL 负载及历史独立验收事实；按原 task.active_run_id 去重，缺样本或队列不可读保持 unknown/partial。事实供模型选择，未新增匹配器或信誉账本；员工原子容量槽仍未闭合。 |
+| 003.21 | 执行者身份绑定 | 🟢 | 原员工包、actor/tenant/Mod 与 frozen employee_id 校验，禁止借用其他员工或主体；准入、native 和生命周期负控。 |
+| 003.22 | 最小权限自动配置 | 🟠 | 声明所需动作后，合同与每代 native grant 自动收窄，恢复不得扩大；`test_subtask_contract_native.py`。未声明能力时沿用原合法范围，尚非任意任务语义上的最小授权证明。 |
+| 003.23 | 上下文与工作区隔离 | 🟠 | 冻结原工作区与受信运行上下文，子进程另恢复宿主子任务范围；`test_subtask_contract_write_fence.py`。不能据此宣称所有并行员工均具有独立文件系统沙箱。 |
+| 003.24 | 动态授权与撤权 | 🟠 | 派发前及已接入的 SQL 写事务提交前重新校验当前控制、目标、身份、步骤与租约；`test_subtask_contract_write_fence.py` 覆盖撤权和回滚。外部业务提交窗口仍需逐能力真实验收。 |
+
+#### E. 依赖与资源合同
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.25 | 统一依赖身份 | 🟢 | `dependency_task_ids` 和 LangGraph 节点引用宿主 task_id，同员工多任务不混同；协议/拆分测试。 |
+| 003.26 | 依赖合同预检 | 🟢 | 缺失、自依赖、循环、重复身份和非法引用在执行前拒绝；`test_subtask_contract.py`、`test_subtask_contract_planning.py`。 |
+| 003.27 | 前置验收门禁 | 🟢 | assignment 的 canonical `task_admission` 不得释放依赖；写任务待审批时后项保持未执行，原写验收后才进入后项自身审批；`test_subtask_contract_assignment_completion.py`。 |
+| 003.28 | 预算自动继承 | 🟢 | 原父 SQL 锁下校验兄弟总额，native 原预留只计一次，未知效果不释放预算；`test_subtask_contract_admission.py` 的并发、零额和未知回执场景。生产 PostgreSQL 并发另行验收。 |
+| 003.29 | 资源自动配置 | 🟠 | 复用原模型选路、预算、Redis 速率限制、dispatcher 与工具容量闸门。未形成按员工容量/可靠性自动分配算力的完整机制，进程内并发不冒充全局配额。 |
+| 003.30 | 截止时间与预算调整 | 🟠 | 合同继承截止时间与预算，native 首次验收预留按实际准入时限冻结；超限在原门禁阻断，恢复不得扩额；准入/native/群入口回归。自动申请扩容和跨任务资源再分配尚未闭合。 |
+
+#### F. 生命周期与恢复合同
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.31 | 统一生命周期状态机 | 🟢 | 使用原 Run/queue 状态机、四维投影及控制命令，无合同专用调度状态库；生命周期、准入与原恢复回归。 |
+| 003.32 | 子任务幂等派发 | 🟢 | 重复派发读取原 SQL run/call，父子发布失败同事务回滚；`test_subtask_contract_admission.py`、`test_employee_handoff_durability.py`。 |
+| 003.33 | 检查点自动保存 | 🟠 | 原 LangGraph 检查点、SQL call、模型结算和幂等账本保留执行事实；原故障注入及 native 测试。长时真实进程/远端业务断点覆盖仍待生产考试。 |
+| 003.34 | 子任务自动恢复 | 🟠 | 仓储重开保留原身份/合同，native 通过原控制命令恢复，原事实核验后复用原 graph；生命周期、native、assignment completion 测试。部署级重启和网络故障待验。 |
+| 003.35 | 父子取消传播 | 🟢 | 只遍历原登记子 run/native call，同 owner/tenant/Mod 与反向合同绑定；原控制命令保存有界遍历游标，原 dispatcher 自动继续未完成传播，原任务续办也受取消约束；`test_subtask_contract_lifecycle.py`。未知效果继续对账，旧命令不得覆盖新控制。 |
+| 003.36 | 执行者故障接管 | 🟠 | 复用原 lease/handoff，未知原效果先对账，禁止新 worker 重放；准入、写门禁、handoff durability 测试。按真实员工故障自动选择替代执行者仍依赖 003.20。 |
+
+#### G. 独立验收与结果合同
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.37 | 自动生成验收条件 | 🟠 | 保留提案条件，并冻结结构、原事实与父目标核验要求；协议/拆分测试。任意业务的可测量验收规则生成质量仍须真实模型评估。 |
+| 003.38 | 输出结构独立核验 | 🟢 | Schema、摘要、原 call 与最终投影分别核对；伪造外层 report、错误字段和未绑定摘要拒绝；delivery、native、生命周期测试。 |
+| 003.39 | 业务结果独立核验 | 🟢 | 沿原业务读回和 `goal_verifier` 验证原事实，模型结算/报告不能凭自报替代；native、生命周期和 assignment completion 覆盖原回执、契约及摘要替换后拒绝。外部 CLI 回执本身不等于任意业务目标已通过。 |
+| 003.40 | 交付物完整性核验 | 🟠 | 沿原 artifact identity/bytes/hash 核验及输出绑定，保留未知缺件；原 artifact 与 native 测试。全部外部制品类型和交付渠道仍需逐项验收。 |
+| 003.41 | 验收失败自动修复 | 🟠 | 原 SDK 目标修复保留同 run 与已发生效果；`test_subtask_contract_delivery.py` 覆盖同任务修复。无法确认副作用时保持对账，未实现任意业务失败的自动修复。 |
+| 003.42 | 父任务独立目标验收 | 🟠 | 必要子任务完成证据与原父 `goal_verifier` 分别校验；拆分、native 及原目标核验回归。完整跨企业目标覆盖尚无 T10 实证。 |
+
+#### H. 自动化集成与真实验收
+
+| 编号 | 建设项 | 状态 | 当前证据与未闭合项 |
+|---|---|---|---|
+| 003.43 | 合同能力自动发现 | 🟠 | 复用现役 ToolSpec 与注册 employee.execute Schema 自动发现动作和提案；大目录/native/拆分测试。启动后实际安装组合仍需集成环境核对。 |
+| 003.44 | 合同服务自动配置 | 🟠 | 宿主按原父任务、当前员工范围、工作区、预算与原 gateway 配置生成合同，缺合法绑定拒绝；准入/native 测试。不自动编造缺失的凭据、资格或授权。 |
+| 003.45 | 全入口自动激活 | 🟠 | `start_run`、`start_run_from_plan`、SQL publish、native gateway、群派工及执行门禁共同强制新子任务合同；后台派工使用原子 SQL 队列准入，群文字报告不能释放任务；准入、群入口、写门禁及迁移测试。全部署入口与覆盖分母尚未独立认证。 |
+| 003.46 | 旧合同与入口迁移 | 🟠 | 历史 JSON 只读，未执行的旧 SQL 子任务经受限原事务迁移，普通保存拒绝伪造；`test_subtask_contract_migration.py`、原 continuity 回归。已执行/未知旧任务仍须原证据核对。 |
+| 003.47 | 合同全链路可观测性 | 🟠 | 原 Run 事件记录冻结、准入、修订、父子身份和摘要，执行与核验沿原 telemetry；准入/生命周期测试。完整跨进程 OTel 导出、关联与告警未取得部署证据。 |
+| 003.48 | 真实业务与故障验收 | ⚪ | 本轮有下表本地真实组件与故障注入证据，尚未取得同一已合入/已部署 SHA 的 T01–T10 企业现场考试。 |
+
+### 14.3 T01–T10：本地组件证据与真实考试
+
+本地测试复用真实 SQLite、SQLAlchemy、原审批/幂等账本、LangGraph、注册业务工具与独立读回。native 场景使用本地模型/SDK transport fixture；部分员工包配置与时钟/故障点受控注入。它们不能证明真实模型拆分质量、供应商网络、生产 PostgreSQL、跨宿主接管或企业端到端成熟度。累计测试数量、完整命令与 CI 身份由最终集成记录汇总，本节不累加中间轮次。
+
+| 考试 | 本地证据入口及实际边界 | 真实企业环境待考核 |
+|---|---|---|
+| T01 不同规模自主拆解 | `test_subtask_contract_planning.py` 校验 1/2/9/256 项提案及依赖；提案为合成输入，原工具 Schema 实际暴露给模型。 | 真实模型对不同规模目标自主决定任务数、内容和验收条件。 |
+| T02 同员工多任务 | planning/admission/lifecycle 测试使用同 employee_id 的不同 task_id、原 SQL run 及作用域。 | 同员工并发企业工作负载、独立上下文和交付互不污染。 |
+| T03 多员工依赖与并行 | planning 测试核对任务引用；admission 测试并发兄弟预算；assignment completion 使用真实写后读链。 | 多员工真实任务协作、并行容量和死锁/饥饿指标。 |
+| T04 执行中撤权 | `test_subtask_contract_write_fence.py` 在实际库存事务前/提交时注入取消、祖先暂停、撤权、目标/步骤变化及租约失效，检查回滚；含独立进程范围恢复。 | 企业身份源撤权传播延迟、远端业务提交窗口和实际部署拓扑。 |
+| T05 执行中进程崩溃 | 原 worker 故障注入、`test_employee_handoff_durability.py` 与原 SQL 重开恢复；提交前后证据保留。 | 真实 worker/主机强杀、重启及网络分区后的原任务连续性。 |
+| T06 重复派发 | admission 读取原 run/call；assignment completion 保留原写 call，后续核验/恢复只新增必要读；原幂等账本为真实隔离 SQL。 | 真实跨节点重复投递和业务系统返回丢失下的副作用计数。 |
+| T07 虚报成功 | native/lifecycle/delivery/assignment completion 注入假成功、损坏摘要、未结算模型、缺原 call、假外层 report 和原业务行变更，要求拒绝。 | 真实模型误报及复杂外部业务交付的独立验收。 |
+| T08 父目标变化 | admission 覆盖受信澄清 CAS 修订及父/祖先目标变化阻断；普通保存不能绕过。 | 任意企业目标变化后受影响任务自动重新规划、重新授权和恢复。 |
+| T09 执行者失联接管 | 原 lease/handoff 与未知效果拒绝重放；admission/write fence/handoff durability 提供局部证据。 | 真实员工服务失联后按容量/可靠性选替代者并完成原业务对账。 |
+| T10 企业闭环 | 原 SQLite 客户写入→独立核验→原 graph 恢复→后项自身审批→真实客户读取；群入口贯通原队列、原生员工、客户 SQL 与目标核验。CLI/outbox 链路单列为外部回执证据，不计企业业务目标完成。 | 同一部署 SHA、真实模型/身份/外部系统的完整企业业务从拆分到正式交付。 |
+
+本轮仍须关闭统一员工可靠性选择、任意父目标变化后的安全重新规划、部署级恢复与真实企业考试。没有同一运行身份的原始证据时，不登记合同覆盖率 100%、未核验误报/重复副作用全局为零、48 项全部完成或 960/999 成熟度。正式交付继续服从 §9.4 的精确提交、CI、主干合入和部署核对要求。

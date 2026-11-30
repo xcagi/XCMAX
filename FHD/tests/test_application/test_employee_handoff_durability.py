@@ -720,36 +720,19 @@ def test_sealed_actor_mod_scope_is_preserved_and_revocation_rechecked(
     assert len(fresh.list_task_runs(user_id="11", task_id=handoff_env.context["task_id"])) == 2
 
 
-_CRASH_HANDOFF = r"""
-import json, os, sys
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
-from app.application.agent_orchestrator import tool_permission
-from app.application import customer_app_service
-from app.application.employee_runtime import handoff_commit
-
-factory = sessionmaker(bind=create_engine(sys.argv[1]), expire_on_commit=False)
-customer_app_service.get_customers_session = factory
-handoff_commit.get_agent_run_repository = lambda: SQLAlchemyAgentRunRepository(session_factory=factory)
-AgentToolExecutor.execute_with_deadline = lambda self, step, *, runtime_context, deadline_monotonic: self.execute(step, runtime_context=runtime_context)
-def crash(*args, **kwargs):
-    os._exit(91)
-if sys.argv[5] == "before_parent_receipt":
-    tool_permission.attach_child_result = crash
-else:
-    handoff_commit.finish_idempotent_replay = crash
-handoff_commit.commit_registered_handoff(json.loads(sys.argv[3]), sys.argv[2], json.loads(sys.argv[4]))
-raise AssertionError("handoff did not reach crash boundary")
-"""
-
-
 @pytest.mark.parametrize(
-    "phase,verified", [("before_parent_receipt", False), ("before_claim_receipt", True)]
+    "phase,damage",
+    [
+        ("before_parent_receipt", None),
+        ("before_claim_receipt", None),
+        ("before_parent_receipt", "missing_call"),
+        ("before_parent_receipt", "call_digest"),
+        ("before_parent_receipt", "invalid_schema"),
+        ("before_parent_receipt", "unbound_summary"),
+    ],
 )
 def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
-    handoff_env, monkeypatch, phase, verified
+    handoff_env, monkeypatch, phase, damage
 ):
     import json
     import os
@@ -758,6 +741,7 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
     from pathlib import Path
 
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+    from tests.fixtures.employee_execution_faults import HANDOFF_CRASH_PROGRAM
 
     env = {
         **os.environ,
@@ -769,7 +753,7 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
         [
             sys.executable,
             "-c",
-            _CRASH_HANDOFF,
+            HANDOFF_CRASH_PROGRAM,
             str(handoff_env.factory.kw["bind"].url),
             str(handoff_env.workspace),
             json.dumps(handoff_env.body),
@@ -788,16 +772,41 @@ def test_process_exit_recovers_only_persisted_receipts_without_reexecution(
     assert len(before) == 2
     child = next(run for run in before if run.metadata.get("plan"))
     assert child.status == "completed", (child.error, crashed.stderr[-2500:])
+    assert child.metadata["subtask_contract"]["relation"] == "handoff"
+    if phase == "before_parent_receipt":
+        parent = fresh.get(child.metadata["runtime_context"]["parent_run_id"])
+        # The original SQL admission persists this link before the worker runs.
+        assert parent.metadata["child_results"][child.run_id]["status"] == "queued"
+    if damage:
+        from app.db.models.agent import AgentRunRecord
+
+        # Simulate damaged original storage, without using a whole-run save to
+        # bypass the production contract and receipt immutability checks.
+        with handoff_env.factory.begin() as db:
+            record = db.get(AgentRunRecord, child.run_id)
+            payload = json.loads(record.payload_json)
+            if damage == "missing_call":
+                payload["tool_calls"] = []
+            elif damage == "call_digest":
+                payload["tool_calls"][0]["metadata"]["verification_output_sha256"] = "0" * 64
+            elif damage == "invalid_schema":
+                payload["final_output"]["node_outputs"] = {}
+            else:
+                payload["final_output"]["node_outputs"]["handoff-work"]["data"] = [
+                    {"id": 99999, "unit_name": "unverified customer"}
+                ]
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("replayed an interrupted handoff")
 
     monkeypatch.setattr(AgentOrchestrator, "start_employee_handoff", forbidden)
+    monkeypatch.setattr(AgentToolExecutor, "execute", forbidden)
     drop_process_idempotency_memory()
     result = _commit(handoff_env)
-    assert result["success"] is verified, result
+    assert result["success"] is (damage is None), result
     assert result["child_run_id"] == child.run_id
-    if not verified:
+    if damage:
         assert result["outcome"] == "unknown" and result["reconciliation_required"] is True
     assert _commit(handoff_env) == result
     assert {

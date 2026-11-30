@@ -391,6 +391,56 @@ def test_employee_agent_swallowed_timeout_cannot_trigger_second_effect(
     assert effect.read_text() == "effect\n"
 
 
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "none",
+        "source",
+        "plan",
+        "occurrence",
+        "employee",
+        "session",
+        "history",
+        "saved_history",
+        "incoming_history",
+        "native_history",
+        "revision",
+    ],
+)
+def test_cron_task_correlation_preserves_actual_conversation_fence(canonical_cron, changed):
+    import copy
+
+    from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
+
+    case = canonical_cron
+    original = case.invoke()["result"]
+    run = copy.deepcopy(case.repository.get(original["run_id"]))
+    run.metadata["checkpoint"] = {"original": True}
+    context = copy.deepcopy(run.metadata["runtime_context"])
+    if changed == "source":
+        run.metadata["plan"]["metadata"]["source"] = "caller"
+    elif changed == "plan":
+        run.plan_id = "other-plan"
+    elif changed == "occurrence":
+        run.metadata["cron_occurrence"]["scheduled_for"] = "2026-11-30"
+    elif changed == "employee":
+        run.metadata["cron_occurrence"]["employee_id"] = "another-employee"
+    elif changed == "session":
+        context["session_id"] = context["conversation_id"] = "actual-conversation"
+    elif changed == "history":
+        run.metadata["plan"]["nodes"][0]["tool_id"] = "conversation_history"
+    elif changed == "saved_history":
+        run.metadata["runtime_context"]["history"] = [{"role": "user", "content": "saved"}]
+    elif changed == "incoming_history":
+        context["history"] = [{"role": "user", "content": "incoming"}]
+    elif changed == "native_history":
+        run.metadata["_xiaox_history"] = [{"role": "user", "content": "native"}]
+    elif changed == "revision":
+        context["_conversation_revision"] = -1
+    error = continuation_conversation_error(run, context)
+    assert bool(error) is (changed != "none")
+
+
 @pytest.mark.parametrize("execution", [None, {"outcome": "not_executed", "committed": True}])
 @pytest.mark.parametrize("message", ["execution failed", "宿主未配置模型"])
 def test_failed_receipt_without_no_effect_proof_is_held(

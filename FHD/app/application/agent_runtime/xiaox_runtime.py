@@ -864,8 +864,11 @@ async def run_xiaox_agent(
                     run_state_dimensions,
                 )
 
-                result["state_dimensions"] = run_state_dimensions(run)
+                # Phase projection must read this same verified result, not the
+                # previous turn's envelope. The original SQL publication guard
+                # still controls the final commit and released output.
                 run.final_output["xiaox_result"] = copy.deepcopy(result)
+                result["state_dimensions"] = run_state_dimensions(run)
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True
                     run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
@@ -900,6 +903,19 @@ async def run_xiaox_agent(
                     generation=generation,
                     credential_current=credential_current,
                 )
+                if denied is None and run.metadata.get("subtask_contract"):
+                    from app.domain.task_lifecycle.subtask_contract import (
+                        SubtaskContractError,
+                        validate_contract_output,
+                    )
+
+                    try:
+                        validate_contract_output(
+                            run.metadata["subtask_contract"],
+                            {**run.final_output, "xiaox_result": result},
+                        )
+                    except SubtaskContractError as exc:
+                        denied = XiaoxBindingError(exc.code, str(exc))
                 if denied is None:
                     return
                 status = (
@@ -916,6 +932,8 @@ async def run_xiaox_agent(
                 run.metadata.update(
                     runtime_failure_stage="control"
                     if denied.code in {"cancelled", "paused"}
+                    else "verification"
+                    if denied.code.startswith("contract_")
                     else "authorization",
                     runtime_failure_kind=denied.code,
                     runtime_failure_reason=str(denied),
@@ -1070,6 +1088,8 @@ async def run_xiaox_agent(
                 binding = resume_pending_plan_migration(recovery_bridge, current)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+
             # A control command can arrive after the answer was committed but
             # before this continuation is admitted. Recheck the original grant.
             store._validate_current(_run, metadata, generation)
@@ -1085,8 +1105,6 @@ async def run_xiaox_agent(
                     "原任务续跑已就绪",
                     {"generation": generation},
                 )
-            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
-
             now = time.time()
             # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
             reserve = initialize_verification_budget(
@@ -1094,7 +1112,10 @@ async def run_xiaox_agent(
                 metadata,
                 context_window=config.context_window,
                 max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
-                total_seconds=limit,
+                # A nested tool may admit less time than the runtime setting.
+                # Freeze review inside that actual envelope; saved reserves do
+                # not reset when this same task resumes.
+                total_seconds=timeout,
             )
             ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
             metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)
@@ -1284,7 +1305,18 @@ async def run_xiaox_agent(
                         ),
                     )
                     result["session_messages"] = [{"role": "user", "content": task}]
-                    action_schema = None
+                    delivery_schema = None
+                    if frozen := binding.run.metadata.get("subtask_contract"):
+                        from app.domain.task_lifecycle.subtask_contract import validate_contract
+
+                        contract = validate_contract(frozen)
+                        if contract.delivery_kind == "node_outputs":
+                            raise XiaoxBindingError(
+                                "subtask_delivery_kind_invalid", "原生执行不能冒充节点图交付"
+                            )
+                        if contract.delivery_kind == "json_text":
+                            delivery_schema = copy.deepcopy(contract.delivery_schema)
+                    action_schema = delivery_schema
                     structured_plan = (
                         binding.run.metadata["runtime_goal_contract"]["scope"].get(
                             "plan_delivery_version"
@@ -1292,6 +1324,11 @@ async def run_xiaox_agent(
                         == 1
                     )
                     if structured_plan:
+                        if delivery_schema is not None:
+                            raise XiaoxBindingError(
+                                "subtask_delivery_schema_conflict",
+                                "方案渲染协议与原子任务 JSON 交付协议冲突",
+                            )
                         from app.application.agent_runtime.plan_delivery import (
                             plan_delivery_schema,
                             render_action_plan,
@@ -1325,7 +1362,7 @@ async def run_xiaox_agent(
                             stream = active.stream_turn(
                                 None, goal_feedback=goal_feedback, output_schema=action_schema
                             )
-                        elif structured_plan:
+                        elif action_schema is not None:
                             stream = active.stream_turn(text, output_schema=action_schema)
                         else:
                             stream = active.stream_turn(text)
@@ -1580,7 +1617,7 @@ async def run_xiaox_agent(
                             ensure_ascii=False,
                         )
                         if not structured_plan:
-                            action_schema = None
+                            action_schema = delivery_schema
                     else:
                         raise XiaoxBindingError(
                             "react_repair_budget_exhausted", "原任务修复轮次预算已耗尽，未确认完成"

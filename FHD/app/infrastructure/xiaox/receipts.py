@@ -26,6 +26,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
+    verification_supports_business_completion,
 )
 from app.infrastructure.xiaox.binding import (
     XiaoxBinding,
@@ -312,6 +313,13 @@ def read_call_receipt(
         or (child.metadata.get("task_context") or {}).get("task_id") != call["child_task_id"]
     ):
         raise XiaoxBindingError("owner_changed", "业务回执不属于当前运行范围")
+    if child.metadata.get("subtask_contract"):
+        from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
+
+        try:
+            validate_subtask_binding(child, binding.run)
+        except ValueError as exc:
+            raise XiaoxBindingError("evidence_mismatch", "原子任务合同与回执不一致") from exc
     # Unknown outcomes still belong to one frozen operation. Validate before
     # reading costs or projecting any payload, including interrupted receipts.
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
@@ -398,11 +406,26 @@ def read_call_receipt(
         and verification["accepted"]
         and all(_verified_step(child, step, latest.get(step.step_id)) for step in completed_steps)
     )
+    if verified and child.metadata.get("subtask_contract"):
+        from app.application.agent_orchestrator.run_audit_scope import _independently_verified_child
+        from app.domain.task_lifecycle.subtask_contract import validate_contract_output
+
+        try:
+            validate_contract_output(child.metadata["subtask_contract"], child.final_output)
+            verified = _independently_verified_child(
+                copy.deepcopy(child),
+                store.repository.get,
+                contracted=True,
+                require_business_completion=False,
+            )
+        except ValueError:
+            verified = False
     status = child.status
     if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
         status = "running"
     if status == "completed" and not verified:
         status = "failed"
+    business_verified = verified and verification_supports_business_completion(verification)
     execution = _failed_execution_receipt(child, step, latest.get(step.step_id))
     approval_card = None
     clarification = None
@@ -448,15 +471,29 @@ def read_call_receipt(
             if waiting
             else None
         )
-    message = str(child.error or ("业务回执已核验" if verified else "业务任务尚未完成"))
+    message = str(
+        child.error
+        or (
+            "业务回执已核验"
+            if business_verified
+            else "原执行回执已核验，业务目标尚未独立核验"
+            if verified
+            else "业务任务尚未完成"
+        )
+    )
     if execution is not None:
         message = _failed_step_detail(child) or message
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 
     return {
         "state_dimensions": run_state_dimensions(child),
-        "success": verified,
-        "verified": verified,
+        "success": business_verified,
+        "verified": business_verified,
+        **(
+            {"execution_receipt_verified": True, "business_effect_verified": False}
+            if verified and not business_verified
+            else {}
+        ),
         "status": status,
         "run_id": child.run_id,
         "task_id": call["child_task_id"],
@@ -469,7 +506,7 @@ def read_call_receipt(
         "clarification": clarification,
         "retryable": False,
         "reconciliation_required": False,
-        "definitive_failure": status == "failed" and execution is not None,
+        **({"definitive_failure": True} if status == "failed" and execution is not None else {}),
         **({"execution": execution} if execution is not None else {}),
         "message": message,
         "tool_calls": [_safe_output(record.to_dict()) for record in latest.values()],

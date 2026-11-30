@@ -331,6 +331,19 @@ def recover_abandoned_goal_verification(
             result["artifacts"] = [artifact.to_dict() for artifact in run.artifacts] + files
             if files:
                 result["output_artifacts"] = files
+            if run.metadata.get("subtask_contract"):
+                from app.domain.task_lifecycle.subtask_contract import (
+                    SubtaskContractError,
+                    validate_contract_output,
+                )
+
+                try:
+                    validate_contract_output(
+                        run.metadata["subtask_contract"],
+                        {**run.final_output, "xiaox_result": result},
+                    )
+                except SubtaskContractError as exc:
+                    raise XiaoxBindingError(exc.code, str(exc)) from exc
             result["session_messages"] = [{"role": "assistant", "content": result["output"]}]
             current["runtime_status"] = "completed"
             current["close_reason"] = "completed"

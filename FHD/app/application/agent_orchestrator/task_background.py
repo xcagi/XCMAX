@@ -317,7 +317,7 @@ class BackgroundTaskExecutionMixin:
         *,
         recovered: bool = False,
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
+        run = getattr(self._repo, "get_for_execution", self._repo.get)(run_id)
         if run is None:
             return None
         if requires_retry_reconciliation(run):

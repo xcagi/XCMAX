@@ -28,11 +28,12 @@ def make_binding(
     run.metadata["runtime_context"] = {**actor.context, **context}
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 
-    run.metadata["runtime_completion_mode"] = completion_mode
+    run.metadata.update(runtime_type="xiaox", runtime_completion_mode=completion_mode)
+    run = repository.save(run)
     if goal_bound:
         contract = build_goal_contract(run)
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    repository.save(run)
+        repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)
     store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60))
@@ -461,17 +462,27 @@ def test_native_ancestor_controls_revoke_child_callback_authority(trusted_actor,
     parent = AgentRun(user_id=str(actor.user_id), message="native parent", status="running")
     parent.metadata["runtime_context"] = actor.context
     repository.save(parent)
-    store, _, grant = make_binding(actor, parent_run_id=parent.run_id)
+    store, child, grant = make_binding(actor, parent_run_id=parent.run_id)
+    assert store.authenticate(grant.mcp_token).run_id == child.run_id
     repository.request_task_control(parent.run_id, action, requested_by=parent.user_id)
     with pytest.raises(XiaoxBindingError) as error:
         store.authenticate(grant.mcp_token)
-    assert error.value.code == ("cancelled" if action == "cancel" else "paused")
+    assert error.value.code == "subtask_parent_stopped"
+    assert repository.latest_task_control(parent.run_id).action == action
+    assert store.get(child.run_id).metadata["calls"] == {}
 
 
 def test_missing_ancestor_cannot_create_a_runtime_grant(trusted_actor):
-    with pytest.raises(XiaoxBindingError) as error:
-        make_binding(trusted_actor(), parent_run_id="missing-native-parent")
-    assert error.value.code == "owner_changed"
+    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+    actor = trusted_actor()
+    with pytest.raises(SubtaskContractError) as error:
+        make_binding(actor, parent_run_id="missing-native-parent")
+    assert error.value.code == "subtask_parent_unavailable"
+    with actor.factory() as db:
+        assert db.query(AgentRunRecord).count() == 0
+        assert db.query(AgentTaskRecord).count() == 0
 
 
 @pytest.mark.parametrize("prefix", ["codex_", "xiaox_"])

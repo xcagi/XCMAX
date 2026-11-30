@@ -411,6 +411,11 @@ def verify_independent_result(
     employee_canonical = action == ("employee", "execute") and canonical_employee_request(
         step.params
     )
+    employee_assignments = (
+        action == ("employee", "execute")
+        and isinstance(step.params.get("input"), dict)
+        and "assignments" in step.params["input"]
+    )
     office_stage = action == ("excel_import", "office_stage")
     template_mutation = step.tool_id == "document_template" and step.action in {
         "create",
@@ -461,6 +466,8 @@ def verify_independent_result(
         or surface_action
         or employee_admission
         or employee_canonical
+        or bool(employee)
+        or employee_assignments
         or elt_preview
         or employee_completion
         or office_stage
@@ -514,6 +521,12 @@ def verify_independent_result(
             )
 
             return verify_surface_result(run, step, call, output, context)
+        if employee_assignments:
+            from app.application.employee_runtime.orchestrator import verify_assignment_completion
+
+            return verify_assignment_completion(run, step, call, context, output=output) or _report(
+                "inconclusive", "employee_assignment_unverified", "employee_assignment_run"
+            )
         if workbook_write:
             from app.application.agent_orchestrator.verification_workbook import verify_workbook
 
@@ -530,6 +543,18 @@ def verify_independent_result(
             )
 
             return verify_employee_completion(run, step, call, output, context, employee)
+        if employee:
+            from app.application.agent_orchestrator.subtask_contracts import (
+                verify_native_employee_completion,
+            )
+            from app.application.agent_orchestrator.verification_cognition import (
+                verify_super_employee_completion,
+            )
+
+            for reader in (verify_super_employee_completion, verify_native_employee_completion):
+                report = reader(run, step, call, output, context)
+                if report is not None:
+                    return report
         if employee_admission:
             return _employee_admission(run, step, call, output, context)
         if office_stage:

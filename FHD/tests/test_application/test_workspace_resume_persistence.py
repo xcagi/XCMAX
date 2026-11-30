@@ -9,6 +9,10 @@ from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.application.agent_orchestrator.run_repository import (
+    get_agent_run_repository,
+    set_agent_run_repository_for_tests,
+)
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.employee_runtime.task_continuity import ledger_path
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
@@ -42,7 +46,10 @@ def test_sqlite_legacy_run_resume_uses_server_workspace(
         )
     )
     monkeypatch.setenv("XCAGI_MODS_ROOT", str(mods))
-    engine = create_engine(f"sqlite:///{tmp_path / 'runs.sqlite'}")
+    # The isolated employee worker reopens the host SQL ledger from DATABASE_URL;
+    # its parent task must share that database with the real actor/session rows.
+    engine = actor.factory.kw["bind"]
+    database_url = str(engine.url)
     factory = sessionmaker(bind=engine)
     repository = SQLAlchemyAgentRunRepository(session_factory=factory)
     run = AgentRun(
@@ -93,13 +100,15 @@ def test_sqlite_legacy_run_resume_uses_server_workspace(
     provision_native_checkpoint_schema(engine)
     engine.dispose()
     # Reopen the database: this is not a reference to a previously mutated run.
-    fresh_engine = create_engine(f"sqlite:///{tmp_path / 'runs.sqlite'}")
+    fresh_engine = create_engine(database_url)
     fresh = SQLAlchemyAgentRunRepository(
         session_factory=sessionmaker(bind=fresh_engine), auto_create=False
     )
     stored = fresh.get(run.run_id)
     assert stored.metadata["runtime_context"]["workspace_root"] == str(outside)
     assert stored.steps[0].params["_runtime_context"]["workspace_root"] == str(outside)
+    previous = get_agent_run_repository()
+    set_agent_run_repository_for_tests(fresh)
     try:
         finished = AgentOrchestrator(repository=fresh).continue_run(
             run.run_id, approved_by="17", runtime_context={"workspace_root": str(outside)}
@@ -125,4 +134,5 @@ def test_sqlite_legacy_run_resume_uses_server_workspace(
         )
         assert finished.metadata["runtime_context"]["workspace_root"] == str(outside)
     finally:
+        set_agent_run_repository_for_tests(previous)
         fresh_engine.dispose()

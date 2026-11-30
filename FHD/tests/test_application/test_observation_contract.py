@@ -132,6 +132,45 @@ def test_unverified_or_unfinished_receipts_never_become_success(output, expected
     assert observed["business_effect_verified"] is False
 
 
+@pytest.mark.parametrize(
+    "limited", [None, "external_tool_receipt", "task_admission", "super_employee_outbox"]
+)
+def test_mixed_scope_observation_preserves_execution_without_promoting_business(
+    monkeypatch, limited
+):
+    from tests.fixtures.result_verification import _passed
+
+    run, step, call = finished_run()
+    evidence = _passed()
+    evidence["checks"][0]["evidence"]["business_effect_verified"] = True
+    if limited:
+        lower = copy.deepcopy(evidence["checks"][0])
+        lower["check_id"] = "original-limited-receipt"
+        if limited == "super_employee_outbox":
+            lower["source"] = limited
+        else:
+            lower["evidence"]["scope"] = limited
+        evidence["checks"].append(lower)
+    # These synthetic reports cover the observer's scope predicate. The source
+    # receipt/digests still pass through the original host verifier machinery.
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_: copy.deepcopy(evidence),
+    )
+    assert (
+        verify_step_result(run=run, step=step, call=call, context=run.metadata["runtime_context"])[
+            "accepted"
+        ]
+        is True
+    )
+    original = copy.deepcopy(call.to_dict())
+    observed = record_tool_observation(run, step, tool_call=call, success=True)
+    assert observed["status"] == "completed" and observed["success"] is True
+    assert observed["business_effect_verified"] is (limited is None)
+    assert call.to_dict() == original
+    assert recover_tool_observations(run) == 0
+
+
 @pytest.mark.parametrize("tamper", ["run", "digest", "scope", "report", "step"])
 def test_tampered_evidence_is_not_recovered_or_promoted(tamper):
     run, step, call = finished_run()

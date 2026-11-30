@@ -202,6 +202,30 @@ class StepExecution:
             if blocked or not preview_resume:
                 return
             continuation = prior
+        from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
+        from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+        try:
+            check_subtask_execution(
+                run, self.repository.get, action=f"{step.tool_id}.{step.action}"
+            )
+        except SubtaskContractError as exc:
+            step.status = "failed"
+            run.status = "blocked"
+            step.error = run.error = str(exc)
+            step.output = {
+                "success": False,
+                "error_code": exc.code,
+                "retryable": False,
+                "execution_status": "not_started",
+                "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+                "message": str(exc),
+            }
+            run.add_event(
+                "task.contract_blocked", str(exc), {"step_id": step.step_id, "error_code": exc.code}
+            )
+            self.repository.save(run)
+            return
         started = time.perf_counter()
         step.attempt_count += 1
         step.status = "running"
@@ -550,6 +574,9 @@ class StepExecution:
                 from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
                 try:
+                    from app.application.agent_orchestrator.business_write_guard import (
+                        subtask_write_scope,
+                    )
                     from app.application.agent_orchestrator.tool_executor import (
                         execute_with_tool_deadline,
                     )
@@ -557,17 +584,18 @@ class StepExecution:
                         tool_timeout_seconds,
                     )
 
-                    output = execute_with_tool_deadline(
-                        self.executor,
-                        step,
-                        runtime_context=ctx,
-                        timeout_seconds=tool_timeout_seconds(
-                            step.tool_id,
-                            step.action,
-                            dict(step.params or {}),
-                            float(getattr(spec, "timeout_seconds", 0) or 0),
-                        ),
-                    )
+                    with subtask_write_scope(self.repository, run, step=step):
+                        output = execute_with_tool_deadline(
+                            self.executor,
+                            step,
+                            runtime_context=ctx,
+                            timeout_seconds=tool_timeout_seconds(
+                                step.tool_id,
+                                step.action,
+                                dict(step.params or {}),
+                                float(getattr(spec, "timeout_seconds", 0) or 0),
+                            ),
+                        )
                 except (EltCheckpointWorkerExited, WorkerLeaseLost):
                     raise
                 except BOUNDARY_ERRORS as exc:
@@ -600,6 +628,21 @@ class StepExecution:
         if step_verification_blocked(run, step):
             run.status = "blocked"
             run.error = "执行已返回，独立结果核验尚未通过；请核验原结果，勿重复执行业务"
+            recovery = run.metadata.get("recovery") or {}
+            if pending_execution_receipt(call.output) and recovery.get("state") in {
+                None,
+                "result_pending",
+            }:
+                # A known child admission is an observable original receipt.
+                # Record its pending cause before returning to the graph so a
+                # later bound readback can settle it without clearing unknown effects.
+                run.metadata["non_retryable"] = True
+                run.metadata["recovery"] = {
+                    **recovery,
+                    "state": "result_pending",
+                    "error_code": str(report.get("code") or "result_verification_required"),
+                    "step_ids": sorted({*(recovery.get("step_ids") or []), step.step_id}),
+                }
         run.add_event(
             "verification." + str(report.get("status") or "inconclusive"),
             "独立结果核验" if report.get("status") != "not_required" else "只读输出契约检查",

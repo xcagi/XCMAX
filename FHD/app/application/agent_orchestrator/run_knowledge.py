@@ -36,7 +36,10 @@ class RunKnowledge:
                 agent_runtime_hooks_enabled,
                 remember_run_outcome,
             )
-            from app.domain.task_lifecycle.results import execution_result_error
+            from app.domain.task_lifecycle.results import (
+                execution_result_error,
+                verification_supports_business_completion,
+            )
 
             if not agent_runtime_hooks_enabled():
                 return
@@ -50,7 +53,7 @@ class RunKnowledge:
                 or (
                     completed
                     and (
-                        report.get("accepted") is not True
+                        not verification_supports_business_completion(report)
                         or execution_result_error(run.final_output)
                     )
                 )

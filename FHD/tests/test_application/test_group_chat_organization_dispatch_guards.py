@@ -84,11 +84,17 @@ async def test_explicit_multi_employee_mentions_select_only_named_members():
 async def test_duplicate_members_never_repeat_work_dispatch_side_effect():
     dispatched = []
 
-    async def execute(**kwargs):
-        dispatched.append(kwargs["member"]["employee_id"])
-        return {"status": "queued", "success": True, "summary": "已接单"}
+    async def execute(order, *, sender_name):
+        dispatched.extend(row["employee_id"] for row in order["payload"]["assignments"])
+        return [{"status": "queued", "success": False, "summary": "已接单"} for _ in dispatched]
 
-    component = WorkDispatch(None, execute, lambda **kwargs: kwargs)
+    from app.application.group_chat.protocols import MessageStore
+
+    component = WorkDispatch(
+        MessageStore(lambda: [], lambda rows: None, lambda rows: None, lambda uid: {}),
+        lambda **kwargs: kwargs,
+    )
+    component._submit_contract_plan = execute
     messages, reports = await component.dispatch_work(
         group={"id": "g1"},
         members=[_members()[0], _members()[0], _members()[1]],

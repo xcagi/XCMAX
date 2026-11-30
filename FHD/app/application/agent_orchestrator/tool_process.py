@@ -401,12 +401,16 @@ def _worker(
     surface_claim=None,
     monitored_memory=False,
     invocation_ceiling: float = math.inf,
+    subtask_scope=None,
     *,
     initialize=True,
     retain=False,
     browser=False,
 ):
-    from app.application.agent_orchestrator.business_write_guard import restore_worker_claim
+    from app.application.agent_orchestrator.business_write_guard import (
+        restore_subtask_write_scope,
+        restore_worker_claim,
+    )
     from app.application.agent_orchestrator.run_models import agent_step_from_dict
     from app.application.agent_orchestrator.tool_timeouts import (
         ELT_FILE_PHASES,
@@ -510,6 +514,7 @@ def _worker(
             restore_catalog_claim(catalog_claim),
             restore_worker_claim(elt_claim, elt_step_id=step.step_id if elt_claim else ""),
             restore_worker_claim(surface_claim),
+            restore_subtask_write_scope(subtask_scope),
             invocation_deadline(min(deadline, invocation_ceiling)) as budget,
             llm_client_factory_scope(restore_llm_scope) if llm_scope is not None else nullcontext(),
             _worker_stream(stream_connection) as finish_stream,
@@ -839,6 +844,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
         }
     from app.application.agent_orchestrator.business_write_guard import (
         capture_elt_worker_claim,
+        capture_subtask_write_scope,
         capture_worker_claim,
     )
     from app.application.agent_orchestrator.catalog_product_worker import (
@@ -896,6 +902,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             surface_claim,
             memory_limit is not None,
             invocation_ceiling,
+            capture_subtask_write_scope(),
         ),
         (control_out, sender),
     )

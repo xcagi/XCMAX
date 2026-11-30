@@ -118,6 +118,39 @@ def test_changed_verification_evidence_cannot_teach_success(monkeypatch, remembe
     assert run.events[-1].data["reason"] == "result_not_verified"
 
 
+@pytest.mark.parametrize(
+    "scope", ["external_tool_receipt", "task_admission", "super_employee_outbox"]
+)
+def test_accepted_limited_receipt_cannot_teach_business_success(monkeypatch, remember, scope):
+    run = verified_run(monkeypatch)
+    # This unit fixture supplies a limited report through the original verifier;
+    # it is not evidence that a real external business action was completed.
+    limited = _passed()
+    if scope == "super_employee_outbox":
+        limited["checks"][0]["source"] = scope
+    else:
+        limited["checks"][0]["evidence"]["completion_scope"] = scope
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_: copy.deepcopy(limited),
+    )
+    assert (
+        verify_step_result(
+            run=run,
+            step=run.steps[0],
+            call=run.tool_calls[0],
+            context=run.metadata["runtime_context"],
+        )["accepted"]
+        is True
+    )
+    repository = InMemoryAgentRunRepository()
+    repository.save(run)
+    RunKnowledge(repository).remember_run_outcome_for(run)
+    assert run.status == repository.get(run.run_id).status == "completed"
+    assert not remember
+    assert run.events[-1].data["reason"] == "result_not_verified"
+
+
 def test_timed_out_never_becomes_failure_memory(monkeypatch, remember):
     run = verified_run(monkeypatch)
     run.status, run.error = "timed_out", "worker connection lost"

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -16,6 +18,36 @@ from tests.test_application.test_agent_task_admission import (
 from tests.test_application.test_xiaox_binding import make_binding
 
 SCHEMA = "a" * 64
+
+
+def native_descendant(actor, parent):
+    """Freeze the host child identity before its native goal and original grant."""
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.task_context import task_context_of
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
+
+    repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
+    task = task_context_of(parent)
+    run = AgentRun(user_id=str(actor.user_id), message="查询并生成报告", status="running")
+    run.metadata.update(
+        runtime_type="xiaox",
+        runtime_completion_mode="auto",
+        runtime_allowed_actions=["sales.query"],
+        runtime_context={
+            **actor.context,
+            "parent_run_id": parent.run_id,
+            "parent_task_id": task["task_id"],
+            "root_run_id": task["root_run_id"],
+        },
+    )
+    run = repository.save(run)
+    goal = build_goal_contract(run)
+    run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
+    repository.save(run)
+    store = XiaoxBindingStore(repository)
+    grant = store.create(run.run_id, allowed_actions=["sales.query"])
+    store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60))
+    return store, run, grant
 
 
 @pytest.fixture
@@ -329,9 +361,7 @@ def test_employee_descendant_cannot_create_a_second_root_hierarchy(hierarchy_act
     actor = hierarchy_actor
     store, root, root_grant = make_binding(actor)
     revise(store, root, root_grant, revision(node()))
-    child_store, child, child_grant = make_binding(
-        actor, parent_run_id=root.run_id, root_run_id=root.run_id
-    )
+    child_store, child, child_grant = native_descendant(actor, root)
     with pytest.raises(XiaoxBindingError) as error:
         revise(child_store, child, child_grant, revision(node("subtree")))
     assert error.value.code == "hierarchy_owned_by_ancestor"
@@ -340,13 +370,23 @@ def test_employee_descendant_cannot_create_a_second_root_hierarchy(hierarchy_act
 
 
 def test_descendant_without_declared_root_cannot_publish_or_claim_root(hierarchy_actor):
+    from app.db.models.agent import AgentRunRecord
+
     store, root, _root_grant = make_binding(hierarchy_actor)
-    child_store, child, child_grant = make_binding(hierarchy_actor, parent_run_id=root.run_id)
+    child_store, child, child_grant = native_descendant(hierarchy_actor, root)
+    # Admission now derives missing root identity from the original parent.
+    # Corrupt that persisted identity explicitly to retain the original negative
+    # case, without bypassing contract creation for ordinary descendants.
+    corrupted = child_store.get(child.run_id).run
+    corrupted.metadata["runtime_context"].pop("root_run_id")
+    corrupted.metadata["task_context"].pop("root_run_id")
+    with hierarchy_actor.factory.begin() as db:
+        db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(corrupted.to_dict())
     before_root = store.get(root.run_id).run.to_dict()
     before_child = child_store.get(child.run_id).run.to_dict()
     with pytest.raises(XiaoxBindingError) as error:
         revise(child_store, child, child_grant, revision(node("subtree")))
-    assert error.value.code == "owner_changed"
+    assert error.value.code == "subtask_binding_changed"
     assert store.get(root.run_id).run.to_dict() == before_root
     assert child_store.get(child.run_id).run.to_dict() == before_child
     assert "runtime_hierarchy_owner_run_id" not in store.get(root.run_id).run.metadata
@@ -357,9 +397,7 @@ def test_nested_plan_ownership_is_atomic_and_not_reusable_by_sibling(hierarchy_a
     actor = hierarchy_actor
     store, root, root_grant = make_binding(actor)
     before = store.repository.get(root.run_id)
-    child_store, child, child_grant = make_binding(
-        actor, parent_run_id=root.run_id, root_run_id=root.run_id
-    )
+    child_store, child, child_grant = native_descendant(actor, root)
     with pytest.raises(XiaoxBindingError):
         revise(child_store, child, child_grant, revision(node("one"), node("one")))
     assert store.get(root.run_id).run.metadata.get("runtime_hierarchy_owner_run_id") is None
@@ -370,9 +408,7 @@ def test_nested_plan_ownership_is_atomic_and_not_reusable_by_sibling(hierarchy_a
     with pytest.raises(XiaoxBindingError) as error:
         revise(store, root, root_grant, revision(node("competing")))
     assert error.value.code == "hierarchy_owned_by_ancestor"
-    sibling_store, sibling, sibling_grant = make_binding(
-        actor, parent_run_id=root.run_id, root_run_id=root.run_id
-    )
+    sibling_store, sibling, sibling_grant = native_descendant(actor, root)
     with pytest.raises(XiaoxBindingError) as error:
         revise(sibling_store, sibling, sibling_grant, revision(node("another")))
     assert error.value.code == "hierarchy_owned_by_ancestor"
@@ -381,9 +417,7 @@ def test_nested_plan_ownership_is_atomic_and_not_reusable_by_sibling(hierarchy_a
 def test_concurrent_descendant_plans_share_the_original_root_fence(hierarchy_actor):
     actor = hierarchy_actor
     store, root, _root_grant = make_binding(actor)
-    children = [
-        make_binding(actor, parent_run_id=root.run_id, root_run_id=root.run_id) for _ in range(2)
-    ]
+    children = [native_descendant(actor, root) for _ in range(2)]
 
     def submit(args):
         try:

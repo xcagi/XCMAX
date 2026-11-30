@@ -11,6 +11,7 @@ from app.domain.browser_contract import BROWSER_INPUT_SCHEMAS
 from app.domain.enterprise_cognition.contracts import ENTERPRISE_INPUT_SCHEMAS
 from app.domain.excel import EXCEL_HEADER_ROW
 from app.domain.shared_services.kellai_tool_contract import KELLAI_INPUT_SCHEMAS
+from app.domain.task_lifecycle.subtask_contract import EmployeeAssignment
 
 from .report_input_schemas import REPORT_INPUT_SCHEMAS
 
@@ -565,6 +566,13 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
                 "type": "object",
                 "properties": {
                     "user_request": {"type": "string"},
+                    "assignments": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 256,
+                        "items": EmployeeAssignment.model_json_schema(),
+                        "description": "将任务自主拆分为独立任务提案；task_id 仅是本次提案内的局部标识，depends_on 和 {{task_id.field}} 引用前置任务。同一员工可承担多个任务，所有任务仍须通过原权限、审批与独立验收。",
+                    },
                     "table_json": {
                         "type": "object",
                         "properties": {

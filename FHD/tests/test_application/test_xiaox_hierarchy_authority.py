@@ -64,7 +64,7 @@ def test_original_sql_cron_identity_is_not_an_unversioned_chat(cron_ancestor):
     from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
 
     state = cron_ancestor
-    assert continuation_conversation_error(state.run, state.run.metadata["runtime_context"])
+    assert continuation_conversation_error(state.run, state.run.metadata["runtime_context"]) == ""
     original_gate = lambda *_args: {"ok": True}
     actions, gate, keys = narrow_hierarchy_actions(
         state.context, ["inventory.read"], original_gate, repository=state.case.repository
@@ -203,12 +203,17 @@ def test_active_continuity_and_reads_cannot_skip_hierarchy_authority(
     assert list(workspace.iterdir()) == []
 
 
-def delegation(actor, *, context_keys=None, actions=None, canonical_child=False):
+def delegation(actor, *, context_keys=None, actions=None, unified_task=False, root_context=None):
     store, root, grant = make_binding(
         actor,
-        history=[{"role": "user", "content": "excluded root history"}],
-        attachments=[{"name": "excluded root attachment"}],
-        task_facts={"inventory": 7},
+        **{
+            "history": []
+            if unified_task
+            else [{"role": "user", "content": "excluded root history"}],
+            "attachments": [{"name": "excluded root attachment"}],
+            "task_facts": {"inventory": 7},
+            **(root_context or {}),
+        },
     )
     actions = ["employee.execute", "inventory.read"] if actions is None else actions
     generation = grant.binding.metadata["generation"]
@@ -249,20 +254,20 @@ def delegation(actor, *, context_keys=None, actions=None, canonical_child=False)
     )
     assert created
     orchestrator = AgentOrchestrator(repository=store.repository)
-    context = XiaoxToolBridge._child_context(store.get(root.run_id), call)
-    if canonical_child:
+    runtime_context = XiaoxToolBridge._child_context(store.get(root.run_id), call)
+    if unified_task:
         from app.application.agent_orchestrator.unified_task import create_unified_task
 
         child = create_unified_task(
             orchestrator=orchestrator,
             user_id=root.user_id,
             task_id=call["child_task_id"],
-            title="执行已登记能力",
+            title="员工库存查询",
             message="执行已登记能力 employee.execute",
             tool_id="employee",
             action="execute",
             params=params,
-            runtime_context=context,
+            runtime_context=runtime_context,
         ).run
     else:
         child = orchestrator.start_run_from_plan(
@@ -273,7 +278,7 @@ def delegation(actor, *, context_keys=None, actions=None, canonical_child=False)
                 intent="employee.execute",
                 nodes=[WorkflowNode("action", "employee", "execute", params=params)],
             ),
-            runtime_context=context,
+            runtime_context=runtime_context,
             auto_execute=False,
         )
     assert len(child.steps) == 1
@@ -290,6 +295,128 @@ def delegation(actor, *, context_keys=None, actions=None, canonical_child=False)
     return SimpleNamespace(
         store=store, root=root, grant=grant, call=call, child=child, context=context
     )
+
+
+@pytest.mark.parametrize("root_context", [{}, {"workspace_id": "original-workspace"}])
+def test_unified_task_generated_workspace_preserves_original_ancestor_authority(
+    trusted_actor, root_context
+):
+    state = delegation(trusted_actor(), unified_task=True, root_context=root_context)
+    before_context = deepcopy(state.context)
+    before_root = state.store.repository.get(state.root.run_id).to_dict()
+    before_child = state.store.repository.get(state.child.run_id).to_dict()
+    assert state.context["conversation_id"] == state.call["child_task_id"]
+    assert state.context["workspace_id"] == root_context.get(
+        "workspace_id", state.call["child_task_id"]
+    )
+    actions, _, _ = narrow_hierarchy_actions(
+        state.context,
+        ["inventory.read", "inventory.write"],
+        None,
+        repository=state.store.repository,
+    )
+    assert actions == ["inventory.read"]
+    assert state.context == before_context
+    assert state.store.repository.get(state.root.run_id).to_dict() == before_root
+    assert state.store.repository.get(state.child.run_id).to_dict() == before_child
+
+
+@pytest.mark.parametrize("fault", [None, "session", "revision", "stored_revision"])
+def test_generated_task_workspace_does_not_replace_real_conversation_authority(
+    trusted_actor, fault
+):
+    from app.application.task_conversation_store import TaskConversationStore
+    from app.db.models.ai import AIConversationSession
+    from app.infrastructure.tenant_scope import tenant_scope
+
+    actor = trusted_actor()
+    conversation = "original-authorized-conversation"
+    with tenant_scope(actor.tenant_id):
+        TaskConversationStore().save_message(
+            session_id=conversation, user_id=actor.user_id, role="user", content="Original turn"
+        )
+    chat = {
+        "session_id": conversation,
+        "conversation_id": conversation,
+        "_conversation_revision": 0,
+        "history": [{"role": "user", "content": "Original turn"}],
+    }
+    state = delegation(actor, unified_task=True, root_context=chat)
+    incoming = deepcopy(state.context)
+    assert incoming["workspace_id"] == state.call["child_task_id"]
+    if fault == "session":
+        incoming["session_id"] = "different-session"
+    elif fault == "revision":
+        incoming["_conversation_revision"] = 1
+    elif fault == "stored_revision":
+        with actor.factory.begin() as db:
+            db.query(AIConversationSession).filter_by(session_id=conversation).one().revision = 1
+    if fault:
+        with pytest.raises(XiaoxBindingError) as denied:
+            narrow_hierarchy_actions(incoming, None, None, repository=state.store.repository)
+        assert denied.value.code == (
+            "conversation_changed" if fault == "stored_revision" else "owner_changed"
+        )
+    else:
+        actions, _, _ = narrow_hierarchy_actions(
+            incoming, ["inventory.read", "inventory.write"], None, repository=state.store.repository
+        )
+        assert actions == ["inventory.read"]
+        assert {key: incoming[key] for key in chat} == chat
+        assert incoming == state.context
+
+
+@pytest.mark.parametrize(
+    "fault, code",
+    [
+        ("source", "owner_changed"),
+        ("request", "owner_changed"),
+        ("fingerprint", "owner_changed"),
+        ("correlation", "owner_changed"),
+        ("incoming_workspace", "owner_changed"),
+        ("history", "conversation_changed"),
+        ("session", "conversation_changed"),
+        ("revision", "conversation_changed"),
+    ],
+)
+def test_task_workspace_projection_cannot_hide_changed_original_scope(trusted_actor, fault, code):
+    import json
+
+    from app.db.models.agent import AgentRunRecord
+
+    state = delegation(trusted_actor(), unified_task=True)
+    child = state.store.repository.get(state.child.run_id)
+    original = child.metadata["runtime_context"]
+    incoming = deepcopy(state.context)
+    if fault == "source":
+        child.metadata["plan"]["metadata"]["source"] = "caller_claimed_source"
+        incoming["source"] = "unified_task_api"
+    elif fault == "request":
+        incoming["task_request"] = child.metadata.pop("task_request")
+    elif fault == "fingerprint":
+        child.metadata["task_request_fingerprint"] = "not-the-original-request"
+    elif fault == "correlation":
+        original.update(conversation_id="different-task", workspace_id="different-task")
+        incoming.update(conversation_id="different-task", workspace_id="different-task")
+    elif fault == "incoming_workspace":
+        incoming["workspace_id"] = "other-workspace"
+    elif fault == "history":
+        original["history"] = incoming["history"] = [
+            {"role": "user", "content": "real prior context"}
+        ]
+    elif fault == "session":
+        original["session_id"] = incoming["session_id"] = "real-conversation-session"
+    else:
+        original["_conversation_revision"] = incoming["_conversation_revision"] = 1
+    # Exercise readback of contradictory stored evidence without weakening its
+    # normal frozen-contract write guard to set up this fault.
+    with state.store.repository.transaction() as db:
+        db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(child.to_dict())
+    before = state.store.repository.get(child.run_id).to_dict()
+    with pytest.raises(XiaoxBindingError) as denied:
+        narrow_hierarchy_actions(incoming, None, None, repository=state.store.repository)
+    assert denied.value.code == code
+    assert state.store.repository.get(child.run_id).to_dict() == before
 
 
 def test_actual_sql_action_scope_intersects_pack_and_preserves_original_gate(trusted_actor):
@@ -334,7 +461,7 @@ def test_reopen_inherits_from_original_call_not_model_supplied_flags(trusted_act
 
 
 def test_canonical_child_workspace_defaults_preserve_hierarchy_scope(trusted_actor):
-    state = delegation(trusted_actor(), context_keys=[], canonical_child=True)
+    state = delegation(trusted_actor(), context_keys=[], unified_task=True)
     assert (
         state.context["conversation_id"]
         == state.context["workspace_id"]
@@ -354,7 +481,7 @@ def test_canonical_child_workspace_defaults_preserve_hierarchy_scope(trusted_act
 def test_canonical_child_workspace_defaults_do_not_accept_caller_scope_changes(
     trusted_actor, field
 ):
-    state = delegation(trusted_actor(), canonical_child=True)
+    state = delegation(trusted_actor(), unified_task=True)
     with pytest.raises(XiaoxBindingError) as error:
         narrow_hierarchy_actions(
             {**state.context, field: "unrelated-scope"},
@@ -367,7 +494,7 @@ def test_canonical_child_workspace_defaults_do_not_accept_caller_scope_changes(
 
 @pytest.mark.parametrize("field", ["conversation_id", "workspace_id"])
 def test_canonical_child_defaults_cannot_override_a_real_parent_scope(trusted_actor, field):
-    state = delegation(trusted_actor(), canonical_child=True)
+    state = delegation(trusted_actor(), unified_task=True)
     parent = AgentRun(
         user_id=state.root.user_id, message="existing scoped parent", status="running"
     )
@@ -422,10 +549,17 @@ def test_direct_hierarchy_parent_without_registered_action_is_rejected(trusted_a
 
 
 def test_deeper_original_parent_chain_retains_scope_and_checks_owner(trusted_actor):
+    from app.application.agent_orchestrator.task_context import task_context_of
+
     actor = trusted_actor()
     state = delegation(actor, context_keys=[])
     nested = AgentRun(user_id=str(actor.user_id), message="nested employee", status="running")
-    nested.metadata["runtime_context"] = dict(state.context)
+    immediate = task_context_of(state.child)
+    nested.metadata["runtime_context"] = {
+        **state.context,
+        "parent_task_id": immediate["task_id"],
+        "root_run_id": immediate["root_run_id"],
+    }
     state.store.repository.save(nested)
     context = {**state.context, "parent_run_id": nested.run_id}
     actions, _, keys = narrow_hierarchy_actions(

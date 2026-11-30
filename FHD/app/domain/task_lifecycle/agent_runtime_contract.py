@@ -36,6 +36,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     goal_receipt_evidence,
+    verification_supports_business_completion,
 )
 
 
@@ -361,6 +362,7 @@ def _verified_evidence(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
         and row["receipt"].get("status") == "completed"
         and row["receipt"].get("success") is True
         and row["receipt"].get("verified") is True
+        and verification_supports_business_completion(row["receipt"].get("verification"))
         and not execution_result_outcome_unknown(row["receipt"], include_execution=True)
         and not execution_result_error(row["receipt"])
     }
