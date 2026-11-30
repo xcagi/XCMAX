@@ -440,7 +440,7 @@ def revised_reader_calls(
     params: dict[str, Any],
     input_data: Any,
     revision: dict[str, Any],
-    verified_files: set[str],
+    verified_files: set[Any],
 ) -> list[dict[str, Any]]:
     """Keep only current, independently checked reader calls for a revised child."""
     active = {
