@@ -23,7 +23,7 @@ def _facade():
     return importlib.import_module("app.application.elt.parser_regions")
 
 
-def _price_source_rank(row: "ParsedRow") -> int:
+def _price_source_rank(row: ParsedRow) -> int:
     """Rank a row's price evidence: an explicit customer quote outranks a transaction.
 
     A quote is the price the customer agreed to sell at.  Transaction history is
@@ -35,7 +35,7 @@ def _price_source_rank(row: "ParsedRow") -> int:
     return 0 if source_kind == _QUOTE_SOURCE_KIND else 1
 
 
-def _price_source_name(row: "ParsedRow") -> str:
+def _price_source_name(row: ParsedRow) -> str:
     return "quote" if _price_source_rank(row) == 0 else "transaction"
 
 

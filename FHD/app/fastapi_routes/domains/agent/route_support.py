@@ -38,7 +38,7 @@ from app.application.agent_orchestrator.unified_task import task_capabilities
 from app.application.agent_orchestrator.unified_task import (
     task_scope_matches as task_scope_matches,
 )
-from app.domain.task_lifecycle.adapters import canonical_execution_state
+from app.domain.task_lifecycle.adapters import canonical_execution_state, canonicalize
 from app.infrastructure.auth.agent_principal import AgentPrincipal
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
@@ -564,9 +564,14 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
+                previous_status = parent.status
                 prepare_xiaox_resume(
                     parent, requested_by=principal.user_id, command_id=command.command_id
                 )
+                if canonicalize("agent", previous_status) == "running":
+                    # Record intent only: enqueue_resume must verify the yielded
+                    # execution and persist its wait before requeueing this run.
+                    parent.status = previous_status
 
             try:
                 store.update(

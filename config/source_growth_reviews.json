@@ -39,14 +39,14 @@
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
-      "base_blob": "9cf91f28d1d2c76047e9212f57c34d242ea1d2b2",
-      "head_blob": "d33d7642a3b2ffe4de5c37323a4d117c0490d0ca",
-      "before_lines": 825,
-      "after_lines": 835,
-      "reason": "同态或别名重复队列回执提前幂等返回，避免清空原执行租约、重复安排重试或重写审批截止时间。既有owner和代际检查保留；此登记不是评审批准。",
-      "boundary": "仅修改原队列settle/transition的同态分支，所有实际迁移继续使用原UPDATE条件与SQLAlchemy事务，不增加任务队列或许可入口。",
-      "validation": "原test_task_execution_repository.py增加28参数场景，检验租约、owner/attempt、截止时间、历史和效果账本不变；分批队列专项127 passed/3 PostgreSQL条件skip。最终整组与CI按当前提交另行核对。",
-      "follow_up": "请原负责人按精确base/head blob复核本次状态、授权和证据边界并完成原人工架构评审。此记录仅是评审请求，不能替代人工批准、最终CI或主线交付。",
+      "base_blob": "d33d7642a3b2ffe4de5c37323a4d117c0490d0ca",
+      "head_blob": "57424a289fdd4ae9775557a52fd854ce2bac2f84",
+      "before_lines": 835,
+      "after_lines": 844,
+      "reason": "修复同步父任务子回执完成后无法首次续跑的审查问题：原队列入口增加只创建新行的约束并立即flush，唯一键竞争不得转为重排已有执行者。此记录仅是本次增长的人工架构评审请求。",
+      "boundary": "沿用原SQLAlchemy事务和执行队列；require_new仅收窄同步父任务首次入队，已存在的队列直接拒绝，未提交占位与run双CAS、请求账本共同提交或回滚，不增加引擎或任务存储。",
+      "validation": "专项覆盖真实子审批后的首次队列、重复扫描、已有队列遗失、父控制与子租约/effects变化、并发首行及插入后事务回滚。具体本地与CI结果按本PR最终提交分别记录，不以静态审查替代PostgreSQL锁执行。",
+      "follow_up": "请原负责人按上述精确base/head blob核对首次入队的唯一键仲裁、队列到run的锁顺序和失败回滚；本记录不代表批准，也不替代完整CI、正式发布或安装验收。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
