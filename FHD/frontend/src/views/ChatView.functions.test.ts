@@ -274,6 +274,7 @@ async function mountChatView(props: { workspaceConversationId?: string } = {}, p
   const ChatView = (await import('./ChatView.vue')).default
   const wrapper = mount(ChatView, {
     props,
+    attachTo: document.body,
     global: {
       plugins: [router],
       provide,
@@ -496,11 +497,30 @@ describe('ChatView composer keyboard', () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
     await fillChatComposer(wrapper, '测试')
+    wrapper.getComponent(XSender).vm.focus('last')
+    expect(input.element.contains(window.getSelection()?.focusNode ?? null)).toBe(true)
     const event = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
     await flushPromises()
     expect(event.preventDefault).not.toHaveBeenCalled()
+    const before = new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true })
+    input.element.dispatchEvent(before)
+    expect(before.defaultPrevented).toBe(true)
+    await vi.waitFor(() => expect(wrapper.getComponent(XSender).vm.getModelValue().text).toBe('测试\n'))
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('Tab 与 Shift+Tab 保留浏览器焦点导航（shift=%s）', async (shiftKey) => {
+    const { wrapper } = await mountChatView()
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    await sender.setText('保留原草稿')
+    const event = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey, bubbles: true, cancelable: true })
+    wrapper.get('#messageInput').element.dispatchEvent(event)
+    await flushPromises()
+    expect(event.defaultPrevented).toBe(false)
+    expect(sender.getText()).toBe('保留原草稿')
     expect(mockChatSendMessage).not.toHaveBeenCalled()
     wrapper.unmount()
   })

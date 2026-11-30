@@ -311,8 +311,10 @@ export async function imUserHeaders(request: APIRequestContext, userId: string):
 export function readChatComposerText(input: Locator): Promise<string> {
   return input.evaluate(element => {
     if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) return element.value
-    return Array.from(element.children, row =>
-      (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, ''),
-    ).join('\n')
+    const lines = Array.from(element.childNodes)
+    const text = lines.length && lines.every(line => line instanceof HTMLElement && line.matches('p.chat-grid-wrap'))
+      ? lines.map(line => line.textContent ?? '').join('\n')
+      : (element as HTMLElement).innerText
+    return text.replace(/[\uFEFF\u200B]/g, '')
   })
 }

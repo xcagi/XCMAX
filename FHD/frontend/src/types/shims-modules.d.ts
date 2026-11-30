@@ -60,4 +60,3 @@ declare module 'xlsx' {
     json_to_sheet: (data: Record<string, unknown>[]) => unknown
   }
 }
-

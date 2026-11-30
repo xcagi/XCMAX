@@ -231,6 +231,7 @@
         ref="chatSender"
         class="input-wrapper chat-composer"
         variant="updown"
+        :custom-style="{ minHeight: 'calc(1.55em + 14px)', maxHeight: 'calc(9.3em + 14px)', padding: '0' }"
         :tip-config="false"
         :placeholder="inputPlaceholder"
         @compositionstart.capture="composerIme.compositionStart"
@@ -641,7 +642,11 @@ const { approveTaskWithFeedback, approveRunFromChat } = useTaskApprovalFeedback(
 
 const messageInput = ref('')
 const chatSender = ref<InstanceType<typeof XSender> | null>(null)
-const composerInput = () => chatSender.value?.getSender()?.chatElement.richText
+const composerInput = (): HTMLElement | undefined => chatSender.value?.getSender()?.chatElement.richText
+function focusComposerLast() {
+  composerInput()?.focus()
+  chatSender.value?.focus('last')
+}
 function readComposerText(): string {
   const input = composerInput()
   if (!input) return ''
@@ -849,7 +854,7 @@ const {
   warmVoiceModel,
 } = useChatVoiceInput({
   messageInput, isLoading, sessionId: currentSessionId,
-  focusInput: () => chatSender.value?.focus('last'),
+  focusInput: focusComposerLast,
 })
 
 // Best-effort ASR warm so first push-to-talk is not a 6–7s cold load (item 4 latency).
@@ -1060,7 +1065,7 @@ function chooseAllWorksheetTemplates() {
 const sendQuick = (text: string) => {
   // 顶部快捷按钮只填入输入框，由用户确认后再发送，避免误触直接执行。
   messageInput.value = text
-  void nextTick(() => chatSender.value?.focus('last'))
+  void nextTick(focusComposerLast)
 }
 
 function protectComposerKeydown(event: KeyboardEvent) {
@@ -1146,7 +1151,8 @@ function emitSwitchView(view: string) {
   position: relative;
 }
 
-.chat-composer.elx-x-sender {
+.chat-composer.elx-x-sender,
+.chat-composer.elx-x-sender:focus-within {
   border-radius: 14px;
   background: var(--xc-color-surface);
   box-shadow: var(--xc-shadow-sm);
@@ -1154,10 +1160,22 @@ function emitSwitchView(view: string) {
 }
 
 .chat-composer.elx-x-sender :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
-.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__updown-action-list) {
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content.elx-x-sender__content--variant-updown .elx-x-sender__updown-action-list) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__prefix),
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__action-list) { height: auto; padding-left: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room) { min-height: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__chat.chat-area-wrap) { z-index: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat) {
+  font-size: 16px;
+  line-height: 1.55;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-placeholder-wrap) {
+  padding: 7px 3px;
+  font-weight: 400;
 }
 
 .composer-primary-actions {
@@ -1168,36 +1186,20 @@ function emitSwitchView(view: string) {
   gap: 6px;
 }
 
-.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__prefix),
-.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__action-list) {
-  height: auto;
-  padding-left: 0;
-}
-.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room) { min-height: 0; }
-.chat-composer.elx-x-sender :deep(.elx-x-sender__chat.chat-area-wrap) { z-index: 0; }
-.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-rich-text) {
+.chat-composer :deep(#messageInput) {
   padding: 7px 3px;
   font-size: 16px;
   line-height: 1.55;
-  caret-color: var(--xc-color-primary);
   color: var(--el-text-color-primary);
-  min-height: calc(1.55em + 14px);
-  max-height: calc(9.3em + 14px);
-  overflow-y: auto;
+  caret-color: var(--xc-color-primary);
 }
 
-.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-placeholder-wrap) {
-  padding: 7px 3px;
-  font-size: 16px;
-  line-height: 1.55;
-  font-weight: normal;
-  font-style: normal;
-}
-
-.chat-composer.elx-x-sender :deep(.chat-rich-text:focus-within) {
+/* Draw the original outline outside the editor's scrolling viewport as well. */
+.chat-composer :deep(#messageInput:focus-visible),
+.chat-composer :deep(.chat-rich-text:has(#messageInput:focus-visible)) {
   outline: var(--xc-token-focus-ring-width, 3px) solid var(--xc-color-primary);
   outline-offset: 2px;
-  box-shadow: var(--app-focus-ring);
+  box-shadow: none;
 }
 
 .composer-attachments {
