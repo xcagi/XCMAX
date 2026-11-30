@@ -1,0 +1,152 @@
+name: Stage independent B08 trusted-scope prerequisite
+
+on:
+  push:
+    branches:
+      - codex/b08-trusted-scope-stage-20261201
+
+permissions:
+  contents: write
+
+concurrency:
+  group: b08-trusted-scope-prerequisite
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      SOURCE_MAIN: dd83f485e74fd809fdf31ff0407486bd70839285
+      RESULT_BRANCH: codex/b08-trusted-scope-prerequisite-20261201
+      CATALOG: FHD/config/ci_test_scopes.json
+      B08_SOURCE: 成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py
+    steps:
+      - name: Checkout staging trigger
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Restore exact main and add independent mapping
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$SOURCE_MAIN" HEAD
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git reset --hard "$SOURCE_MAIN"
+          python - <<'PY'
+          from pathlib import Path
+
+          catalog = Path('FHD/config/ci_test_scopes.json')
+          text = catalog.read_text(encoding='utf-8')
+          new = '        "成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py",\n'
+          anchor = '        "成都修茈科技有限公司/MODstore_deploy/modstore_server/employee_change_request_service.py",\n'
+          if text.count(new) == 0:
+              if text.count(anchor) != 1:
+                  raise SystemExit('trusted MODstore group anchor drifted')
+              text = text.replace(anchor, new + anchor, 1)
+              catalog.write_text(text, encoding='utf-8')
+          elif text.count(new) != 1:
+              raise SystemExit('duplicate B08 source mapping')
+
+          changelog = Path('FHD/CHANGELOG.md')
+          text = changelog.read_text(encoding='utf-8')
+          marker = '## Unreleased\n'
+          entry = (
+              '- 独立登记员工变更后置核验源码到既有可信消费者组；产品候选不能自授权，'
+              '目录进入主干后仍须运行原 change-merge 回归与保护检查。\n'
+          )
+          if entry not in text:
+              if not text.startswith(marker):
+                  raise SystemExit('Unreleased heading moved')
+              changelog.write_text(marker + entry + text[len(marker):], encoding='utf-8')
+          PY
+          python -m json.tool "$CATALOG" >/dev/null
+          git add "$CATALOG" FHD/CHANGELOG.md
+          git diff --cached --check
+          git commit -m 'ci: trust B08 narrow verification source independently'
+
+      - name: Run original classifier contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -u GITHUB_OUTPUT python3 -m unittest scripts.dev.test_change_classifier
+
+      - name: Prove future-main source selects existing consumers
+        shell: bash
+        run: |
+          set -euo pipefail
+          trusted_base="$(git rev-parse HEAD)"
+          printf '\n# trusted-scope probe only\n' >> "$B08_SOURCE"
+          git add "$B08_SOURCE"
+          git commit -m 'test(ci): probe B08 source selection'
+          probe_head="$(git rev-parse HEAD)"
+          env -u GITHUB_OUTPUT python3 scripts/dev/change_classifier.py --all \
+            --base "$trusted_base" --head "$probe_head" --source-sha "$probe_head" \
+            --report "$RUNNER_TEMP/classification.json" \
+            --scope-report "$RUNNER_TEMP/pr-test-scope.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          scope = json.loads(
+              Path(os.environ['RUNNER_TEMP'], 'pr-test-scope.json').read_text(encoding='utf-8')
+          )
+          encoded = json.dumps(scope, ensure_ascii=False)
+          assert '成都修茈科技有限公司/MODstore_deploy/tests/test_change_merge.py' in encoded
+          assert '成都修茈科技有限公司/MODstore_deploy/modstore_server/cr_narrow_ci.py' in encoded
+          PY
+          git reset --hard "$trusted_base"
+
+      - name: Record exact maintenance growth and run preflight
+        working-directory: FHD
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/dev/check_net_deletion.py --update --force \
+            --reason 'Independent trusted B08 verification source mapping and future-main selector proof'
+          python scripts/dev/push_preflight.py --fix --base "$SOURCE_MAIN"
+
+      - name: Commit generated governance records and verify clean scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -A
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m 'chore(ci): record B08 prerequisite maintenance growth'
+          fi
+          mapfile -d '' -t changed < <(
+            git diff --name-only -z "$SOURCE_MAIN"...HEAD | LC_ALL=C sort -z
+          )
+          test "${#changed[@]}" -ge 2
+          for path in "${changed[@]}"; do
+            case "$path" in
+              FHD/config/ci_test_scopes.json|FHD/metrics/line_baseline.json|FHD/CHANGELOG.md|FHD/capabilities/*|成都修茈科技有限公司/capabilities/*)
+                ;;
+              *)
+                echo "::error::Unexpected prerequisite path: $path"
+                exit 1
+                ;;
+            esac
+          done
+          head="$(git rev-parse HEAD)"
+          env -u GITHUB_OUTPUT python3 scripts/dev/change_classifier.py --all \
+            --base "$SOURCE_MAIN" --head "$head" --source-sha "$head" \
+            --report "$RUNNER_TEMP/final-classification.json" \
+            --scope-report "$RUNNER_TEMP/final-pr-test-scope.json"
+          cd FHD
+          python scripts/dev/push_preflight.py --fix --base "$SOURCE_MAIN"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Publish clean prerequisite branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote_head="$(git ls-remote origin "refs/heads/$RESULT_BRANCH" | cut -f1)"
+          test -z "$remote_head"
+          git push origin "HEAD:$RESULT_BRANCH"
