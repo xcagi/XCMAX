@@ -595,7 +595,9 @@ def test_post_apply_requires_executed_source_bound_validation(
         _run_post_apply_verification,
     )
 
-    monkeypatch.setattr(changes.service, "_run_post_apply_verification", _run_post_apply_verification)
+    monkeypatch.setattr(
+        changes.service, "_run_post_apply_verification", _run_post_apply_verification
+    )
     events = []
     monkeypatch.setattr(
         incident_bus, "publish", lambda name, body, **kw: events.append((name, body))
@@ -619,7 +621,9 @@ def test_post_apply_disabled_narrow_ci_cannot_certify(changes, monkeypatch):
         _run_post_apply_verification,
     )
 
-    monkeypatch.setattr(changes.service, "_run_post_apply_verification", _run_post_apply_verification)
+    monkeypatch.setattr(
+        changes.service, "_run_post_apply_verification", _run_post_apply_verification
+    )
     monkeypatch.setenv("MODSTORE_CR_NARROW_CI_ENABLED", "0")
     request = changes.submit("a = 1\n", path="disabled.py")
     outcome = changes.service.apply_employee_change_request(request, 1)
@@ -649,7 +653,9 @@ def test_post_apply_file_drift_keeps_uncertain_effect(changes, monkeypatch):
         _run_post_apply_verification,
     )
 
-    monkeypatch.setattr(changes.service, "_run_post_apply_verification", _run_post_apply_verification)
+    monkeypatch.setattr(
+        changes.service, "_run_post_apply_verification", _run_post_apply_verification
+    )
     observed = []
     monkeypatch.setattr(
         incident_bus, "publish", lambda name, body, **kw: observed.append((name, body))
