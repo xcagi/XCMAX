@@ -568,9 +568,9 @@
     "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
       "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
       "base_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
-      "head_blob": "29787603596d290fd5e40b6ef63eae1db9f71b5c",
+      "head_blob": "299f9cb7eb2a8c4853d9e07037330eac5e19ca91",
       "before_lines": 900,
-      "after_lines": 935,
+      "after_lines": 907,
       "reason": "允许多步修订计划中的唯一当前reader提供原目标文件证据，修复真实工作簿辅助读取导致正确来源丢失；仅请求本次增长评审。",
       "boundary": "只扩展原runtime_file_evidence的来源选择，仍绑定active operation、原请求文件路径、独立核验与产物摘要；辅助模板和歧义来源不能替代目标文件，不增加第二证据账本。",
       "validation": "真实多步工作簿回归已用旧函数消费相同结果复现失败；修复后动态闭环、旧reader正负控及goal_source_evidence共49 passed。篡改实际调用文件路径仍拒绝；未宣称Calc重算通过。",
