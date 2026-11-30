@@ -54,6 +54,21 @@ def _object(value: Any) -> dict[str, Any]:
     return value
 
 
+class _SourceTaskIdentityError(ValueError):
+    pass
+
+
+def _source_task_context(run) -> dict[str, Any]:
+    """Learning may use only the task identity frozen on its exact SQL source."""
+    task = run.metadata.get("task_context")
+    if not isinstance(task, dict) or any(
+        not isinstance(task.get(key), str) or not task[key].strip()
+        for key in ("task_id", "root_run_id")
+    ):
+        raise _SourceTaskIdentityError("source_task_identity_unavailable")
+    return dict(task)
+
+
 def _decomposition_kind(report: dict[str, Any], *, verified: bool, failed: bool) -> str:
     observed = bool(
         verified
@@ -99,7 +114,6 @@ def pin_routing_release(
     The router must still recheck current artifact permissions on every use.
     """
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
-    from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
     if not identity.get("run_id") or not identity.get("user_id"):
@@ -121,7 +135,10 @@ def pin_routing_release(
             != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))
         ):
             return None
-        root = str(task_context_of(run)["root_run_id"])
+        try:
+            root = _source_task_context(run)["root_run_id"]
+        except _SourceTaskIdentityError:
+            return None
         key = (ASSIGNMENT_MODULE, scope, root)
         pinned = db.get(TaskLifecycleRecord, key)
         if pinned is not None:
@@ -208,7 +225,6 @@ def record_routing_decision_for_run(
     Completed task outcomes cannot retroactively manufacture their decisions.
     """
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
-    from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 
     if (
@@ -237,6 +253,10 @@ def record_routing_decision_for_run(
             != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))
         ):
             return None
+        try:
+            task = _source_task_context(run)
+        except _SourceTaskIdentityError:
+            return None
         return store.append(
             {
                 "trace_id": run.run_id,
@@ -246,7 +266,7 @@ def record_routing_decision_for_run(
                 "extra": {
                     "source": "cognitive_router_decision",
                     "run_id": run.run_id,
-                    "root_run_id": task_context_of(run)["root_run_id"],
+                    "root_run_id": task["root_run_id"],
                     "user_id": run.user_id,
                     "tenant_id": tenant_id_of_run(run),
                     "mod_id": mod_id_of_run(run),
@@ -330,7 +350,6 @@ def _independent_run_outcome(run) -> dict[str, Any]:
 
 def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> dict[str, Any]:
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
-    from app.application.agent_orchestrator.task_context import task_context_of
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.neuro_bus.routing.features import build_routing_features
 
@@ -343,6 +362,7 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         raise ValueError("learning source does not match committed run identity")
     if run.status not in AGENT_TERMINAL_STATES:
         return {"ok": False, "reason": "source_not_terminal"}
+    task = _source_task_context(run)
     runtime = _object(run.metadata.get("runtime_context"))
     routing = _object(run.metadata.get("routing_decision"))
     _replanning_decisions(run)
@@ -351,7 +371,6 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         outcome[key] for key in ("report", "quality", "decomposition")
     )
     verified, failed = outcome["verified"], outcome["failed"]
-    task = task_context_of(run)
     processor = str(routing.get("processor") or "")
     decision_id = str(routing.get("event_id") or "")
     decision = (
@@ -702,7 +721,15 @@ def record_verified_run_feedback(*, run_id: str, user_id: str) -> dict[str, Any]
         )
         if record is None:
             return {"ok": False, "reason": "source_not_found"}
-        return _record_committed_run(store, db, record)
+        try:
+            return _record_committed_run(store, db, record)
+        except _SourceTaskIdentityError:
+            return {
+                "ok": False,
+                "inserted": False,
+                "eligible": False,
+                "reason": "source_task_identity_unavailable",
+            }
 
 
 def reconcile_verified_run_feedback(*, limit: int = 50) -> dict[str, Any]:

@@ -31,7 +31,6 @@ class RunKnowledge:
             from app.application.agent_orchestrator.result_verification import (
                 summarize_verification,
             )
-            from app.application.agent_orchestrator.task_context import task_context_of
             from app.application.agent_runtime.pipeline import (
                 agent_runtime_hooks_enabled,
                 remember_run_outcome,
@@ -66,6 +65,7 @@ class RunKnowledge:
             committed = self.repository.get(run.run_id)
             if (
                 committed is None
+                or committed.user_id != run.user_id
                 or committed.status != run.status
                 or canonical_hash(committed.final_output) != canonical_hash(run.final_output)
                 or (
@@ -83,8 +83,30 @@ class RunKnowledge:
                     },
                 )
                 return
-            ctx = dict(run.metadata.get("runtime_context") or {})
-            task = task_context_of(run)
+            task = committed.metadata.get("task_context")
+            identity_fields = ("task_id", "root_run_id")
+            task_valid = isinstance(task, dict) and all(
+                isinstance(task.get(key), str) and task[key].strip() for key in identity_fields
+            )
+            current_task = run.metadata.get("task_context")
+            if (
+                not task_valid
+                or not isinstance(current_task, dict)
+                or any(current_task.get(key) != task[key] for key in identity_fields)
+            ):
+                run.add_event(
+                    "runtime.memory_writeback",
+                    "原任务身份未核对通过，未写入结果记忆",
+                    {
+                        "remembered": False,
+                        "status": str(run.status),
+                        "reason": "source_task_identity_unavailable"
+                        if not task_valid
+                        else "source_task_identity_changed",
+                    },
+                )
+                return
+            ctx = dict(committed.metadata.get("runtime_context") or {})
             summary = (
                 self.run_outcome_summary(run) if completed else str(run.error or run.status)[:600]
             )

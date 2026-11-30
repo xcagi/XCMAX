@@ -53,9 +53,14 @@ def save_run(factory, run):
 
 
 def bind_decision(store, run, *, repository=None):
+    from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.neuro_bus.routing.features import build_routing_features
 
+    if "task_context" not in run.metadata:
+        # New verifier fixtures need the real host admission before SQL binding.
+        # A persisted partial identity is never repaired by the learning path.
+        apply_task_context(run, run.metadata.get("runtime_context"))
     pending = copy.deepcopy(run)
     pending.status = "running"
     if repository is None:

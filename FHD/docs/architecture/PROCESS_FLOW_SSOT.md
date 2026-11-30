@@ -460,7 +460,7 @@ python scripts/dev/autonomy_operating_gate.py --profile decomposition-evolution 
 | RP10.B1 有效性与原目标核验 | 沿原 hierarchy/PlanGraph 和 `grade_trace` 重算，不信任缓存的 success | 上游原始逐项义务清单尚不完整，不能将已列目标通过当完整覆盖 |
 | RP10.B2 全程和增量代价 | 根任务总账、首次修订前代价及互不重叠的修订区间分别记录 | 成本区间两端都须有已冻结结算证据；缺测量、负差和未结算成本/时长为 None；不把迟到账单移算为某次修订的因果收益 |
 | RP10.B3 原因证据 | 宿主失败事件引用与模型原因/收益预估分开 | 观察到失败不证明某次重新规划导致失败 |
-| RP10.B4 多次修订归因 | root outcome 只作上下文；每次决策有独立身份和区间，不重复分配终态奖励 | 生产独立 local action label writer 尚未接通，因果信用为未知 |
+| RP10.B4 多次修订归因 | root outcome 只作上下文；每次决策有独立身份和区间，不重复分配终态奖励 | 尚缺事前冻结的局部验收合同与可信原件 writer；现有整任务报告和 child 业务读回不带局部合同/decision 绑定，不能直接分配策略成功标签 |
 | RP10.B5 未知、撤销、拒绝 | unknown、未核验、撤回和业务失败分别保留；失败奖励只能为零，用户 assertion 不制造奖励 | 未知结果不能从统计分母消失；撤销不等于已从模型权重遗忘 |
 | RP10.B6 冻结奖励与否决 | 原决策保存 reward contract、评价规则、授权和策略摘要；原硬约束继续否决 | 冻结规则不能替代真实业务专属评价或授权 |
 | RP10.C1 可信经验与反例 | 同源 `replanning_experience` 重读原决策事件、原终态和独立结果 | 仅有失败状态但无独立结果的记录不成为已证实反例 |
@@ -473,7 +473,7 @@ python scripts/dev/autonomy_operating_gate.py --profile decomposition-evolution 
 | RP10.D2 真实宿主调用 | 原 `task_plan_read` 读取正式批准、purpose匹配的 critic；原 SDK 保留选择权 | 没有批准版本则无建议；不能把五类策略冒充三类 processor |
 | RP10.D3 学习目标与负例 | 路由采用有真实 μ 的有界 IPS 目标；原生 critic 采用已执行动作的独立局部结果 BCE | critic 只估计观察关联；缺局部标签不训练，不从全局上下文补造 |
 | RP10.D4 候选隔离 | 深拷贝原基线；冻结模型规格、数据、算法、Torch及实际 baseline artifact；全程数值检查 | 候选不覆盖活动模型；缺正式权重/批准不把随机模型当基线 |
-| RP10.D5 幂等训练和保存 | 原 SQL 窗口与租约复用，内容寻址权重以稳定二进制流保存，同批重试版本/摘要一致 | 原生自动训练保持 `independent_local_action_attribution_unavailable`，不是已上线自学习 |
+| RP10.D5 幂等训练和保存 | 原 SQL 窗口与租约复用，内容寻址权重以稳定二进制流保存，同批重试版本/摘要一致 | 生产原生窗口尚未接入 `OnlineLearner(purpose="replanning")`；还需局部合同/writer、原件重校和同 tick 分派，当前为 `independent_local_action_attribution_unavailable`，不只是等待样本 |
 | RP10.D6 真实 Tensor 验证 | 实际 PyTorch 2.13.0+cpu 训练、梯度、负例方向、保存/重载、五策略推理与撤销负控 | 这是数值和工程行为验证，不是真实业务收益实验 |
 | RP10.E1 有依据的反思 | Retort 宿主协议只引用当前原 SQL 来源；优化前后均重读防撤销竞态 | 模型解释或根结果上下文不自动成为正确局部标签 |
 | RP10.E2 可优化范围 | 唯一 `REPLANNING_STRATEGY_PROMPT` 被真实 `goal_instructions` 消费；候选只可替换该常量 | 权限、目标核验、工具合同和执行逻辑不能随候选改动 |
@@ -510,25 +510,30 @@ python scripts/dev/autonomy_operating_gate.py --profile replanning-evolution \
 
 #### 本轮冻结源码与验证
 
-行为验证基于本地 `87144fd28db4788669eddd300315c66efe4a00a5`，同步 main `322f1fab3a83d6f1309c237bfd794a2535f64590`；随后补 SQL 超时边界 docstring、精确增长请求和本节记录。首轮远端 CI 后修正 Retort 的五处等价字典迭代及导入顺序问题，按 CI 的 Ruff 0.17.6 重验整包 check、239文件 format --check 通过，原持久工作流范围再次31 passed / 2 skipped。最终远端发布以 PR 的完整 tree/blob 核对，不把本地 SHA 冒称远端提交。采用的 #3809 源版本为 `5a351ab9e7d26f6024c0593dd4e17fd06e688b5a`；该来源 PR 后续 A02 集成版本不在本轮冻结范围内。
+原主范围行为验证基于本地 `87144fd28db4788669eddd300315c66efe4a00a5`，同步 main `322f1fab3a83d6f1309c237bfd794a2535f64590`。后续 CI 修复包括 Retort 等价字典迭代、导入排序和缺冻结协议时明确失败；Ruff 0.17.6 整包检查/格式及原持久工作流31 passed / 2 skipped 已复验。原核验在观察器前保存、SQLite有界BUSY初始化、学习/记忆来源身份核对分别采用下表新增原场景证据。最终远端发布以 PR 的完整 tree/blob 核对，不把本地 SHA 冒称远端提交。采用的 #3809 源版本为 `5a351ab9e7d26f6024c0593dd4e17fd06e688b5a`；该来源 PR 后续 A02 集成版本不在本轮冻结范围内。
 
 | 最终定向范围 | 实际结果与边界 |
 |---|---|
 | 原生 hierarchy、SDK执行/恢复/协议、质量、循环停止、核验预算、ELT执行别名、canonical员工9模块 | 272 passed，零失败/跳过；串行独立进程，前后受测Python摘要一致 |
 | 新重规划原SQL和迟到模型/子任务结算 | 16 passed / 6 skipped；6项为未配置真实PostgreSQL |
 | 真实 PyTorch 2.13.0+cpu 模型两模块 | 118 passed / 0 skipped；实际训练、梯度、候选隔离、保存/重载、推理和撤销 |
-| 当前原生经验投影 | 8 passed / 2 skipped；2项为未配置真实PostgreSQL |
+| 当前原生经验及来源身份 | 无Torch全模块13 passed / 3 skipped，另真实Torch IPS/ESS单例1 passed；合计14个去重通过，余2项为未配置真实PostgreSQL |
 | 共用两个名额的同步/异步经验读取 | 2 passed；超时保留物理占位，迟到结果不发布 |
-| 原学习SQL回收/ACK/窗口/发布负控 | 49 passed；另外1项真实Tensor与SQL组合测试单列，不能从分母消失 |
+| 原学习SQL回收/ACK/窗口/发布负控 | 原核心49 passed，另真实Torch与SQL候选隔离1 passed；新增6项来源身份负控按职责移到上一行经验模块，原断言AST未变且复验通过，不重复累计 |
 | 原核验恢复入口与真实业务恢复两个单例 | 各1 passed；恢复后原模型请求与原业务调用仍各1次 |
 | 原验收门、router、宿主Retort适配三模块 | 119 passed，使用本检出的6个vendored LangGraph包 |
 | 原Retort持久工作流/GEPA/真实子进程 | 31 passed / 2 skipped；缺固定Docker镜像和PostgreSQL配置 |
 | MODstore原Retort管理和发布 | 38 passed / 1 skipped；缺PostgreSQL配置 |
 | 受信测试范围目录原验证 | 79 passed；原base-only信任规则保留 |
+| 原SQLite检查点及并发恢复 | 25 passed；真实BUSY释放/持续占锁、非BUSY不重试、原等待预算恢复，以及受保护连接不做DDL |
+| 原native子进程退出、startup和补采观察 | 桌面/服务×观察器/下一动作共4个参数各独立1 passed；原执行字段和ToolCall不变、业务各1次；同SQL观察追加须原证据绑定且幂等 |
+| 原runtime pipeline与已核验结果反馈 | 63 passed / 0 skipped；hooks开启时缺原root、caller补root或改身份均不写成功记忆；原业务快照不变 |
 
 命令保持显式模块范围、`--no-cov -q -o 'addopts=--tb=short -p no:xdist --import-mode=importlib'`；未跑全仓测试，未声称完整覆盖率门通过。FHD、Retort及MODstore复验使用本检出的6个vendored LangGraph包；MODstore仅在命令行过滤共享环境AnyIO 4.16与旧Starlette的已知BlockingPortal弃用警告，未改CI或warning配置。
 
-资源不足的137/SIGKILL运行不计通过。最终混合SQL/Torch联验中的 `test_torch_candidate_never_mutates_live_weights` 仍受环境内存限制，独立模型118项通过不能代替这一组合用例。共享reader的独立结果以原定向日志核对，不累计过程重跑。SQLite、受控fixture和候选patch不代替真实业务或生产验收。
+资源不足的137/SIGKILL运行不计通过。此前受限的 `test_torch_candidate_never_mutates_live_weights` 最终使用真实Torch在独立进程完成1 passed（10.03秒），原SQL与活动权重保持不变；不借用独立模型118项代替它。共享reader和进程恢复结果按各自原定向日志核对，不累计过程重跑。SQLite、受控fixture和候选patch不代替真实业务或生产验收。
+
+恢复断言区分不可改写的原执行回执与同SQL事件的追加观察投影：全部非观察字段和原ToolCall继续精确相等，只允许原观察ACK清除；补采须保留旧前缀、原身份/证据摘要/事件序号，重复补采为零，原完成状态、业务各一次和恢复次数断言保留。经验正例在首次revision前按原入场/CAS冻结task_context；真实gateway本来就先入场再建立binding，缺身份负控不做修补。
 
 原结构门实际为186个超过40KB的Python文件（上限186）、application/domain=748/374（上限2.0），零错误/告警；source governance通过。核验恢复和独立进化实验校验按原职责抽取，未提高门槛；增长登记绑定相对#3832的11组精确base/head blob，只是独立架构评审请求。新CI路径映射仍须进入受信base，不能靠源分支自行授权减少检查。
 

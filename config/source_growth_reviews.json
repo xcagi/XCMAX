@@ -1252,10 +1252,10 @@
     "FHD/app/application/neuro_learning.py": {
       "base_file": "FHD/app/application/neuro_learning.py",
       "base_blob": "f3ee86814307057014c59344a772e1eb73409a82",
-      "head_blob": "1b2b9d3f156e77a2882bd2ce5c9c52fe88f86ced",
+      "head_blob": "4ca03f14e1afeea9ad39b1bcb5447421a8906b38",
       "before_lines": 760,
-      "after_lines": 930,
-      "reason": "原学习应用接入迟到反馈、撤销和重新规划经验；独立投影已拆至replanning_experience，同一SQL窗口与dispatcher继续负责消费。 本登记是精确源码增长评审请求，不是人工批准。",
+      "after_lines": 957,
+      "reason": "原学习应用接入迟到反馈、撤销和重新规划经验；独立投影已拆至replanning_experience，同一SQL窗口与dispatcher继续负责消费。补充原source缺task/root时的精确拒收和隔离，防止可选学习反馈尾部异常或调用者补造根身份。本登记是精确源码增长评审请求，不是人工批准。",
       "boundary": "仍由原agent_runtime/agent_orchestrator、SQL账本、NeuroBus与Retort持有执行和发布职责；不增加竞争运行时、调度器或授权事实源。",
       "validation": "仅运行修改及受影响范围，最终命令、逐范围退出结果与未验证条件记录于PROCESS_FLOW_SSOT第2.8节；源码抽取另核AST及原入口负控。进程137、缺PG或镜像、旧来源测试均不能充当最终通过。",
       "follow_up": "由原模块负责人独立审查这些精确base/head blob；受信CI范围目录、必需CI、主序列及真实部署继续原审阅流程，本登记不替代批准。",

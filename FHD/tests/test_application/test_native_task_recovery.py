@@ -357,6 +357,12 @@ def test_process_exit_real_startup_resumes_native_checkpoint_without_repeating_r
     desktop,
     crash_at,
 ):
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.observation_recovery import (
+        reconcile_pending_observations,
+    )
+    from app.application.agent_orchestrator.task_models import mod_id_of_run
+
     actor = trusted_actor(role="admin")
     repository, queue = _repositories(actor)
     run = repository.save(_run(actor))
@@ -417,6 +423,7 @@ raise SystemExit(99)
     assert child.returncode == 23, (child.stdout.decode(), child.stderr.decode())
     interrupted = repository.get(run.run_id)
     receipt = copy.deepcopy(interrupted.steps[0].to_dict())
+    original_call = copy.deepcopy(interrupted.tool_calls[0].to_dict())
     assert receipt["status"] == "completed"
     assert interrupted.steps[1].status == ("running" if crash_at == "next_tool" else "pending")
     checkpoint_thread = interrupted.metadata["checkpoint"]["thread_id"]
@@ -444,7 +451,68 @@ raise SystemExit(99)
         return {"success": True, "data": [{"id": 2}]}
 
     stored = _finish_with_startup(monkeypatch, repository, queue, execute, run.run_id)
-    assert stored.steps[0].to_dict() == receipt
+    # Finish the original read-only observer recovery after dispatcher shutdown;
+    # a background tick may already have committed the same projection.
+    recovered = reconcile_pending_observations(repository=repository)
+    assert recovered["errors"] == recovered["conflicts"] == recovered["pending"] == 0
+    stored = repository.get(run.run_id)
+    retained = stored.steps[0].to_dict()
+    observations = retained.pop("observations")
+    previous_observations = receipt.pop("observations")
+    assert retained == receipt
+    assert observations[: len(previous_observations)] == previous_observations
+    assert len(observations) == 1
+    retained_call = copy.deepcopy(stored.tool_calls[0].to_dict())
+    # Acknowledging collection cannot rewrite any execution or verification field.
+    original_call["metadata"].pop("observation_pending", None)
+    retained_call["metadata"].pop("observation_pending", None)
+    assert retained_call == original_call
+    assert [call.call_id for call in stored.tool_calls if call.step_id == receipt["step_id"]] == [
+        original_call["call_id"]
+    ]
+    observation = observations[0]
+    assert observation["protocol"] == "xcagi.observation.v1"
+    assert observation["source"] == "tool"
+    assert observation["run_id"] == run.run_id
+    assert observation["task_id"] == run.metadata["task_context"]["task_id"]
+    assert observation["owner_id"] == run.user_id
+    assert observation["tenant_id"] == str(actor.tenant_id)
+    assert observation["mod_id"] == mod_id_of_run(interrupted)
+    assert observation["turn_id"] == str(run.metadata["task_context"].get("turn_id") or "")
+    assert observation["step_id"] == receipt["step_id"]
+    assert observation["call_id"] == original_call["call_id"]
+    assert observation["source_id"] == original_call["call_id"] + ":" + canonical_hash(
+        {
+            "output_sha256": original_call["metadata"]["verification_output_sha256"],
+            "verification": original_call["metadata"]["verification"],
+        }
+    )
+    assert {
+        "kind": "tool_receipt",
+        "run_id": run.run_id,
+        "call_id": original_call["call_id"],
+        "content_sha256": canonical_hash(original_call["output"]),
+        "contract_sha256": original_call["metadata"]["verification_contract"]["contract_sha256"],
+    } in observation["evidence_refs"]
+    report_sha256 = original_call["metadata"]["verification"].get("report_sha256")
+    if report_sha256:
+        assert {
+            "kind": "verification_report",
+            "run_id": run.run_id,
+            "call_id": original_call["call_id"],
+            "content_sha256": report_sha256,
+        } in observation["evidence_refs"]
+    events = [
+        event
+        for event in stored.events
+        if event.event_type == "observation.recorded"
+        and event.data.get("call_id") == original_call["call_id"]
+    ]
+    assert len(events) == 1
+    assert observation == {**events[0].data, "sequence": events[0].sequence}
+    assert observation["observation_id"] == events[0].event_id
+    assert reconcile_pending_observations(repository=repository)["recovered"] == 0
+    assert repository.get(run.run_id).steps[0].observations == observations
     assert [step.step_id for step in stored.steps] == [step.step_id for step in run.steps]
     assert stored.metadata["checkpoint"]["thread_id"] == checkpoint_thread
     with sqlite3.connect(path) as db:

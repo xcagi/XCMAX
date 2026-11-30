@@ -468,6 +468,8 @@ def optimize_protocol(
     if deadline is not None and time.monotonic() > deadline:
         raise TimeoutError("Retort optimization exhausted its wall-clock budget")
     if replanning:
+        if frozen is None:
+            raise ValueError("replanning strategy requires its frozen protocol")
         result.update(
             surface="replanning_strategy",
             frozen_sha256=protocol["frozen_sha256"],

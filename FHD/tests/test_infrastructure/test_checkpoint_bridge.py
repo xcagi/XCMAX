@@ -31,6 +31,99 @@ def test_vendored_savers_import() -> None:
     assert PostgresSaver.__name__ == "PostgresSaver"
 
 
+@pytest.mark.parametrize("release_lock", [True, False], ids=["released", "held"])
+def test_sqlite_setup_uses_one_lock_budget_and_preserves_host_receipt(
+    tmp_path, monkeypatch, release_lock
+):
+    import sqlite3
+    from contextlib import closing
+    from time import monotonic
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from sqlalchemy.engine import make_url
+
+    from app.infrastructure.workflow import checkpoint_bridge
+
+    path = tmp_path / "locked-native.sqlite"
+    connect = sqlite3.connect
+    busy_ms, restored_timeouts, errors = 150, [], []
+
+    class ObservedConnection(sqlite3.Connection):
+        def close(self):
+            restored_timeouts.append(self.execute("PRAGMA busy_timeout").fetchone()[0])
+            super().close()
+
+    def owned_connect(*args, **kwargs):
+        return connect(
+            *args, **{**kwargs, "timeout": busy_ms / 1000, "factory": ObservedConnection}
+        )
+
+    bind = SimpleNamespace(url=make_url(f"sqlite:///{path}"))
+    repository = SimpleNamespace(
+        transaction=lambda **kwargs: nullcontext(SimpleNamespace(get_bind=lambda: bind))
+    )
+    with closing(connect(path)) as writer:
+        writer.execute("CREATE TABLE original_receipts (id INTEGER PRIMARY KEY, result TEXT)")
+        writer.execute("INSERT INTO original_receipts VALUES (1, 'committed')")
+        writer.commit()
+        writer.execute("BEGIN IMMEDIATE")
+        native_setup = SqliteSaver.setup
+
+        def setup(saver):
+            try:
+                native_setup(saver)
+            except sqlite3.OperationalError as exc:
+                errors.append(exc)
+                if release_lock:
+                    writer.rollback()
+                raise
+
+        monkeypatch.setattr(sqlite3, "connect", owned_connect)
+        monkeypatch.setattr(SqliteSaver, "setup", setup)
+        started = monotonic()
+        if release_lock:
+            with checkpoint_bridge.open_run_checkpointer(repository) as saver:
+                bridge = LanggraphCheckpointBridge(saver, setup=False)
+                checkpoint_id = bridge.save("original-plan", 1, {"receipt_id": 1}, ["write"])
+            with checkpoint_bridge.open_run_checkpointer(repository) as saver:
+                saved = LanggraphCheckpointBridge(saver, setup=False).get(
+                    "original-plan", checkpoint_id
+                )
+                assert saved["runtime_context"] == {"receipt_id": 1}
+        else:
+            with pytest.raises(sqlite3.OperationalError) as caught:
+                with checkpoint_bridge.open_run_checkpointer(repository):
+                    pytest.fail("A held lock must prevent graph execution")
+            assert caught.value is errors[-1]
+            assert busy_ms / 1000 <= monotonic() - started < 1.0
+            assert len(errors) >= 2
+        assert errors and all(exc.sqlite_errorcode == sqlite3.SQLITE_BUSY for exc in errors)
+        assert restored_timeouts and set(restored_timeouts) == {busy_ms}
+        writer.rollback()
+        assert writer.execute("SELECT * FROM original_receipts").fetchall() == [(1, "committed")]
+
+
+def test_sqlite_setup_does_not_retry_non_busy_error(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    from app.infrastructure.workflow import checkpoint_bridge
+
+    path = tmp_path / "readonly-native.sqlite"
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("CREATE TABLE original_receipts (id INTEGER PRIMARY KEY)")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as reader:
+        monkeypatch.setattr(
+            checkpoint_bridge, "sleep", lambda _: pytest.fail("Only SQLITE_BUSY may be retried")
+        )
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            checkpoint_bridge._setup_sqlite_saver(SqliteSaver(reader), reader)
+        assert caught.value.sqlite_errorcode == sqlite3.SQLITE_READONLY
+        assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == 150
+
+
 @pytest.mark.parametrize("outcome", ["success", "setup-error", "lock-timeout", "preinitialized"])
 def test_postgres_setup_waits_without_an_open_query_and_releases_resources(monkeypatch, outcome):
     import langgraph.checkpoint.postgres

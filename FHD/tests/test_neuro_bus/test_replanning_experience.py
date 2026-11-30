@@ -11,9 +11,11 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.application import neuro_learning as service
+from app.application.agent_orchestrator.task_context import apply_task_context
+from app.db.models.agent import AgentRunRecord
 from app.db.models.neuro_event_log import NeuroEventLog
 from app.db.models.task_lifecycle import TaskLifecycleIdempotency, TaskLifecycleRecord
 from app.infrastructure import neuro_learning as storage
@@ -42,6 +44,13 @@ def native_source(hierarchy_actor, monkeypatch):
     for module in (service, storage, consumer):
         monkeypatch.setattr(module, "get_learning_store", lambda: storage.LearningStore(factory))
     bindings, run, grant = make_binding(hierarchy_actor)
+
+    def admit(current, _metadata):
+        # The real gateway freezes task identity before any hierarchy revision.
+        # make_binding exercises grants directly, so supply that host admission here.
+        apply_task_context(current, current.metadata.get("runtime_context"))
+
+    bindings.update(run.run_id, admit, generation=grant.binding.metadata["generation"])
     revised = revise(bindings, run, grant, revision(node())).run
     revised.status = "completed"
     revised.add_event("run.completed")
@@ -285,3 +294,83 @@ def test_ips_diagnostics_report_actual_effective_support():
     with torch.no_grad():
         next(model.parameters()).fill_(float("nan"))
     assert consumer._metric(model, data) is None
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        {"task_id": "task-original"},
+        {"task_id": "task-original", "root_run_id": " "},
+        {"task_id": "task-original", "root_run_id": True},
+        {"root_run_id": "root-original"},
+        None,
+    ],
+)
+def test_missing_frozen_task_identity_blocks_feedback_without_rewriting_source(
+    ledger, monkeypatch, task
+):
+    _, factory = ledger
+    run = verified_run(monkeypatch)
+    run.metadata["task_context"] = task
+    save_run(factory, run)
+    before = storage.canonical(run.to_dict())
+    result = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+    assert result == {
+        "ok": False,
+        "inserted": False,
+        "eligible": False,
+        "reason": "source_task_identity_unavailable",
+    }
+    assert not rows(factory)
+    recovered = service.reconcile_verified_run_feedback()
+    assert recovered["source_errors"] == 1 and recovered["acknowledged"] == 0
+    assert service.reconcile_verified_run_feedback()["observed"] == 0
+    with factory() as db:
+        source = db.get(AgentRunRecord, run.run_id)
+        assert source.status == "completed" and source.payload_json == before
+        assert (
+            db.get(TaskLifecycleIdempotency, (storage.SOURCE_MODULE, run.user_id, run.run_id))
+            is None
+        )
+
+
+def test_missing_frozen_root_cannot_create_routing_assignment_or_decision(ledger, monkeypatch):
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.neuro_bus.routing.features import build_routing_features
+
+    _, factory = ledger
+    run = verified_run(monkeypatch)
+    run.status = "running"
+    run.metadata["task_context"].pop("root_run_id")
+    save_run(factory, run)
+    identity = {
+        "run_id": run.run_id,
+        "user_id": run.user_id,
+        "tenant_id": tenant_id_of_run(run),
+        "mod_id": mod_id_of_run(run),
+        "root_run_id": "caller-root-is-not-authority",
+    }
+    assert (
+        service.pin_routing_release(
+            identity=identity,
+            release={
+                "mode": "canary",
+                "canary_ratio": 1.0,
+                "pinned_policy": {"policy_version": "approved", "weights_sha256": "a" * 64},
+            },
+        )
+        is None
+    )
+    assert (
+        service.record_routing_decision_for_run(
+            identity=identity,
+            text=run.message,
+            processor="conscious",
+            features=build_routing_features(run.message),
+            policy={"policy_version": "approved", "behavior_probabilities": [0.0, 0.0, 1.0]},
+        )
+        is None
+    )
+    assert not rows(factory)
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(TaskLifecycleRecord)) == 0

@@ -280,7 +280,66 @@ class TestOrchestratorMainLinkWiring:
         mock_remember.assert_called_once()
         assert mock_remember.call_args.kwargs["success"] is True
         assert mock_remember.call_args.kwargs["summary"] == "Created A"
+        assert mock_remember.call_args.kwargs["metadata"]["task_id"] == "task-original"
+        assert mock_remember.call_args.kwargs["metadata"]["root_run_id"] == "root-original"
         assert any(e.event_type == "runtime.memory_writeback" for e in run.events)
+
+    @pytest.mark.parametrize("caller_fills_root", [False, True])
+    def test_partial_committed_task_skips_memory_without_changing_business_result(
+        self, monkeypatch, caller_fills_root
+    ):
+        from tests.test_application.test_verified_result_feedback import verified_run
+
+        monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
+        orch = self._build_orchestrator()
+        run = verified_run(monkeypatch)
+        run.metadata["task_context"].pop("root_run_id")
+        orch._repo.save(run)
+        before = orch._repo.get(run.run_id).to_dict()
+        if caller_fills_root:
+            run.metadata["task_context"]["root_run_id"] = "uncommitted-root"
+        with patch(
+            "app.application.agent_runtime.pipeline.remember_run_outcome", return_value=True
+        ) as mock_remember:
+            orch._remember_run_outcome_for(run)
+        mock_remember.assert_not_called()
+        assert run.events[-1].event_type == "runtime.memory_writeback"
+        assert run.events[-1].data["remembered"] is False
+        assert run.events[-1].data["reason"] == "source_task_identity_unavailable"
+        assert "memory_feedback" not in run.metadata
+        after = run.to_dict()
+        for key in ("status", "error", "steps", "tool_calls", "final_output", "artifacts"):
+            assert after[key] == before[key]
+        assert orch._repo.get(run.run_id).to_dict() == before
+
+    @pytest.mark.parametrize(
+        "field,reason",
+        [
+            ("task_id", "result_not_verified"),
+            ("root_run_id", "source_task_identity_changed"),
+        ],
+    )
+    def test_uncommitted_task_identity_cannot_redirect_memory(self, monkeypatch, field, reason):
+        from tests.test_application.test_verified_result_feedback import verified_run
+
+        monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
+        orch = self._build_orchestrator()
+        run = verified_run(monkeypatch)
+        orch._repo.save(run)
+        before = orch._repo.get(run.run_id).to_dict()
+        run.metadata["task_context"][field] = "uncommitted-identity"
+        with patch(
+            "app.application.agent_runtime.pipeline.remember_run_outcome", return_value=True
+        ) as mock_remember:
+            orch._remember_run_outcome_for(run)
+        mock_remember.assert_not_called()
+        assert run.events[-1].data["reason"] == reason
+        assert run.events[-1].data["remembered"] is False
+        assert "memory_feedback" not in run.metadata
+        after = run.to_dict()
+        for key in ("status", "error", "steps", "tool_calls", "final_output", "artifacts"):
+            assert after[key] == before[key]
+        assert orch._repo.get(run.run_id).to_dict() == before
 
     def test_writeback_skipped_when_hooks_off(self):
         orch = self._build_orchestrator()

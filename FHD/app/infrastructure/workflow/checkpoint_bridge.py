@@ -28,7 +28,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, Iterator
 
 from langgraph.checkpoint.base.id import uuid6
@@ -88,6 +88,30 @@ def validate_sqlite_checkpoint_schema(
             raise ValueError(f"native checkpoint schema requires offline provisioning: {table}")
 
 
+def _setup_sqlite_saver(saver: Any, connection: sqlite3.Connection) -> None:
+    """Let the native saver initialize within the connection's original lock budget."""
+    busy_ms = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    deadline = monotonic() + busy_ms / 1000
+    try:
+        # WAL mode changes can bypass SQLite's busy handler. Its executescript
+        # also has several statements, so give all of setup one shared budget.
+        connection.execute("PRAGMA busy_timeout=0")
+        while True:
+            try:
+                saver.setup()
+                return
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) or 0
+                remaining = deadline - monotonic()
+                if code & 0xFF != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                sleep(min(0.05, remaining))
+                if monotonic() >= deadline:
+                    raise
+    finally:
+        connection.execute(f"PRAGMA busy_timeout={busy_ms}")
+
+
 @contextmanager
 def open_run_checkpointer(repository: Any) -> Iterator[Any]:
     """Use the run repository's database, never an unrelated process-local fallback.
@@ -119,7 +143,7 @@ def open_run_checkpointer(repository: Any) -> Iterator[Any]:
         ) as sqlite_connection:
             saver = SqliteSaver(sqlite_connection)
             if allow_setup:
-                saver.setup()
+                _setup_sqlite_saver(saver, sqlite_connection)
             else:
                 validate_sqlite_checkpoint_schema(sqlite_connection)
                 saver.is_setup = True
