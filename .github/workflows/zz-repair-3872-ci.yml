@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     env:
-      SOURCE_SHA: 973bb3e4c43ab5d4263b882ee68054163c457776
-      RESULT_BRANCH: codex/repair-3872-ci-result-20261201
+      SOURCE_SHA: 320370f9f7ae1e4565615bd397bbd4d6c8b968a1
+      RESULT_BRANCH: codex/repair-3872-ci-result-v2-20261201
     steps:
       - name: Checkout trigger commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
