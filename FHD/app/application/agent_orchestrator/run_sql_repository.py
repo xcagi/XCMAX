@@ -840,7 +840,9 @@ class SQLAlchemyAgentRunRepository:
     ) -> bool:
         from app.db.models.agent import AgentRunRecord
 
-        if run.run_id != previous.run_id:
+        from app.application.agent_orchestrator.budget import fence_time_observations
+
+        if run.run_id != previous.run_id or not fence_time_observations(db, run):
             return False
         record = db.get(AgentRunRecord, previous.run_id)
         if record is None:
@@ -891,6 +893,10 @@ class SQLAlchemyAgentRunRepository:
         )
         from app.db.models.agent import AgentRunRecord
 
+        from app.application.agent_orchestrator.budget import fence_time_observations
+
+        if not fence_time_observations(db, run):
+            raise ValueError("original activity evidence changed before SQL commit")
         db.query(AgentRunRecord).filter(AgentRunRecord.run_id == run.run_id).update(
             {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
         )

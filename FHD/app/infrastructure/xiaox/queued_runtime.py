@@ -369,10 +369,12 @@ def recover_abandoned_goal_verification(
 
     previous = binding.run
     current = copy.deepcopy(previous)
-    from app.application.agent_orchestrator.budget import time_budget_write
+    from app.application.agent_orchestrator.budget import fence_time_observations, time_budget_write
 
-    parked = recover(current, current.metadata["xiaox_runtime"])
     with time_budget_write(run_id), store.repository.transaction() as db:
+        parked = recover(current, current.metadata["xiaox_runtime"])
+        if not fence_time_observations(db, current):
+            raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
         # The claimed repository fences the original queue lease first. Share
         # the run fence with control admission before checking pause/cancel.
         db.query(AgentRunRecord).filter_by(run_id=run_id).update(
