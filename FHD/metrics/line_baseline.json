@@ -1,5 +1,5 @@
 {
-  "lines": 2862445,
-  "updated": "2026-11-30",
-  "note": "按用户本轮工程治理V2.0施工授权，修复迁仓后Node合并工作器跳过统一main排队：原实现净增1行，既有回归净增6行，共7行；保留全部原断言，未调整可信CI、覆盖率或安全门禁；此登记不替代独立评审和主线验收。已合并最新 main（含 #3861）后按实测重算。"
+  "lines": 2863210,
+  "updated": "2026-12-01",
+  "note": "PR #3874 final full tracked tree after merging actual main 71c22c0; 2863210 maintained lines, preserving author cf128 and all main product changes. The increase over main covers management migration consumers and original authority, version, unresolved-receipt, resource and vector-readback regressions. Count taken after resolving and staging both merge conflicts, so each tracked path is counted once."
 }
