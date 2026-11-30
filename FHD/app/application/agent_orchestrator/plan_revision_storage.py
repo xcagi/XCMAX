@@ -497,7 +497,9 @@ def _protect_selection_evidence(
             "status": after["decision"]["status"],
             "selected_candidate_id": after.get("selected_candidate_id"),
         }
-        if len(added) != 1 or any(added[0].data.get(key) != value for key, value in summary.items()):
+        if len(added) != 1 or any(
+            added[0].data.get(key) != value for key, value in summary.items()
+        ):
             raise ValueError("selection evidence requires its original evaluation event")
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("invalid selection evidence transition") from exc
