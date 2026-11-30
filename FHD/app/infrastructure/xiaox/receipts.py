@@ -6,10 +6,15 @@ import copy
 import hashlib
 import re
 import time
+from dataclasses import replace
 from typing import Any
 
 from app.application.agent_orchestrator import run_lifecycle
-from app.application.agent_orchestrator.run_models import AgentRun, tool_call_from_dict
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    active_plan_steps,
+    tool_call_from_dict,
+)
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.tool_permission import redact
 from app.domain.task_lifecycle.agent_runtime_results import (
@@ -22,6 +27,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
+    execution_result_states,
 )
 from app.infrastructure.xiaox.binding import (
     XiaoxBinding,
@@ -96,11 +102,7 @@ def resume_error(
         child = store.repository.get(child_id) if child_id else None
         if child is not None and child.status in {"failed", "blocked"}:
             original = binding.metadata.get("calls", {}).get(str(row.get("call_id")))
-            no_effect = (
-                _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
-                if len(child.steps) == len(child.tool_calls) == 1
-                else None
-            )
+            no_effect = failed_execution_receipt(child)
             if (
                 no_effect is not None
                 and not run_lifecycle.requires_retry_reconciliation(child)
@@ -235,6 +237,134 @@ def _failed_execution_receipt(child: Any, step: Any, record: Any) -> dict[str, A
     return {key: execution[key] for key in ("outcome", "committed", "effect") if key in execution}
 
 
+def _settled_call(child: AgentRun, step: Any, record: Any) -> str:
+    """Check every original attempt, including superseded writes, against its binding."""
+    from app.application.agent_orchestrator.result_verification import (
+        _accepted_report_valid,
+        _binding_valid,
+    )
+
+    if step is None or record.status not in {"completed", "failed"}:
+        return ""
+    if execution_result_outcome_unknown(record.output, include_execution=True):
+        return ""
+    contract = record.metadata.get("verification_contract")
+    original = replace(
+        step, params=copy.deepcopy(record.params), output=copy.deepcopy(record.output)
+    )
+    try:
+        if not _binding_valid(
+            child, original, record, child.metadata.get("runtime_context") or {}, contract
+        ):
+            return ""
+        if contract.get("read_only") is True:
+            return "read"
+        if record.status == "failed" and execution_result_proven_not_executed(record.output):
+            return "not_executed"
+        if (
+            record.status == "completed"
+            and (record.metadata.get("verification") or {}).get("status") == "verified"
+            and _accepted_report_valid(child, original, record)
+        ):
+            return "verified_effect"
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return ""
+
+
+def _legacy_http_rejection(child: AgentRun, step: Any, record: Any) -> bool:
+    """Keep an old explicit denial visible as failed, without minting no-effect proof."""
+    return bool(
+        child.status == "completed"
+        and not child.metadata.get("plan_revision")
+        and len(child.steps) == len(child.tool_calls) == 1
+        and not child.artifacts
+        and not record.metadata.get("verification_contract")
+        and step is not None
+        and step.status == record.status == "completed"
+        and (record.node_id, record.tool_id, record.action, record.params, record.output)
+        == (step.node_id, step.tool_id, step.action, step.params, step.output)
+        and isinstance(record.output, dict)
+        and record.output.get("success") is False
+        and type(record.output.get("status_code")) is int
+        and record.output.get("status_code") in {401, 403}
+        and all(
+            not execution_result_states(row) - {"failed", "rejected", "not_started", "not_executed"}
+            and "execution" not in row
+            and row.get("effect") in (None, "none")
+            and not any(
+                row.get(key)
+                for key in (
+                    "success",
+                    "ok",
+                    "verified",
+                    "accepted",
+                    "execution_accepted",
+                    "committed",
+                    "pending_approval",
+                    "requires_token",
+                    "needs_user_input",
+                    "requires_user_decision",
+                    "in_flight",
+                    "unknown",
+                )
+            )
+            for row in execution_result_envelopes(record.output, include_execution=True)
+        )
+    )
+
+
+def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
+    """A revised failure is effect-free only when every original write proves it."""
+    if len(child.steps) == len(child.tool_calls) == 1:
+        return _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
+    from app.application.agent_orchestrator.compensation import registered_compensation_steps
+
+    if (
+        not (
+            (child.metadata.get("plan_revision") or {}).get("version")
+            or registered_compensation_steps(child)
+        )
+        or child.status != "failed"
+        or run_lifecycle.requires_retry_reconciliation(child)
+        or not child.tool_calls
+    ):
+        return None
+    steps = {step.step_id: step for step in child.steps}
+    calls = {record.call_id: record for record in child.tool_calls}
+    if len(steps) != len(child.steps) or len(calls) != len(child.tool_calls):
+        return None
+    attempted = {record.step_id for record in calls.values()}
+    if any(
+        step.status in {"running", "retrying"}
+        or (step.step_id not in attempted and (step.attempt_count or step.started_at))
+        for step in child.steps
+    ):
+        return None
+    settled = {
+        key: _settled_call(child, steps.get(record.step_id), record)
+        for key, record in calls.items()
+    }
+    if not any(
+        execution_result_proven_not_executed(record.output) for record in calls.values()
+    ) or any(state not in {"read", "not_executed"} for state in settled.values()):
+        return None
+    # A real reader may publish checked files. Unbound artifacts and outputs of
+    # actual business writes cannot turn into a claim that nothing was written.
+    from app.application.agent_orchestrator.result_verification import _accepted_report_valid
+
+    for artifact in child.artifacts:
+        artifact_call_id = (artifact.metadata or {}).get("call_id")
+        record = calls.get(artifact_call_id) if isinstance(artifact_call_id, str) else None
+        if (
+            record is None
+            or settled[record.call_id] != "read"
+            or not _accepted_report_valid(child, steps[record.step_id], record)
+        ):
+            return None
+    return {"outcome": "not_executed", "committed": False, "effect": "none"}
+
+
 def _failed_step_detail(child: Any) -> str:
     """Return the concrete tool error so the next turn can repair the plan."""
     for step in getattr(child, "steps", None) or []:
@@ -317,11 +447,7 @@ def read_call_receipt(
     from app.application.agent_orchestrator.result_verification import summarize_verification
 
     verification = summarize_verification(child)
-    execution = (
-        _failed_execution_receipt(child, child.steps[0], child.tool_calls[0])
-        if len(child.steps) == len(child.tool_calls) == 1
-        else None
-    )
+    execution = failed_execution_receipt(child)
     steps = {step.step_id: step for step in child.steps}
     pending_calls = {
         record.call_id
@@ -331,18 +457,12 @@ def read_call_receipt(
     # The executor commits its raw receipt before independent QC. The original
     # active child still owns that verification; an actual unknown outcome below
     # remains blocking, and abandoned workers are settled by lease/restart recovery.
-    unverified_effect = (
-        child.status not in ACTIVE_STATES
-        and not verification["accepted"]
-        and any(
-            (record.metadata.get("verification_contract") or {}).get("read_only") is not True
-            and record.call_id not in pending_calls
-            and (
-                record.output.get("success") is True
-                or (child.status in {"blocked", "failed"} and execution is None)
-            )
-            for record in child.tool_calls
-        )
+    unverified_effect = child.status not in ACTIVE_STATES and any(
+        (record.metadata.get("verification_contract") or {}).get("read_only") is not True
+        and record.call_id not in pending_calls
+        and not _settled_call(child, steps.get(record.step_id), record)
+        and not _legacy_http_rejection(child, steps.get(record.step_id), record)
+        for record in child.tool_calls
     )
     unknown = (
         bool(child.metadata.get("non_retryable"))
@@ -364,33 +484,54 @@ def read_call_receipt(
             "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
         }
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
-    if len(nodes) != 1 or len(child.steps) != 1:
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    node, step = nodes[0], child.steps[0]
-    if (
-        canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
-        != call["fingerprint"]
-        or node.get("node_id") != step.node_id
-        or node.get("tool_id") != step.tool_id
-        or node.get("action") != step.action
-        or node.get("params") != step.params
-        or list(node.get("depends_on") or []) != step.depends_on
-    ):
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
+    from app.application.agent_orchestrator.compensation import registered_compensation_steps
+
+    compensations = registered_compensation_steps(child)
+    planned_steps = active_plan_steps(child)
+    revision = child.metadata.get("plan_revision") or {}
+    if revision.get("version", 0):
+        from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
+
+        if not revised_receipt_matches(child, call):
+            raise XiaoxBindingError("evidence_mismatch", "修订图不能绑定原调用和当前步骤")
+    else:
+        if len(nodes) != 1 or len(planned_steps) != 1:
+            raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
+        node, step = nodes[0], planned_steps[0]
+        if (
+            canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
+            != call["fingerprint"]
+            or node.get("node_id") != step.node_id
+            or node.get("tool_id") != step.tool_id
+            or node.get("action") != step.action
+            or node.get("params") != step.params
+            or list(node.get("depends_on") or []) != step.depends_on
+        ):
+            raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
     latest = {record.step_id: record for record in child.tool_calls}
-    completed_steps = [step for step in child.steps if step.status != "skipped"]
+    completed_steps = [
+        step
+        for step in active_plan_steps(child, include_compensations=True)
+        if step.status != "skipped"
+    ]
+    from app.application.agent_orchestrator.result_verification import verified_effect_receipt
+
     verified = (
         child.status == "completed"
         and bool(completed_steps)
         and verification["accepted"]
         and all(_verified_step(child, step, latest.get(step.step_id)) for step in completed_steps)
+        and all(verified_effect_receipt(child, step) for step in compensations)
+        and not child.metadata.get("compensation_pending_node_ids")
+        and not {step.node_id for step in planned_steps}.intersection(
+            child.metadata.get("compensated_node_ids") or []
+        )
     )
     status = child.status
     if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
         status = "running"
     if status == "completed" and not verified:
         status = "failed"
-    execution = _failed_execution_receipt(child, step, latest.get(step.step_id))
     approval_card = None
     clarification = None
     if status == "waiting_user":
@@ -438,9 +579,29 @@ def read_call_receipt(
     message = str(child.error or ("业务回执已核验" if verified else "业务任务尚未完成"))
     if execution is not None:
         message = _failed_step_detail(child) or message
+    recovery = {}
+    if status in {"failed", "blocked"}:
+        from app.application.agent_orchestrator.redecomposition import build_redecomposition_context
+
+        recovery = {"recovery": _safe_output(build_redecomposition_context(child))}
     return {
         "success": verified,
         "verified": verified,
+        **recovery,
+        **(
+            {
+                "plan_revision": {
+                    "version": revision["version"],
+                    "superseded_step_ids": revision.get("superseded_step_ids", []),
+                    "active_operations": [
+                        {"node_id": item.node_id, "tool_id": item.tool_id, "action": item.action}
+                        for item in active_plan_steps(child)
+                    ],
+                }
+            }
+            if revision.get("version", 0)
+            else {}
+        ),
         "status": status,
         "run_id": child.run_id,
         "task_id": call["child_task_id"],
