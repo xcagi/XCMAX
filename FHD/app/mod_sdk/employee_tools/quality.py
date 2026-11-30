@@ -73,6 +73,7 @@ async def _development_pytest(ports: QualityPorts, params: Payload, ctx: Payload
 
     from app.application.agent_orchestrator.verification_development import (
         development_observation,
+        development_pytest_configuration,
         development_report_path,
         specialized_development_context,
     )
@@ -102,13 +103,15 @@ async def _development_pytest(ports: QualityPorts, params: Payload, ctx: Payload
         descriptor = _open_directory_under_root(root, report.parent, create=True)
         os.close(descriptor)
         check_invocation_deadline()
+        configuration = development_pytest_configuration(ctx, create=True)
         attempted = True
         result = await ports.run(
             [
                 ports.python, "-c", _DEVELOPMENT_PYTEST_HOST,
                 *contract["test_files"], "-q", "--tb=short",
                 "-o", "addopts=", "-o", "junit_family=xunit1",
-                "-p", "no:cacheprovider", "--rootdir", str(root), "--confcutdir", str(root),
+                "-p", "no:cacheprovider", "-c", str(configuration),
+                "--rootdir", str(root), "--confcutdir", str(root),
                 "--junitxml", str(report),
             ],
             cwd=root,

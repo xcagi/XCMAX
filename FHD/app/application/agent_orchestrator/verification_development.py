@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from xml.etree.ElementTree import ParseError
@@ -27,6 +28,7 @@ _ACTIONS = {
     ("vibe-coding-maintainer", "read_file"),
 }
 _MAX_BYTES = 2 * 1024 * 1024
+_EMPTY_PYTEST_CONFIG = b"[pytest]\n"
 _CONFIG_NAMES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "conftest.py")
 _CONTEXT_FLAGS = (
     "_development_contract",
@@ -212,6 +214,107 @@ def _config_files(root: Path, files: list[str]) -> list[str]:
     return sorted(paths)
 
 
+
+def _pytest_configuration(root: Path, files: list[str], frozen: list[dict]) -> dict:
+    """Use pytest's own selection rules without importing or collecting project code."""
+    try:
+        from _pytest.config.exceptions import UsageError
+        from _pytest.config.findpaths import get_common_ancestor, locate_config
+        from _pytest.outcomes import Failed
+    except ImportError as exc:
+        raise ValueError("the original native pytest configuration reader is unavailable") from exc
+
+    ancestor = get_common_ancestor(root, [_path(root, name).parent for name in files])
+    try:
+        selected = locate_config(root, [ancestor])[1]
+    except (UsageError, Failed) as exc:
+        raise ValueError("the original native pytest configuration is invalid") from exc
+    if selected is None:
+        return {
+            "path": "",
+            "exists": False,
+            "sha256": hashlib.sha256(_EMPTY_PYTEST_CONFIG).hexdigest(),
+            "size_bytes": len(_EMPTY_PYTEST_CONFIG),
+        }
+    try:
+        relative = selected.relative_to(root).as_posix()
+    except ValueError as exc:
+        raise ValueError("pytest configuration is outside the approved Git workspace") from exc
+    observed = development_file(root, relative)
+    if observed not in frozen:
+        raise ValueError("selected pytest configuration is outside the approved file scope")
+    return observed
+
+
+def _development_write_versions(run: Any, root: Path) -> dict[str, tuple[Any, Any]]:
+    """Keep every original receipt, selecting the latest verified version per path."""
+    from app.application.agent_orchestrator.result_verification import (
+        _accepted_report_valid,
+        _binding_valid,
+    )
+    from app.domain.task_lifecycle.results import (
+        execution_result_outcome_unknown,
+        execution_result_proven_not_executed,
+    )
+
+    versions = {}
+    identity = _git_identity(root)
+    for call in run.tool_calls:
+        if (call.tool_id, call.action) != ("employee", "execute") or development_action(call.params)[1] != "write_file":
+            continue
+        owner = next((item for item in run.steps if item.step_id == call.step_id), None)
+        if owner is None:
+            raise ValueError("development write lost its original SQL step")
+        original = replace(owner, params=copy.deepcopy(call.params), output=copy.deepcopy(call.output))
+        contract = call.metadata.get("verification_contract") or {}
+        if (
+            call.status not in {"completed", "failed"}
+            or execution_result_outcome_unknown(call.output, include_execution=True)
+            or not _binding_valid(run, original, call, run.metadata.get("runtime_context") or {}, contract)
+        ):
+            raise ValueError("an original development write still requires reconciliation")
+        if call.status == "failed" and execution_result_proven_not_executed(call.output):
+            continue
+        frozen = contract.get("development") or {}
+        params = _params(call.params)
+        name = params.get("path")
+        if (
+            call.status != "completed"
+            or call.output.get("success") is not True
+            or (call.metadata.get("verification") or {}).get("status") != "verified"
+            or not _accepted_report_valid(run, original, call)
+            or frozen.get("tool") != "write_file"
+            or any(frozen.get(key) != value for key, value in identity.items())
+            or not isinstance(name, str)
+            or [item.get("path") for item in frozen.get("files", [])] != [name]
+            or not isinstance(params.get("content"), str)
+            or frozen.get("expected_sha256") != hashlib.sha256(params["content"].encode()).hexdigest()
+        ):
+            raise ValueError("an original development write has no valid independent verification")
+        _path(root, name)
+        versions[name] = (original, call)
+    return versions
+
+
+def _development_sources(run: Any, root: Path) -> tuple[list[dict], list[dict]]:
+    files, receipts = [], []
+    for name, (_step, call) in sorted(_development_write_versions(run, root).items()):
+        frozen = call.metadata["verification_contract"]["development"]
+        observed = development_file(root, name)
+        if observed["sha256"] != frozen["expected_sha256"]:
+            raise ValueError("the latest verified development source changed")
+        files.append(observed)
+        receipts.append({
+            "path": name,
+            "call_id": call.call_id,
+            "step_id": call.step_id,
+            "contract_sha256": call.metadata["verification_contract"]["contract_sha256"],
+            "output_sha256": call.metadata["verification_output_sha256"],
+            "report_sha256": call.metadata["verification"]["report_sha256"],
+        })
+    return files, receipts
+
+
 def development_approval_scope(run: Any, step: Any) -> dict:
     """Freeze bytes/configuration, never import or collect project tests pre-approval."""
     _, tool = development_action(step.params)
@@ -241,25 +344,8 @@ def development_approval_scope(run: Any, step: Any) -> dict:
         scope["configuration"] = [
             development_file(root, name, missing=True) for name in _config_files(root, files)
         ]
-        from app.application.agent_orchestrator.result_verification import _accepted_report_valid
-
-        source_files = {}
-        for call in run.tool_calls:
-            contract = (call.metadata.get("verification_contract") or {}).get("development") or {}
-            if (
-                contract.get("tool") == "write_file"
-                and call.output.get("success") is True
-                and (call.metadata.get("verification") or {}).get("status") == "verified"
-            ):
-                owner_step = next((item for item in run.steps if item.step_id == call.step_id), None)
-                if owner_step is None or not _accepted_report_valid(run, owner_step, call):
-                    raise ValueError("previous development write has no valid original verification")
-                for original in contract.get("files") or []:
-                    observed = development_file(root, original["path"])
-                    if observed["sha256"] != contract.get("expected_sha256"):
-                        raise ValueError("previously verified development source changed")
-                    source_files[original["path"]] = observed
-        scope["source_files"] = [source_files[name] for name in sorted(source_files)]
+        scope["pytest_configuration"] = _pytest_configuration(root, files, scope["configuration"])
+        scope["source_files"], scope["source_receipts"] = _development_sources(run, root)
     return scope
 
 
@@ -409,6 +495,35 @@ def development_report_path(context: dict) -> str:
     return ".xcagi/development/" + canonical_hash([context["run_id"], context["call_id"]]) + ".xml"
 
 
+
+def development_pytest_configuration(context: dict, *, create: bool = False) -> Path:
+    """Bind the one approved pytest process to its frozen native configuration."""
+    from app.application.shipment_excel_elt_security import _open_elt_output_under_root
+
+    root = _root()
+    configuration = context["_development_contract"]["pytest_configuration"]
+    if configuration["path"]:
+        path = _path(root, configuration["path"])
+        if development_file(root, configuration["path"]) != configuration:
+            raise ValueError("the selected pytest configuration changed")
+        return path
+    if configuration != {
+        "path": "",
+        "exists": False,
+        "sha256": hashlib.sha256(_EMPTY_PYTEST_CONFIG).hexdigest(),
+        "size_bytes": len(_EMPTY_PYTEST_CONFIG),
+    }:
+        raise ValueError("the host pytest configuration commitment changed")
+    relative = development_report_path(context).removesuffix(".xml") + ".ini"
+    path = _path(root, relative)
+    if create and not os.path.lexists(path):
+        with _open_elt_output_under_root(path, root) as stream:
+            stream.write(_EMPTY_PYTEST_CONFIG)
+    if read_development_file(root, relative) != _EMPTY_PYTEST_CONFIG:
+        raise ValueError("the original host pytest configuration requires reconciliation")
+    return path
+
+
 def _junit(root: Path, report: str, test_files: list[str]) -> dict:
     document = fromstring(read_development_file(root, report))
     cases = document.findall(".//testcase")
@@ -550,6 +665,9 @@ def verify_development(run: Any, step: Any, call: Any, output: dict, context: di
         if evidence.get("git_diff_sha256") != diff_digest:
             raise ValueError("development Git diff changed")
         if tool == "run_pytest":
+            development_pytest_configuration({
+                "_development_contract": frozen, "run_id": run.run_id, "call_id": call.call_id,
+            })
             if evidence.get("returncode") != 0:
                 raise ValueError("native pytest did not exit successfully")
             report = evidence.get("report") or {}
@@ -571,3 +689,100 @@ def verify_development(run: Any, step: Any, call: Any, output: dict, context: di
         return _report(
             "failed", "development_evidence_mismatch", "development_readback", reason=str(exc)
         )
+
+
+def verify_development_receipts(rows: list[dict[str, Any]]) -> None:
+    """Refresh final development facts from their original SQL children, never dispatch."""
+    from app.application.agent_orchestrator.result_verification import _accepted_report_valid
+    from app.application.agent_orchestrator.run_models import active_plan_steps
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+
+    relevant = [
+        row for row in rows
+        if development_action(row.get("params") or {})[1]
+        or any(
+            isinstance(call, dict)
+            and (call.get("tool_id"), call.get("action")) == ("employee", "execute")
+            and development_action(call.get("params") or {})[1]
+            for call in (row.get("receipt") or {}).get("tool_calls") or []
+        )
+    ]
+    if not relevant:
+        return
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        raise ValueError("development goal verification requires the original SQL ledger")
+    store = XiaoxBindingStore(repository)
+    checked = set()
+    for row in relevant:
+        if not receipt_verified(row):
+            continue  # The existing original-goal verifier rejects unfinished receipts.
+        child = repository.get(str(row.get("child_run_id") or ""))
+        if child is None:
+            raise ValueError("the original development SQL child is unavailable")
+        parent_id = str((child.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
+        if not parent_id:
+            raise ValueError("development evidence lost its original parent")
+        binding = store.get(parent_id)
+        parent = binding.run
+        store._validate_goal(parent, binding.metadata)
+        admitted = (binding.metadata.get("calls") or {}).get(row.get("call_id")) or {}
+        if (
+            child.status != "completed"
+            or child.user_id != parent.user_id
+            or tenant_id_of_run(child) != tenant_id_of_run(parent)
+            or mod_id_of_run(child) != mod_id_of_run(parent)
+            or (child.metadata.get("task_context") or {}).get("task_id") != row.get("child_task_id")
+            or any(admitted.get(key) != row.get(key) for key in (
+                "child_run_id", "child_task_id", "fingerprint", "tool_id", "action", "params",
+            ))
+            or admitted.get("receipt") != row.get("receipt")
+            or (row.get("receipt") or {}).get("child_updated_at") != child.updated_at
+        ):
+            raise ValueError("development goal evidence changed; refresh the original SQL snapshot")
+        if child.run_id in checked:
+            continue
+        checked.add(child.run_id)
+        root = _root()
+        versions = _development_write_versions(child, root)
+        active = {step.step_id: step for step in active_plan_steps(child)}
+        latest = {call.step_id: call for call in child.tool_calls}
+        positions = {call.call_id: index for index, call in enumerate(child.tool_calls)}
+        selected = {}
+        for call in child.tool_calls:
+            step = active.get(call.step_id)
+            if step is None or latest[call.step_id].call_id != call.call_id:
+                continue
+            _, tool = development_action(call.params)
+            if (call.tool_id, call.action) != ("employee", "execute") or not tool:
+                continue
+            if call.status != "completed" or step.status != "completed" or not _accepted_report_valid(child, step, call):
+                raise ValueError("active development delivery has no valid original report")
+            frozen = (call.metadata.get("verification_contract") or {}).get("development") or {}
+            if tool in {"read_file", "write_file"}:
+                name = _params(call.params)["path"]
+                if name in versions and positions[versions[name][1].call_id] > positions[call.call_id]:
+                    continue  # The original later write owns the current version.
+                selected[("file", name)] = (step, call)
+            else:
+                selected[("pytest", *frozen.get("test_files", []))] = (step, call)
+        if not selected:
+            raise ValueError("the original active plan has no development delivery")
+        for step, call in selected.values():
+            context = {
+                **(child.metadata.get("runtime_context") or {}),
+                "run_id": child.run_id, "step_id": step.step_id,
+                "node_id": step.node_id, "call_id": call.call_id,
+                **task_execution_context(child, step),
+            }
+            report = verify_development(child, step, call, call.output, context)
+            if report.get("status") != "verified":
+                raise ValueError(
+                    "current development delivery failed independent readback: "
+                    + str(report.get("code") or "development_evidence_mismatch")
+                )
