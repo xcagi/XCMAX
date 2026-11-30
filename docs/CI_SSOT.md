@@ -182,9 +182,15 @@ PR Fast CI
 
 首次 `FHD/config/ci_test_scopes.json` 只通过独立配置 PR 引导。分类器读取实际两父 merge，确认第一父尚无目录、第二父等于原 head，且只修改目录、分类器与其标准库测试、同步 CI workflow 及明确治理记录；任何产品源码、产品测试、依赖、业务合同或覆盖率门槛变更均阻断此路径。必需 `guard-temp-scripts` 先执行分类器合同，再验证目录结构、测试映射与未变的原业务地板。其回执标记 `catalog_active=false`，未变产品套件记为不适用，不冒报业务测试通过；安全、SSOT、架构及聚合门禁保留。目录内容、环境变量和 workflow 输入不能扩展隔离白名单；目录已在第一父时此路径自动失效。后续范围执行仍须使用已正常合入主干的第一父目录，不能由候选 PR 自授权。
 
-PR 范围执行沿用原 `pr_test_scope.py` 和分片收集器：读取实际合并第一父的完整目录，绑定当前 merge SHA、原 head、原业务负控及范围覆盖率；缺失或未知路径不回退全量，也不从候选目录自授权。独立治理变更先让执行器与任务图映射正常合入主干，后续产品 PR 才能使用新增映射。新增或被直接修改的测试仍自动加入，删除第一父已选测试继续阻断。
+PR 范围执行沿用原 `pr_test_scope.py` 和分片收集器：读取实际合并第一父的完整目录，绑定当前 merge SHA、原 head、原业务负控及范围覆盖率；缺失或未知路径不回退全量，也不从候选目录自授权。独立治理变更先让执行器与任务图映射正常合入主干，后续产品 PR 才能使用新增映射。新增或被直接修改的测试仍自动加入，删除第一父已选测试继续阻断。记忆候选与投影、PlanGraph 公共类型、员工代码工具、公开 OpenAPI 快照及 NeuroBus 事件生成器按既有消费方测试登记，同样须经独立治理 PR 合入主干后才能生效。
+
+目标核验夹具沿原 `agent-runtime` 精确关联直接及传递消费者，事件契约快照沿原学习事件组核验。普通测试 selector 可以先于产品测试进入可信目录：只选择 base/source 中实际存在的文件，后续夹具单独变化仍须选中原消费者；这不豁免 `mandatory_controls` 的原文件存在性要求。目录合解保留主干与独立治理候选的路径、测试和原始控制并集。
 
 分支 push 复用同一范围执行器，读取 GitHub 原始事件 `before/after/ref/repository`，核对 `after`、checkout 与 `GITHUB_SHA`，并确认原 `before` 是当前提交祖先；缺失、零值、新建或强制更新分支、未知路径均阻断，不改用全量。可信目录只从 `before` 读取，多提交 push 以完整 `before→after` 差异选测；报告记为 `push-scope`，不伪造 PR 合并身份。PR 与 push 均保留 base/source 原业务地板及其必需场景列出的完整测试集合。schedule、workflow_dispatch 和 tag 继续原有显式全量语义，不属于分支 push 的范围选测。
+
+后端原始控制另由可信 base 目录的 `mandatory_controls` 明确指定（PR 为合并第一父，push 为已核对事件的原 before），候选修改此字段不能缩小当前轮。保护范围始终包含可信 base 业务地板及合同目录必需节点的所属模块，再与当前已选范围相交纳入 13 个授权、租户、工具和模型回执安全模块。原测试、conftest、测试辅助文件及数据逐一绑定可信 base blob；只执行这些控制模块，产品源码与依赖元数据保留候选版本，原 pytest 配置从独立路径读取。执行后通过 `finally` 恢复候选测试树。只有整个测试支持树及配置与可信 base 完全相同时，才复用实际候选报告。
+
+候选执行与原始控制各自保留完整收集、运行、JUnit、覆盖数据摘要及同一 base/source/run/attempt 身份；必需 `backend-test` 聚合同时核验两份证据，原始成功不能覆盖候选失败，受保护模块的收集跳过、参数跳过、缺失或失败均阻断。原控制分片数按实际模块缩减，多余候选分片只记录明确未分配的回执，不能伪造执行成功。审批持久化原模块具有 SQLite/PostgreSQL 参数，归 `mandatory_controls.postgresql`，在现有真实 PostgreSQL 专项内分别执行候选和原文，并即时核验两份完整证据；该专项仍是后端必需聚合的前置条件，不将 SQLite 作业缺少数据库的跳过算作通过。当前原文冻结仅覆盖这些显式后端控制；前端与移动端仍运行各自候选合同，未声明其测试内容已受同等保护。
 
 保留现有 11 个 required checks、测试全集及覆盖率基线，调整工作流依赖与报告成本。`guard-temp-scripts` 在同一次检出中完成临时文件守卫、统一分类和分片计划，质量检查与分片只等待这一任务；`SSOT Drift Gate` 同时运行，`backend-test`、`frontend-test` 最终聚合仍显式要求守卫与 SSOT 均成功。聚合使用 `always()`，分类失败、质量失败、分片缺失或取消不能变成成功。
 
@@ -192,7 +198,7 @@ PR 范围执行沿用原 `pr_test_scope.py` 和分片收集器：读取实际合
 | --- | --- |
 | 事件去重 | Flutter、Android smoke、Market E2E 和 Retort 的分支 push 限定 main/develop/master，特性分支由 PR 验证；保留 tag、手动及既有定时入口。源 workflow 与根镜像的触发路径分别保留，生成器仅重写精确的根路径。 |
 | 旧轮取消 | 无副作用的 PR 测试和守卫按 workflow/PR 分组取消旧轮；非 PR 以 run_id 隔离。可信主线的 `cancel-superseded-ci.yml` 在同仓 PR synchronize 后只读元数据：新 head 冲突等原因未触发原生取消时，对同 PR、同主 CI、旧 head 的原始 attempt 请求官方普通 cancel；只有同 attempt 已有 cancelled job 且仍未完成时才使用 force-cancel 收尾。取消前复查事件 head、live PR、run/attempt、时间边界和完整 jobs，身份缺失或漂移即停止；没有取消证据的人工重跑不启动清理。它不检出 PR 内容，也不修改检查结论；当前 head 的 `always()` 聚合仍失败阻断。发布、部署及缓存预热沿用各自策略。Mac 专项分类精确补取 base/head 后读取 diff，缺失时仍保守全跑。 |
-| 统一分类 | `change_classifier.py --all` 只读一次 diff；绑定实际 checkout SHA。PR 使用 merge SHA；base/head 只负责分类。diff 缺失或为空时全跑。 |
+| 统一分类 | `change_classifier.py --all` 绑定实际 checkout；PR 核验两父 merge，分支 push 核验原事件 before/head。受信 base 目录决定范围并保留原业务地板；身份、目录、有效改动或映射缺失均阻断，不回退全量。 |
 | 后端分片 | 自适应并发：未设 `vars.XCAGI_LINUX_RUNNER` 时默认 8 片跑 `ubuntu-latest`，设置后切至弹性 runner 并默认 32 片（`vars.XCAGI_BACKEND_SHARDS` 或手动 `backend_shards` 可选 4/8/16/24/32/48/64，`max-parallel: 64`）。导入前按当前 pytest 配置枚举文件、按历史模块耗时分配，汇总独立重算全集并逐文件核对收集回执与文件哈希。 |
 | 后端安装 | uv 使用同一 Python 安装现有 requirements，并从同一 uv.lock 同时固定 pytest、pytest-cov、coverage；锁缺失或歧义时在安装前停止。缓存绑定 requirements、uv.lock 及本地包声明，安装后校验依赖一致性，每片保存解析版本。其余间接依赖仍以实际清单和回归为准。 |
 | 后端报告 | stdlib 先验证所有证据及工具链，再只安装分片实际使用的 coverage 版本。full/behavior 数据隔离生成 JSON，保留 XML 和两道 ratchet；HTML 仅手动 `--html`。逐阶段耗时保存在 `backend-aggregate-timings.json`。 |
