@@ -287,7 +287,8 @@
         "FHD/tests/test_ci/backend_shard_fixtures.py",
         "FHD/tests/test_ci/conftest.py",
         "FHD/.github/workflows/ci-mobile-flutter.yml",
-        ".github/workflows/fhd-ci-mobile-flutter.yml"
+        ".github/workflows/fhd-ci-mobile-flutter.yml",
+        "FHD/scripts/dev/para_issue_dispatch.py"
       ],
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
@@ -308,7 +309,9 @@
         "FHD/tests/test_scripts/test_agent_fault_regression.py",
         "FHD/tests/test_ci/test_workflow_gate_contracts.py",
         "FHD/tests/test_ci/test_shard_order_contracts.py",
-        "FHD/tests/test_ci/test_trusted_backend_controls.py"
+        "FHD/tests/test_ci/test_trusted_backend_controls.py",
+        "FHD/tests/test_dev/test_para_issue_dispatch.py",
+        "FHD/tests/test_dev/test_original_pr_promotion.py"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRuns.test.ts",
@@ -683,7 +686,9 @@
         "FHD/frontend/e2e/admin-display.spec.ts",
         "FHD/frontend/visual-regression/shell.spec.ts",
         "FHD/frontend/visual-regression/a11y-shell.spec.ts",
-        "FHD/frontend/interaction-perf/interaction.spec.ts"
+        "FHD/frontend/interaction-perf/interaction.spec.ts",
+        "FHD/frontend/scripts/vendor_x_sender.py",
+        "FHD/frontend/src/test-stubs/chatComposer.ts"
       ],
       "frontend": [
         "FHD/frontend/src/api/agentRunApproval.test.*",
@@ -702,7 +707,8 @@
         "FHD/frontend/src/views/ChatView*.test.*",
         "FHD/frontend/src/views/ChatTaskNavigation*.test.*",
         "FHD/frontend/src/views/settings-view/SettingsEnterpriseModelCard.test.*",
-        "FHD/frontend/src/utils/chatComposer*.test.*"
+        "FHD/frontend/src/utils/chatComposer*.test.*",
+        "FHD/frontend/src/utils/xSenderLifecycle.test.ts"
       ]
     },
     {
@@ -1055,7 +1061,14 @@
         "FHD/tests/test_application/test_xiaox_goal_verifier.py",
         "FHD/tests/test_application/test_xiaox_goal_verifier_transport.py",
         "FHD/tests/test_application/test_xiaox_runtime.py",
-        "FHD/tests/test_application/test_xiaox_runtime_compensation.py"
+        "FHD/tests/test_application/test_xiaox_runtime_compensation.py",
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_development.py",
+        "FHD/tests/test_application/test_xiaox_plan_revisions.py"
       ]
     },
     {
@@ -1107,6 +1120,19 @@
         "FHD/tests/test_utils/test_production_slo_evidence.py",
         "FHD/tests/test_ci/test_ops_workflow_receipts.py",
         "FHD/tests/test_dev/test_publish_ci_workflows.py"
+      ]
+    },
+    {
+      "name": "xiaox-workbook-runtime-shared-fixture",
+      "reason": "The original SQL workbook fixture is shared by native workbook, revision, receipt-recovery and strategy-evidence consumers; retain each real consumer when its task or goal binding changes.",
+      "paths": [
+        "FHD/tests/fixtures/xiaox_workbook_runtime.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_strategy_evidence.py",
+        "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+        "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
+        "FHD/tests/test_application/test_xiaox_workbook_write.py"
       ]
     }
   ],
