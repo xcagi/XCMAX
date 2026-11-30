@@ -814,7 +814,8 @@
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/billing.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/identity.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/db/db_base.py",
-        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py"
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py",
+        "成都修茈科技有限公司/MODstore_deploy/alembic/versions/20261130_membership_contracts.py"
       ],
       "modstore": [
         "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_fulfilment_atomicity.py",
@@ -828,7 +829,9 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_webhook_subscription_boundaries.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_payment_notify_python.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_billing_unified.py",
-        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py"
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_membership_cycles.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_ensure_columns_frozen.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_upgrade_database.py"
       ]
     },
     {
