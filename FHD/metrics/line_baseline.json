@@ -1,5 +1,5 @@
 {
-  "lines": 2851234,
+  "lines": 2851260,
   "updated": "2026-11-30",
-  "note": "Combine all reviewed scope-source candidates (#3836/#3852 and #3848/#3846/#3847/#3851) while preserving every original path, consumer and mandatory control. Keep the full original recovery/goal tests in existing modules below 40KB, include RP10 future consumers and both OpenAPI groups, and retain real CSV owner controls; no source-governance or coverage threshold changes."
+  "note": "按用户全部修复PR阻塞并合入main授权，汇合全部原可信范围和业务控制及main #3853共享夹具，补齐#3846新增视觉回归批准目录；保留原消费者、断言与门槛，按原计量实测登记，不删除无关代码抵数。"
 }
