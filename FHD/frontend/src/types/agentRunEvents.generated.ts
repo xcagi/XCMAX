@@ -27,6 +27,8 @@ export type AgentRunEventType =
   | 'budget.exceeded'
   | 'dataset.ingest_failed'
   | 'dataset.ingested'
+  | 'decomposition.experience.recalled'
+  | 'decomposition.quality.recorded'
   | 'enterprise.outcome_observed'
   | 'enterprise.outcome_recorded'
   | 'llm.completed'

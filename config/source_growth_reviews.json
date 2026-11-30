@@ -15,14 +15,14 @@
     },
     "FHD/app/application/agent_orchestrator/orchestrator.py": {
       "base_file": "FHD/app/application/agent_orchestrator/orchestrator.py",
-      "base_blob": "f3045779e77df06af1ad0cde0c78ca722bd20446",
-      "head_blob": "abb5b87889f3f0a3fab4f6ece3355b0dcf6160f3",
-      "before_lines": 1851,
-      "after_lines": 1853,
-      "reason": "沿主线任务准入契约保留原工具回执的统一恢复判断，并将纯费用规则导入领域层的同一实现。本记录是本次必要源码增长的评审请求，不代表架构批准。",
-      "boundary": "继续使用原AgentOrchestrator和LangGraph；不新增调度循环或状态权威。",
-      "validation": "合并前已完成相关原生SDK、本地SQLite、恢复、消费者、授权与发布负控；新main合并后的定向测试、最终组合与CI需绑定最终候选提交另行核对，既往来源PR或旧候选测试不替代本候选验收。",
-      "follow_up": "请原负责人按 main 6c3ab14903f 与本条精确 base/head blob 复核职责、事务与恢复边界；仍需人工架构评审、主序列登记和最终提交必要 CI，本记录不替代批准。",
+      "base_blob": "1ea140129e236ee58a18e812ad2f82c8da3b5560",
+      "head_blob": "99fd5897872fafe3a91df17d40aa7fbda10828f6",
+      "before_lines": 1841,
+      "after_lines": 1852,
+      "reason": "用户010施工要求：原计划接管及实时预检增加11行冻结/评估接线，避免执行后才决定规则或丢失计划版本。",
+      "boundary": "仍由原AgentOrchestrator/PlanGraph/SQLAlchemy执行和持久化；只调用原质量投影，既有授权、审批和工具预算继续决定执行。",
+      "validation": "本地受测提交138c4b99848：FHD25模块734 passed/4 skipped；MODstore2模块54 passed/1 skipped；分类器55 passed/160 subtests。三个范围不重叠；真实SQLite和受控SDK边界已跑。跳过为真实Torch4与promptfoo CLI1，不计模型、生产或长期验收。最终提交须核对相同生产/测试blob及原required checks。",
+      "follow_up": "请求原负责人按本条精确base/head blob审阅；本记录不是批准。前置#3809/#3824尚未进入main，原结构门继承187个大文件超过186和2.005比例警告仍须处理；逐项义务、通用分解参数训练及NN权威发布接口尚未闭合，不提高门槛或自授发布许可。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
@@ -183,14 +183,14 @@
     },
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
-      "base_blob": "4b70473280f183e35f80794fe005a37603c38494",
-      "head_blob": "e02de438a8296a7ac9bb4f8bf6adbe2322d45784",
-      "before_lines": 1500,
-      "after_lines": 1552,
-      "reason": "009的循环/计划观察、运行退出及轨迹质量与005用户反馈接入 #3809 原生 runtime；净增52行（1500→1552）。组合必须保留原 reducer、generation 和原业务结果冻结，不能另写一套原生事实。",
-      "boundary": "沿原 store.update/CAS 和授权入口记录观察；原生生命周期由既有 reducer 唯一归约，计划重复观察不写回，读取回执后再次核对授权。终态、撤权或旧代次不能借迟到进展复活任务，轨迹评分本身不授予业务执行权。",
-      "validation": "本轮 trace-native-final.xml 的八模块235 PASS/60 PostgreSQL SKIP，包含当前 runtime54项与loop31项；chat-order-repro.xml 原聊天交付53 PASS。此前52 PASS/1 FAIL已由原SQL/资格原件证实为测试期间Git HEAD变化触发正确版本资格拒绝，冻结HEAD后全文件通过；未修改生产门禁或断言。最终53文件联合及正式CI仍绑定最终候选提交另取证；真实模型、PostgreSQL、生产授权服务及四端长期运行为 UNVERIFIED。",
-      "follow_up": "请求 @42433422 按本条精确 blob 和本次候选 CI 复核，当前 Draft 仅以 #3809 654e06268910c11e99ea452c68bc1a5a942418be 为 target；本登记不是人工架构批准。请复核原reducer与观察投影职责，以及已证实的版本资格门禁；最终联合回归必须同时冻结源码和Git HEAD，不伪造资格或降低终态/授权门槛。",
+      "base_blob": "e02de438a8296a7ac9bb4f8bf6adbe2322d45784",
+      "head_blob": "c74f2e89a8380dda8831f4b7017588c58300ae5b",
+      "before_lines": 1552,
+      "after_lines": 1755,
+      "reason": "用户010施工要求：原SDK输入接入脱敏经验和质量反馈，并隔离可选召回超时/程序异常，防止新增诊断阻断原任务。",
+      "boundary": "固定2个daemon只读线程槽、原剩余deadline的5%且最多0.5秒，真实退出才释放；不新增队列/循环，不改变总预算；召回后重查原授权。永久阻塞最多占满两个可选槽。",
+      "validation": "本地受测提交138c4b99848：FHD25模块734 passed/4 skipped；MODstore2模块54 passed/1 skipped；分类器55 passed/160 subtests。三个范围不重叠；真实SQLite和受控SDK边界已跑。跳过为真实Torch4与promptfoo CLI1，不计模型、生产或长期验收。最终提交须核对相同生产/测试blob及原required checks。",
+      "follow_up": "请求原负责人按本条精确base/head blob审阅；本记录不是批准。前置#3809/#3824尚未进入main，原结构门继承187个大文件超过186和2.005比例警告仍须处理；逐项义务、通用分解参数训练及NN权威发布接口尚未闭合，不提高门槛或自授发布许可。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_tool_lifecycle.py": {
@@ -939,14 +939,14 @@
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/capability_trainer.py": {
       "base_file": "成都修茈科技有限公司/MODstore_deploy/modstore_server/capability_trainer.py",
-      "base_blob": "7123ad936e41c59bfb6fd8145aae5a080739015e",
-      "head_blob": "0cd347d58917eb6fde8ca059329992e53c1424e9",
-      "before_lines": 1097,
-      "after_lines": 1280,
-      "reason": "009沿现有promptfoo/Retort能力训练链增加考试发现、已有执行面筛选及source/model/endpoint身份冻结；净增183行（1097→1280）。缺凭据或考试前提保持BLOCKED，训练自报分数不能替代独立原始证据。",
-      "boundary": "复用既有promptfoo、SRT、语料文件锁、双臂结果封存及Retort审批；discover只选择已有考试面并限制候选和案例数量。封存重查模型配置和源码身份，不新增评分器、业务调度器或自动发布权。",
-      "validation": "MODstore_deploy/ 下 python -m pytest tests/test_capability_trainer.py --no-cov -q -o 'addopts=--tb=short -p no:xdist --import-mode=importlib'：43 PASS/0 SKIP，见 modstore-capability-trainer-overlay.xml。使用隔离PYTHONPATH依赖overlay（Starlette1.7.0、AnyIO4.15.1），原严格warning策略及源码摘要未改；真实模型调用、原生SRT双臂回放、独立holdout增益和生产发布均为 UNVERIFIED。",
-      "follow_up": "请求 @42433422 按本条精确 blob 和本次候选 CI 复核，当前 Draft 仅以 #3809 654e06268910c11e99ea452c68bc1a5a942418be 为 target；本登记不是人工架构批准。 请按精确考试来源和封存摘要复核薄接线，后续真实holdout与Retort人工发布批准分别取得；当前43节点只证明范围合同，不代表模型增益或发布许可。",
+      "base_blob": "0cd347d58917eb6fde8ca059329992e53c1424e9",
+      "head_blob": "861b2c5c220155f99055e77cc0521f8d5c07fdab",
+      "before_lines": 1280,
+      "after_lines": 1291,
+      "reason": "用户010施工要求：复用现有考试面，自动识别workflow、neuro_bus及两层neuro_learning的源码变更，避免触发工作流却不选择考试。",
+      "boundary": "仅扩展原路径到既有employee/workflow/RAG考试面的映射；未创建宿主NN批准，原Retort隔离和审批保持。",
+      "validation": "本地受测提交138c4b99848：FHD25模块734 passed/4 skipped；MODstore2模块54 passed/1 skipped；分类器55 passed/160 subtests。三个范围不重叠；真实SQLite和受控SDK边界已跑。跳过为真实Torch4与promptfoo CLI1，不计模型、生产或长期验收。最终提交须核对相同生产/测试blob及原required checks。",
+      "follow_up": "请求原负责人按本条精确base/head blob审阅；本记录不是批准。前置#3809/#3824尚未进入main，原结构门继承187个大文件超过186和2.005比例警告仍须处理；逐项义务、通用分解参数训练及NN权威发布接口尚未闭合，不提高门槛或自授发布许可。",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/customer_service_orchestrator_merged.py": {
@@ -1247,6 +1247,18 @@
       "boundary": "业务派发、租约和任务账本仍归原执行内核；反馈与遥测只注册到同一 observer map，原诊断保持独立。每类扫描、读回名额、停止总预算和停止代次均有界，不另建调度器，不在活线程未结束时替换原操作。",
       "validation": "FHD/ 下 python -m pytest tests/test_application/test_task_dispatcher.py tests/test_application/test_observation_automation.py tests/test_application/test_super_employee_canonical_relay.py tests/test_application/test_verification_observer.py tests/test_application/test_enterprise_outcome_recovery.py tests/test_application/test_enterprise_outcomes.py --no-cov -q -o 'addopts=--tb=short -p no:xdist --import-mode=importlib'：212 PASS，见 dispatcher-final-combined.xml；覆盖类别阻塞、重复 tick、撤权、停止/重启和原回执恢复。PostgreSQL、多进程生产负载、真实外部采集器和长期 soak 为 UNVERIFIED。",
       "follow_up": "请求 @42433422 按本条精确 blob 和本次候选 CI 复核，当前 Draft 仅以 #3809 654e06268910c11e99ea452c68bc1a5a942418be 为 target；本登记不是人工架构批准。 请重点审阅观察器生命周期和统一健康读数。后续 #3809 真正面向 main 时须按届时 base/head 重新测量；本轮 main 参考比较为17条增长，不能将当前 target 的9条登记替代那次审阅。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/application/agent_orchestrator/run_trace_quality.py": {
+      "base_file": "FHD/app/application/agent_orchestrator/run_trace_quality.py",
+      "base_blob": "71fc444c962395bed57a369de080a442cc84d0c4",
+      "head_blob": "4cee313270a6501b940d49cc6fe238a9de4098e2",
+      "before_lines": 285,
+      "after_lines": 947,
+      "reason": "用户010施工要求：在原质量投影增加11维权重、冻结计划历史、证据来源、实际时段及失败传播，缺原始逐项义务时拒绝完整成功推导。",
+      "boundary": "原SQL元数据与事件是唯一来源；本模块只读重算，不成为执行器、语义裁判或发布授权。结构事实与最优策略分开；原始义务清单仍缺失。",
+      "validation": "本地受测提交138c4b99848：FHD25模块734 passed/4 skipped；MODstore2模块54 passed/1 skipped；分类器55 passed/160 subtests。三个范围不重叠；真实SQLite和受控SDK边界已跑。跳过为真实Torch4与promptfoo CLI1，不计模型、生产或长期验收。最终提交须核对相同生产/测试blob及原required checks。",
+      "follow_up": "请求原负责人按本条精确base/head blob审阅；本记录不是批准。前置#3809/#3824尚未进入main，原结构门继承187个大文件超过186和2.005比例警告仍须处理；逐项义务、通用分解参数训练及NN权威发布接口尚未闭合，不提高门槛或自授发布许可。",
       "review_owner": "@42433422"
     }
   }

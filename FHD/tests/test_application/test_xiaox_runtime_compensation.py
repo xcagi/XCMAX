@@ -47,6 +47,7 @@ def test_write_goal_without_any_action_requires_business_action(setup_runtime):
     assert len(transport.inputs) == 4
     assert [json.loads(item)["feedback"] for item in transport.inputs[1:]] == [feedback] * 3
     assert all(json.loads(item)["remaining_goals"] for item in transport.inputs[1:])
+    assert all(json.loads(item)["decomposition_quality"] for item in transport.inputs[1:])
     assert transport.schemas == [None] * 4
     assert sum(event.event_type == "runtime.goal.verified" for event in store.run.events) == 1
     assert result["ok"] is False and result["business_completed"] is False

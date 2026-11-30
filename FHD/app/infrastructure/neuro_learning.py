@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from typing import cast as type_cast
 
@@ -31,6 +31,7 @@ EVENT_TYPE = "learning.routing_feedback.v1"
 MODULE = "neuro.learning.v1"
 SOURCE_MODULE = "neuro.learning.source.v1"
 STATE_MODULE = "neuro.learning.consumer.v1"
+ROUTING_ACTIONS = ("reflex", "subconscious", "conscious")
 
 
 def canonical(value: Any) -> str:
@@ -52,6 +53,28 @@ def valid_features(value: Any) -> bool:
             for item in value
         )
     )
+
+
+def logged_propensity(row: dict[str, Any]) -> float | None:
+    """Validate the recorded behavior distribution, without inventing exploration."""
+    extra = row.get("extra")
+    probabilities = extra.get("behavior_probabilities") if isinstance(extra, dict) else None
+    if (
+        row.get("action") not in ROUTING_ACTIONS
+        or not isinstance(probabilities, list)
+        or len(probabilities) != len(ROUTING_ACTIONS)
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0 <= value <= 1
+            for value in probabilities
+        )
+        or not math.isclose(sum(probabilities), 1.0, abs_tol=1e-9)
+    ):
+        return None
+    selected = float(probabilities[ROUTING_ACTIONS.index(row["action"])])
+    return selected if selected > 0 else None
 
 
 def scope_for(extra: dict[str, Any]) -> str:
@@ -100,6 +123,7 @@ class LearningStore:
         attested: bool = False,
         blocked_reason: str = "",
         decision_bound: bool = False,
+        decomposition_attested: bool = False,
     ) -> dict[str, Any]:
         if session is None:
             with self.transaction() as db:
@@ -112,6 +136,9 @@ class LearningStore:
         row["decision_bound"] = decision_bound
         row["eligible"] = bool(
             attested and scope != "unscoped" and valid_features(row.get("features"))
+        )
+        row["decomposition_experience_eligible"] = bool(
+            decomposition_attested and scope != "unscoped"
         )
         # Caller assertions never confer eligibility. IDs exclude wall time so
         # re-reading the same committed source after a crash is idempotent.
@@ -155,8 +182,128 @@ class LearningStore:
             "event_id": event_id,
             "scope": scope,
             "eligible": row["eligible"],
+            "decomposition_experience_eligible": row["decomposition_experience_eligible"],
             "inserted": inserted,
         }
+
+    def decomposition_experiences(
+        self,
+        scope: str,
+        *,
+        intent_sha256: str,
+        available_actions: set[tuple[str, str]],
+        rule_set_sha256: str,
+        verify_source: Callable[[Any, dict[str, Any]], bool],
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Bounded retrieval from original SQL observations with current applicability.
+
+        Retention expires a projection after 90 days; it does not delete original
+        business or audit evidence. A source changed after readback must be graded
+        again by the existing recovery tick before its pattern is reusable.
+        """
+        from app.db.models.agent import AgentRunRecord
+
+        found, seen = [], set()
+        with self.transaction() as db:
+            records = db.scalars(
+                select(NeuroEventLog)
+                .where(
+                    NeuroEventLog.event_type == EVENT_TYPE,
+                    NeuroEventLog.source == scope,
+                    NeuroEventLog.created_at >= datetime.now(UTC) - timedelta(days=90),
+                )
+                .order_by(NeuroEventLog.id.desc())
+                .limit(500)
+            )
+            for record in records:
+                try:
+                    row = json.loads(record.payload)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(row, dict) or not isinstance(row.get("extra"), dict):
+                    continue
+                extra = row["extra"]
+                if any(
+                    not isinstance(extra.get(key), str)
+                    for key in ("run_id", "user_id", "tenant_id", "mod_id")
+                ):
+                    continue
+                projection = extra.get("decomposition_experience")
+                if not isinstance(projection, dict):
+                    continue
+                nodes, actions = projection.get("nodes", []), projection.get("observed_actions", [])
+                if (
+                    not isinstance(nodes, list)
+                    or not isinstance(actions, list)
+                    or any(not isinstance(node, dict) for node in [*nodes, *actions])
+                ):
+                    continue
+                try:
+                    row_digest = digest(
+                        {key: value for key, value in row.items() if key not in {"ts", "event_id"}}
+                    )
+                    projection_digest = digest(
+                        {
+                            key: value
+                            for key, value in projection.items()
+                            if key != "projection_sha256"
+                        }
+                    )
+                except (ValueError, UnicodeEncodeError):
+                    continue
+                if (
+                    row.get("decomposition_experience_eligible") is not True
+                    or scope_for(extra) != scope
+                    or extra.get("source") != "agent_run_sql_readback"
+                    or projection.get("kind") not in {"success_pattern", "failure_pattern"}
+                    or projection.get("rule_set_sha256") != rule_set_sha256
+                    or projection.get("intent_sha256") != intent_sha256
+                    or row_digest != record.correlation_id
+                    or projection_digest != projection.get("projection_sha256")
+                    or any(
+                        not isinstance(node.get("tool_id"), str)
+                        or not isinstance(node.get("action"), str)
+                        or (node["tool_id"], node["action"]) not in available_actions
+                        for node in [*nodes, *actions]
+                    )
+                ):
+                    continue
+                source = db.get(AgentRunRecord, extra.get("run_id"))
+                if source is None:
+                    continue
+                try:
+                    payload = json.loads(source.payload_json)
+                    source_digest = digest(payload)
+                except (json.JSONDecodeError, UnicodeDecodeError, ValueError, UnicodeEncodeError):
+                    continue
+                if not isinstance(payload, dict) or not isinstance(
+                    payload.get("metadata", {}), dict
+                ):
+                    continue
+                if (
+                    source.user_id != extra.get("user_id")
+                    or source.updated_at != projection.get("observed_at")
+                    or source_digest != extra.get("source_payload_sha256")
+                    or not verify_source(source, projection)
+                ):
+                    continue
+                key = (projection.get("plan_sha256"), projection["status"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(
+                    {
+                        **projection,
+                        "source_event_id": row["event_id"],
+                        "evidence_level": "FACT",
+                        "evidence_scope": "verified_business_outcome_and_host_observations",
+                        "permission_granted": False,
+                    }
+                )
+                if len(found) >= max(1, min(limit, 20)):
+                    break
+        return found
 
     def statistics(self) -> dict[str, int]:
         with self.transaction() as db:

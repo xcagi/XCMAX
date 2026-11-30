@@ -68,20 +68,31 @@ def discover_exams(changed_paths=(), *, source_sha=""):
     paths = tuple(str(path).replace("\\", "/") for path in changed_paths if str(path).strip())
     selected = set() if paths else set(surfaces)
     for path in paths:
-        if path.startswith(
-            (
-                "FHD/app/application/agent_runtime/",
-                "FHD/app/application/agent_orchestrator/",
-                "FHD/app/infrastructure/xiaox/",
-                "FHD/app/infrastructure/llm/",
-                "FHD/config/",
-                "FHD/scripts/autonomy/runtime_tools/",
-                "FHD/.github/workflows/capability-trainer.yml",
-                ".github/workflows/fhd-capability-trainer.yml",
+        if (
+            path.startswith(
+                (
+                    "FHD/app/application/agent_runtime/",
+                    "FHD/app/application/agent_orchestrator/",
+                    "FHD/app/infrastructure/xiaox/",
+                    "FHD/app/infrastructure/llm/",
+                    "FHD/app/neuro_bus/",
+                    "FHD/config/",
+                    "FHD/scripts/autonomy/runtime_tools/",
+                    "FHD/.github/workflows/capability-trainer.yml",
+                    ".github/workflows/fhd-capability-trainer.yml",
+                )
             )
-        ) or path.endswith("/capability_trainer.py"):
+            or path
+            in {
+                "FHD/app/application/neuro_learning.py",
+                "FHD/app/infrastructure/neuro_learning.py",
+            }
+            or path.endswith("/capability_trainer.py")
+        ):
             selected.update(surfaces)
-        elif "/modstore_server/workflow_" in path:
+        elif (
+            path.startswith("FHD/app/application/workflow/") or "/modstore_server/workflow_" in path
+        ):
             selected.add("workflow_nl_prompt")
         elif "/modstore_server/rag_" in path:
             selected.add("rag_context_prompt")

@@ -161,6 +161,22 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
     Runtime/goal/delivery writers already use the existing whole-run SQL CAS.
     Execution and approval retain their original receipt-specific write paths.
     """
+    for key in ("trace_quality_contract", "decomposition_quality_contract"):
+        if key in previous.metadata:
+            if key in run.metadata and run.metadata[key] != previous.metadata[key]:
+                raise ValueError("frozen quality contract cannot change")
+            run.metadata[key] = copy.deepcopy(previous.metadata[key])
+    for key in ("decomposition_plan_history", "decomposition_sdk_plan_history"):
+        old = previous.metadata.get(key, [])
+        new = run.metadata.get(key, [])
+        if not isinstance(old, list) or not isinstance(new, list):
+            raise ValueError("decomposition evidence history must be a list")
+        common = min(len(old), len(new))
+        if old[:common] != new[:common]:
+            raise ValueError("committed decomposition evidence cannot change")
+        if old or new:
+            # Late writers may have an old prefix, never permission to erase it.
+            run.metadata[key] = copy.deepcopy(new if len(new) >= len(old) else old)
     if not cas:
         for key in (
             "xiaox_runtime",

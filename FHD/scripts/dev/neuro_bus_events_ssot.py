@@ -55,7 +55,7 @@ APP_BRIDGE_FILES = [
     ROOT / "app" / "fastapi_routes" / "template_api.py",
 ]
 FRONTEND_COMPOSABLE = ROOT / "frontend" / "src" / "composables" / "useAgentRunEvents.ts"
-OPENAPI_FILE = ROOT / "contracts" / "openapi.json"
+OPENAPI_FILE = ROOT / "assets" / "contracts" / "openapi.json"
 
 # 正则: 捕获 event_type: str = "xxx" / 'xxx'
 RE_DATACLASS_DEFAULT = re.compile(r'event_type:\s*str\s*=\s*["\']([^"\']+)["\']')
@@ -549,6 +549,9 @@ def cmd_check() -> int:
                 errors.append(
                     f"openapi.json {events_path} 200 响应 schema 未引用 AgentRunEvent $ref"
                 )
+
+    else:
+        errors.append(f"openapi.json 不存在: {OPENAPI_FILE}")
 
     # 5) 前端 composable 字符串在 agent_run 流(只警告)
     composable_types = scan_frontend_composable_strings()

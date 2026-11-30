@@ -56,6 +56,8 @@ streams:
         - { type: "runtime.codex.started", const: RUNTIME_CODEX_STARTED, payload_fields: [thread_id] }
         - { type: "runtime.codex.finished", const: RUNTIME_CODEX_FINISHED, payload_fields: [runtime_status, business_completed, receipt_count] }
       orchestration:
+        - { type: "decomposition.quality.recorded", const: DECOMPOSITION_QUALITY_RECORDED, payload_fields: [assessment_sha256, plan_sha256, plan_revision, preflight_status] }
+        - { type: "decomposition.experience.recalled", const: DECOMPOSITION_EXPERIENCE_RECALLED, payload_fields: [status, reason, count, view_truncated] }
         - { type: "approval.resume_plan_rejected", const: APPROVAL_RESUME_PLAN_REJECTED }
         - { type: "approval.resume_proof_missing", const: APPROVAL_RESUME_PROOF_MISSING }
         - { type: "approval.scope_changed", const: APPROVAL_SCOPE_CHANGED, payload_fields: [step_id] }

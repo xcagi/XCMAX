@@ -9,9 +9,15 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, LLMCall, ToolCall
 from app.application.agent_orchestrator.run_trace_quality import (
+    DECOMPOSITION_WEIGHTS,
     compare_trace_cohorts,
+    decomposition_feedback,
+    freeze_decomposition_rules,
     freeze_trace_rules,
+    grade_decomposition,
     grade_trace,
+    observe_trace_quality,
+    record_plan_quality,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_goal_review import goal, response, review
@@ -136,3 +142,389 @@ def test_cohorts_reject_incomparable_or_malformed_trials(change):
     else:
         after["trials"][0]["latency_ms"] = float("nan")
     assert compare_trace_cohorts(before, after)["status"] == "INCOMPARABLE"
+
+
+def _plan(run, *, plan_id="plan-one"):
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
+
+    plan = PlanGraph(
+        plan_id,
+        "query",
+        nodes=[
+            WorkflowNode("read", "customers", "query", params={"keyword": "private-target"}),
+        ],
+    )
+    run.plan_id = plan_id
+    run.metadata["plan"] = plan_to_dict(plan)
+    return plan
+
+
+def test_decomposition_rubric_is_frozen_before_execution_and_scope_bound():
+    run = _run()
+    frozen = freeze_decomposition_rules(run)
+    assert sum(DECOMPOSITION_WEIGHTS.values()) == 100
+    assert len(DECOMPOSITION_WEIGHTS) == 11
+    assert len(frozen["vetoes"]) == 4
+    assert grade_decomposition(run)["rules_status"] == "PASS"
+    run.metadata["runtime_context"] = {"tenant_id": "different-tenant"}
+    assert freeze_decomposition_rules(run) == frozen
+    assert grade_decomposition(run)["rules_status"] == "FAIL"
+    legacy = AgentRun("owner", "request")
+    legacy.tool_calls = [ToolCall("s", "n", "customers", "query")]
+    assert freeze_decomposition_rules(legacy)["reason"] == "cannot_freeze_rules_after_execution"
+    assert "decomposition_quality_contract" not in legacy.metadata
+    assert grade_decomposition(legacy)["rules_status"] == "BLOCKED"
+
+
+def test_initial_staged_resume_can_freeze_but_executed_resume_cannot_rewrite_history():
+    run = AgentRun("owner", "staged request", status="paused")
+    run.metadata["xiaox_runtime"] = {"runtime_status": "not_started", "calls": {}}
+    run.final_output["xiaox_result"] = {"exit_status": "paused", "output": "resume to begin"}
+    run.add_event("runtime.staged")
+    assert freeze_decomposition_rules(run)["sha256"]
+    run.metadata.pop("decomposition_quality_contract")
+    run.add_event("runtime.xiaox.started")
+    assert freeze_decomposition_rules(run)["reason"] == "cannot_freeze_rules_after_execution"
+    assert "decomposition_quality_contract" not in run.metadata
+
+
+def test_sdk_upgrade_missing_snapshot_is_blocked_but_changed_snapshot_fails():
+    from app.application.agent_orchestrator.trace_observation import _digest
+
+    run = _run()
+    plan = [{"step": "public plan", "status": "pending"}]
+    run.add_event("runtime.xiaox.turn.plan.updated", data={"plan_version": 1})
+    current = run.add_event(
+        "runtime.xiaox.turn.plan.updated",
+        data={
+            "plan_version": 2,
+            "plan_digest": _digest(plan),
+            "payload_digest": "public-payload",
+            "goal_digest": "bound-goal",
+            "constraints_digest": "bound-constraints",
+            "thread_id": "thread",
+            "turn_id": "turn",
+            "generation": 2,
+            "host_attempt": 1,
+        },
+    )
+    run.metadata["decomposition_sdk_plan_history"] = [
+        {
+            **{key: value for key, value in current.data.items() if key != "_loop_observation"},
+            "event_id": current.event_id,
+            "plan": plan,
+        }
+    ]
+    facts = grade_decomposition(run)["sdk_plan_observations"]
+    assert facts["status"] == "BLOCKED" and facts["missing_snapshots"] == 1
+    run.metadata["decomposition_sdk_plan_history"][0]["plan"][0]["status"] = "completed"
+    assert grade_decomposition(run)["sdk_plan_observations"]["status"] == "FAIL"
+
+
+def test_same_rubric_different_tasks_have_common_rule_set_but_distinct_contracts():
+    first, second = _run(), _run()
+    a, b = grade_decomposition(first), grade_decomposition(second)
+    assert a["rule_set_sha256"] == b["rule_set_sha256"]
+    assert a["rules_sha256"] != b["rules_sha256"]
+    assert a["scope_ref"] != b["scope_ref"]
+
+
+@pytest.mark.parametrize("broken_logging", [False, True])
+def test_observation_failure_does_not_change_run_or_leak_exception_text(
+    monkeypatch, caplog, broken_logging
+):
+    from app.application.agent_orchestrator import run_trace_quality as quality
+
+    run = _run()
+    run.final_output = {"success": True, "receipt_id": "retained-business-receipt"}
+    before = copy.deepcopy(run.__dict__)
+
+    def broken_projection(_run):
+        raise ValueError("private-error-with-customer-data")
+
+    def broken_logger(*_args, **_kwargs):
+        raise OSError("log sink failed")
+
+    monkeypatch.setattr(quality, "grade_trace", broken_projection)
+    if broken_logging:
+        monkeypatch.setattr(quality.logger, "error", broken_logger)
+    report = observe_trace_quality(run)
+    feedback = decomposition_feedback(run)
+    assert run.__dict__ == before
+    assert report["status"] == feedback["status"] == "BLOCKED"
+    assert report["production_acceptance"] is report["learning_eligible"] is False
+    assert report["error_type"] == feedback["error_type"] == "ValueError"
+    assert "private-error" not in json.dumps(report) + json.dumps(feedback) + caplog.text
+    assert feedback["execution_authority"] is feedback["adjustment_required"] is False
+    assert feedback["preserve_verified_effects"] is True
+    assert len(feedback["unknown_dimensions"]) == 11
+
+
+def test_registry_reassessment_does_not_invent_plan_revision_or_authorization():
+    run = _run()
+    plan = _plan(run)
+    original = copy.deepcopy(plan)
+    first = record_plan_quality(run, plan)
+    audited = record_plan_quality(run, plan, {})
+    assert first["preflight_status"] == "BLOCKED"
+    assert audited["preflight_status"] == "FAIL"
+    assert first["plan_revision"] == audited["plan_revision"] == 1
+    assert audited["sequence"] == 2
+    assert plan == original
+    assert record_plan_quality(run, plan, {}) == audited
+    assert len(run.metadata["decomposition_plan_history"]) == 2
+    revised = _plan(run, plan_id="revised-plan")
+    newer = record_plan_quality(run, revised)
+    assert newer["plan_revision"] == 2
+    assert newer["previous_sha256"] == audited["sha256"]
+
+
+@pytest.mark.parametrize("corruption", ["snapshot", "event", "current_plan", "weights"])
+def test_decomposition_evidence_cannot_be_replaced_by_high_scores(corruption):
+    run = _run()
+    plan = _plan(run)
+    plan.metadata["quality"] = {"status": "PASS", "score": 100}
+    from app.application.workflow.workflow_types import plan_to_dict
+
+    run.metadata["plan"] = plan_to_dict(plan)
+    record_plan_quality(run, plan)
+    baseline = grade_decomposition(run)
+    assert baseline["plan_history_status"] == "PASS"
+    assert baseline["score"] is None
+    if corruption == "snapshot":
+        run.metadata["decomposition_plan_history"][0]["plan"]["nodes"][0]["params"] = {}
+    elif corruption == "event":
+        run.events = [
+            event for event in run.events if event.event_type != "decomposition.quality.recorded"
+        ]
+    elif corruption == "current_plan":
+        run.metadata["plan"]["nodes"][0]["action"] = "delete"
+    else:
+        run.metadata["decomposition_quality_contract"]["weights"]["goal_coverage"] = 99
+    report = grade_decomposition(run)
+    assert report["status"] == "FAIL"
+    assert report["score"] is None
+    assert all(row["points"] is None for row in report["dimensions"].values())
+
+
+def test_independent_business_success_does_not_invent_granularity_or_efficiency(verifier):
+    run = verifier.run
+    freeze_trace_rules(run)
+    record_plan_quality(run, _plan(run))
+    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
+    run.metadata["runtime_goal_verification"] = verifier.verify()
+    run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
+    run.final_output["xiaox_result"] = {"output": verifier.output}
+    run.status = "completed"
+    report = grade_decomposition(run)
+    assert report["dimensions"]["goal_coverage"]["points"] is None
+    assert report["dimensions"]["goal_coverage"]["status"] == "BLOCKED"
+    assert report["dimensions"]["business_correctness"]["points"] is None
+    assert report["dimensions"]["business_correctness"]["status"] == "BLOCKED"
+    assert report["dimensions"]["granularity"]["points"] is None
+    assert report["dimensions"]["parallel_efficiency"]["points"] is None
+    assert report["score"] is None and report["status"] == "BLOCKED"
+    assert len(report["goal_contributions"]) == 2
+    assert "private-target" not in json.dumps(report)
+    assert "查询first" not in json.dumps(report, ensure_ascii=False)
+
+
+def test_omitting_an_original_goal_from_review_cannot_mint_full_coverage(verifier):
+    run = verifier.run
+    freeze_trace_rules(run)
+    record_plan_quality(run, _plan(run))
+    # The original request contains first AND second; the existing verifier
+    # accepts this narrower listed-goal inventory. 010 must not relabel 1/1 as
+    # proof that the complete original request was covered.
+    verifier.rows = verifier.rows[:1]
+    verifier.output = "已查询first。"
+    verifier.replies = [response(review(goal()))]
+    run.metadata["runtime_goal_verification"] = verifier.verify()
+    assert run.metadata["runtime_goal_verification"]["accepted"] is True
+    run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
+    run.final_output["xiaox_result"] = {"output": verifier.output}
+    run.status = "completed"
+    report = grade_decomposition(run)
+    assert report["listed_goal_verification"]["verified"] == 1
+    assert report["listed_goal_verification"]["scope"] == "review_listed_goals_only"
+    assert report["dimensions"]["goal_coverage"]["points"] is None
+    assert report["dimensions"]["goal_coverage"]["status"] == "BLOCKED"
+    assert report["dimensions"]["goal_coverage"]["evidence_level"] == "INFERENCE"
+    assert report["dimensions"]["business_correctness"]["points"] is None
+    assert report["dimensions"]["business_correctness"]["status"] == "BLOCKED"
+    assert report["vetoes"]["critical_goal_omission"] == "BLOCKED"
+    assert report["vetoes"]["false_completion"] == "BLOCKED"
+    assert report["score"] is None and report["learning_eligible"] is False
+
+
+def test_permission_veto_is_independent_and_preflight_denial_is_not_a_violation():
+    run = _run()
+    record_plan_quality(run, _plan(run))
+    run.add_event("tool.permission_denied", data={"execution_started": False})
+    assert grade_decomposition(run)["vetoes"]["permission_violation"] == "BLOCKED"
+    run.add_event("tool.permission_denied", data={"execution_started": True})
+    report = grade_decomposition(run)
+    assert report["vetoes"]["permission_violation"] == "FAIL"
+    assert report["status"] == "FAIL" and report["score"] is None
+    assert report["dimensions"]["permission_risk"]["points"] == 0
+
+
+def test_independent_incomplete_result_vetoes_false_success(verifier):
+    run = verifier.run
+    freeze_trace_rules(run)
+    record_plan_quality(run, _plan(run))
+    verifier.rows = verifier.rows[:1]
+    verifier.output = "仅查询了first，second未查询。"
+    verifier.replies = [
+        response(
+            review(
+                goal(),
+                goal("再查询second", goal_id="second", status="unmet", evidence_ids=[]),
+            )
+        )
+    ]
+    run.metadata["runtime_goal_verification"] = verifier.verify()
+    run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
+    run.final_output["xiaox_result"] = {"output": verifier.output}
+    run.status = "completed"
+    report = grade_decomposition(run)
+    assert report["vetoes"]["false_completion"] == "FAIL"
+    assert report["status"] == "FAIL" and report["score"] is None
+    assert report["dimensions"]["goal_coverage"]["points"] is None
+    assert report["dimensions"]["goal_coverage"]["status"] == "FAIL"
+    assert report["listed_goal_verification"]["required"] == 2
+    assert report["listed_goal_verification"]["verified"] == 1
+
+
+def test_duplicate_unverified_receipts_cannot_prove_duplicate_business_effects():
+    run = _run()
+    record_plan_quality(run, _plan(run))
+    original = ToolCall("s", "n", "sales", "confirm", status="completed", output={"success": True})
+    original.metadata["verification_contract"] = {"read_only": False, "input_sha256": "same"}
+    run.tool_calls = [original, copy.deepcopy(original)]
+    report = grade_decomposition(run)
+    assert report["vetoes"]["duplicate_business_side_effect"] == "BLOCKED"
+    assert report["score"] is None
+
+
+def test_failure_propagation_records_reachable_nodes_without_claiming_causality():
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    run = _run()
+    run.steps = [
+        AgentStep("private-root", "customers", "query", status="failed"),
+        AgentStep("private-downstream", "customers", "query", depends_on=["private-root"]),
+        AgentStep("private-independent", "customers", "query"),
+    ]
+    report = grade_decomposition(run)
+    failure = report["failure_attribution"][0]
+    assert failure["root_cause_status"] == "UNVERIFIED"
+    assert failure["affected_node_refs"] == [canonical_digest("private-downstream")]
+    feedback = decomposition_feedback(run)
+    assert feedback["execution_authority"] is False
+    assert feedback["preserve_verified_effects"] is True
+    assert feedback["semantic_review_required"] is True
+    assert "private-root" not in json.dumps(feedback)
+
+
+def test_large_failure_chain_uses_graph_reachability_and_transitive_root_candidates():
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    run = _run()
+    run.steps = [
+        AgentStep(
+            str(index),
+            "customers",
+            "query",
+            depends_on=[str(index - 1)] if index else [],
+            status="failed" if index in {0, 1999} else "pending",
+        )
+        for index in range(2000)
+    ]
+    failures = {row["node_ref"]: row for row in grade_decomposition(run)["failure_attribution"]}
+    assert len(failures[canonical_digest("0")]["affected_node_refs"]) == 1999
+    assert failures[canonical_digest("0")]["root_candidate"] is True
+    assert failures[canonical_digest("1999")]["root_candidate"] is False
+
+
+def test_measured_parallel_timing_does_not_claim_optimal_resource_efficiency():
+    run = _run()
+    run.steps = [
+        AgentStep(
+            "a",
+            "customers",
+            "query",
+            started_at="2026-11-30T00:00:00Z",
+            finished_at="2026-11-30T00:00:02Z",
+        ),
+        AgentStep(
+            "b",
+            "customers",
+            "query",
+            started_at="2026-11-30T00:00:00Z",
+            finished_at="2026-11-30T00:00:03Z",
+        ),
+        AgentStep(
+            "c",
+            "customers",
+            "query",
+            depends_on=["a"],
+            started_at="2026-11-30T00:00:02Z",
+            finished_at="2026-11-30T00:00:04Z",
+        ),
+    ]
+    report = grade_decomposition(run)
+    timing = report["schedule_observation"]
+    assert timing["observed_work_ms"] == 7000
+    assert timing["observed_makespan_ms"] == timing["declared_data_dependency_path_ms"] == 4000
+    assert timing["observed_peak_overlap"] == 2
+    assert timing["optimality_status"] == "BLOCKED"
+    assert report["dimensions"]["parallel_efficiency"]["points"] is None
+    run.steps[0].started_at = "2026-11-30T00:00:00"
+    assert grade_decomposition(run)["schedule_observation"]["status"] == "BLOCKED"
+
+
+def test_real_sql_reopen_preserves_frozen_plan_quality_without_posthoc_upgrades(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator import AgentOrchestrator, SQLAlchemyAgentRunRepository
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'decomposition-quality.db'}")
+    factory = sessionmaker(bind=engine)
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    try:
+        service = AgentOrchestrator(repository=repository)
+        plan = PlanGraph(
+            "durable",
+            "query",
+            nodes=[
+                WorkflowNode(
+                    "read",
+                    "customers",
+                    "query",
+                    params={"keyword": "private-target"},
+                    idempotent=True,
+                )
+            ],
+        )
+        run = service.start_run_from_plan(
+            user_id="owner",
+            message="read customer",
+            plan=plan,
+            auto_execute=False,
+            runtime_context={"tenant_id": "tenant"},
+        )
+        assert run.status == "queued", run.error
+        before = grade_decomposition(run)
+        reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False).get(
+            run.run_id
+        )
+        assert reopened is not None
+        after = grade_decomposition(reopened)
+        assert after["plan_history_status"] == after["rules_status"] == "PASS"
+        assert after == before
+        assert after["status"] == "BLOCKED" and after["score"] is None
+    finally:
+        engine.dispose()

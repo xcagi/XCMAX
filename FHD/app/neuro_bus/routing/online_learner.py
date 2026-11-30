@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import math
 import os
 import random
 import tempfile
@@ -76,6 +77,8 @@ class OnlineLearner:
     ) -> None:
         if window_size <= 0 or update_threshold <= 0:
             raise ValueError("learning window and update threshold are inconsistent")
+        if not math.isfinite(lr) or lr <= 0 or not math.isfinite(epsilon) or not 0 <= epsilon <= 1:
+            raise ValueError("learning parameters must be finite and within bounds")
         self.window_size = window_size
         self.epsilon = epsilon
         self.lr = lr
@@ -104,20 +107,38 @@ class OnlineLearner:
         reward: float | None = None,
         sla_hit: bool | None = None,
         success: bool | None = None,
-        propensity: float = 1.0,
+        propensity: float | None = None,
     ) -> None:
         """记录一条决策样本到滑动窗口。
 
         reward 优先使用传入值；未传时按 reward = success*0.9 + sla_hit*0.1 计算。
         """
-        if not valid_features(features) or action not in (0, 1, 2):
+        if not valid_features(features) or type(action) is not int or action not in (0, 1, 2):
             raise ValueError("learning sample requires 16 finite features and a valid action")
-        if not 0 < propensity <= 1:
+        if (
+            isinstance(propensity, bool)
+            or not isinstance(propensity, (int, float))
+            or not math.isfinite(propensity)
+            or not 0 < propensity <= 1
+        ):
             raise ValueError("logged behavior probability must be positive")
+        if success is not None and type(success) is not bool:
+            raise ValueError("learning outcome must be a verified boolean")
+        if sla_hit is not None and type(sla_hit) is not bool:
+            raise ValueError("learning SLA observation must be a boolean")
         sh = bool(sla_hit) if sla_hit is not None else False
         ss = bool(success) if success is not None else False
         if reward is None:
+            if success is None:
+                raise ValueError("unknown business outcome cannot manufacture a reward")
             reward = ss * 0.9 + sh * 0.1
+        if (
+            isinstance(reward, bool)
+            or not isinstance(reward, (int, float))
+            or not math.isfinite(reward)
+            or not 0 <= reward <= 1
+        ):
+            raise ValueError("learning reward must be finite and between zero and one")
         self._window.append((list(features), int(action), float(reward), sh, ss, propensity))
 
     def should_update(self) -> bool:
@@ -148,13 +169,44 @@ class OnlineLearner:
             self.last_error = "missing_policy_scope"
             return None
         samples = list(self._window)
-        # Version identity includes the exact batch, so a retry cannot overwrite
-        # another consumer's candidate and no training touches global _policy.
-        version = version or digest(samples)
-        if len(version) != 64 or any(c not in "0123456789abcdef" for c in version):
+        if version and (len(version) != 64 or any(c not in "0123456789abcdef" for c in version)):
             raise ValueError("candidate version must be a SHA-256 identity")
         try:
             policy = copy.deepcopy(active).cpu()
+            baseline_identity = dict(getattr(active, "policy_identity", {}))
+            baseline_sha = baseline_identity.get("weights_sha256")
+            if not baseline_identity.get("policy_version") or (
+                not isinstance(baseline_sha, str)
+                or len(baseline_sha) != 64
+                or any(c not in "0123456789abcdef" for c in baseline_sha)
+            ):
+                raise ValueError("baseline policy requires a bound artifact identity")
+            # Archive the unchanged baseline before training. Later shadow ticks
+            # must not compare against whatever policy happens to be live then.
+            baseline_artifact = {
+                "scope": scope,
+                "version": digest(baseline_identity),
+                "sha256": _save_candidate(policy, scope),
+            }
+            configuration = {
+                "lr": self.lr,
+                "epsilon": self.epsilon,
+                "window_size": self.window_size,
+                "update_threshold": self.update_threshold,
+                "feature_dim": 16,
+                "actions": ["reflex", "subconscious", "conscious"],
+                "reward_rule": "independent_business_outcome_v1",
+            }
+            experiment = {
+                "protocol": "xcagi.routing-candidate.v1",
+                "baseline_policy": baseline_identity,
+                "baseline_artifact": baseline_artifact,
+                "configuration": configuration,
+                "configuration_sha256": digest(configuration),
+                "dataset_sha256": digest(samples),
+                "source_identity_sha256": version or digest(samples),
+            }
+            version = digest([scope, experiment])
             policy.train()
             features_tensor = torch.tensor([s[0] for s in samples], dtype=torch.float32)
             actions_tensor = torch.tensor([s[1] for s in samples], dtype=torch.long)
@@ -187,6 +239,7 @@ class OnlineLearner:
                 "acceptance_reason": "independent_holdout_and_authorization_required",
                 "training_count": len(samples),
                 "loss": float(loss.item()),
+                "experiment": experiment,
             }
             return version
         except RECOVERABLE_ERRORS as exc:

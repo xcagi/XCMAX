@@ -553,6 +553,8 @@ SQL 状态事实源的候选实现沿用 `uv.lock` 锁定的 SQLAlchemy 2.0.51�
 
 持续学习沿用 NeuroBus、OnlineLearner 和仓库内 Retort Engine `0.4.0` 的现有职责；本候选把 JSONL 写入与旧独立学习守护循环收敛到原 SQL 账本和 dispatcher 恢复 tick。学习分区、原决策归因、原任务隔离和证据约束是通用学习库无法替产品决定的薄适配。候选模型不会覆盖活动模型；缺少原行为概率、独立结果或 Codex 与三类处理器策略之间的实际归因时不推广。Retort 原发布链保持，端到端学习接缝、真实张量训练及长周期效果不以单元测试替代。完整 48 项实现与未闭合边界见 [流程 SSOT §2.5](docs/architecture/PROCESS_FLOW_SSOT.md#25-005-观察与反馈稳定性原账本接线与验收边界)。
 
+010 分解质量继续复用上述固定 Codex 0.171.0、LangGraph 1.2.10、SQLAlchemy 2.0.51、OpenTelemetry 1.45.2 与既有 NeuroBus、OnlineLearner、Retort 0.4.0；版本和许可沿原依赖记录，没有新增依赖。11维评价只是原任务账本的证据投影，计划语义、业务权限、独立签名与样本归属属于产品侧薄适配。原独立验收脚本使用 Python 标准库 math/Decimal（PSF-2.0）的精确配对计算，原 capability-trainer 继续使用已锁定 promptfoo 0.126.0；本轮未引入另一学习或评价服务。逐项实现与尚未完成的模型优化、发布授权和真实长稳验收见[流程 SSOT §2.7](docs/architecture/PROCESS_FLOW_SSOT.md#27-010-分解质量与持续进化同源证据和候选边界2026-11-30)。
+
 企业认知继续复用上述 SQLAlchemy 2.0.51（MIT）的事务、提交事件、唯一键和条件更新，Pydantic 2.13.5（MIT）的共享接口契约，以及 LangGraph 1.2.10（MIT）的原任务审批执行；版本以既有锁文件为准，没有新增通用状态机、消息总线或记忆数据库。NeuroBus、strategic plan、持久目标与执行后核验、Business Harness 与 MemoryV2 都从现有入口接入。产品适配仅处理原业务 ID/权威来源、tenant/actor/Mod 权限、投影过期、目标与动作绑定和证据引用；通用组件无法决定这些本产品业务语义，因此保留这些适配。接口、实体清单与验收边界见[流程 SSOT §2.3](docs/architecture/PROCESS_FLOW_SSOT.md#23-企业认知权威状态--经营目标--原任务执行--指标证据)。
 普通 Conversation API 与 Codex 入口共享授权 SQL 历史，当前输入按 `turn_id` 排除，不重复混入内存副本；缓存读取、每批摘要与最终模型调用前重核会话 revision，拒绝已撤回的旧快照。澄清保留原任务中的完整已接受问答，将其作为必须完整保留的原任务输入；窗口不足则停止本轮并保留原等待任务，不截掉早期范围，也不删除业务工具。行为对照 [Codex `1145028` 的 retained answers](https://github.com/openai/codex/blob/1145028ae47e8119955323d38ce34122d418f951/codex-rs/core/src/tools/handlers/request_user_input.rs)（Apache-2.0，其 Guardian 功能启用时独立持久化答案）；未移植 Rust 运行时。规划目录只省略与完整 JSON Schema `required` 完全相同的重复说明，保留本地引用、条件、嵌套约束及全部动作。
 

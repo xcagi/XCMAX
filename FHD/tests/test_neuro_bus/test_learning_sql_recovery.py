@@ -107,6 +107,7 @@ def observation(index=0, **extra):
             "mod_id": "a",
             "task_id": f"task-{index}",
             "root_run_id": f"root-{index}",
+            "behavior_probabilities": [0.0, 0.0, 1.0],
             **extra,
         },
     }
@@ -127,6 +128,67 @@ def test_untrusted_success_and_shadow_cannot_become_labels(ledger):
     assert first["inserted"] is True and second["inserted"] is False
     assert rows(factory)[0]["eligible"] is False
     assert not store.scopes()
+
+
+@pytest.mark.parametrize(
+    "probabilities",
+    [None, [0, 0, 0], [1, 0, 0], [0.2, 0.2, 0.2], [False, 0, 1], [0, 0, 2]],
+)
+def test_consumer_does_not_invent_missing_or_invalid_behavior_probabilities(ledger, probabilities):
+    store, _ = ledger
+    row = observation(behavior_probabilities=probabilities)
+    with store.transaction() as db:
+        scope = store.append(row, session=db, attested=True)["scope"]
+    result = consumer.consume_learning_feedback(update_threshold=1)
+    state = store.state(scope)
+    assert not result["updated"]
+    assert state["blocked_samples"] == 1 and not state["window"] and not state["holdout"]
+    assert not state.get("candidate")
+
+
+def test_false_success_reward_and_expired_samples_are_quarantined(ledger):
+    store, _ = ledger
+    import time
+
+    bad = [
+        dict(observation(1), success=False, reward=1.0),
+        dict(observation(2), ts=time.time() - 91 * 86400),
+    ]
+    with store.transaction() as db:
+        scope = store.append(bad[0], session=db, attested=True)["scope"]
+        store.append(bad[1], session=db, attested=True)
+    consumer.consume_learning_feedback(update_threshold=1)
+    state = store.state(scope)
+    assert state["blocked_samples"] == 2 and not state["window"] and not state["holdout"]
+
+
+def test_previously_eligible_native_labels_without_full_coverage_are_quarantined(ledger):
+    store, _ = ledger
+    native = observation(trace_quality_status="PASS")
+    with store.transaction() as db:
+        scope = store.append(native, session=db, attested=True)["scope"]
+    consumer.consume_learning_feedback(update_threshold=1)
+    state = store.state(scope)
+    assert state["blocked_samples"] == 1
+    assert not state["window"] and not state["holdout"] and not state.get("candidate")
+
+
+def test_comparison_uses_archived_baseline_after_live_policy_changes(monkeypatch):
+    frozen = {"scope": "a" * 64, "version": "b" * 64, "sha256": "c" * 64}
+    candidate = {"version": "d" * 64, "experiment": {"baseline_artifact": frozen}}
+    loaded = []
+
+    def load(scope, artifact):
+        loaded.append(artifact)
+        return artifact
+
+    monkeypatch.setattr(consumer, "load_learned_policy", load)
+    monkeypatch.setattr(consumer, "_metric", lambda policy, rows: [0.0] * len(rows))
+    row = observation(behavior_probabilities=[0.2, 0.2, 0.6])
+    row["event_id"] = storage.digest(row)
+    report = consumer._evaluate("a" * 64, candidate, [row])
+    assert loaded == [candidate, frozen]
+    assert report["baseline_sha256"] == frozen["sha256"]
 
 
 def test_parallel_repeat_commits_once(ledger):
@@ -208,7 +270,7 @@ def test_native_trace_self_report_cannot_bypass_independent_readback(ledger, mon
 
 
 @pytest.mark.parametrize("status", ["completed", "succeeded"])
-def test_native_goal_and_original_routing_are_verified_on_the_same_sql_snapshot(
+def test_native_listed_goals_preserve_routing_attribution_without_full_goal_reward(
     ledger, verifier, status
 ):
     from app.application.agent_orchestrator.run_trace_quality import freeze_trace_rules, grade_trace
@@ -231,8 +293,10 @@ def test_native_goal_and_original_routing_are_verified_on_the_same_sql_snapshot(
     assert run.metadata["trace_quality"]["status"] == "PASS"
     save_run(factory, run)
     learned = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
-    assert learned["eligible"] and learned["inserted"]
+    assert not learned["eligible"] and learned["inserted"]
     sample = storage.LearningStore(factory).samples(learned["scope"], 0)[-1]
+    assert sample["reward"] is None and sample["success"] is None
+    assert sample["extra"]["original_goal_coverage_status"] == "BLOCKED"
     assert sample["extra"]["trace_quality_sha256"] == grade_trace(run)["sha256"]
     assert sample["extra"]["routing_attribution"] == "verified"
     assert sample["sla_hit"] is None
@@ -248,6 +312,38 @@ def test_native_goal_and_original_routing_are_verified_on_the_same_sql_snapshot(
     ]
     assert rows(factory)[-1]["extra"]["trace_quality_status"] == "BLOCKED"
     assert rows(factory)[-1]["success"] is None
+
+
+def test_native_review_cannot_shorten_the_reward_goal_denominator(ledger, verifier):
+    from app.application.agent_orchestrator.run_trace_quality import freeze_trace_rules
+
+    store, factory = ledger
+    run = verifier.run
+    assert run.message == "查询first，再查询second"
+    run.intent = "xiaox.runtime"
+    bind_decision(store, run)
+    freeze_trace_rules(run)
+    run.add_event("run.started")
+    verifier.rows = verifier.rows[:1]
+    verifier.output = "已查询first。"
+    verifier.replies = [response(review(goal()))]
+    report = verifier.verify()
+    assert report["accepted"] is True  # Existing verifier only proves its listed goal.
+    run.metadata["runtime_goal_verification"] = report
+    run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
+    run.final_output["xiaox_result"] = {"output": verifier.output}
+    run.status = "completed"
+    run.add_event("run.completed")
+    save_run(factory, run)
+    result = service.record_verified_run_feedback(run_id=run.run_id, user_id=run.user_id)
+    assert not result["eligible"] and not result["decomposition_experience_eligible"]
+    sample = rows(factory)[-1]
+    assert sample["reward"] is None and sample["success"] is None
+    projection = sample["extra"]["decomposition_experience"]
+    assert projection["kind"] == "diagnostic"
+    listed = projection["listed_goal_verification"]
+    assert listed["required"] == listed["verified"] == 1
+    assert listed["original_obligation_coverage"] == "BLOCKED"
 
 
 @pytest.mark.parametrize("status", ["completed", "succeeded"])
@@ -526,9 +622,10 @@ def test_torch_candidate_never_mutates_live_weights(ledger):
     from app.neuro_bus.routing.policy_nn import RoutingMLP
 
     baseline = RoutingMLP()
+    baseline.policy_identity = {"policy_version": "fixture-v1", "weights_sha256": "a" * 64}
     before = {key: tensor.clone() for key, tensor in baseline.state_dict().items()}
     learner = OnlineLearner(update_threshold=1)
-    learner.record_decision([0.1] * 16, 2, reward=1.0, success=True)
+    learner.record_decision([0.1] * 16, 2, reward=1.0, success=True, propensity=1.0)
     assert learner.update_policy(scope="a" * 64, base_policy=baseline)
     assert all(torch.equal(before[key], tensor) for key, tensor in baseline.state_dict().items())
     assert learner.last_candidate["stage"] == "shadow"

@@ -7,13 +7,44 @@ import math
 import time
 from typing import Any
 
-from app.infrastructure.neuro_learning import digest, get_learning_store, valid_features
+from app.infrastructure.neuro_learning import (
+    digest,
+    get_learning_store,
+    logged_propensity,
+    valid_features,
+)
 from app.neuro_bus.routing.online_learner import OnlineLearner
-from app.neuro_bus.routing.policy_nn import get_policy, load_learned_policy
+from app.neuro_bus.routing.policy_nn import load_learned_policy
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 PROCESSORS = {"reflex": 0, "subconscious": 1, "conscious": 2}
 MIN_EVALUATION = 20
+MAX_SAMPLE_AGE_SECONDS = 90 * 86400
+
+
+def _eligible_sample(row: dict[str, Any]) -> bool:
+    reward, recorded = row.get("reward"), row.get("ts")
+    extra = row.get("extra") or {}
+    return bool(
+        row.get("eligible") is True
+        and type(row.get("success")) is bool
+        and row.get("action") in PROCESSORS
+        and valid_features(row.get("features"))
+        and logged_propensity(row) is not None
+        and (
+            "trace_quality_status" not in extra
+            or extra.get("original_goal_coverage_status") == "PASS"
+        )
+        and not isinstance(reward, bool)
+        and isinstance(reward, (int, float))
+        and math.isfinite(reward)
+        and 0 <= reward <= 1
+        and (row["success"] is True or reward == 0)
+        and not isinstance(recorded, bool)
+        and isinstance(recorded, (int, float))
+        and math.isfinite(recorded)
+        and time.time() - MAX_SAMPLE_AGE_SECONDS <= recorded <= time.time() + 60
+    )
 
 
 def _task_identity(row: dict[str, Any]) -> str:
@@ -28,19 +59,7 @@ def _holdout(row: dict[str, Any]) -> bool:
 
 def _supported_propensities(row: dict[str, Any]) -> list[float] | None:
     probabilities = row["extra"].get("behavior_probabilities")
-    if (
-        not isinstance(probabilities, list)
-        or len(probabilities) != 3
-        or any(
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or not math.isfinite(value)
-            or value < 0.05
-            or value > 1
-            for value in probabilities
-        )
-        or not math.isclose(sum(probabilities), 1.0, abs_tol=1e-9)
-    ):
+    if logged_propensity(row) is None or any(value < 0.05 for value in probabilities):
         return None
     return probabilities
 
@@ -73,7 +92,12 @@ def _evaluate(
     scope: str, candidate: dict[str, Any], rows: list[dict[str, Any]], baseline: Any = None
 ) -> dict[str, Any]:
     model = load_learned_policy(scope, candidate)
-    baseline = baseline if baseline is not None else get_policy(scope=scope)
+    frozen = candidate.get("experiment", {}).get("baseline_artifact")
+    baseline = (
+        baseline
+        if baseline is not None
+        else (load_learned_policy(scope, frozen) if isinstance(frozen, dict) else None)
+    )
     candidate_rewards, baseline_rewards = _metric(model, rows), _metric(baseline, rows)
     supported = candidate_rewards is not None and baseline_rewards is not None
     improvement_lower_bound = None
@@ -94,6 +118,7 @@ def _evaluate(
         "improvement_lower_bound": improvement_lower_bound,
         "evidence_sha256": digest([r["event_id"] for r in rows]),
         "task_ids": sorted({_task_identity(row) for row in rows}),
+        "baseline_sha256": frozen.get("sha256") if isinstance(frozen, dict) else None,
     }
 
 
@@ -129,6 +154,14 @@ def _advance_candidate(scope: str, state: dict[str, Any], rows: list[dict[str, A
             return
         evaluation = _evaluate(scope, candidate, list(shadow.values()))
         candidate["shadow"] = evaluation
+        if (
+            evaluation.get("supported") is not True
+            or candidate["holdout"].get("supported") is not True
+        ):
+            candidate.update(
+                acceptance="BLOCKED", acceptance_reason="independent_comparison_unavailable"
+            )
+            return
         if _improved(evaluation) and _improved(candidate["holdout"]):
             # The current Retort approvals bind prompt/source releases, not this
             # scoped NN artifact. Keep evaluation durable without fabricating a grant.
@@ -211,16 +244,13 @@ def _consume_scope(
     try:
         offset = int(state.get("offset") or 0)
         rows = store.samples(scope, offset)
-        eligible = [
-            row
-            for row in rows
-            if row.get("eligible") is True
-            and row.get("success") in (True, False)
-            and row.get("action") in PROCESSORS
-            and valid_features(row.get("features"))
-        ]
-        window = {_task_identity(row): row for row in state.get("window", [])}
-        holdout = {_task_identity(row): row for row in state.get("holdout", [])}
+        eligible = [row for row in rows if _eligible_sample(row)]
+        window = {
+            _task_identity(row): row for row in state.get("window", []) if _eligible_sample(row)
+        }
+        holdout = {
+            _task_identity(row): row for row in state.get("holdout", []) if _eligible_sample(row)
+        }
         for row in eligible:
             (holdout if _holdout(row) else window)[_task_identity(row)] = row
         state.update(
@@ -229,6 +259,9 @@ def _consume_scope(
             holdout=list(holdout.values())[-max(MIN_EVALUATION, window_size // 5) :],
             last_observed=time.time(),
             last_error="",
+            blocked_samples=sum(
+                row.get("eligible") is True and not _eligible_sample(row) for row in rows
+            ),
         )
         # Window and consumed sequence advance atomically BEFORE compute. If
         # compute crashes or a dependency is absent, the next process reloads it.
@@ -236,14 +269,7 @@ def _consume_scope(
         # Evaluation has its own durable ACK within this same control record.
         # A crash after ingestion cannot discard shadow/canary business results.
         evaluation_rows = store.samples(scope, int(state.get("evaluation_offset") or 0))
-        evaluation_eligible = [
-            row
-            for row in evaluation_rows
-            if row.get("eligible") is True
-            and row.get("action") in PROCESSORS
-            and row.get("success") in (True, False)
-            and valid_features(row.get("features"))
-        ]
+        evaluation_eligible = [row for row in evaluation_rows if _eligible_sample(row)]
         evaluated_state = copy.deepcopy(state)
         _advance_candidate(scope, evaluated_state, evaluation_eligible)
         if evaluation_rows:
@@ -266,7 +292,6 @@ def _consume_scope(
                 window_size=window_size, update_threshold=update_threshold, epsilon=epsilon, lr=lr
             )
             for row in state["window"]:
-                probabilities = row["extra"].get("behavior_probabilities")
                 action = PROCESSORS[row["action"]]
                 learner.record_decision(
                     row["features"],
@@ -274,9 +299,7 @@ def _consume_scope(
                     reward=row["reward"],
                     success=row["success"],
                     sla_hit=row.get("sla_hit"),
-                    propensity=float(probabilities[action])
-                    if isinstance(probabilities, list) and len(probabilities) == 3
-                    else 1.0,
+                    propensity=logged_propensity(row),
                 )
             version = digest(
                 [
@@ -299,6 +322,24 @@ def _consume_scope(
                     holdout=evaluation,
                     created_sequence=state["offset"],
                     training_task_ids=[_task_identity(r) for r in state["window"]],
+                    training_sample_ids=[r["event_id"] for r in state["window"]],
+                    source_manifest=[
+                        {
+                            "event_id": row["event_id"],
+                            **{
+                                key: row["extra"].get(key)
+                                for key in (
+                                    "policy_version",
+                                    "evidence_sha256",
+                                    "model_versions",
+                                    "tool_versions",
+                                    "trace_quality_sha256",
+                                    "original_goal_coverage_status",
+                                )
+                            },
+                        }
+                        for row in state["window"]
+                    ],
                     baseline_success_rate=sum(r["success"] is True for r in state["holdout"])
                     / len(state["holdout"]),
                 )
