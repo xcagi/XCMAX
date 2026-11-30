@@ -3110,13 +3110,18 @@
           "action_class": "bulk_import"
         },
         "execute_import": {
-          "risk": "medium",
+          "risk": "high",
+          "permission": "elt.execute",
           "idempotent": false,
-          "required_params": [
-            "pending_import_id"
-          ],
+          "required_params": [],
           "availability": "shared",
-          "action_class": "bulk_import"
+          "action_class": "bulk_import",
+          "timeout_seconds": 300,
+          "execution_alias": {
+            "tool_id": "elt_import",
+            "action": "execute",
+            "when_param": "run_id"
+          }
         },
         "import_records": {
           "risk": "medium",
