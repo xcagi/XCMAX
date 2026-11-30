@@ -32,6 +32,7 @@ const EXACT_TOOL_LABELS: Record<string, string> = {
   dataset_rag: '知识数据',
   memory_v2: '对话记忆',
   enterprise_cognition: '企业认知',
+  xcmax: '企业能力',
 }
 
 const TOOL_LABELS: Array<[RegExp, string]> = [
@@ -51,6 +52,12 @@ const TOOL_LABELS: Array<[RegExp, string]> = [
 const ACTION_LABELS: Record<string, string> = {
   describe: '查询',
   structure: '解析结构',
+  capability_search: '能力搜索',
+  capability_describe: '能力查询',
+  execute_action: '执行动作',
+  execute_employee: '执行员工',
+  task_evidence: '任务证据',
+  request_input: '请求补充',
   write: '写入',
   create: '创建',
   update: '更新',

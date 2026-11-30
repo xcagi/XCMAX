@@ -338,17 +338,21 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     if (type === 'runtime.xiaox.item.started' || type === 'runtime.xiaox.item.completed') {
       if (asString(data.item_type) !== 'mcpToolCall') continue
       const nodeId = asString(data.item_id)
+      const mcpTool = asString(data.action) || asString(data.tool_id)
       if (type.endsWith('.started')) {
         phases.push({ ...observation, kind: 'tool', status: 'running',
           started_event_id: asString(ev.event_id), started_at: asString(ev.created_at),
-          node_id: nodeId, tool_id: asString(data.tool_id), action: asString(data.action),
-          title: asString(data.action) || '授权工具调用', observations: [],
+          node_id: nodeId, tool_id: mcpTool, action: '',
+          title: toolDisplayName(mcpTool) || '授权工具调用', observations: [],
           waiting_approval: false, retries: 0, repair_history: [] })
       } else {
         const phase = findToolPhase(nodeId)
         if (phase) {
-          phase.status = data.status === 'failed' ? 'failed' : 'waiting'
-          phase.title = phase.status === 'failed' ? '工具调用失败' : '工具调用已结束，待回执核对'
+          // 一次 MCP 工具调用已经结束：通过即按“已完成”呈现，不再长期显示等待/暂停。
+          phase.status = data.status === 'failed' ? 'failed' : 'success'
+          phase.title = phase.status === 'failed'
+            ? '工具调用失败'
+            : toolDisplayName(phase.tool_id) || '工具调用已完成'
         }
       }
       continue
