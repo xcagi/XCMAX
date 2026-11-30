@@ -544,7 +544,9 @@ def test_dynamic_production_configuration_keeps_full_and_behavior():
     assert shard["env"]["BACKEND_TIMINGS_FILE"] == "metrics/backend_test_timings.json"
     assert gate["if"] == "always()"
     command = next(
-        step["run"] for step in shard["steps"] if "Run complete suite" in step.get("name", "")
+        step["run"]
+        for step in shard["steps"]
+        if step.get("name") == "Run all tests in the verified execution scope"
     )
     assert command.count("--cov --cov-branch --cov-fail-under=0") == 2
     assert "-m 'not coverage_ramp'" in command

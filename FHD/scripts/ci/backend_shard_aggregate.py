@@ -16,6 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.ci.backend_shards import configured_total, digest, identity, verify, verify_scopes
+from scripts.ci.pr_test_scope import read_scope, scoped_coverage
 
 
 def identical_measurements(root: Path, total: int, prefix: str, summaries: list[dict]) -> bool:
@@ -42,8 +43,11 @@ def aggregate(
     timing_path: Path = Path("backend-aggregate-timings.json"),
 ) -> None:
     total, expected = configured_total(), identity()
+    scope = read_scope(Path.cwd().parent)
     started = time.monotonic()
     report = {"schema": 1, **expected, "total": total, "status": "running", "stages": []}
+    if scope is not None:
+        report.update(measurement="pr-scope", global_coverage=False)
 
     def stage(name, action):
         started = time.monotonic()
@@ -115,9 +119,21 @@ def aggregate(
                         "preserve-full-data",
                         lambda: shutil.copyfile(data_file, ".coverage.full-combined"),
                     )
-        gate = "scripts/dev/coverage_ratchet.py"
-        command("ratchet-full", gate, "--check", "--require-backend", "--record")
-        command("ratchet-behavior", gate, "--check", "--behavior", "--require-backend", "--record")
+        if scope is not None:
+            for mode, source in (("full", "coverage.json"), ("behavior", "coverage-behavior.json")):
+                measured = stage(
+                    f"scope-coverage-{mode}",
+                    lambda source=source: scoped_coverage(
+                        Path.cwd().parent, scope, "backend", Path(source)
+                    ),
+                )
+                Path(f"scoped-coverage-{mode}.json").write_text(json.dumps(measured, indent=2))
+        else:
+            gate = "scripts/dev/coverage_ratchet.py"
+            command("ratchet-full", gate, "--check", "--require-backend", "--record")
+            command(
+                "ratchet-behavior", gate, "--check", "--behavior", "--require-backend", "--record"
+            )
         report["status"] = "success"
     finally:
         if report["status"] != "success":

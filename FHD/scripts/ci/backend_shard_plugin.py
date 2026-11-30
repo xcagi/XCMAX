@@ -94,9 +94,12 @@ class ShardEvidence:
         self.phase_seconds: dict[str, float] = {}
 
     def pytest_ignore_collect(self, collection_path, config):
+        scoped = self.data["configuration"].get("pr_scope_sha256")
+        relative = collection_path.relative_to(self.root).as_posix()
+        if scoped and collection_path.is_dir():
+            return not any(name.startswith(relative + "/") for name in self.assigned)
         if collection_path.is_file():
-            relative = collection_path.relative_to(self.root).as_posix()
-            if relative in self.data["files"] and relative not in self.assigned:
+            if (scoped or relative in self.data["files"]) and relative not in self.assigned:
                 return True
         return None
 

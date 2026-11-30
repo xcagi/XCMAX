@@ -116,7 +116,24 @@
         "FHD/tests/test_routes/test_auth_component_boundaries.py",
         "FHD/tests/test_application/test_loop_observation.py",
         "FHD/tests/test_application/test_observation_*.py",
-        "FHD/tests/test_application/test_native_task_recovery*.py"
+        "FHD/tests/test_application/test_native_task_recovery*.py",
+        "FHD/tests/test_application/test_plan_revision*.py",
+        "FHD/tests/test_application/test_redecomposition_decisions.py"
+      ]
+    },
+    {
+      "name": "plan-graph-failure-continuity",
+      "reason": "LangGraph failure isolation, routing and checkpoints share settled results with PlanGraph execution contracts; verify preserved progress and suspended or unknown outcomes.",
+      "paths": [
+        "FHD/app/infrastructure/workflow/langgraph_construction.py",
+        "FHD/app/infrastructure/workflow/langgraph_execution.py"
+      ],
+      "backend": [
+        "FHD/tests/application/test_plan_graph_execution_contract.py",
+        "FHD/tests/test_application/test_workflow_checkpoint.py",
+        "FHD/tests/test_application/test_workflow_checkpoint_db.py",
+        "FHD/tests/langgraph_absorption/test_langgraph_runtime_contract.py",
+        "FHD/tests/test_workflow_langgraph_dependency.py"
       ]
     },
     {

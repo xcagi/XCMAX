@@ -11,6 +11,7 @@ import {
 } from './frontend_shard_evidence.mjs'
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const scopeTool = path.join(SCRIPT_DIR, 'pr_test_scope.py')
 const reporter = path.join(SCRIPT_DIR, 'frontend_shard_reporter.mjs')
 const writeJson = (filename, value) => writeFileSync(filename, JSON.stringify(value, null, 2) + '\n')
 
@@ -25,8 +26,17 @@ export function context(root, env = process.env) {
   const total = Number(env.FRONTEND_SHARD_TOTAL)
   assert(Number.isInteger(total) && total > 0, 'FRONTEND_SHARD_TOTAL is required')
   const configFiles = ['vitest.config.js', 'package-lock.json', 'vitest.polyfill.cjs']
-  const configSha = sha256(stableJson(configFiles.map(file => [file, sha256(readRegular(path.join(root, file)))])))
-  return { root, expected, version, total, configSha, env }
+  let scope = null
+  if (env.CI_TEST_SCOPE || env.GITHUB_EVENT_NAME === 'pull_request') {
+    const result = spawnSync('python3', [scopeTool, 'read', '--root', path.resolve(root, '../..'), '--lane', 'frontend'], { cwd: root, env, encoding: 'utf8' })
+    requireSuccess(result, 'Verify PR test scope')
+    scope = JSON.parse(result.stdout)
+    assert(scope?.tests?.length, 'Frontend PR scope must contain tests')
+  }
+  const configurationIdentity = configFiles.map(file => [file, sha256(readRegular(path.join(root, file)))])
+  if (scope) configurationIdentity.push(['pr-scope', scope.sha256])
+  const configSha = sha256(stableJson(configurationIdentity))
+  return { root, expected, version, total, configSha, env, scope }
 }
 
 function invoke(ctx, args, env = {}) {
@@ -49,11 +59,13 @@ function emptyDirectory(directory) {
 
 export function collectFiles(ctx, directory) {
   const output = path.join(directory, 'collection.json')
-  const args = ['list', '--config', path.join(ctx.root, 'vitest.config.js'), '--filesOnly', `--json=${output}`]
+  const args = ['list', '--config', ctx.scope ? configuration(ctx, directory, 'list') : path.join(ctx.root, 'vitest.config.js'), '--filesOnly', `--json=${output}`]
   requireSuccess(invoke(ctx, args), 'Vitest file collection')
   const data = JSON.parse(readRegular(output))
   const files = data.map(item => relativeFile(typeof item === 'string' ? item : item.file, ctx.root))
-  return uniqueFiles(files)
+  const collection = uniqueFiles(files)
+  if (ctx.scope) assert.deepEqual(collection, ctx.scope.tests, 'Native collection differs from PR scope')
+  return collection
 }
 
 function configuration(ctx, directory, phase) {
@@ -63,11 +75,19 @@ function configuration(ctx, directory, phase) {
   // uses the unmodified source thresholds, followed by the existing ratchet.
   const collect = phase === 'collect'
   const junit = path.join(collect ? directory : path.join(ctx.root, 'test-results'), 'junit.xml')
+  if (phase === 'list') {
+    writeFileSync(file, `import base from ${JSON.stringify(pathToFileURL(path.join(ctx.root, 'vitest.config.js')).href)}\n` +
+      `export default { ...base, root: ${JSON.stringify(ctx.root)}, test: { ...base.test, include: ${JSON.stringify(ctx.scope.tests)} } }\n`)
+    return file
+  }
   writeFileSync(file, `import base from ${JSON.stringify(pathToFileURL(path.join(ctx.root, 'vitest.config.js')).href)}\n` +
     `export default { ...base, root: ${JSON.stringify(ctx.root)}, test: { ...base.test,\n` +
+    (ctx.scope ? `  include: ${JSON.stringify(ctx.scope.tests)},\n` : '') +
     `  reporters: ['default', 'junit', ${collect ? "'blob', " : ''}${JSON.stringify(reporter)}],\n` +
     `  outputFile: { blob: ${JSON.stringify(path.join(directory, 'blob.json'))}, junit: ${JSON.stringify(junit)} },\n` +
     `  coverage: { ...base.test.coverage, enabled: true, reportOnFailure: true,\n` +
+    (ctx.scope?.coverage.length ? `    include: ${JSON.stringify(ctx.scope.coverage)},\n` : '') +
+    (ctx.scope && !ctx.scope.coverage.length && !collect ? '    thresholds: {},\n' : '') +
     (collect ? `    thresholds: {}, reporter: ['json'], reportsDirectory: ${JSON.stringify(path.join(directory, 'coverage'))},\n` : '') +
     `  } } }\n`)
   return file
@@ -97,6 +117,7 @@ export function runShard(ctx, directory) {
     schema: 1, ...ctx.expected, index, total: ctx.total, root: ctx.root,
     vitest_version: ctx.version, config_sha256: ctx.configSha, exit_code: 0,
     full, selected, coverage, outputs,
+    measurement: ctx.scope ? 'pr-scope' : 'full', scope_sha256: ctx.scope?.sha256 ?? null,
   })
 }
 
@@ -105,7 +126,7 @@ export function mergeShards(ctx, directory, output = '.frontend-merge') {
   output = path.resolve(ctx.root, output)
   emptyDirectory(output)
   const full = collectFiles(ctx, output)
-  const manifests = verifyArtifacts(directory, ctx.total, ctx.expected, full, ctx.version, ctx.configSha)
+  const manifests = verifyArtifacts(directory, ctx.total, ctx.expected, full, ctx.version, ctx.configSha, ctx.scope?.sha256 ?? null)
   const blobs = path.join(output, 'blobs')
   mkdirSync(blobs)
   for (const manifest of manifests) {
@@ -133,11 +154,20 @@ export function mergeShards(ctx, directory, output = '.frontend-merge') {
     assert(Number.isFinite(summary.total?.[metric]?.pct), `Missing merged coverage ${metric}`)
     assert(summary.total[metric].total > 0, `Empty merged coverage ${metric}`)
   }
+  if (ctx.scope) {
+    requireSuccess(spawnSync('python3', [scopeTool, 'coverage', '--lane', 'frontend',
+      '--root', path.resolve(ctx.root, '../..'),
+      '--report', path.join(ctx.root, 'coverage/coverage-summary.json'),
+      '--output', path.join(output, 'scoped-coverage.json'),
+    ], { cwd: ctx.root, env: ctx.env, stdio: 'inherit' }), 'PR source coverage floors')
+  }
   writeJson(path.join(output, 'summary.json'), {
     schema: 1, ...ctx.expected, files: full.length, tests: report.tests.length,
     shards: ctx.total, vitest_version: ctx.version,
     collection_sha256: sha256(stableJson(full)), coverage,
     coverage_summary: summary.total,
+    measurement: ctx.scope ? 'pr-scope' : 'full', scope_sha256: ctx.scope?.sha256 ?? null,
+    global_coverage: !ctx.scope,
   })
 }
 
