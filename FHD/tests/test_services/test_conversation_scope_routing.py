@@ -93,7 +93,7 @@ async def test_json_chat_routes_bind_request_credentials_lazily(monkeypatch, suf
     from starlette.requests import Request
 
     from app.application import planner_compat_service as service
-    from app.infrastructure.llm.client import get_llm_client
+    from app.infrastructure.llm.client import get_llm_client, resolve_mode
 
     request, client = Request({"type": "http", "headers": []}), object()
     turn_id = "request-credentials-turn"
@@ -104,10 +104,13 @@ async def test_json_chat_routes_bind_request_credentials_lazily(monkeypatch, suf
     )
     factory = MagicMock(return_value=client)
     monkeypatch.setattr(service, "create_modstore_openai_client_from_request", factory)
+    expected_body = body.model_dump(exclude={"context"})
+    if not suffix:
+        expected_body["mode"] = resolve_mode()
 
     async def execute(actual_request, actual_body):
         assert actual_request is request
-        assert actual_body.model_dump(exclude={"context"}) == body.model_dump(exclude={"context"})
+        assert actual_body.model_dump(exclude={"context"}) == expected_body
         assert actual_body.context["turn_id"] == turn_id
         factory.assert_not_called()
         assert await asyncio.to_thread(get_llm_client) is client

@@ -1,5 +1,5 @@
 {
-  "lines": 2857548,
+  "lines": 2858951,
   "updated": "2026-11-30",
-  "note": "PR #3809 scope-trust repair preserves published c8261eb5 and main 6c3ab149. Main 2845560 -> 2857548 (+11988 maintained lines): tests/eval +7694, CI +830, runtime/clients +2891, docs/config +573. This increment is +116: the original scope generator adds 11 lines to require the actual first-parent catalog and retain its selected tests; five reproduced bypass cases add 102 test lines and the original 50 cases remain. Three runtime comment lines explain existing EOF cleanup and CLI timeout ownership without changing the executable AST. The 55 scope tests pass. Missing trusted catalog on main is an explicit admission blocker, not a source-side bootstrap exception; four retired conversation test mappings still require independent review. Original thresholds, required nodes and 10 pending architecture-growth requests remain; this record is not approval."
+  "note": "用户本轮要求独立审计四份旧对话测试的全部业务合同并提供最小保护补丁：恢复四原路径1041行，Kitten及scope回归净增107行，五个现役生产文件净增80行，逐71函数审计/变更说明净增175行，总净增1403行；不删除无关源码凑数。本记录按AGENTS既有流程登记必要增量，仍待独立架构评审，不代表受信测试目录、源码增长或合入已获批准。"
 }

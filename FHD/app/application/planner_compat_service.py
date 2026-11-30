@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json as json
 import logging
 import uuid
@@ -267,11 +268,13 @@ async def _execute_compat_chat_batch_impl(
 
 def _prepare_compat_chat_body(request: Request, body: XcagiCompatChatBody) -> XcagiCompatChatBody:
     from app.application.ai_chat.dialogue_memory import bind_chat_turn_context
+    from app.application.planner_compat.offline import resolve_chat_mode
 
     incoming = dict(body.context or {})
     for key in ("_conversation_revision", "_conversation_input_fingerprint"):
         incoming.pop(key, None)
     context = _runtime_context_with_authenticated_actor(request, incoming)
+    mode = resolve_chat_mode(body.mode, context)
     if not str(context.get("turn_id") or "").strip():
         context["turn_id"] = uuid.uuid4().hex
     if not (context.get("conversation_id") or context.get("session_id")):
@@ -290,12 +293,16 @@ def _prepare_compat_chat_body(request: Request, body: XcagiCompatChatBody) -> Xc
             or "default"
         )
     bind_chat_turn_context(body.message, context)
-    return body.model_copy(update={"context": context})
+    return body.model_copy(update={"context": context, "mode": mode})
 
 
 async def _with_attachment_evidence(
     body: XcagiCompatChatBody,
 ) -> tuple[XcagiCompatChatBody, list[dict[str, Any]]]:
+    from app.application.planner_compat.offline import is_offline
+
+    if is_offline(body.mode):
+        return body, []
     from app.application.attachment_artifacts.models import artifact_scope_from_context
     from app.application.attachment_artifacts.store import ArtifactStore
     from app.application.attachment_evidence import collect_evidence, evidence_system_block
@@ -434,7 +441,7 @@ def _persist_compat_chat_turn(body: XcagiCompatChatBody, payload: dict[str, Any]
 
 
 async def execute_compat_chat(request: Request, body: XcagiCompatChatBody) -> Payload:
-    body = _prepare_compat_chat_body(request, body)
+    body = await asyncio.to_thread(_prepare_compat_chat_body, request, body)
     try:
         with (
             request_llm_mode(body.mode),
@@ -486,7 +493,7 @@ async def execute_compat_chat_batch(request: Request, body: XcagiCompatChatBatch
 async def compat_chat_stream_async(
     request: Request, body: XcagiCompatChatBody, *, ai_tier: str | None = None
 ) -> AsyncGenerator[bytes, None]:
-    body = _prepare_compat_chat_body(request, body)
+    body = await asyncio.to_thread(_prepare_compat_chat_body, request, body)
     assert_p2_elevated_claim_or_raise(request)
     stream = CompatStream(
         _admission(),

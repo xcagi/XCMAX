@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -115,3 +117,105 @@ class TestKittenReplyAttachments:
         rc = {"kitten_analyzer": True}
         result = kitten_reply_attachments(rc)
         assert result["web_search_results"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["ordinary", "disabled", "results", "error", "exception", "missing-data"]
+)
+async def test_kitten_single_entry_preserves_runtime_receipt(monkeypatch, case):
+    """Exercise the real single/executor/mainline/attachment composition.
+
+    Authentication, durable history, external search and the mainline service
+    are isolated boundaries; this is not a real-model or HTTP-authentication test.
+    """
+    from starlette.requests import Request
+
+    from app.application import planner_compat_service as compat
+    from app.application.ai_chat import chat_evidence
+    from app.infrastructure import web_search
+
+    monkeypatch.setattr(
+        compat, "_runtime_context_with_authenticated_actor", lambda _r, context: dict(context)
+    )
+    monkeypatch.setattr(
+        compat, "_merge_runtime_context_with_message_paths", lambda context, _m: (dict(context), [])
+    )
+    monkeypatch.setattr(compat, "assert_p2_elevated_claim_or_raise", lambda _r: None)
+    monkeypatch.setattr(compat, "resolve_ai_tier", lambda _r: "standard")
+    monkeypatch.setattr(compat, "_ensure_chat_db_read_authorized", lambda *a, **k: (True, None))
+    monkeypatch.setattr(compat, "_message_requires_db_read_token", lambda _m: False)
+    monkeypatch.setattr(compat, "planner_workflow_interrupt_reply", lambda _m: None)
+    monkeypatch.setattr(chat_evidence, "prepare_chat_evidence", lambda _r, context, _m: context)
+    trace = MagicMock(side_effect=AssertionError("existing runtime receipt must not be replaced"))
+    monkeypatch.setattr(compat, "_attach_compat_chat_trace", trace)
+
+    # A successful search must never upgrade waiting approval. A failed search
+    # must likewise never overwrite a completed runtime reply.
+    completed = case in {"error", "exception"}
+    receipt = {
+        "success": completed,
+        "execution_state": "completed" if completed else "waiting_approval",
+        "run_id": "original-kitten-run",
+        "response": "原运行结果：保留完整正文",
+        "state_dimensions": {"verification_status": "verified" if completed else "pending"},
+    }
+    if case != "missing-data":
+        receipt["data"] = {"action": "runtime_reply", "business_receipts": [{"call_id": "old"}]}
+    frozen = deepcopy(receipt)
+    kernel = MagicMock(return_value=receipt)
+    monkeypatch.setattr(
+        "app.application.get_ai_chat_app_service", lambda: SimpleNamespace(process_chat=kernel)
+    )
+    hits = [{"title": "source", "url": "https://example.invalid/source"}]
+    meta = {"provider": "synthetic-search", "query": "kitten query"}
+    search = AsyncMock(
+        return_value={
+            "success": case != "error",
+            "hits": hits,
+            **meta,
+            "message": "search-timeout",
+        }
+    )
+    if case == "exception":
+        search.side_effect = ConnectionError("network-timeout")
+    monkeypatch.setattr(web_search, "kitten_web_search", search)
+    context = {
+        "local_user_id": 211,
+        "tenant_id": 9,
+        "session_id": "kitten-session",
+        "turn_id": "kitten-turn",
+        "kitten_web_search": case != "disabled",
+    }
+    if case != "ordinary":
+        context["kitten_analyzer"] = True
+    body = compat.XcagiCompatChatBody(message="  kitten query  ", mode="online", context=context)
+    result = await compat._application().single(Request({"type": "http", "headers": []}), body)
+
+    kernel.assert_called_once()
+    trace.assert_not_called()
+    assert receipt == frozen, "attachment projection mutated the original runtime receipt"
+    assert kernel.call_args.kwargs["message"] == body.message
+    observed = kernel.call_args.kwargs["context"]
+    assert observed["local_user_id"] == 211 and observed["tenant_id"] == 9
+    assert observed["turn_id"] == "kitten-turn"
+    if case == "ordinary":
+        search.assert_not_awaited()
+        assert result == frozen
+        return
+    extra = {"web_search_results": []}
+    if case == "disabled":
+        search.assert_not_awaited()
+        assert not any(key.startswith("web_search_") for key in observed)
+    else:
+        search.assert_awaited_once_with("kitten query", user_key="kitten-session")
+        if case != "exception":
+            extra["web_search_meta"] = meta
+        if case in {"error", "exception"}:
+            extra["web_search_error"] = (
+                "network-timeout" if case == "exception" else "search-timeout"
+            )
+        else:
+            extra["web_search_results"] = hits
+        assert all(observed[key] == value for key, value in extra.items())
+    assert result == {**frozen, "data": {**frozen.get("data", {}), **extra}}
