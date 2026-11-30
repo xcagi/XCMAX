@@ -45,14 +45,33 @@ _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 def model_request_timeout_seconds() -> float:
     """Upstream wait budget for one model request; the turn deadline still clamps it."""
-    raw = os.environ.get("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "180").strip()
+    raw = os.environ.get("XCAGI_MODEL_REQUEST_TIMEOUT_SEC", "300").strip()
     try:
         value = float(raw)
     except ValueError:
-        value = 180.0
+        value = 300.0
     if not math.isfinite(value):
-        value = 180.0
+        value = 300.0
     return max(30.0, min(value, 600.0))
+
+
+_MODEL_CALL_ABSOLUTE_LIMIT = 1000
+
+
+def model_call_ceiling() -> int:
+    """One task's execution ceiling for model calls.
+
+    The platform value only gates admission: a single agent turn can legitimately
+    need many tool round trips. Rounds are therefore not capped at that value;
+    work that keeps repeating without new information is stopped by the tool
+    no-progress detector, and the request budget and turn deadline still apply.
+    """
+    raw = os.environ.get("XCAGI_XIAOX_MAX_MODEL_CALLS", "").strip()
+    try:
+        value = int(raw) if raw else _MODEL_CALL_ABSOLUTE_LIMIT
+    except ValueError:
+        value = _MODEL_CALL_ABSOLUTE_LIMIT
+    return max(1, min(value, _MODEL_CALL_ABSOLUTE_LIMIT))
 
 
 def model_phase_timeout_seconds(phase: str) -> float:
@@ -420,9 +439,13 @@ def _claim(
             calls = metadata.setdefault("model_requests", {})
             if any(item.get("state") in {"reserved", "unknown"} for item in calls.values()):
                 raise HTTPException(409, "A model request is still in progress or unconfirmed")
-            maximum_calls = config.get("max_model_calls", route.max_model_calls)
-            if type(maximum_calls) is not int or not 0 < maximum_calls <= 1000:
+            configured_calls = config.get("max_model_calls", route.max_model_calls)
+            if (
+                type(configured_calls) is not int
+                or not 0 < configured_calls <= _MODEL_CALL_ABSOLUTE_LIMIT
+            ):
                 raise HTTPException(409, "Task model-call limit is invalid")
+            maximum_calls = model_call_ceiling()
             if len(calls) >= maximum_calls:
                 raise _ModelCallLimitReached(maximum_calls, len(calls))
             reserved_calls, reserved_cost = verification_reserve(metadata)

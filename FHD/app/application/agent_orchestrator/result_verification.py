@@ -25,7 +25,7 @@ from app.application.agent_orchestrator.run_models import (
     active_plan_steps,
     utc_now_iso,
 )
-from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
+from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, execution_tool_identity
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_error,
@@ -185,7 +185,7 @@ def freeze_verification_contract(
         from app.application.elt.preview_verification import capture_preview_inputs
 
         contract["elt_preview_inputs"] = capture_preview_inputs(step.params, context)
-    if (step.tool_id, step.action) == ("elt_import", "execute"):
+    if execution_tool_identity(step.tool_id, step.action, step.params) == ("elt_import", "execute"):
         from app.application.agent_orchestrator.task_background import task_execution_context
         from app.application.elt.preview_confirmation import capture_agent_execution
 
