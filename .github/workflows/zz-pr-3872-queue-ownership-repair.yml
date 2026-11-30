@@ -18,7 +18,7 @@ defaults:
 
 jobs:
   repair:
-    if: github.event.head_commit.message == 'fix(ci): stage PR 3872 ownership quarantine repair'
+    if: "github.event.head_commit.message == 'fix(ci): stage PR 3872 ownership quarantine repair'"
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     steps:
