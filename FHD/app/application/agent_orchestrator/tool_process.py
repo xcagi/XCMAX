@@ -337,7 +337,9 @@ def _apply_resource_limits(
     targets = (
         (
             "RLIMIT_CPU",
-            cpu_seconds if cpu_seconds and cpu_seconds > 0 else _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60),
+            min(cpu_seconds, _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60))
+            if cpu_seconds and cpu_seconds > 0
+            else _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60),
         ),
         # V8 reserves a large virtual cage; browser RSS is separately bounded
         # across the whole process tree by browser_tool_process's parent watchdog.
@@ -896,14 +898,11 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
     llm_scope = capture_worker_llm_scope(context)
     # Trusted in-process budget, never a serialized caller context deadline.
     invocation_ceiling = time.monotonic() + remaining_invocation_seconds(math.inf)
-    # A batch ELT call parses many workbooks in one worker; the default 60s CPU
-    # soft limit kills that worker before it can return a receipt. Bound it by
-    # the same per-file watchdog the file stages already use.
-    elt_batch = uses_elt_file_deadlines(
-        step.tool_id, step.action, step.params or {}
-    )
+    # Batch sizing remains subordinate to the configured process CPU ceiling;
+    # per-file watchdogs never grant extra process authority.
+    elt_batch = uses_elt_file_deadlines(step.tool_id, step.action, step.params or {})
     cpu_seconds = (
-        max(
+        min(
             _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60),
             250 + 30 * max(0, len((step.params or {}).get("file_paths") or []) - 1),
         )

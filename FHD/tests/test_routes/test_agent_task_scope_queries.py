@@ -398,3 +398,31 @@ def test_same_repository_backfills_each_switched_database(switching_store):
         factory.configure(bind=engine)
         task_routes._backfill_task_records(repository, _cache_principal())
         assert repository.get_task(user_id="u1", tenant_id="t1", task_id=f"database-{index}-task")
+
+
+def test_list_envelopes_do_not_cross_same_repository_database_switch(monkeypatch, switching_store):
+    repository, factory, engines = switching_store
+    for index, engine in enumerate(engines):
+        factory.configure(bind=engine)
+        run = AgentRun(
+            run_id="same-run",
+            user_id="u1",
+            message=f"private database {index}",
+            updated_at="2026-01-01T00:00:00",
+            metadata={
+                "task_context": {"task_id": "same-task"},
+                "runtime_context": {"tenant_id": "t1", "_mod_authorization": {"mod_id": "my-mod"}},
+            },
+        )
+        repository.save(run)
+    monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
+    monkeypatch.setattr(task_routes, "_execution_map", lambda tasks: {})
+    for index in (0, 1, 0):
+        factory.configure(bind=engines[index])
+        response = task_routes.list_agent_tasks(
+            limit=50, include_archived=False, principal=_cache_principal()
+        )
+        assert isinstance(response, dict), response
+        matching = [row for row in response["data"] if row["task_id"] == "same-task"]
+        assert len(matching) == 1
+        assert matching[0]["active_run"]["message"] == f"private database {index}"

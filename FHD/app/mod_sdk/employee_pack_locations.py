@@ -26,9 +26,7 @@ def _repo_root() -> Path:
 def admin_mods_root(primary_mods_root: str | Path | None = None) -> Path | None:
     """管理端专用 mods 根（环境变量优先，其次主 mods 根的兄弟 ``mods_admin``）。"""
     raw = (
-        os.environ.get("XCAGI_ADMIN_MODS_ROOT")
-        or os.environ.get("XCAGI_ADMIN_MODS_DIR")
-        or ""
+        os.environ.get("XCAGI_ADMIN_MODS_ROOT") or os.environ.get("XCAGI_ADMIN_MODS_DIR") or ""
     ).strip()
     if raw:
         path = Path(raw).expanduser()

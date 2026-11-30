@@ -137,9 +137,14 @@ class _FakeScript:
 
 
 @pytest.fixture(autouse=True)
-def _isolated_backend(monkeypatch):
+def _isolated_backend(monkeypatch, tmp_path):
     from redis.lock import Lock
 
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    if replay._SQLITE_CONN is not None:
+        replay._SQLITE_CONN.close()
+    replay._SQLITE_CONN = None
+    replay._SQLITE_DISABLED = False
     previous = rc_mod._redis_cache_instance
     previous_scripts = (Lock.lua_release, Lock.lua_extend, Lock.lua_reacquire)
     Lock.lua_release = Lock.lua_extend = Lock.lua_reacquire = None
@@ -149,6 +154,10 @@ def _isolated_backend(monkeypatch):
     _reset_local()
     yield
     _reset_local()
+    if replay._SQLITE_CONN is not None:
+        replay._SQLITE_CONN.close()
+    replay._SQLITE_CONN = None
+    replay._SQLITE_DISABLED = False
     Lock.lua_release, Lock.lua_extend, Lock.lua_reacquire = previous_scripts
     rc_mod._redis_cache_instance = previous
 
@@ -954,3 +963,48 @@ async def test_scope_publication_failure_releases_slot_without_starting_business
     assert not replay.lease_alive(
         "scope-failed", owner=str(actor.user_id), tenant=str(actor.tenant_id)
     )
+
+
+@pytest.mark.parametrize("damage", ["gap", "malformed", "non_object"])
+def test_restarted_replay_refuses_incomplete_original_events(damage):
+    turn, owner, tenant = "restart-gap", "7", "2"
+    assert replay.claim_runner(turn, owner=owner, tenant=tenant)
+    for text in ("first", "middle", "last"):
+        replay.append(turn, {"text": text}, owner=owner, tenant=tenant)
+    replay.mark_finished(turn, owner=owner, tenant=tenant)
+    conn = replay._sqlite()
+    scoped = replay.scope_key(turn, owner, tenant)
+    if damage == "gap":
+        conn.execute("DELETE FROM replay_events WHERE scoped=? AND seq=2", (scoped,))
+    else:
+        conn.execute(
+            "UPDATE replay_events SET payload=? WHERE scoped=? AND seq=2",
+            ("{" if damage == "malformed" else "[]", scoped),
+        )
+    conn.commit()
+    conn.close()
+    replay._SQLITE_CONN = None
+    _reset_local()
+    with pytest.raises(replay.ReplayBackendUnavailable, match="回放历史不完整"):
+        replay.events_after(turn, owner=owner, tenant=tenant)
+
+
+def test_restarted_replay_does_not_restore_expired_finished_data(monkeypatch):
+    now = [1_000.0]
+    monkeypatch.setattr(replay.time, "time", lambda: now[0])
+    replay.append("expired", {"text": "private"}, owner="7", tenant="2")
+    replay.mark_finished("expired", owner="7", tenant="2")
+    _reset_local()
+    now[0] += replay.REPLAY_TTL_SECONDS + 1
+    assert replay.events_after("expired", owner="7", tenant="2") == []
+    assert replay.finish_status("expired", owner="7", tenant="2") is None
+    assert replay.has_replay("expired", owner="7", tenant="2") is False
+
+
+def test_local_replay_write_failure_cannot_publish_success():
+    conn = replay._sqlite()
+    conn.execute("DROP TABLE replay_events")
+    conn.commit()
+    with pytest.raises(replay.ReplayBackendUnavailable, match="本地回放流写入失败"):
+        replay.append("unwritten", {"text": "lost event"}, owner="7", tenant="2")
+    assert replay.scope_key("unwritten", "7", "2") not in replay._events

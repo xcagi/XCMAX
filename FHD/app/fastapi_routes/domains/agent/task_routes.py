@@ -64,20 +64,12 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["agent"])
 
-# 列表视图要装配 active_run/capabilities/progress，代价是逐条水合运行载荷；
-# 用（任务, 运行 updated_at, 执行状态）做签名缓存，数据没变就直接复用。
 _UNSET = object()
-_LIST_ENVELOPE_CACHE_MAX = 4096
-_LIST_ENVELOPES: dict[
-    tuple[object, str, str], tuple[tuple[object, ...], dict[str, Any]]
-] = {}
-_LIST_ENVELOPES_LOCK = threading.Lock()
 
 # 运行写入时会同步建任务记录，这里只需要为历史运行补建一次。
 # 前端每秒轮询列表，若每次都扫描近期载荷会持续占用整核。
 _BACKFILL_TTL_SECONDS = 60.0
 _STREAM_INTERVAL_SECONDS = 1.0
-# 快照构建要扫 200 条任务+归属投影；1 秒过期会让服务端几乎不停重建。
 _SNAPSHOT_TTL_SECONDS = 3.0
 _TaskCacheKey = tuple[object, object, str]
 _Value = TypeVar("_Value")
@@ -230,8 +222,10 @@ def _task_envelope(
         public_run_dict(active, read_run=orchestrator.get_run) if active is not None else None
     )
     payload["capabilities"] = task_capabilities(active) if active is not None else {}
-    if control_command is _UNSET:
-        command = orchestrator.latest_task_control(active.run_id) if active is not None else None
+    if active is None:
+        command = None
+    elif control_command is _UNSET:
+        command = orchestrator.latest_task_control(active.run_id)
     else:
         command = control_command
     payload["control_command"] = command.to_dict() if command is not None else None
@@ -242,83 +236,6 @@ def _task_envelope(
 def _execution_map(tasks: list[Any]) -> dict[str, Any]:
     run_ids = [str(task.active_run_id or "") for task in tasks if task.active_run_id]
     return get_task_execution_repository().list_for_run_ids(run_ids)
-
-
-def _execution_signature(execution: Any) -> tuple[str, str, str]:
-    if execution is None:
-        return ("", "", "")
-    return (
-        str(getattr(execution, "state", "") or ""),
-        str(getattr(execution, "updated_at", "") or ""),
-        str(getattr(execution, "finished_at", "") or ""),
-    )
-
-
-def _list_task_envelope(
-    orchestrator: AgentOrchestrator,
-    cache_key: _TaskCacheKey,
-    task: Any,
-    *,
-    executions: dict[str, Any],
-    run_versions: dict[str, str] | None,
-    viewer: AgentPrincipal,
-    controls: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """复用未变化的列表项；只按廉价列刷新控制命令。"""
-    active_run_id = str(getattr(task, "active_run_id", "") or "")
-    execution = executions.get(active_run_id) if active_run_id else None
-    if controls is not None:
-        command = controls.get(active_run_id) if active_run_id else None
-    else:
-        command = orchestrator.latest_task_control(active_run_id) if active_run_id else None
-    command_dict = command.to_dict() if command is not None else None
-    if run_versions is None:
-        return _task_envelope(
-            orchestrator,
-            task,
-            include_runs=False,
-            executions=executions,
-            viewer=viewer,
-            control_command=command,
-        )
-    if active_run_id and active_run_id not in run_versions:
-        # 运行已被删除：不复用旧水合结果。
-        return _task_envelope(
-            orchestrator,
-            task,
-            include_runs=False,
-            executions=executions,
-            viewer=viewer,
-            control_command=command,
-        )
-    signature = (
-        str(getattr(task, "updated_at", "") or ""),
-        str(getattr(task, "status", "") or ""),
-        str(getattr(task, "archived_at", "") or ""),
-        active_run_id,
-        str(run_versions.get(active_run_id, "") or ""),
-        _execution_signature(execution),
-    )
-    key = (cache_key[0], cache_key[2], str(task.task_id))
-    with _LIST_ENVELOPES_LOCK:
-        cached = _LIST_ENVELOPES.get(key)
-    if cached is not None and cached[0] == signature:
-        envelope = dict(cached[1])
-        envelope["control_command"] = command_dict
-        return envelope
-    envelope = _task_envelope(
-        orchestrator,
-        task,
-        include_runs=False,
-        executions=executions,
-        viewer=viewer,
-        control_command=command,
-    )
-    with _LIST_ENVELOPES_LOCK:
-        if len(_LIST_ENVELOPES) >= _LIST_ENVELOPE_CACHE_MAX:
-            _LIST_ENVELOPES.clear()
-        _LIST_ENVELOPES[key] = (signature, envelope)
-    return envelope
 
 
 def _task_stream_envelope(task: Any, executions: dict[str, Any]) -> dict[str, Any]:
@@ -378,22 +295,20 @@ def list_agent_tasks(
             include_archived=include_archived,
         )
         executions = _execution_map(tasks)
-        cache_key = _task_view_key(repository, principal)
         active_run_ids = [str(task.active_run_id) for task in tasks if task.active_run_id]
-        version_reader = getattr(repository, "run_versions", None)
-        run_versions = version_reader(active_run_ids) if callable(version_reader) else None
         control_reader = getattr(repository, "latest_task_controls", None)
         controls = control_reader(active_run_ids) if callable(control_reader) else None
         return success(
             [
-                _list_task_envelope(
+                _task_envelope(
                     orchestrator,
-                    cache_key,
                     task,
+                    include_runs=False,
                     executions=executions,
-                    run_versions=run_versions,
                     viewer=principal,
-                    controls=controls,
+                    control_command=(
+                        controls.get(str(task.active_run_id)) if controls is not None else _UNSET
+                    ),
                 )
                 for task in tasks
             ],

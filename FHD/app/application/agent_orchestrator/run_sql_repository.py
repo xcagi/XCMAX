@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-import os
-import sqlite3
 import threading
-import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict
@@ -611,17 +608,6 @@ class SQLAlchemyAgentRunRepository:
         self._schema_ready = False
         self._schema_bind: object | None = None
         self._schema_lock = threading.RLock()
-        # 归属投影（task_id/tenant/mod）要从 payload_json 里 json_extract 出来，
-        # 每 1 秒重建一次会反复解析整库。按（绑定, 用户, max(updated_at), 行数）
-        # 做版本缓存，数据未变化时直接复用。
-        self._scope_cache_lock = threading.Lock()
-        self._scope_cache: (
-            tuple[tuple[object, str, str, int], dict[str, list[tuple[str, str, str]]]] | None
-        ) = None
-        # 版本未变时连进程重启也不必重扫：归属投影按 (库, 用户, 版本) 落盘。
-        self._scope_disk_lock = threading.RLock()
-        self._scope_disk: sqlite3.Connection | None = None
-        self._scope_disk_disabled = False
 
     @property
     def allows_schema_setup(self) -> bool:
@@ -1091,35 +1077,10 @@ class SQLAlchemyAgentRunRepository:
         """Read current authorization scopes without hydrating unrelated payload fields."""
         user_id = str(user_id or "")
         self._ensure_schema()
+        scopes: dict[str, list[tuple[str, str, str]]] = {}
         with self._session_scope(read_only=True) as db:
             from app.db.models.agent import AgentRunRecord
 
-            version_row = (
-                db.query(func.max(AgentRunRecord.updated_at), func.count())
-                .filter(AgentRunRecord.user_id == user_id)
-                .one()
-            )
-            cache_key = (
-                db.get_bind(),
-                user_id,
-                str(version_row[0] or ""),
-                int(version_row[1] or 0),
-            )
-            with self._scope_cache_lock:
-                cached = self._scope_cache
-            if cached is not None and cached[0] == cache_key:
-                return cached[1]
-            try:
-                storage = str(db.get_bind().url.render_as_string(hide_password=True))
-            except RECOVERABLE_ERRORS:
-                storage = ""
-            version = f"{cache_key[2]}|{cache_key[3]}"
-            if storage:
-                disk = self._scope_disk_read(storage, user_id, version)
-                if disk is not None:
-                    self._set_scope_cache(cache_key, disk)
-                    return disk
-            scopes: dict[str, list[tuple[str, str, str]]] = {}
             if db.get_bind().dialect.name == "sqlite":
                 # 只解析任务归属字段，避免构建每条运行的完整对象。
                 rows = (
@@ -1147,109 +1108,13 @@ class SQLAlchemyAgentRunRepository:
                         scope = (str(raw_user or ""), str(raw_tenant or ""), str(raw_mod or ""))
                     if task_id:
                         scopes.setdefault(task_id, []).append(scope)
-                self._set_scope_cache(cache_key, scopes)
-                if storage:
-                    self._scope_disk_write(storage, user_id, version, scopes)
                 return scopes
         for run in self.list_task_runs_for_user(user_id=user_id):
             if task_id := _explicit_task_id(run):
                 scopes.setdefault(task_id, []).append(
                     (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
                 )
-        self._set_scope_cache(cache_key, scopes)
-        if storage:
-            self._scope_disk_write(storage, user_id, version, scopes)
         return scopes
-
-    def _set_scope_cache(
-        self,
-        key: tuple[object, str, str, int],
-        scopes: dict[str, list[tuple[str, str, str]]],
-    ) -> None:
-        with self._scope_cache_lock:
-            self._scope_cache = (key, scopes)
-
-    def _scope_disk_conn(self) -> sqlite3.Connection | None:
-        if self._scope_disk is not None or self._scope_disk_disabled:
-            return self._scope_disk
-        with self._scope_disk_lock:
-            if self._scope_disk is not None or self._scope_disk_disabled:
-                return self._scope_disk
-            try:
-                from app.utils.path_io.path_utils import get_app_data_dir
-
-                path = os.path.join(get_app_data_dir(), "agent_scope_cache.sqlite3")
-                conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA busy_timeout=5000")
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS scope_cache ("
-                    "storage TEXT NOT NULL, user_id TEXT NOT NULL, version TEXT NOT NULL, "
-                    "payload TEXT NOT NULL, updated_at REAL NOT NULL, "
-                    "PRIMARY KEY (storage, user_id, version))"
-                )
-                conn.execute(
-                    "DELETE FROM scope_cache WHERE updated_at < ?", (time.time() - 86400,)
-                )
-                conn.commit()
-            except RECOVERABLE_ERRORS:
-                self._scope_disk_disabled = True
-                return None
-            self._scope_disk = conn
-            return self._scope_disk
-
-    def _scope_disk_read(
-        self, storage: str, user_id: str, version: str
-    ) -> dict[str, list[tuple[str, str, str]]] | None:
-        conn = self._scope_disk_conn()
-        if conn is None:
-            return None
-        try:
-            with self._scope_disk_lock:
-                row = conn.execute(
-                    "SELECT payload FROM scope_cache WHERE storage=? AND user_id=? AND version=?",
-                    (storage, user_id, version),
-                ).fetchone()
-        except RECOVERABLE_ERRORS:
-            return None
-        if not row:
-            return None
-        try:
-            raw = json.loads(row[0])
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(raw, dict):
-            return None
-        return {
-            str(task_id): [tuple(scope) for scope in rows]
-            for task_id, rows in raw.items()
-            if isinstance(rows, list)
-        }
-
-    def _scope_disk_write(
-        self,
-        storage: str,
-        user_id: str,
-        version: str,
-        scopes: dict[str, list[tuple[str, str, str]]],
-    ) -> None:
-        conn = self._scope_disk_conn()
-        if conn is None:
-            return
-        try:
-            payload = json.dumps(
-                {task_id: [list(scope) for scope in rows] for task_id, rows in scopes.items()},
-                ensure_ascii=False,
-            )
-            with self._scope_disk_lock:
-                conn.execute(
-                    "INSERT OR REPLACE INTO scope_cache "
-                    "(storage, user_id, version, payload, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (storage, user_id, version, payload, time.time()),
-                )
-                conn.commit()
-        except RECOVERABLE_ERRORS:
-            _ = None
 
     def run_versions(self, run_ids: Sequence[str]) -> dict[str, str]:
         """Return ``updated_at`` for the requested runs without hydrating payloads."""

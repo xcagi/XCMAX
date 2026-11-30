@@ -388,25 +388,6 @@ def classify_runtime_result(
             output="本轮运行尚未完成，未确认任务完成。",
         )
         return "failed"
-    if (
-        not coverage["completed"]
-        and runtime_status == "completed"
-        and reviewed_output.strip()
-        and all(row.get("read_only") is True for row in rows)
-    ):
-        # Read-only exploration has no business effect to reconcile, so the
-        # answer itself is the deliverable. Business claims still require coverage.
-        result.update(
-            ok=True,
-            exit_status="reply_completed",
-            execution_state="completed",
-            reply_completed=True,
-            business_completed=False,
-            runtime_status=runtime_status,
-            runtime_completed=True,
-            goal_response=reviewed_output,
-        )
-        return "completed"
     if not coverage["completed"]:
         feedback = str((report or {}).get("feedback") or "原始目标仍需逐项核对。")
         result.update(

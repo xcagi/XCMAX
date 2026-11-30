@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
@@ -62,7 +61,6 @@ def reconcile_pending_chat_replies(
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.ai_chat.conversation_history import reconcile_queued_chat_reply
     from app.db.models.agent import AgentRunRecord
-    from app.domain.shared_services.conversation_service import conversation_known_deleted
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     if stopped() or not isinstance(repository, SQLAlchemyAgentRunRepository):
@@ -130,10 +128,7 @@ def reconcile_pending_chat_replies(
             continue
         scanned.add(run_id)
         context = run.metadata.get("runtime_context") or {}
-        session_id = str(context.get("session_id") or context.get("conversation_id") or "")
-        if not session_id:
-            continue
-        if not os.environ.get("PYTEST_CURRENT_TEST") and conversation_known_deleted(session_id):
+        if not (context.get("session_id") or context.get("conversation_id")):
             continue
         for key, receipt in (run.metadata.get("runtime_requests") or {}).items():
             if stopped():

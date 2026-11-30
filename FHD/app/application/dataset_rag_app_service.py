@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import multiprocessing
 import os
 import threading
@@ -170,14 +171,27 @@ def _default_storage_path() -> Path:
 
 
 def _chunks_source_digest(state: _DatasetState) -> str:
-    """Identity of the chunk set already projected into the vector store."""
-    digest = hashlib.sha256()
-    for chunk in state.chunks:
-        metadata = chunk.metadata if isinstance(chunk.metadata, dict) else {}
-        digest.update(str(metadata.get("content_hash") or "").encode("utf-8"))
-        digest.update(str(getattr(chunk, "text", "")).encode("utf-8", "ignore"))
-        digest.update(b"\x1f")
-    return digest.hexdigest()
+    """Include every persisted vector input, including scope and model identity."""
+    return hashlib.sha256(
+        json.dumps(
+            [
+                {
+                    "text": chunk.text,
+                    "source": chunk.source,
+                    "chunk_index": chunk.chunk_index,
+                    "char_start": chunk.char_start,
+                    "char_end": chunk.char_end,
+                    "source_url": chunk.source_url,
+                    "page": chunk.page,
+                    "metadata": chunk.metadata,
+                }
+                for chunk in state.chunks
+            ],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _build_dataset_vector_index_backend(
@@ -279,6 +293,7 @@ class DatasetRagApplicationService:
             )
         )
         self._vector = VectorIndexService(backend=backend, embedder=chosen_embedder)
+        self._loaded_vector_projections: dict[str, tuple[object, str]] = {}
         self._parser = DocumentParser(
             chunker=SemanticChunker(embedder=chosen_embedder),
             allowed_roots=allowed_roots,
@@ -334,14 +349,30 @@ class DatasetRagApplicationService:
         # a few thousand chunks and blocks every knowledge reader. Only project it
         # again when the chunk set actually changed since the last sync.
         digest = _chunks_source_digest(state)
-        need_sync = dirty or state.index.get("vector_backend_source_digest") != digest
+        status = self._vector._vector_index_status(state.dataset_id)
+        expected_chunks = sum(
+            bool((chunk.metadata or {}).get("_embedding")) for chunk in state.chunks
+        )
+        need_sync = (
+            dirty
+            or self._loaded_vector_projections.get(state.dataset_id)
+            != (self._vector.backend, digest)
+            or state.index.get("vector_backend_sync_status") != "synced"
+            or not status.get("index_exists")
+            or int(status.get("chunk_count") or 0) != expected_chunks
+        )
         if need_sync:
             self._vector._sync_vector_index_locked(state)
         self._vector._refresh_index_metadata(state)
         if need_sync:
             # _refresh_index_metadata rebuilds the index; record the projection
             # identity afterwards so the next rehydration can skip the rewrite.
-            state.index["vector_backend_source_digest"] = digest
+            if state.index.get("vector_backend_sync_status") == "synced":
+                self._loaded_vector_projections[state.dataset_id] = (self._vector.backend, digest)
+                state.index["vector_backend_source_digest"] = digest
+            else:
+                self._loaded_vector_projections.pop(state.dataset_id, None)
+                state.index.pop("vector_backend_source_digest", None)
             state.index["_persist_after_load"] = True
 
     def ingest_document(

@@ -115,8 +115,7 @@ def _sqlite() -> sqlite3.Connection | None:
                 "scoped TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at REAL NOT NULL)"
             )
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS ix_replay_events_created "
-                "ON replay_events(created_at)"
+                "CREATE INDEX IF NOT EXISTS ix_replay_events_created ON replay_events(created_at)"
             )
             conn.commit()
         except RECOVERABLE_ERRORS:
@@ -134,8 +133,9 @@ def _sqlite_write(statement: str, params: tuple[Any, ...]) -> None:
         with _SQLITE_LOCK:
             conn.execute(statement, params)
             conn.commit()
-    except RECOVERABLE_ERRORS:
-        _ = None
+    except RECOVERABLE_ERRORS as exc:
+        conn.rollback()
+        raise ReplayBackendUnavailable("本地回放流写入失败") from exc
 
 
 def _sqlite_events(scoped: str) -> list[dict[str, Any]] | None:
@@ -145,19 +145,22 @@ def _sqlite_events(scoped: str) -> list[dict[str, Any]] | None:
     try:
         with _SQLITE_LOCK:
             rows = conn.execute(
-                "SELECT seq, payload FROM replay_events WHERE scoped=? ORDER BY seq",
-                (scoped,),
+                "SELECT seq, payload FROM replay_events WHERE scoped=? AND created_at>=? ORDER BY seq",
+                (scoped, time.time() - REPLAY_TTL_SECONDS),
             ).fetchall()
-    except RECOVERABLE_ERRORS:
-        return None
+    except RECOVERABLE_ERRORS as exc:
+        raise ReplayBackendUnavailable("本地回放流读取失败") from exc
     events: list[dict[str, Any]] = []
+    previous = None
     for seq, payload in rows:
         try:
             decoded = json.loads(payload)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(decoded, dict):
-            events.append({"seq": str(seq), "payload": decoded})
+        except (TypeError, ValueError) as exc:
+            raise ReplayBackendUnavailable("回放历史不完整，请核对原任务回执") from exc
+        if not isinstance(decoded, dict) or (previous is not None and seq != previous + 1):
+            raise ReplayBackendUnavailable("回放历史不完整，请核对原任务回执")
+        events.append({"seq": str(seq), "payload": decoded})
+        previous = seq
     return events
 
 
@@ -168,10 +171,11 @@ def _sqlite_status(scoped: str) -> str | None:
     try:
         with _SQLITE_LOCK:
             row = conn.execute(
-                "SELECT status FROM replay_status WHERE scoped=?", (scoped,)
+                "SELECT status FROM replay_status WHERE scoped=? AND updated_at>=?",
+                (scoped, time.time() - REPLAY_TTL_SECONDS),
             ).fetchone()
-    except RECOVERABLE_ERRORS:
-        return None
+    except RECOVERABLE_ERRORS as exc:
+        raise ReplayBackendUnavailable("本地回放状态读取失败") from exc
     return str(row[0]) if row else None
 
 
@@ -208,24 +212,26 @@ def append(
         return entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
     with _lock:
         _prune_locked()
-        bucket = _events.setdefault(scoped, [])
+        bucket = _events.get(scoped)
+        if bucket is None:
+            bucket = _sqlite_events(scoped) or []
         seq = int(bucket[-1]["seq"]) + 1 if bucket else 1
+        _sqlite_write(
+            "INSERT INTO replay_events (scoped, seq, payload, created_at) VALUES (?, ?, ?, ?)",
+            (scoped, seq, json.dumps(payload, ensure_ascii=False), time.time()),
+        )
         bucket.append({"seq": seq, "payload": payload})
         if len(bucket) > REPLAY_MAX_EVENTS:
             del bucket[: len(bucket) - REPLAY_MAX_EVENTS]
+        _events[scoped] = bucket
         _touched[scoped] = time.time()
-    _sqlite_write(
-        "INSERT OR REPLACE INTO replay_events (scoped, seq, payload, created_at) "
-        "VALUES (?, ?, ?, ?)",
-        (scoped, seq, json.dumps(payload, ensure_ascii=False), time.time()),
-    )
-    if seq % 200 == 0:
-        _sqlite_prune()
-    if seq > REPLAY_MAX_EVENTS:
-        _sqlite_write(
-            "DELETE FROM replay_events WHERE scoped=? AND seq<=?",
-            (scoped, seq - REPLAY_MAX_EVENTS),
-        )
+        if seq % 200 == 0:
+            _sqlite_prune()
+        if seq > REPLAY_MAX_EVENTS:
+            _sqlite_write(
+                "DELETE FROM replay_events WHERE scoped=? AND seq<=?",
+                (scoped, seq - REPLAY_MAX_EVENTS),
+            )
     return str(seq)
 
 
@@ -293,11 +299,11 @@ def events_after(
         raise ReplayBackendUnavailable("无效的回放游标")
     after_int = 0 if from_start else int(cursor)
     with _lock:
-        bucket = _events.get(scoped) or []
+        bucket = list(_events.get(scoped) or [])
+        restored = _sqlite_events(scoped) if not bucket else None
         _touched[scoped] = time.time()
     if not bucket:
         # 进程重启后内存为空：从 SQLite 镜像恢复，语义与在线缓冲一致。
-        restored = _sqlite_events(scoped)
         if restored:
             if from_start and int(restored[0]["seq"]) != 1:
                 raise ReplayBackendUnavailable("回放历史不完整，请核对原任务回执")
@@ -374,12 +380,12 @@ def claim_runner(turn_id: str, *, owner: str = "", tenant: str = "") -> bool:
     with _lock:
         if scoped in _running:
             return False
+        _sqlite_write("DELETE FROM replay_events WHERE scoped=?", (scoped,))
+        _sqlite_write("DELETE FROM replay_status WHERE scoped=?", (scoped,))
         _running.add(scoped)
         _events.pop(scoped, None)
         _status.pop(scoped, None)
         _touched[scoped] = time.time()
-    _sqlite_write("DELETE FROM replay_events WHERE scoped=?", (scoped,))
-    _sqlite_write("DELETE FROM replay_status WHERE scoped=?", (scoped,))
     return True
 
 
@@ -454,13 +460,13 @@ def mark_finished(
             _fenced(client, scoped, prefix, runner, "finish", status)
         else:
             with _lock:
+                _sqlite_write(
+                    "INSERT OR REPLACE INTO replay_status (scoped, status, updated_at) "
+                    "VALUES (?, ?, ?)",
+                    (scoped, status, time.time()),
+                )
                 _status[scoped] = status
                 _touched[scoped] = time.time()
-            _sqlite_write(
-                "INSERT OR REPLACE INTO replay_status (scoped, status, updated_at) "
-                "VALUES (?, ?, ?)",
-                (scoped, status, time.time()),
-            )
     finally:
         release_runner(turn_id, owner=owner, tenant=tenant, runner=runner)
 
