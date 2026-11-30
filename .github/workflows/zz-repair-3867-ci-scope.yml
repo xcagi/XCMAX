@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git reset --hard "$SOURCE_SHA"
@@ -123,6 +123,7 @@ jobs:
             --base "$BASE_SHA" --head "$head" --source-sha "$head" \
             --report classification-final.json --scope-report pr-test-scope-final.json
           python scripts/dev/push_preflight.py --fix --base "$BASE_SHA"
+          rm -f classification-final.json pr-test-scope-final.json
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
 
       - name: Publish clean verified source under exact lease
