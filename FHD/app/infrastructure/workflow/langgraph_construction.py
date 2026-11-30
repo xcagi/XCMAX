@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from collections import deque
 from collections.abc import Hashable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, cast
@@ -532,7 +533,10 @@ class LangGraphConstructionMixin:
                         }
                     selected_by_router = any(
                         source.node_id in executed
-                        and self._resolve_successor(source, outputs.get(source.node_id, {})) == nid
+                        and source.node_id not in blocked
+                        and isinstance(outputs.get(source.node_id), dict)
+                        and outputs[source.node_id].get("success") is True
+                        and self._resolve_successor(source, outputs[source.node_id]) == nid
                         for source in routers
                     )
                     if routers and not selected_by_router:
@@ -582,17 +586,41 @@ class LangGraphConstructionMixin:
 
     @classmethod
     def _dependent_nodes(cls, plan: PlanGraph, failed_node_id: str) -> list[str]:
-        """Include dependency and routed descendants, leaving unrelated branches runnable."""
-        blocked = {failed_node_id}
-        while True:
-            previous = set(blocked)
-            for node in plan.nodes:
-                if node.node_id in blocked:
-                    blocked.update(cls._candidates(node))
-                elif any(dependency in blocked for dependency in node.depends_on):
-                    blocked.add(node.node_id)
-            if blocked == previous:
-                return sorted(blocked - {failed_node_id})
+        """Compute loss of mandatory (AND) inputs and all alternative (OR) routes.
+
+        A routed target with another potentially successful router is not yet
+        unreachable. The ready scheduler will still require actual successful
+        route evidence before dispatch; this calculation never grants permission.
+        """
+        data_successors: dict[str, set[str]] = {}
+        route_successors: dict[str, set[str]] = {}
+        route_counts: dict[str, int] = {}
+        for node in plan.nodes:
+            for dependency in node.depends_on:
+                data_successors.setdefault(dependency, set()).add(node.node_id)
+            targets = set(cls._candidates(node))
+            route_successors[node.node_id] = targets
+            for target in targets:
+                route_counts[target] = route_counts.get(target, 0) + 1
+
+        affected = {failed_node_id}
+        pending = deque([failed_node_id])
+
+        def block(target: str) -> None:
+            if target not in affected:
+                affected.add(target)
+                pending.append(target)
+
+        while pending:
+            source = pending.popleft()
+            for target in data_successors.get(source, set()):
+                block(target)
+            for target in route_successors.get(source, set()):
+                route_counts[target] -= 1
+                if route_counts[target] == 0:
+                    block(target)
+
+        return sorted(affected - {failed_node_id})
 
     @staticmethod
     def _failure_halts_graph(state: dict[str, Any]) -> bool:
