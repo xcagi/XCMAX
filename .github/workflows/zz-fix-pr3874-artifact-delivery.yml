@@ -86,6 +86,9 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           python "$REPAIR_SCRIPT_PATH"
+          cd FHD
+          python -m ruff format app/fastapi_routes/domains/agent/task_routes.py tests/test_routes/test_agent_task_scope_queries.py
+          cd ..
           rm "$REPAIR_SCRIPT_PATH" "$WORKFLOW_PATH"
           git add -A
           git diff --cached --check
