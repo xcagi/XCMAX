@@ -1,5 +1,5 @@
 {
-  "lines": 2882807,
+  "lines": 2883029,
   "updated": "2026-12-01",
-  "note": "fix(ci): restore main AgentTaskRuntimePanel and AgentArtifactDownloadList on #3874"
+  "note": "fix(ci): restore main ChatTaskPanel and ChatTaskNavigation on #3874"
 }
