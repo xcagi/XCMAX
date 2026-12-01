@@ -282,7 +282,7 @@ def _solve_schedule(
     solver.parameters.num_search_workers = 1
     solver.parameters.random_seed = 0
     chosen = {}
-    variables = {}
+    variables: dict[str, dict[str, tuple[Any, Any]]] = {}
     ordered = sorted(rows, key=lambda row: row.candidate_id)
     objectives = []
     for index, row in enumerate(ordered):
