@@ -377,3 +377,420 @@ def preserve_lifecycle_evidence(run: Any, previous: Any, *, cas: bool) -> None:
         _conflict("运行生命周期必须由同事务的原始事件归约")
     if metadata.get("runtime_attempt") != expected.get("runtime_attempt"):
         _conflict("原 SDK 派发意图必须保留并由同事务的原始事件归约")
+
+
+def publication_error_in_session(
+    store: Any,
+    db: Any,
+    run: Any,
+    metadata: dict[str, Any],
+    *,
+    generation: int | None = None,
+    credential_current: bool | None = None,
+) -> Any:
+    """Fence success publication without denying evidence or shutdown writes."""
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord
+    from app.db.models.user import Session as UserSession
+    from app.db.models.user import User
+    from app.infrastructure.auth.agent_mod_scope import (
+        AgentModAuthorizationError,
+        _bound_actor,
+    )
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, _identity
+
+    try:
+        if generation is not None and metadata.get("generation") != generation:
+            raise XiaoxBindingError("token_invalid", "原运行授权已被更新")
+        current, seen = run, set()
+        for _ in range(16):
+            if current.run_id in seen:
+                raise XiaoxBindingError("owner_changed", "任务父子关联形成循环")
+            seen.add(current.run_id)
+            command = (
+                db.query(AgentTaskCommandRecord)
+                .filter_by(run_id=current.run_id)
+                .order_by(
+                    AgentTaskCommandRecord.created_at.desc(),
+                    AgentTaskCommandRecord.command_id.desc(),
+                )
+                .first()
+            )
+            if command is not None and command.status in {"requested", "applied"}:
+                if command.action in {"cancel", "pause"}:
+                    code = "cancelled" if command.action == "cancel" else "paused"
+                    raise XiaoxBindingError(code, "任务已请求取消或暂停，原回执保留")
+            if current.status in {"cancelled", "paused"}:
+                raise XiaoxBindingError(current.status, "任务已取消或暂停，原回执保留")
+            if (
+                current.metadata.get("non_retryable")
+                or (current.metadata.get("recovery") or {}).get("state")
+                == "manual_reconciliation_required"
+            ):
+                raise XiaoxBindingError("reconciliation_required", "原业务效果尚需核对")
+            parent_id = (current.metadata.get("runtime_context") or {}).get("parent_run_id")
+            if not parent_id:
+                break
+            parent = (
+                db.query(AgentRunRecord)
+                .filter_by(run_id=parent_id)
+                .populate_existing()
+                .with_for_update(skip_locked=True)
+                .one_or_none()
+            )
+            parent_run = store.repository._record_to_run(parent) if parent is not None else None
+            if parent_run is None or (
+                parent_run.user_id,
+                tenant_id_of_run(parent_run),
+                mod_id_of_run(parent_run),
+            ) != (run.user_id, tenant_id_of_run(run), mod_id_of_run(run)):
+                raise XiaoxBindingError("owner_changed", "原父任务归属或控制状态不可核验")
+            if current.metadata.get("subtask_contract"):
+                from app.application.agent_orchestrator.subtask_contracts import (
+                    validate_subtask_binding,
+                )
+                from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
+                try:
+                    validate_subtask_binding(current, parent_run)
+                except SubtaskContractError as exc:
+                    raise XiaoxBindingError(exc.code, str(exc)) from exc
+            current = parent_run
+        else:
+            raise XiaoxBindingError("owner_changed", "任务父子关联层级超限")
+        context = run.metadata.get("runtime_context") or {}
+        if "_credential_authorization" in context and credential_current is not True:
+            raise XiaoxBindingError("owner_changed", "原调用凭据已失效或无法核验，输出未发布")
+        binding = context.get("_actor_authorization") or {}
+        if type(binding.get("session_row_id")) is not int or not str(run.user_id).isdecimal():
+            raise AgentModAuthorizationError("原账号会话绑定无效")
+        user = (
+            db.query(User)
+            .filter_by(id=int(run.user_id))
+            .populate_existing()
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        session = (
+            db.query(UserSession)
+            .filter_by(id=binding["session_row_id"])
+            .populate_existing()
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        if user is None or session is None:
+            raise AgentModAuthorizationError("原账号会话已失效或正在变更")
+        actor = _bound_actor(context, session=db)
+        if str(actor.id) != run.user_id or metadata.get("identity_digest") != _identity(run):
+            raise AgentModAuthorizationError("原账号或业务范围已变化")
+        store._validate_goal(run, metadata)
+        conversation = context.get("conversation_id") or context.get("session_id")
+        if conversation and not context.get("_mod_authorization"):
+            from app.db.models.ai import AIConversationSession
+
+            row = (
+                db.query(AIConversationSession)
+                .filter_by(session_id=conversation)
+                .populate_existing()
+                .with_for_update(skip_locked=True)
+                .one_or_none()
+            )
+            if (
+                row is None
+                or row.user_id != actor.id
+                or row.deleted_at is not None
+                or type(context.get("_conversation_revision")) is not int
+                or row.revision != context["_conversation_revision"]
+            ):
+                raise XiaoxBindingError("conversation_changed", "原会话已变更，输出未发布")
+    except AgentModAuthorizationError:
+        return XiaoxBindingError("owner_changed", "原账号授权已变更，输出未发布")
+    except XiaoxBindingError as exc:
+        return exc
+    return None
+
+
+def claim_call_in_store(
+    store: Any,
+    run_id: str,
+    call_id: str,
+    *,
+    tool_id: str,
+    action: str,
+    params: dict[str, Any],
+    read_only: bool,
+    generation: int,
+    cost_units: int = 0,
+    isolated_artifact: bool = False,
+    goal_node_id: str = "",
+    schema_digest: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    import copy
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.utils.time import utc_now_iso
+    from app.domain.task_lifecycle.budget import budget_exceeded_payload
+
+    if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
+        raise XiaoxBindingError("invalid_call", "工具调用标识无效")
+    if type(cost_units) is not int or cost_units < 0:
+        raise XiaoxBindingError("invalid_cost", "工具计费契约无效")
+    if not isinstance(goal_node_id, str) or len(goal_node_id) > 80:
+        raise XiaoxBindingError("hierarchy_node_required", "任务目标标识无效")
+    fingerprint = canonical_digest({"tool_id": tool_id, "action": action, "params": params})
+    # Business identity belongs to the server. A fresh model call id must not
+    # create a second copy of the same effect within the same authorized turn.
+    operation = canonical_digest([run_id, fingerprint, call_id if read_only else "effect"])
+    # Task identity is a persistence protocol, not the display name.
+    child_task_id = f"codex_{operation[:40]}"
+    renamed_task_id = f"xiaox_{operation[:40]}"
+    created = False
+
+    def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
+        nonlocal created
+        created = False
+        operation_task_id, legacy_task_id = child_task_id, renamed_task_id
+        repair_sources = []
+        if metadata.get("active_phase") == "verification":
+            raise XiaoxBindingError("verification_only", "独立核验阶段不能派发业务工具")
+        if metadata.get("waiting_input"):
+            raise XiaoxBindingError("waiting_user", "请先补充原任务所需信息")
+        if not run.metadata.get("runtime_goal_contract"):
+            raise XiaoxBindingError("goal_required", "原任务缺少持久目标合同")
+        if not read_only and run.metadata.get("runtime_completion_mode") == "reply":
+            raise XiaoxBindingError("goal_mismatch", "回复任务不能申请业务写入")
+        calls = metadata.setdefault("calls", {})
+        existing = calls.get(call_id)
+        if existing is not None and existing["fingerprint"] != fingerprint:
+            raise XiaoxBindingError("call_conflict", "同一调用标识不能改变操作内容")
+        plan = run.metadata.get("runtime_hierarchy")
+        node: dict[str, Any] = {}
+        if (plan and not goal_node_id) or (goal_node_id and not plan):
+            raise XiaoxBindingError("hierarchy_node_required", "动作必须绑定原计划的原子目标")
+        if existing is not None and existing.get("goal_node_id", "") != goal_node_id:
+            raise XiaoxBindingError("hierarchy_call_conflict", "原调用不能改绑另一任务目标")
+        if plan:
+            planned_capability = ((plan.get("nodes") or {}).get(goal_node_id) or {}).get(
+                "capability"
+            ) or {}
+            if planned_capability.get("schema_digest") != schema_digest:
+                raise XiaoxBindingError(
+                    "hierarchy_capability_mismatch",
+                    "动作契约与目标计划不一致，请读取原任务回执",
+                )
+        if plan and existing is None:
+            from app.domain.task_lifecycle.hierarchy import (
+                HierarchyError,
+                validate_hierarchy_call,
+            )
+            from app.infrastructure.xiaox.receipts import read_call_receipt
+
+            issued = [row for row in calls.values() if row.get("goal_node_id") == goal_node_id]
+            if issued:
+                if any(row["fingerprint"] != fingerprint for row in issued):
+                    raise XiaoxBindingError(
+                        "hierarchy_call_conflict", "目标已有原业务调用，不能更换内容或重复执行"
+                    )
+                if len(calls) >= 256:
+                    raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
+                calls[call_id] = copy.deepcopy(issued[0])
+                return
+            evidence = copy.deepcopy(calls)
+            for row in evidence.values():
+                if row.get("goal_node_id"):
+                    receipt = read_call_receipt(self, XiaoxBinding(run), row)
+                    row.update(receipt=receipt, state=receipt["status"])
+            try:
+                node = validate_hierarchy_call(
+                    plan,
+                    evidence,
+                    node_id=goal_node_id,
+                    tool_id=tool_id,
+                    action=action,
+                    schema_digest=schema_digest,
+                )
+            except HierarchyError as exc:
+                raise XiaoxBindingError(exc.code, str(exc)) from exc
+            repair_sources = node.get("repair_sources", [])
+            if repair_sources:
+                if not read_only and any(
+                    row["fingerprint"] == fingerprint
+                    and row.get("goal_node_id") not in repair_sources
+                    for row in calls.values()
+                ):
+                    raise XiaoxBindingError(
+                        "hierarchy_call_conflict", "替代节点不能重放其他目标已登记的业务效果"
+                    )
+                # This explicit forward-repair attempt follows a proved
+                # no-effect rejection. Keep its lineage and original failed
+                # call, while retries of this new node share one identity.
+                repair = canonical_digest(
+                    [run_id, fingerprint, "repair", goal_node_id, repair_sources]
+                )
+                operation_task_id = legacy_task_id = f"codex_{repair[:40]}"
+        matches = [
+            c
+            for c in calls.values()
+            if c["child_task_id"] in (operation_task_id, legacy_task_id)
+        ]
+        if len({c["child_task_id"] for c in matches}) > 1 or any(
+            c["fingerprint"] != fingerprint for c in matches
+        ):
+            raise XiaoxBindingError(
+                "reconciliation_required", "同一业务操作存在冲突的历史子任务，禁止重放"
+            )
+        if existing is not None:
+            return
+        if len(calls) >= 256:
+            raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
+        if matches:
+            if any(row.get("goal_node_id", "") != goal_node_id for row in matches):
+                raise XiaoxBindingError(
+                    "hierarchy_call_conflict", "同一业务效果不能充当另一目标的新执行回执"
+                )
+            calls[call_id] = copy.deepcopy(matches[0])
+            return
+        from app.domain.task_lifecycle.execution_migration import (
+            MigrationError,
+            assert_dispatch_unfrozen,
+        )
+
+        try:
+            assert_dispatch_unfrozen(run.metadata.get("runtime_migrations") or {}, goal_node_id)
+        except MigrationError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
+        level = (run.metadata.get("runtime_context") or {}).get("execution_autonomy_level")
+        # Isolated file outputs retain write receipts and reservations, but
+        # they do not spend the enterprise's business mutation allowance.
+        business_write = not read_only and not isolated_artifact
+        if business_write and level == 1:
+            raise XiaoxBindingError(
+                "autonomy_level_denied", "本企业当前为 L1，仅可对话和只读查询"
+            )
+        if (
+            business_write
+            and level == 2
+            and (
+                tool_id in {"xcmax_workflow", "employee"}
+                or any(
+                    not (item.get("read_only") or item.get("isolated_artifact"))
+                    for item in calls.values()
+                )
+            )
+        ):
+            raise XiaoxBindingError(
+                "autonomy_level_denied", "L2 每项任务仅允许一次明确的业务操作"
+            )
+        # Existing calls above only read their durable receipt. New work must
+        # wait until the model that proposed it has a settled usage receipt.
+        model_calls = (metadata.get("model_requests") or {}).values()
+        if metadata.get("model_reconciliation_required") or any(
+            item.get("state") == "unknown" for item in model_calls
+        ):
+            raise XiaoxBindingError(
+                "reconciliation_required", "原模型计量结果尚待核对，未创建业务任务"
+            )
+        if any(item.get("state") == "reserved" for item in model_calls):
+            raise XiaoxBindingError(
+                "call_in_progress", "原模型请求尚未结束，请先等待其计量回执"
+            )
+        if any((c.get("receipt") or {}).get("pending_approval") for c in calls.values()):
+            raise XiaoxBindingError("waiting_user", "请先处理原业务任务的审批")
+        if any(
+            c.get("state") not in {"completed", "failed", "cancelled", "rejected", "blocked"}
+            for c in calls.values()
+        ):
+            raise XiaoxBindingError("call_in_progress", "原业务任务尚未结束，请先读取其回执")
+        reserved = int(run.metadata.get("reserved_cost_units") or 0)
+        from app.application.agent_orchestrator.subtask_contracts import (
+            unaccounted_child_budget,
+        )
+        from app.application.agent_runtime.verification_budget import verification_reserve
+
+        _, verification_cost = verification_reserve(metadata)
+        child_commitments = unaccounted_child_budget(run, self.repository.get)
+        if budget_exceeded_payload(
+            run,
+            additional_cost_units=reserved + child_commitments + cost_units + verification_cost,
+            scope="xiaox_child",
+        ):
+            raise XiaoxBindingError("budget_exceeded", "父任务剩余预算不足，未创建业务任务")
+        budget = run.metadata.get("ai_cost_budget_units")
+        capacity = (
+            None
+            if budget is None
+            else max(
+                int(budget)
+                - int(run.metadata.get("ai_cost_units_total") or 0)
+                - reserved
+                - child_commitments
+                - verification_cost,
+                0,
+            )
+        )
+        if node.get("budget_units") is not None:
+            if plan is None:
+                raise XiaoxBindingError("hierarchy_node_required", "子目标预算缺少原目标计划")
+            remaining = dict(node["budget_scope_limits"])
+            original_calls = {row["child_task_id"]: row for row in calls.values()}
+            plan_nodes = plan["nodes"]
+            for row in original_calls.values():
+                prior_node_id = row.get("goal_node_id")
+                consumed = int(row.get("accounted_cost_units") or 0) + int(
+                    row.get("reservation_units") or 0
+                )
+                scopes = [prior_node_id, *(row.get("repair_source_node_ids") or [])]
+                charged = set()
+                while scopes:
+                    scope = scopes.pop()
+                    if not scope or scope not in plan_nodes or scope in charged:
+                        continue
+                    charged.add(scope)
+                    if scope in remaining:
+                        remaining[scope] -= consumed
+                    scopes.append(plan_nodes[scope]["parent_node_id"])
+            node_budget = max(0, min(remaining.values()))
+            if cost_units > node_budget:
+                raise XiaoxBindingError("budget_exceeded", "子目标预算不足，未创建业务任务")
+            capacity = min(capacity, node_budget) if capacity is not None else node_budget
+        # The active child receives only the execution envelope. Independent
+        # final review keeps its earmark in the same original task budget.
+        reservation = cost_units if capacity is None else capacity
+        run.metadata["reserved_cost_units"] = reserved + reservation
+        from app.infrastructure.xiaox.lifecycle import call_origin
+
+        calls[call_id] = {
+            "fingerprint": fingerprint,
+            "tool_id": tool_id,
+            "action": action,
+            "params": copy.deepcopy(params),
+            "child_task_id": operation_task_id,
+            "child_run_id": "",
+            "state": "claimed",
+            "receipt": {},
+            "read_only": read_only,
+            **({"isolated_artifact": True} if isolated_artifact else {}),
+            "created_at": utc_now_iso(),
+            "generation": generation,
+            **call_origin(metadata, generation=generation),
+            "reservation_units": reservation,
+            "reservation_state": "held",
+            "accounted_cost_units": 0,
+            "budget_units": capacity,
+            **({"repair_source_node_ids": repair_sources} if repair_sources else {}),
+            **(
+                {
+                    "goal_node_id": goal_node_id,
+                    "hierarchy_plan_version": plan["version"],
+                    "hierarchy_parent_node_id": node["parent_node_id"],
+                    "narrowed_allowed_actions": node.get("allowed_actions"),
+                    "context_keys": node.get("context_keys"),
+                }
+                if plan
+                else {}
+            ),
+        }
+        created = True
+
+    binding = store.update(run_id, claim, generation=generation)
+    return binding.metadata["calls"][call_id], created
