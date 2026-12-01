@@ -21,7 +21,8 @@ jobs:
     timeout-minutes: 55
     env:
       EXPECTED_PRODUCT_HEAD: 8169dd91c4ec36bae1d16a3057baca8f7a4f71ef
-      EXPECTED_BRANCH_PARENT: 56076a52b4d392ae65882bd5d2d76d3ff582edcf
+      EXPECTED_BRANCH_PARENT: 8a7bdd10c6d1b9cece3411ae3bcfee652217d34f
+      RESOLVER_SOURCE_COMMIT: 56076a52b4d392ae65882bd5d2d76d3ff582edcf
       EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
       WORKFLOW_PATH: .github/workflows/zz-probe-pr3874-main-merge.yml
       BRANCH_NAME: fix/import-33-elt-hardening
@@ -63,9 +64,9 @@ jobs:
           import sys
           from pathlib import Path
 
-          parent = os.environ["EXPECTED_BRANCH_PARENT"]
+          source = os.environ["RESOLVER_SOURCE_COMMIT"]
           path = os.environ["WORKFLOW_PATH"]
-          text = subprocess.check_output(["git", "show", f"{parent}:{path}"], text=True)
+          text = subprocess.check_output(["git", "show", f"{source}:{path}"], text=True)
           digest_match = re.search(r"^      RESOLVER_SHA256: ([0-9a-f]{64})$", text, re.M)
           payload_match = re.search(
               r"^      RESOLVER_GZ_B64: \|\n((?:        [A-Za-z0-9+/=]+\n)+)", text, re.M
