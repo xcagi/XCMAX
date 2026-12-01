@@ -1,5 +1,5 @@
 {
-  "lines": 2933669,
+  "lines": 2933671,
   "updated": "2026-12-01",
-  "note": "fix(runtime): re-export fold_runtime_time in lifecycle.py on #3809"
+  "note": "fix(resilience): expose retry_with on retry_on_exception wrapper for checkpoint_bridge on #3809"
 }

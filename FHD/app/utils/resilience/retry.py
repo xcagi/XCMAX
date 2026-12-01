@@ -130,7 +130,9 @@ def retry_on_exception(
             finally:
                 _RETRY_OWNER.reset(token)
 
-        return asynchronous if inspect.iscoroutinefunction(func) else sync
+        wrapper = asynchronous if inspect.iscoroutinefunction(func) else sync
+        wrapper.retry_with = attempt.retry_with  # type: ignore[attr-defined]
+        return wrapper
 
     return decorate
 
