@@ -1,5 +1,5 @@
 {
-  "lines": 2881411,
+  "lines": 2888449,
   "updated": "2026-12-01",
-  "note": "chore(ci): sync origin/main into MODstore duty CI scope mapping PR"
+  "note": "feat(workflow): update line baseline for #3850 candidate plan selection"
 }
