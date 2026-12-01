@@ -129,10 +129,10 @@
       class="input-area chat-input-area"
       data-tour="chat-input-area"
       :class="{ 'input-area--dragover': composerDragOver }"
-      @dragenter.prevent="onComposerDragEnter"
-      @dragover.prevent="onComposerDragOver"
-      @dragleave.prevent="onComposerDragLeave"
-      @drop.prevent="onComposerDrop"
+      @dragenter.capture.prevent="onComposerDragEnter"
+      @dragover.capture.prevent="onComposerDragOver"
+      @dragleave.capture.prevent="onComposerDragLeave"
+      @drop.capture.prevent="onComposerDrop"
     >
       <div v-if="composerDragOver" class="composer-drop-overlay" role="status">松开以上传附件</div>
       <ChatModelRecovery :scope-key="messageSessionKey" />
@@ -227,16 +227,19 @@
       <div class="chat-speech-controls">
         <ChatSpeechToggle :enabled="ttsEnabled" @update:enabled="setTtsEnabled" />
       </div>
-      <Sender
+      <XSender
         ref="chatSender"
-        v-model="messageInput"
         class="input-wrapper chat-composer"
         variant="updown"
-        :auto-size="{ minRows: 1, maxRows: 6 }"
+        :custom-style="{ minHeight: 'calc(1.55em + 14px)', maxHeight: 'calc(9.3em + 14px)', padding: '0' }"
+        :tip-config="false"
         :placeholder="inputPlaceholder"
         @compositionstart.capture="composerIme.compositionStart"
         @compositionend.capture="composerIme.compositionEnd"
-        @keydown.capture="protectComposerEnter"
+        @keydown.capture="protectComposerKeydown"
+        @beforeinput.capture="protectComposerLineBreak"
+        @input.capture="onComposerInput"
+        @change="onComposerChange"
         @submit="sendMessage"
       >
         <template #prefix>
@@ -305,7 +308,7 @@
             </button>
           </div>
         </template>
-      </Sender>
+      </XSender>
       <div
         v-if="composerStatusText"
         id="chat-composer-status"
@@ -369,7 +372,7 @@ import ChatSidePanel from '@/components/chat/ChatSidePanel.vue'
 import ChatInputToolbar from '@/components/chat/ChatInputToolbar.vue'
 import ChatSpeechToggle from '@/components/chat/ChatSpeechToggle.vue'
 import EnterpriseIntelligencePicker from '@/components/chat/EnterpriseIntelligencePicker.vue'
-import Sender from 'vue-element-plus-x/es/Sender/index.js'
+import { XSender } from 'vue-element-plus-x'
 import FileTypeIcon from '@/components/common/FileTypeIcon.vue'
 import ChatHistoryModal from '@/components/chat/ChatHistoryModal.vue'
 import ChatOfficeDockingReview from '@/components/chat/ChatOfficeDockingReview.vue'
@@ -638,13 +641,71 @@ const { approveTaskWithFeedback, approveRunFromChat } = useTaskApprovalFeedback(
 })
 
 const messageInput = ref('')
-const chatSender = ref<{ inputInstance?: HTMLTextAreaElement } | null>(null)
-watch(() => chatSender.value?.inputInstance, (input) => {
+const chatSender = ref<InstanceType<typeof XSender> | null>(null)
+const composerInput = (): HTMLElement | undefined => chatSender.value?.getSender()?.chatElement.richText
+function focusComposerLast() {
+  composerInput()?.focus()
+  chatSender.value?.focus('last')
+}
+function readComposerText(): string {
+  const input = composerInput()
+  if (!input) return ''
+  return Array.from(input.children, row => (row.textContent ?? '').replace(/[\uFEFF\u200B]/g, '')).join('\n')
+}
+function syncComposerText(text: string) {
+  const sender = chatSender.value?.getSender()
+  const normalized = text.replace(/\r\n?/g, '\n')
+  if (!sender || readComposerText() === normalized) return
+  // reset replaces the native plain-text model synchronously; its promise owns
+  // the editor's subsequent selection/change work, including disposal.
+  void sender.reset({
+    clearHistory: true,
+    chatNode: normalized.split('\n').map(text => [{ type: 'Write', text }]),
+  })
+}
+function onComposerChange() {
+  messageInput.value = chatSender.value?.getModelValue().text ?? ''
+}
+function onComposerInput(event: Event) {
+  // The native model publishes after a frame; Enter may arrive before it.
+  // Read the original editor DOM without replacing its live selection.
+  if (event.target === composerInput()) messageInput.value = readComposerText()
+}
+watch(chatSender, (_sender, _previous, onCleanup) => {
+  const input = composerInput()
   if (!input) return
   input.id = 'messageInput'
+  input.setAttribute('role', 'textbox')
+  input.setAttribute('aria-multiline', 'true')
   input.setAttribute('aria-label', '消息')
   input.setAttribute('aria-describedby', 'chat-composer-status')
+  // Preserve the original textarea's integer outer height while the native
+  // editor keeps its fractional line boxes, live selection and automatic wrap.
+  const paddingBottom = Number.parseFloat(getComputedStyle(input).paddingBottom)
+  if (typeof ResizeObserver !== 'undefined' && Number.isFinite(paddingBottom)) {
+    let frame: number | undefined
+    const observer = new ResizeObserver(([entry]) => {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        frame = undefined
+        const currentPadding = Number.parseFloat(getComputedStyle(input).paddingBottom)
+        const height = entry.borderBoxSize?.[0]?.blockSize ?? input.getBoundingClientRect().height
+        const contentHeight = height - currentPadding
+        const nextPadding = Math.round(contentHeight + paddingBottom) - contentHeight
+        if (nextPadding !== currentPadding) input.style.paddingBottom = `${nextPadding}px`
+      })
+    })
+    observer.observe(input, { box: 'border-box' })
+    onCleanup(() => {
+      observer.disconnect()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    })
+  }
+  syncComposerText(messageInput.value)
 }, { flush: 'post' })
+// Host fills, restored drafts, voice transcription and send/clear all update
+// this same native model; a user change already in that model keeps its caret.
+watch(messageInput, syncComposerText, { flush: 'sync' })
 // Compose text is scoped to the same account, Mod, and original conversation.
 // Never persist file bytes, upload handles, or approval grants with a draft.
 const composerDraftKey = computed(() => isDurableChatScope(chatScope.value)
@@ -813,7 +874,10 @@ const {
   stopVoiceRecording,
   cleanupVoiceInput,
   warmVoiceModel,
-} = useChatVoiceInput({ messageInput, isLoading, sessionId: currentSessionId })
+} = useChatVoiceInput({
+  messageInput, isLoading, sessionId: currentSessionId,
+  focusInput: focusComposerLast,
+})
 
 // Best-effort ASR warm so first push-to-talk is not a 6–7s cold load (item 4 latency).
 let voiceWarmTimer: number | undefined
@@ -971,12 +1035,12 @@ const composerVoiceIcons = {
 const composerIme = createChatComposerImeGuard()
 const sendMessage = async () => {
   if (isRecalling.value || composerIme.composing) return
-  const domInput = document.getElementById('messageInput') as HTMLTextAreaElement | null
-  const raw = messageInput.value || (domInput && domInput.value) || ''
+  const raw = composerInput() ? readComposerText() : messageInput.value
   const message = raw.trim()
   if (!message) return
   restoreGeneration += 1
   messageInput.value = ''
+  syncComposerText('')
   await chatSendMessage(message)
 }
 
@@ -1023,20 +1087,33 @@ function chooseAllWorksheetTemplates() {
 const sendQuick = (text: string) => {
   // 顶部快捷按钮只填入输入框，由用户确认后再发送，避免误触直接执行。
   messageInput.value = text
-  void nextTick(() => {
-    const el = document.getElementById('messageInput') as HTMLTextAreaElement | null
-    if (!el) return
-    el.focus()
-    el.setSelectionRange(text.length, text.length)
-  })
+  void nextTick(focusComposerLast)
 }
 
-function protectComposerEnter(event: KeyboardEvent) {
-  if (event.target !== chatSender.value?.inputInstance || event.key !== 'Enter') return
-  // Sender processes Enter itself. Keep native newline and protect interrupted IME composition.
+function protectComposerKeydown(event: KeyboardEvent) {
+  if (event.target !== composerInput()) return
+  // Keep the browser's original Tab/Shift+Tab focus navigation.
+  if (event.key === 'Tab') {
+    event.stopPropagation()
+    return
+  }
+  if (event.key !== 'Enter') return
+  // XSender processes Enter itself. Keep native newline and protect interrupted IME composition.
   if (composerIme.shouldSuppressEnter(event) || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) {
     event.stopPropagation()
   }
+}
+
+function protectComposerLineBreak(event: InputEvent) {
+  if (event.target !== composerInput() || event.isComposing || composerIme.composing
+    || !['insertLineBreak', 'insertParagraph'].includes(event.inputType)) return
+  const sender = chatSender.value?.getSender()
+  if (!sender) return
+  // Keep the original keydown/IME contract. Let the native editor own the
+  // paragraph operation instead of a browser <br> outside its text model.
+  event.preventDefault()
+  event.stopPropagation()
+  void sender.setLineBreak()
 }
 
 const { onAutoRefreshToolbarChange: _legacyWechatToolbarChange } = useChatViewHost({
@@ -1096,18 +1173,31 @@ function emitSwitchView(view: string) {
   position: relative;
 }
 
-.chat-composer :deep(.el-sender) {
+.chat-composer.elx-x-sender,
+.chat-composer.elx-x-sender:focus-within {
   border-radius: 14px;
   background: var(--xc-color-surface);
   box-shadow: var(--xc-shadow-sm);
   &::after { content: none; }
 }
 
-.chat-composer :deep(.el-sender .el-sender-content) { padding: 10px 12px 8px; gap: 7px; }
-.chat-composer :deep(.el-sender-updown-wrap) {
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content) { padding: 10px 12px 8px; gap: 7px; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content.elx-x-sender__content--variant-updown .elx-x-sender__updown-action-list) {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__prefix),
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__action-list) { height: auto; padding-left: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room) { min-height: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__chat.chat-area-wrap) { z-index: 0; }
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat) {
+  font-size: 16px;
+  line-height: 1.55;
+}
+.chat-composer.elx-x-sender :deep(.elx-x-sender__content .elx-x-sender__chat-room .elx-x-sender__chat .chat-placeholder-wrap) {
+  padding: 7px 3px;
+  font-weight: 400;
 }
 
 .composer-primary-actions {
@@ -1118,17 +1208,20 @@ function emitSwitchView(view: string) {
   gap: 6px;
 }
 
-.chat-composer :deep(.el-sender .el-sender-content .el-sender-input .el-textarea__inner) {
+.chat-composer :deep(#messageInput) {
   padding: 7px 3px;
   font-size: 16px;
   line-height: 1.55;
+  color: var(--el-text-color-primary);
   caret-color: var(--xc-color-primary);
 }
 
-.chat-composer :deep(.el-sender .el-sender-content .el-sender-input .el-textarea__inner:focus-visible) {
+/* Draw the original outline outside the editor's scrolling viewport as well. */
+.chat-composer :deep(#messageInput:focus-visible),
+.chat-composer :deep(.chat-rich-text:has(#messageInput:focus-visible)) {
   outline: var(--xc-token-focus-ring-width, 3px) solid var(--xc-color-primary);
   outline-offset: 2px;
-  box-shadow: var(--app-focus-ring);
+  box-shadow: none;
 }
 
 .composer-attachments {

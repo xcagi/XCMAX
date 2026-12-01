@@ -16,6 +16,7 @@ unknown，其余不可恢复状态收敛为 failed，并同步 ``agent_tasks``�
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -292,18 +293,131 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
     return False
 
 
+def _checkpoint_recovery_steps(
+    db: Any, run: AgentRun, execution: Any, *, owned: bool, effects: list[str]
+) -> tuple[str, str] | None:
+    from app.application.agent_orchestrator.elt_checkpoint_recovery import checkpoint_step
+    from app.application.agent_orchestrator.run_lifecycle import safe_continuation_error
+    from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
+
+    checkpoint = checkpoint_step(run) if execution is not None else None
+    checkpoint_id = (
+        checkpoint.step_id
+        if checkpoint is not None and set(effects) <= {checkpoint.step_id}
+        else ""
+    )
+    approved = (
+        _approved_unsubmitted_step(db, run)
+        if not effects
+        and execution is not None
+        and execution.state in {"queued", "claimed", "running"}
+        else ""
+    )
+    if (
+        owned
+        and (not effects or checkpoint_id)
+        and not safe_continuation_error(
+            run, approved_unsubmitted_step_id=approved, elt_checkpoint_step_id=checkpoint_id
+        )
+        and (execution is None or execution.state in {"queued", "claimed", "running"})
+        and (execution is None or int(execution.execution_count or 0) < DEFAULT_MAX_ATTEMPTS)
+    ):
+        return approved, checkpoint_id
+    return None
+
+
+def validate_checkpoint_recovery(
+    db: Any, candidate: AgentRun, previous: AgentRun | None, *, now: str
+) -> None:
+    """Validate the original expired checkpoint before the run or queue is rewritten."""
+    from app.application.agent_orchestrator.resume_transaction import unresolved_effects
+    from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_models import task_from_run
+    from app.db.models.agent import AgentTaskExecutionRecord
+
+    if (
+        previous is None
+        or previous.status not in IN_FLIGHT_RUN_STATUSES
+        or candidate.status != "queued"
+        or _parse_timestamp(now) is None
+    ):
+        raise ValueError("启动检查点恢复必须来自原在途任务")
+    execution = (
+        db.query(AgentTaskExecutionRecord)
+        .filter_by(run_id=previous.run_id)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+    task = task_from_run(previous)
+    if execution is not None:
+        if (execution.task_id, execution.user_id, str(execution.tenant_id or "")) != (
+            task.task_id,
+            previous.user_id,
+            task.tenant_id,
+        ) or execution.state not in {"queued", "running", "claimed"}:
+            raise ValueError("启动检查点恢复的原队列身份或状态已变化")
+        fence = db.query(AgentTaskExecutionRecord).filter(
+            AgentTaskExecutionRecord.run_id == previous.run_id,
+            AgentTaskExecutionRecord.state == execution.state,
+            AgentTaskExecutionRecord.execution_count == execution.execution_count,
+            AgentTaskExecutionRecord.lease_owner == execution.lease_owner,
+        )
+        if not _desktop_single_process() and execution.state in {"running", "claimed"}:
+            fence = fence.filter(AgentTaskExecutionRecord.lease_expires_at <= now)
+        if (
+            fence.update(
+                {AgentTaskExecutionRecord.updated_at: execution.updated_at},
+                synchronize_session=False,
+            )
+            != 1
+        ):
+            raise ValueError("启动检查点恢复不能覆盖有效或已变化的执行租约")
+    proof = _checkpoint_recovery_steps(
+        db,
+        previous,
+        execution,
+        owned=_owns_current_task(db, SQLAlchemyAgentRunRepository, previous),
+        effects=unresolved_effects(db, previous),
+    )
+    if proof is None:
+        raise ValueError("启动检查点恢复缺少原任务的安全续跑证据")
+    expected = copy.deepcopy(previous)
+    prepare_safe_continuation(
+        expected,
+        requested_by="startup",
+        reason="process_restart",
+        approved_unsubmitted_step_id=proof[0],
+        elt_checkpoint_step_id=proof[1],
+    )
+    # Only timestamps and the new event ID are generated on each preparation.
+    # Every original identity, approval, receipt, budget and completed step must match.
+    expected.updated_at = candidate.updated_at
+    expected.metadata["dispatch"]["queued_at"] = (candidate.metadata.get("dispatch") or {}).get(
+        "queued_at"
+    )
+    if len(candidate.events) != len(expected.events):
+        raise ValueError("启动检查点恢复不能替换原状态事件")
+    expected.events[-1].event_id = candidate.events[-1].event_id
+    expected.events[-1].created_at = candidate.events[-1].created_at
+    for old, resumed, supplied in zip(
+        previous.tool_calls, expected.tool_calls, candidate.tool_calls
+    ):
+        if old.status == "running":
+            resumed.finished_at = supplied.finished_at
+    if expected.to_dict() != candidate.to_dict():
+        raise ValueError("启动检查点恢复只能排队原计划，不能改写身份、审批或回执")
+
+
 def reconcile_stale_running_runs(
     *,
     stale_after_seconds: float = DEFAULT_STALE_AFTER_SECONDS,
     now: str | None = None,
 ) -> int:
     """恢复可证明安全的原计划余步，其余中断任务保护停机；返回收敛条数。"""
-    from app.application.agent_orchestrator.elt_checkpoint_recovery import checkpoint_step
     from app.application.agent_orchestrator.resume_transaction import unresolved_effects
-    from app.application.agent_orchestrator.run_lifecycle import (
-        prepare_safe_continuation,
-        safe_continuation_error,
-    )
+    from app.application.agent_orchestrator.run_lifecycle import prepare_safe_continuation
     from app.application.agent_orchestrator.run_repository import get_agent_run_repository
     from app.application.agent_orchestrator.run_sql_repository import (
         SQLAlchemyAgentRunRepository,
@@ -312,7 +426,6 @@ def reconcile_stale_running_runs(
         SQLAlchemyTaskExecutionRepository,
     )
     from app.application.agent_runtime.verification_budget import JOB_KEY
-    from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.queued_runtime import recover_abandoned_goal_verification
 
@@ -438,40 +551,19 @@ def reconcile_stale_running_runs(
             interrupted = agent_run_from_dict(payload)
             owns_current_task = _owns_current_task(db, repository, interrupted)
             unknown_effects = unresolved_effects(db, interrupted)
-            checkpoint = checkpoint_step(interrupted) if execution is not None else None
-            checkpoint_id = (
-                checkpoint.step_id
-                if checkpoint is not None and set(unknown_effects) <= {checkpoint.step_id}
-                else ""
+            proof = _checkpoint_recovery_steps(
+                db, interrupted, execution, owned=owns_current_task, effects=unknown_effects
             )
-            approved_step = (
-                _approved_unsubmitted_step(db, interrupted)
-                if not unknown_effects
-                and execution is not None
-                and execution.state in {"queued", "claimed", "running"}
-                else ""
-            )
-            if (
-                owns_current_task
-                and (not unknown_effects or checkpoint_id)
-                and not safe_continuation_error(
-                    interrupted,
-                    approved_unsubmitted_step_id=approved_step,
-                    elt_checkpoint_step_id=checkpoint_id,
-                )
-                and (execution is None or execution.state in {"queued", "claimed", "running"})
-                and (
-                    execution is None or int(execution.execution_count or 0) < DEFAULT_MAX_ATTEMPTS
-                )
-            ):
+            if proof is not None:
                 unresolved_effects(db, interrupted, clear_confirmed=True)
                 prepare_safe_continuation(
                     interrupted,
                     requested_by="startup",
                     reason="process_restart",
-                    approved_unsubmitted_step_id=approved_step,
-                    elt_checkpoint_step_id=checkpoint_id,
+                    approved_unsubmitted_step_id=proof[0],
+                    elt_checkpoint_step_id=proof[1],
                 )
+                repository.save_in_session(db, interrupted, checkpoint_recovery_at=current)
                 if execution is not None:
                     _remember_queue_recovery(db, execution, "queued", current)
                     execution.recovery_count = int(execution.recovery_count or 0) + 1
@@ -480,7 +572,6 @@ def reconcile_stale_running_runs(
                         None
                     )
                     execution.finished_at = None
-                repository.save_in_session(db, interrupted)
                 queue.enqueue_in_session(db, interrupted, requested_by="startup")
                 reconciled += 1
                 continue

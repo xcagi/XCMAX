@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import time
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from threading import Event
 
 import pytest
@@ -23,29 +25,36 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 @pytest.fixture(params=["sqlite", "postgresql"])
 def schema_engines(request, tmp_path):
     """Never use production tables: each PostgreSQL case owns a fresh schema."""
-    admin = None
-    schema = "agent_bootstrap_" + uuid.uuid4().hex
-    if request.param == "postgresql":
-        url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
-        if not url:
-            pytest.skip("requires an explicit test PostgreSQL service")
-        admin = create_engine(url)
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-        options = {"options": f"-csearch_path={schema} -cstatement_timeout=10000"}
-    else:
-        url = f"sqlite:///{tmp_path / 'agent-bootstrap.sqlite'}"
-        options = {"timeout": 10}
-    engines = [create_engine(url, connect_args=options, poolclass=NullPool) for _ in range(2)]
-    try:
-        yield engines
-    finally:
-        for engine in engines:
-            engine.dispose()
-        if admin is not None:
+    from app.application.agent_orchestrator import task_execution_repository as task_queues
+
+    with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_task_execution_repository", None)
+        if request.param == "postgresql":
+            url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
+            if not url:
+                pytest.skip("requires an explicit test PostgreSQL service")
+            admin = create_engine(url)
+            resources.callback(admin.dispose)
+            schema = "agent_bootstrap_" + uuid.uuid4().hex
             with admin.begin() as conn:
-                conn.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+                conn.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+            def drop_schema():
+                with admin.begin() as conn:
+                    conn.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+
+            resources.callback(drop_schema)
+            options = {"options": f"-csearch_path={schema} -cstatement_timeout=10000"}
+        else:
+            url = f"sqlite:///{tmp_path / 'agent-bootstrap.sqlite'}"
+            options = {"timeout": 10}
+        engines = []
+        for _ in range(2):
+            engine = create_engine(url, connect_args=options, poolclass=NullPool)
+            resources.callback(engine.dispose)
+            engines.append(engine)
+        yield engines
 
 
 @pytest.mark.parametrize(

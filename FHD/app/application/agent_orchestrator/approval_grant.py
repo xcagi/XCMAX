@@ -116,6 +116,18 @@ def _continuation_claims(run: AgentRun, step: AgentStep) -> dict[str, str]:
     }
 
 
+def _development_claims(run: AgentRun, step: AgentStep) -> dict[str, str]:
+    from app.application.agent_orchestrator.verification_development import (
+        development_approval_scope,
+    )
+
+    try:
+        scope = development_approval_scope(run, step)
+        return {"development_scope_sha256": _approval_digest(scope)} if scope else {}
+    except (OSError, ValueError, TypeError) as exc:
+        raise ApprovalGrantError("开发审批工作区、文件或测试配置不可核对") from exc
+
+
 def _scope_claims(run: AgentRun, step: AgentStep) -> dict[str, str]:
     context = dict(run.metadata.get("runtime_context") or {})
     if not isinstance(context.get("_actor_authorization"), dict):
@@ -238,7 +250,11 @@ def execution_scope_claims(context: dict[str, Any], tool_id: str, action: str) -
 def approval_receipt_claims(
     run: AgentRun, step: AgentStep, *, claims: dict[str, Any] | None = None
 ) -> dict[str, str]:
-    expected = {"params_sha256": _params_hash(step), **_enterprise_claims(run)}
+    expected = {
+        "params_sha256": _params_hash(step),
+        **_enterprise_claims(run),
+        **_development_claims(run, step),
+    }
     if step.tool_id != "catalog_products_v1":
         expected.update(_scope_claims(run, step))
         expected.update(_continuation_claims(run, step))
@@ -250,6 +266,10 @@ def approval_receipt_claims(
         "enterprise_binding_sha256" in expected
     ):
         raise ApprovalGrantError("审批后的经营目标绑定已变化")
+    if claims is not None and ("development_scope_sha256" in claims) != (
+        "development_scope_sha256" in expected
+    ):
+        raise ApprovalGrantError("审批后的开发验收范围已变化")
     return expected if claims is None else {key: str(claims.get(key) or "") for key in expected}
 
 
@@ -266,6 +286,7 @@ def approval_scope_matches(run: AgentRun, step: AgentStep) -> bool:
         isinstance(receipt, dict)
         and ("resume_params_sha256" in receipt) == ("resume_params_sha256" in claims)
         and ("enterprise_binding_sha256" in receipt) == ("enterprise_binding_sha256" in claims)
+        and ("development_scope_sha256" in receipt) == ("development_scope_sha256" in claims)
         and all(
             receipt.get(key) == value
             for key, value in {
@@ -295,6 +316,7 @@ def _action_claims(run: AgentRun, step: AgentStep, principal_id: str) -> dict[st
         "action": step.action,
         "params_sha256": _params_hash(step),
         **_enterprise_claims(run),
+        **_development_claims(run, step),
     }
     if step.tool_id != "catalog_products_v1":
         claims.update(_scope_claims(run, step))
@@ -412,6 +434,7 @@ def validate_approval_grant(token: str, *, run: AgentRun, principal_id: str) -> 
         step is None
         or ("resume_params_sha256" in claims) != ("resume_params_sha256" in expected)
         or ("enterprise_binding_sha256" in claims) != ("enterprise_binding_sha256" in expected)
+        or ("development_scope_sha256" in claims) != ("development_scope_sha256" in expected)
         or any(str(claims.get(key) or "") != value for key, value in expected.items())
     ):
         raise ApprovalGrantError("approval_grant 与当前待审批步骤不匹配")

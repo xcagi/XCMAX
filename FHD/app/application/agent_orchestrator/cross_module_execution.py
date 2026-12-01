@@ -299,6 +299,7 @@ def _execute_claimed_cross_module(
     from app.application.agent_orchestrator.artifact_files import store_spreadsheet
     from app.application.agent_orchestrator.business_write_guard import worker_write_guard
     from app.application.agent_orchestrator.run_models import artifact_from_dict
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
     from app.db.session import get_db
 
     context = run.metadata.get("runtime_context") or {}
@@ -313,6 +314,10 @@ def _execute_claimed_cross_module(
                 error_code="approval_rejected",
             )
         return chain._workflow_receipt(request_id, success=False, loaded_from_storage=True)
+    previous = copy.deepcopy(run)
+    run.status = "running"
+    if not orchestrator._repo.save_if_unchanged(run, previous):
+        raise WorkerLeaseLost("cross-module run changed before execution")
     products = list(checkpoint.get("qualifying") or [])
     source = Path(checkpoint["source_path"])
     result_path = Path(checkpoint["result_path"])

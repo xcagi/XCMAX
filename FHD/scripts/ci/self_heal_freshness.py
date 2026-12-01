@@ -4,7 +4,8 @@
 - 来源以触发运行（workflow_run 事件 + ``GET /actions/runs/{id}``）为准，
   绝不使用自愈 workflow 自身的 ``github.sha``（workflow_run 下它指向默认分支）。
 - 失败运行的 head_sha != 该 PR / 分支当前 head → 过期，跳过。
-- 同一运行已有更新的 attempt，或同 workflow + 同 head_sha 有更晚的成功运行 → 跳过。
+- 同一运行已有成功 attempt，或同工作流、来源分支及提交的 push 有更晚成功 → 跳过。
+- 另一 PR 运行的关联 head/base 是可变视图，缺少冻结测试上下文时不能证明恢复。
 - PR 已关闭/合并、分支已删除 → 跳过（新代码由新 head 的 CI 覆盖）。
 - 任一查询失败或信息不全 → 拦截（fail-closed），不派单，并留痕。
 不在白名单的 workflow（部署、巡检、指定版本发布等）不做任何过滤，沿用原流程。
@@ -294,6 +295,24 @@ def _current_head(get: Getter, repo: str, run: dict[str, Any]) -> tuple[str, str
     return sha, ""
 
 
+def _ci_context(run: dict[str, Any]) -> tuple:
+    """Match source identity, never infer a frozen PR test tree from live refs."""
+    owner, head = _repository_id(run.get("repository")), _repository_id(run.get("head_repository"))
+    branch = run.get("head_branch")
+    if not owner or not head or not isinstance(branch, str) or not branch:
+        raise LookupFailed("CI run repository or branch identity missing")
+    context = (workflow_identity(run), owner, head, branch)
+    if run["event"] != "pull_request":
+        return context
+    prs = run.get("pull_requests")
+    if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
+        raise LookupFailed("CI run PR identity missing or ambiguous")
+    number = prs[0].get("number")
+    if type(number) is not int or number < 1:
+        raise LookupFailed("CI run PR number invalid")
+    return (*context, number)
+
+
 def _later_success(get: Getter, repo: str, run: dict[str, Any]) -> int:
     runs = pages(
         get,
@@ -314,7 +333,13 @@ def _later_success(get: Getter, repo: str, run: dict[str, Any]) -> int:
             and other.get("status") == "completed"
             and other.get("conclusion") == "success"
         ):
-            return int(other["id"])
+            # A different fork, branch, PR or workflow cannot close this incident.
+            if _ci_context(other) == _ci_context(run):
+                # GitHub updates run.pull_requests with the current PR head/base;
+                # equal live values do not prove equal tested merge revisions.
+                if run["event"] == "pull_request":
+                    raise LookupFailed("later PR success lacks immutable tested base evidence")
+                return int(other["id"])
     return 0
 
 

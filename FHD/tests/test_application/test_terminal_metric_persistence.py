@@ -23,6 +23,9 @@ def test_terminal_transitions_count_once_at_persistence(tmp_path, monkeypatch, s
     )
     run = AgentRun(user_id="test", message="reject/budget terminal persistence")
     repo.save(run)
+    if terminal == "completed":
+        run.status = "running"
+        repo.save(run)
     run.status = terminal
     repo.save(run)
     repo.save(run)
