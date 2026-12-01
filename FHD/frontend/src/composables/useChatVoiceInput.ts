@@ -13,9 +13,10 @@ export interface UseChatVoiceInputDeps {
   messageInput: Ref<string>
   isLoading: Ref<boolean>
   sessionId?: Ref<string>
+  focusInput?: () => void
 }
 
-export function useChatVoiceInput({ messageInput, isLoading, sessionId }: UseChatVoiceInputDeps) {
+export function useChatVoiceInput({ messageInput, isLoading, sessionId, focusInput }: UseChatVoiceInputDeps) {
   const voiceState = ref<VoiceState>('idle')
   const voiceErrorText = ref('')
   const voiceElapsedSecs = ref(0)
@@ -144,9 +145,13 @@ export function useChatVoiceInput({ messageInput, isLoading, sessionId }: UseCha
       voiceState.value = 'idle'
       voiceErrorText.value = ''
       voiceColdHint.value = false
-      const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
-      input?.focus()
-      try { input?.setSelectionRange(input.value.length, input.value.length) } catch { /* unsupported input */ }
+      if (focusInput) {
+        focusInput()
+      } else {
+        const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
+        input?.focus()
+        if (typeof input?.setSelectionRange === 'function') input.setSelectionRange(input.value.length, input.value.length)
+      }
     } catch (error) {
       if (!isCurrent()) return
       const message = controller.signal.aborted ? '语音识别超时，结果可能仍在处理，请稍后核对' : error instanceof Error ? error.message : '语音识别失败'

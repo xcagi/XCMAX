@@ -1,5 +1,5 @@
 {
-  "lines": 2882818,
+  "lines": 2883969,
   "updated": "2026-12-01",
-  "note": "excel_analysis.read 批量文件参数与逐文件预览合并（16 文件一次调用）新增实现与测试"
+  "note": "合并 origin/fix/import-33-elt-hardening 后同步 excel_analysis 批量读取净增行"
 }

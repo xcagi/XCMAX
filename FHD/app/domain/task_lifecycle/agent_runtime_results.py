@@ -270,12 +270,12 @@ def classify_runtime_result(
     if "unknown" in states or unbound_write or model_unsettled(metadata):
         notice = "执行或模型计量结果尚未确定，请核对原任务回执"
         lines = [notice + "。"]
-        verified_reads = [row for row in rows if row.get("read_only") is True and receipt_verified(row)]
+        verified_reads = [
+            row for row in rows if row.get("read_only") is True and receipt_verified(row)
+        ]
         if verified_reads:
             labels = list(
-                dict.fromkeys(
-                    f"{row.get('tool_id')}.{row.get('action')}" for row in verified_reads
-                )
+                dict.fromkeys(f"{row.get('tool_id')}.{row.get('action')}" for row in verified_reads)
             )
             lines.append(
                 f"已核验的只读结果 {len(verified_reads)} 项："

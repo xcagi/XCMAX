@@ -299,13 +299,10 @@ async function main() {
 
     const uiSend = await cdp.evaluate(
       `(async () => {
-      const input = document.querySelector('textarea, input[placeholder*="需求"], input[placeholder*="输入"]');
-      if (!input) return { ok:false, reason:'no_input' };
-      const proto = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      setter?.call(input, '闭环测试：列出当前可用业务能力');
-      input.dispatchEvent(new Event('input', { bubbles:true }));
-      input.dispatchEvent(new Event('change', { bubbles:true }));
+      const input = document.querySelector('#messageInput[contenteditable="true"]');
+      if (!input || typeof window.__VUE_CHAT_FILL__ !== 'function') return { ok:false, reason:'no_input' };
+      window.__VUE_CHAT_FILL__('闭环测试：列出当前可用业务能力');
+      await new Promise(requestAnimationFrame);
       const sendBtn = [...document.querySelectorAll('button')].find(b => /发送/.test(b.textContent || ''));
       if (!sendBtn) return { ok:false, reason:'no_send_btn' };
       sendBtn.click();

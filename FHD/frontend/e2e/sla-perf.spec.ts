@@ -1,3 +1,4 @@
+import { readChatComposerText } from './helpers'
 import { test, expect, type Response, type TestInfo } from '@playwright/test'
 import { installE2eShellMocks, isFullStack, loginBrowserSession } from './helpers'
 import { assertWithinBudget, latencyPercentile, positiveBudget } from './performance-budget'
@@ -46,7 +47,7 @@ test.describe('Measured performance budgets', () => {
       await expect(page).toHaveURL(url => url.pathname === '/')
       await expect(page.getByTestId('startup-workspace')).not.toHaveAttribute('inert')
       await page.locator('#messageInput').fill('SLA readiness probe')
-      await expect(page.locator('#messageInput')).toHaveValue('SLA readiness probe')
+      await expect.poll(() => readChatComposerText(page.locator('#messageInput'))).toBe('SLA readiness probe')
       elapsed = performance.now() - started
       if (!isFullStack()) {
         // Optional account linking can finish after readiness; verify its actual
