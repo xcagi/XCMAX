@@ -188,6 +188,7 @@ def build_scope(root: Path, source: str, head: str = "") -> dict:
                 name.startswith("FHD/app/") and name.endswith(".py")
                 if lane == "backend"
                 else name.startswith("FHD/frontend/src/")
+                and not name.startswith("FHD/frontend/src/test-stubs/")
                 and name not in tests[lane]
                 and not name.endswith(".d.ts")
                 and name.endswith((".js", ".jsx", ".ts", ".tsx", ".vue"))
