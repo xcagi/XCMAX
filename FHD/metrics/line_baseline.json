@@ -1,5 +1,5 @@
 {
-  "lines": 2881874,
+  "lines": 2885324,
   "updated": "2026-12-01",
-  "note": "Merge PR #3731 XSender migration with current main while preserving both validated change sets"
+  "note": "chore(deps): sync dependabot katex/vue-element-plus-x update with main"
 }
