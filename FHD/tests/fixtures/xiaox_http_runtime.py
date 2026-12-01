@@ -408,10 +408,10 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                 current_complexity = bridge.invoke(self.config.mcp_token, "assess_task", {})[
                     "complexity"
                 ]
-                if (
-                    current_complexity.get("status") in {"unknown", "blocked"}
-                    or current_complexity.get("reassessment_required")
-                ):
+                if current_complexity.get("status") in {
+                    "unknown",
+                    "blocked",
+                } or current_complexity.get("reassessment_required"):
                     assess(
                         fixture_task_complexity(
                             source=binding.run.message,
