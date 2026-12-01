@@ -21,8 +21,9 @@ jobs:
     timeout-minutes: 55
     env:
       EXPECTED_PRODUCT_HEAD: 8169dd91c4ec36bae1d16a3057baca8f7a4f71ef
-      EXPECTED_BRANCH_PARENT: 8a7bdd10c6d1b9cece3411ae3bcfee652217d34f
+      EXPECTED_BRANCH_PARENT: a075a47a014d092d21c72bd7d694e3f155c59946
       RESOLVER_SOURCE_COMMIT: 56076a52b4d392ae65882bd5d2d76d3ff582edcf
+      PATCHED_RESOLVER_SHA256: bf86fbd22188ac631a62a596e21089971197c56252ea8f87984109a02d7738fe
       EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
       WORKFLOW_PATH: .github/workflows/zz-probe-pr3874-main-merge.yml
       BRANCH_NAME: fix/import-33-elt-hardening
@@ -49,7 +50,7 @@ jobs:
           cache: npm
           cache-dependency-path: FHD/frontend/package-lock.json
 
-      - name: Recover and verify the locked resolver from the parent commit
+      - name: Recover, patch, and verify the locked resolver
         shell: bash
         run: |
           set -euo pipefail
@@ -72,17 +73,29 @@ jobs:
               r"^      RESOLVER_GZ_B64: \|\n((?:        [A-Za-z0-9+/=]+\n)+)", text, re.M
           )
           if not digest_match or not payload_match:
-              raise SystemExit("parent resolver payload is missing or malformed")
+              raise SystemExit("resolver payload is missing or malformed")
           encoded = "".join(line.strip() for line in payload_match.group(1).splitlines())
           script = gzip.decompress(base64.b64decode(encoded, validate=True))
-          actual = hashlib.sha256(script).hexdigest()
-          expected = digest_match.group(1)
-          if actual != expected:
-              raise SystemExit(f"resolver digest mismatch: {actual} != {expected}")
+          original = hashlib.sha256(script).hexdigest()
+          if original != digest_match.group(1):
+              raise SystemExit(f"original resolver digest mismatch: {original}")
+
+          old = b"(cd FHD && python scripts/dev/publish_ci_workflows_to_root.py --check)"
+          new = b"python scripts/dev/publish_ci_workflows_to_root.py --check"
+          if script.count(old) != 1:
+              raise SystemExit("expected one workflow publisher path to patch")
+          script = script.replace(old, new)
+          patched = hashlib.sha256(script).hexdigest()
+          expected_patched = os.environ["PATCHED_RESOLVER_SHA256"]
+          if patched != expected_patched:
+              raise SystemExit(
+                  f"patched resolver digest mismatch: {patched} != {expected_patched}"
+              )
           target = Path(sys.argv[1])
           target.write_bytes(script)
           target.chmod(0o700)
-          print(f"resolver_sha256={actual}")
+          print(f"original_resolver_sha256={original}")
+          print(f"patched_resolver_sha256={patched}")
           PY
 
       - name: Merge, repair, validate, and fast-forward the PR branch
