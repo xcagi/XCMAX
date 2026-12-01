@@ -52,7 +52,7 @@ class DurableExecutionLeaseMixin:
             }
         )
         run.metadata["execution"] = execution
-        from app.application.agent_orchestrator.budget import (
+        from app.application.agent_runtime.verification_budget import (
             finish_child_time,
             start_child_time,
             time_budget_write,

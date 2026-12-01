@@ -790,7 +790,7 @@ def test_unchanged_time_checks_preserve_the_complete_sql_snapshot(
 def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request, changed_record
 ):
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import (
         finish_child_time,
         record_runtime_time,
         time_budget_write,

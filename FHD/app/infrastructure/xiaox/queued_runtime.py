@@ -265,7 +265,10 @@ def recover_abandoned_goal_verification(
             or accumulated < 0
         ):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务活跃预算记录无效")
-        from app.application.agent_orchestrator.budget import fold_runtime_time, record_runtime_time
+        from app.application.agent_runtime.verification_budget import (
+            fold_runtime_time,
+            record_runtime_time,
+        )
 
         fold_runtime_time(store.repository, run, current)
         record_runtime_time(current, started, max(started, stopped))
@@ -402,7 +405,7 @@ def recover_abandoned_goal_verification(
         # transaction; a failed second CAS rolls the parked receipt back too.
         previous = store.get(run_id).run
         current = copy.deepcopy(previous)
-        from app.application.agent_orchestrator.budget import (
+        from app.application.agent_runtime.verification_budget import (
             fence_time_observations,
             time_budget_write,
         )
@@ -448,7 +451,7 @@ def recover_abandoned_goal_verification(
     else:
         previous = binding.run
         current = copy.deepcopy(previous)
-        from app.application.agent_orchestrator.budget import (
+        from app.application.agent_runtime.verification_budget import (
             fence_time_observations,
             time_budget_write,
         )

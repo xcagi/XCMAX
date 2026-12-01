@@ -439,7 +439,7 @@ def preserve_run_evidence(
     allow_plan_revision: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
-    from app.application.agent_orchestrator.budget import preserve_time_budget
+    from app.application.agent_runtime.verification_budget import preserve_time_budget
 
     preserve_time_budget(run, previous)
     _validate_run_status(run.status)
@@ -699,7 +699,6 @@ def preserve_run_evidence(
             "agent", previous.status, run.status, retryable=allow_safe_retry or allow_plan_revision
         )
     _preserve_llm_receipts(run, previous)
-
 
 
 class SQLAlchemyAgentRunRepository:
@@ -1021,7 +1020,7 @@ class SQLAlchemyAgentRunRepository:
         allow_plan_revision: bool = False,
         skip_unchanged: bool = False,
     ) -> bool:
-        from app.application.agent_orchestrator.budget import fence_time_observations
+        from app.application.agent_runtime.verification_budget import fence_time_observations
         from app.db.models.agent import AgentRunRecord
 
         if run.run_id != previous.run_id or not fence_time_observations(db, run):
@@ -1076,7 +1075,7 @@ class SQLAlchemyAgentRunRepository:
         allow_plan_revision: bool = False,
     ) -> None:
         """Lock then persist in the caller's transaction, preserving concurrent receipts."""
-        from app.application.agent_orchestrator.budget import fence_time_observations
+        from app.application.agent_runtime.verification_budget import fence_time_observations
         from app.application.agent_orchestrator.business_harness import (
             ensure_terminal_business_result,
         )

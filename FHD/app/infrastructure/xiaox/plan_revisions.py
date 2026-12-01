@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.application.agent_orchestrator.budget import budget_exceeded_payload
+from app.application.agent_runtime.verification_budget import budget_exceeded_payload
 from app.application.agent_orchestrator.plan_revision import PlanRevision, PlanRevisionError
 from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
 from app.application.agent_orchestrator.redecomposition import (
@@ -176,7 +176,7 @@ def _parent_reservation(
         raise XiaoxBindingError("waiting_user", "原任务当前不能修改执行计划")
     if model_unsettled(metadata):
         raise XiaoxBindingError("reconciliation_required", "原模型请求或费用尚待核对")
-    from app.application.agent_orchestrator.budget import runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import runtime_time_remaining
 
     deadline = metadata.get("execution_deadline_at", metadata.get("deadline_at"))
     remaining = (

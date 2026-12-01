@@ -640,7 +640,7 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
     if exhausted == "attempts":
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     else:
-        from app.application.agent_orchestrator.budget import record_runtime_time
+        from app.application.agent_runtime.verification_budget import record_runtime_time
 
         runtime = state.crash_run.metadata["xiaox_runtime"]
         limit = runtime["runtime_config"]["max_active_seconds"]

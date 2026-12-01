@@ -153,7 +153,7 @@ def test_active_time_budget_is_shared_across_turns_but_excludes_approval_wait(
     assert result["ok"] and len(resumed.inputs) == 1
     assert resumed.config.turn_timeout_seconds == 23
     assert store.run.metadata["xiaox_runtime"]["active_seconds"] == 14
-    from app.application.agent_orchestrator.budget import record_runtime_time
+    from app.application.agent_runtime.verification_budget import record_runtime_time
 
     started = now[0]
     now[0] += 16

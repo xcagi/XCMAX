@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from app.application.agent_orchestrator.budget import (
+from app.application.agent_runtime.verification_budget import (
     fold_runtime_time,
     reconcile_runtime_time,
     runtime_time_exhausted,

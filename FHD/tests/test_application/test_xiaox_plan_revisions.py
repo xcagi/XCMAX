@@ -371,7 +371,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
 ):
     from datetime import datetime
 
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import (
         record_runtime_time,
         runtime_time_remaining,
     )
@@ -508,7 +508,7 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
 
 
 def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import (
         record_runtime_time,
         runtime_time_remaining,
     )
@@ -563,7 +563,7 @@ def test_parent_child_overlap_is_one_active_interval(trusted_actor, monkeypatch,
 def test_unstarted_approval_wait_does_not_consume_original_active_time(
     trusted_actor, monkeypatch, tmp_path
 ):
-    from app.application.agent_orchestrator.budget import runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import runtime_time_remaining
 
     clock = _controlled_runtime_clock(monkeypatch)
     setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)

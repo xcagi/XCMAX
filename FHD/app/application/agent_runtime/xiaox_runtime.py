@@ -750,7 +750,7 @@ async def run_xiaox_agent(
                 )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
-                from app.application.agent_orchestrator.budget import (
+                from app.application.agent_runtime.verification_budget import (
                     fold_runtime_time,
                     record_runtime_time,
                 )
@@ -1033,7 +1033,7 @@ async def run_xiaox_agent(
         limit = float(config.turn_timeout_seconds)
         if not math.isfinite(limit) or not 0 < limit <= 3570:
             raise XiaoxBindingError("invalid_timeout", "运行时限必须大于零且不超过 3570 秒")
-        from app.application.agent_orchestrator.budget import (
+        from app.application.agent_runtime.verification_budget import (
             fold_runtime_time,
             runtime_time_remaining,
         )

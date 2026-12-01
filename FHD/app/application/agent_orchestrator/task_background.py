@@ -346,7 +346,10 @@ class BackgroundTaskExecutionMixin:
             return cast("AgentRun | None", self._repo.save(run))
         if self._apply_requested_control(run):
             return cast("AgentRun | None", self._repo.get(run_id))
-        from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+        from app.application.agent_runtime.verification_budget import (
+            prepare_child_time,
+            time_budget_write,
+        )
 
         dispatch = run.metadata.get("dispatch")
         dispatch = dict(dispatch) if isinstance(dispatch, dict) else {}

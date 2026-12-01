@@ -1,5 +1,5 @@
 {
-  "lines": 2932954,
+  "lines": 2932977,
   "updated": "2026-12-01",
-  "note": "chore(ci): update line baseline after completing source_growth_reviews on #3809"
+  "note": "refactor(runtime): split time budget to verification_budget, fix credential-guard in README"
 }

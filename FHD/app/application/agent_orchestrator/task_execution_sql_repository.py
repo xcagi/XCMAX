@@ -430,7 +430,7 @@ class SQLAlchemyTaskExecutionRepository:
                     )
                     if fenced != 1:
                         continue
-                    from app.application.agent_orchestrator.budget import observe_queue_time
+                    from app.application.agent_runtime.verification_budget import observe_queue_time
 
                     ownership_mismatch = observe_queue_time(db, candidate, now=current)
                     effects = list(
@@ -779,7 +779,7 @@ class SQLAlchemyTaskExecutionRepository:
             # a claim acquired by another process between those two operations.
             if query.update(values, synchronize_session=False) != 1:
                 return None
-            from app.application.agent_orchestrator.budget import observe_queue_time
+            from app.application.agent_runtime.verification_budget import observe_queue_time
 
             if observe_queue_time(db, existing, now=now, finished=require_claim):
                 raise ValueError("queue activity child ownership changed")

@@ -148,7 +148,7 @@ def test_original_active_time_controls_verification_recovery_not_waiting_wall_ti
 
     def interrupted(*_args, **_kwargs):
         if exhausted:
-            from app.application.agent_orchestrator.budget import record_runtime_time
+            from app.application.agent_runtime.verification_budget import record_runtime_time
 
             stopped = time.time()
             store.update(

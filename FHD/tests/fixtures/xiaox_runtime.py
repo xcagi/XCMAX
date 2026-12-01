@@ -80,7 +80,7 @@ class Store:
         return copy.deepcopy(self._child_references[run_id])
 
     def reconcile_active_time(self, run_id):
-        from app.application.agent_orchestrator.budget import fold_runtime_time
+        from app.application.agent_runtime.verification_budget import fold_runtime_time
 
         return self.update(
             run_id, lambda run, metadata: fold_runtime_time(self.repository, run, metadata)

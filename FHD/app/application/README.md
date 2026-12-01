@@ -267,7 +267,9 @@ def test_login_success():
 
 ```python
 def test_login_integration(client):
-    response = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    response = client.post(
+        "/api/auth/login", json={"username": "admin", "password": "<test-password>"}
+    )  # credential-guard: allow
 
     assert response.status_code == 200
     data = response.get_json()
