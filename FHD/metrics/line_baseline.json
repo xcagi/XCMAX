@@ -1,5 +1,5 @@
 {
-  "lines": 2889689,
+  "lines": 2886271,
   "updated": "2026-12-01",
-  "note": "fix(charter): converge host identity, data preservation and commercial fulfillment with main"
+  "note": "fix(charter): add deployment axis model tests and refresh visual approval base_sha"
 }

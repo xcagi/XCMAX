@@ -2830,4 +2830,32 @@ describe('SettingsView deployment and navigation controls', () => {
     expect((wrapper.vm as any).autoLaunch).toBe(true)
     wrapper.unmount()
   })
+
+  it('updates deployment axis models from basic card selects', async () => {
+    mockApiGet.mockImplementation(async (url: string) => {
+      if (url === '/api/desktop/deployment') {
+        return {
+          success: true,
+          currentMode: 'balanced',
+          effective: { aiMode: 'online', networkScope: 'public', performanceProfile: 'balanced', databaseMode: 'local_sqlite' },
+          database: { storageMode: 'local_sqlite', sqlitePath: '/tmp/xcagi.db', postgresUrlRedacted: '' },
+        }
+      }
+      return { data: {}, success: false }
+    })
+    const wrapper = await mountSettings()
+    await flushPromises()
+    await wrapper.get('#settings-model-mode').setValue('offline')
+    await wrapper.get('#settings-network-scope').setValue('lan')
+    await wrapper.get('#settings-performance-profile').setValue('performance')
+    await wrapper.get('#settings-database-mode').setValue('remote_postgresql')
+    await flushPromises()
+    const vm = wrapper.vm as any
+    expect(vm.aiMode).toBe('offline')
+    expect(vm.networkScope).toBe('lan')
+    expect(vm.performanceProfile).toBe('performance')
+    expect(vm.databaseMode).toBe('remote_postgresql')
+    wrapper.unmount()
+  })
 })
+
