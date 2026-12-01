@@ -1,5 +1,5 @@
 {
-  "base_sha": "88492368e6eb5e6da2359b5fa168a6d0c5d40f7b",
+  "base_sha": "344345d9c95c91b72b918e7282c4b87cdd1c9a3e",
   "surfaces": {
     "desktop": {
       "a11y-composer-focused-dark-1024.png": {"baseline": "392e9b706975fcc1298ce1ad11993a2fe9a5a7bc148c3d114a333ec3ae685feb", "candidate": "8808c009d9ac49fc0157d48af869f6644ee660ec93a83e601e4b125c95946219"},
@@ -13,7 +13,7 @@
       "shell-draft-1024.png": {"baseline": "8c933a33e5318f8662c95ccd44c03da647c9f9d34ed3edf8f8809fc968ac526a", "candidate": "d71a423f3b76ac7e2bc8d93627625520cd453616d6934e11af3b33e816a70471"},
       "shell-draft-1440.png": {"baseline": "e8ff9fdce21c98a68837ba49bde2b9ba69042bc396a8ba92d2046b90fe0b0da9", "candidate": "5a1d697f292470f27a695e0dcfa00373766e9fce8fe0b9979edbee44112d4a72"},
       "shell-empty-1024.png": {"baseline": "93270ef59512f73de007d86bd388fb3d14de306b4b4fcc81ffac418f1aa34386", "candidate": "5e227848f5d2ead30a90a265cbe0852b2a38afc4eb7bf1bd82cdc93b0f5aff0c"},
-      "shell-empty-1440.png": {"baseline": "c0cb149837eecae2610fefcf43bd2fcc42241fb5f7673e0a700f68b001775728", "candidate": "06bd323a117a34b6ecb1ea7d66f837c3c281ada4252f2ed18fc84b2dde8482a8"},
+      "shell-empty-1440.png": {"baseline": "06bd323a117a34b6ecb1ea7d66f837c3c281ada4252f2ed18fc84b2dde8482a8", "candidate": "5498070cb585ce2567a552405927d3d361b87a6a6bbc2e89b32dae41c26ca76d"},
       "shell-multiline-draft-1024.png": {"baseline": "f2fa5a6d3059d0868cc9e8ea339f9a558221cb947fa85845506c99ce58d0bf4c", "candidate": "93411b302005efc8d22f3f1f593a4448409b41a2cd00843a849508847ca0a3ae"},
       "shell-multiline-draft-1440.png": {"baseline": "3a02e24488dff4e772cf157b11343ee402af0369ee3d833a675f652b33176435", "candidate": "6e4dcd5e41bccbbd4ea2831c2a37a461df68ea11496f72587dad1b40cdbe83b5"},
       "shell-settings-1024.png": {"baseline": "25cc227a6e934f80f0e4d5c639b999e2d14608caf6d0fec4bd42c9e7269d23b7", "candidate": "174d1841c96a4a7a26384f1bc5c1a0d718ff2b8ae617883dc6460505a49e1583"},

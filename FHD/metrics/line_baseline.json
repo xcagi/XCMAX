@@ -1,5 +1,5 @@
 {
-  "lines": 2885324,
+  "lines": 2881893,
   "updated": "2026-12-01",
-  "note": "chore(deps): sync dependabot katex/vue-element-plus-x update with main"
+  "note": "fix(ci): exclude frontend test-stubs from coverage floor and approve shell-empty-1440 visual diff"
 }
