@@ -234,3 +234,76 @@ def test_evaluation_does_not_modify_source_samples_or_trials():
     before = copy.deepcopy(source)
     _evaluate(*source)
     assert source == before
+
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+
+@pytest.mark.parametrize(
+    "case,expected,code",
+    [
+        ("fixture", "BLOCKED", 2),
+        ("fixture_failed", "BLOCKED", 2),
+        ("complete_projection", "PASS", 0),
+        ("regression", "FAIL", 1),
+        ("digest_mismatch", "INCOMPARABLE", 3),
+        ("missing", "BLOCKED", 2),
+        ("malformed", "INCOMPARABLE", 3),
+    ],
+)
+def test_complexity_cli_reads_frozen_projections_and_returns_gate_exit_code(
+    tmp_path, case, expected, code
+):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.task_complexity_evaluation import ComplexityDataset
+    from tests.test_domain.test_task_complexity_evaluation import _fixture
+
+    # Simulated receipt projections test CLI mechanics, never real semantic acceptance.
+    dataset, baseline, candidate = _fixture(
+        scope="fixture_only" if case.startswith("fixture") else "independent_live"
+    )
+    if case in {"regression", "fixture_failed"}:
+        for row in candidate[100:130]:
+            row.update(level="C1", strategy="single_tool")
+    expected_digest = canonical_digest(
+        ComplexityDataset.model_validate(dataset).model_dump(mode="json")
+    )
+    paths = [tmp_path / name for name in ("dataset.json", "baseline.json", "candidate.json")]
+    for path, document in zip(paths, (dataset, baseline, candidate), strict=True):
+        path.write_text(json.dumps(document), encoding="utf-8")
+    if case == "digest_mismatch":
+        expected_digest = "0" * 64
+    elif case == "missing":
+        paths[-1].unlink()
+    elif case == "malformed":
+        paths[-1].write_bytes(b"not JSON\xff")
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "scripts/dev/xiaoc_independent_eval.py",
+            "complexity",
+            "--dataset",
+            str(paths[0]),
+            "--baseline",
+            str(paths[1]),
+            "--candidate",
+            str(paths[2]),
+            "--expected-dataset-digest",
+            expected_digest,
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert completed.returncode == code, completed.stderr
+    report = json.loads(completed.stdout)
+    assert report["status"] == expected
+    assert report["promote_policy"] is False
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
