@@ -72,7 +72,6 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.goal_review_models import (
     GoalReview,
-    language_continuity_feedback,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
