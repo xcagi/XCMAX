@@ -10,7 +10,12 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, Optional, Sequence
 
-from modstore_server.employee_change_request_verification import _guard_under_workspace
+from modstore_server.employee_change_request_verification import (
+    _guard_under_workspace,
+    file_baseline,
+    git_workspace_baseline,
+    read_baseline_text,
+)
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -51,7 +56,14 @@ def defer_write_as_change_request(
     approval_required_globs: Optional[Sequence[str]] = None,
 ) -> int:
     """不落盘，写入 ``EmployeeChangeRequest``；返回记录 id。"""
+    if not all(isinstance(v, str) for v in (workspace_root, path, content)) or not path:
+        raise ValueError("workspace, path and full proposal must be strings")
     resolved = _guard_under_workspace(workspace_root, path)
+    if resolved is None:
+        raise ValueError("path outside workspace or symlink")
+    baseline = file_baseline(workspace_root, path)
+    original_content = read_baseline_text(workspace_root, path, baseline)
+    git_baseline = git_workspace_baseline(workspace_root, path)
     if resolved:
         sg = [str(x).strip() for x in (scope_globs or []) if str(x).strip()]
         fg = [str(x).strip() for x in (forbidden_globs or []) if str(x).strip()]
@@ -89,6 +101,9 @@ def defer_write_as_change_request(
             "path": path,
             "content": content or "",
             "workspace_root": ws,
+            "file_baseline": baseline,
+            "original_content": original_content,
+            "git_baseline": git_baseline,
             "scope_globs_snapshot": sg,
             "forbidden_globs_snapshot": fg,
             "approval_required_globs_snapshot": ag,
@@ -120,10 +135,10 @@ def defer_write_as_change_request(
             workspace_root_hint=ws[:512],
             target_paths_json=paths_json,
             diff_summary=summary,
-            diff_blob=blob[:500_000],
+            diff_blob=blob,
             status="pending",
             risk_level=risk_level,
-            approval_required_globs_json=json.dumps(ag, ensure_ascii=False)[:8000],
+            approval_required_globs_json=json.dumps(ag, ensure_ascii=False),
         )
         session.add(row)
         session.flush()
@@ -139,7 +154,13 @@ def defer_write_as_change_request(
         except RECOVERABLE_ERRORS:
             rel_for_branch = ""
 
-    if rel_for_branch:
+    from modstore_server.integrations.ops_action_handlers import repo_root
+
+    if (
+        rel_for_branch
+        and git_baseline.get("kind") == "git"
+        and git_baseline.get("root") == str(repo_root().resolve())
+    ):
         try:
             from modstore_server.cr_git_pipeline import stage_file_to_employee_branch
 

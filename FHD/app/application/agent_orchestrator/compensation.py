@@ -22,9 +22,11 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import logging
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from app.application.agent_orchestrator.result_verification import (
@@ -120,19 +122,27 @@ def run_compensations(
     plan: PlanGraph | None,
     execute: ExecuteFn,
     runtime_context: dict[str, Any],
+    affected_node_ids: set[str] | None = None,
+    reconcile: ExecuteFn | None = None,
 ) -> list[dict[str, Any]]:
     """按逆序补偿已完成的非幂等步骤；失败只记录，不改变原始失败结论。"""
     if not compensation_enabled(plan):
         return []
     done = list(run.metadata.get("compensated_node_ids") or [])
+    pending = list(run.metadata.get("compensation_pending_node_ids") or [])
     executed: list[dict[str, Any]] = []
     history = list(run.metadata.get("compensation_results") or [])
     for step in reversed(tuple(run.steps)):
+        if affected_node_ids is not None and step.node_id not in affected_node_ids:
+            continue
         if (
             step.status != "completed"
             or step.node_id in done
             or step.node_id.startswith("compensation_")
         ):
+            continue
+        rechecking = step.node_id in pending
+        if rechecking and reconcile is None:
             continue
         if step.idempotent:
             continue
@@ -168,16 +178,22 @@ def run_compensations(
             "action": action,
         }
         try:
-            result = execute(tool_id, action, params, step.step_id)
+            # A pending undo may only read its original receipt. The execution
+            # callback is never reused to guess whether the first undo happened.
+            handler = reconcile if rechecking else execute
+            assert handler is not None
+            result = _invoke_compensation_handler(handler, tool_id, action, params, step.step_id)
+            record["execution_succeeded"] = (result or {}).get("success") is True
             record["success"] = bool(
-                result.get("success") is True
+                record["execution_succeeded"]
+                and (result or {}).get("independently_verified") is True
                 and not execution_result_error(result)
                 and not execution_result_requires_reconciliation(result)
                 and not pending_execution_receipt(result)
             )
-            record["compensation_step_id"] = str(result.get("compensation_step_id") or "")
-            record["call_id"] = str(result.get("call_id") or "")
-            report = result.get("verification") or {}
+            record["compensation_step_id"] = str((result or {}).get("compensation_step_id") or "")
+            record["call_id"] = str((result or {}).get("call_id") or "")
+            report = (result or {}).get("verification") or {}
             record["verification_status"] = str(report.get("status") or "not_verified")
             record["verification_report_sha256"] = str(report.get("report_sha256") or "")
             record["error_code"] = str((result or {}).get("error_code") or "")
@@ -198,9 +214,14 @@ def run_compensations(
         executed.append(record)
         if record["success"]:
             done.append(step.node_id)
+            if rechecking:
+                pending.remove(step.node_id)
+        elif not rechecking and record.get("error_code") != "compensation_approval_required":
+            pending.append(step.node_id)
         run.add_event("compensation.executed", "执行失败补偿", record)
     if executed:
         run.metadata["compensated_node_ids"] = done
+        run.metadata["compensation_pending_node_ids"] = pending
         run.metadata["compensation_results"] = history + executed
     return executed
 
@@ -209,6 +230,26 @@ def plan_parallel_enabled() -> bool:
     """只读且幂等的独立节点允许同层并行；写节点仍由读写闸门与串行调度约束。"""
     raw = str(os.environ.get("XCAGI_PLAN_PARALLEL") or "").strip().lower()
     return raw not in {"0", "false", "no", "off"}
+
+
+def _invoke_compensation_handler(
+    handler: ExecuteFn,
+    tool_id: str,
+    action: str,
+    params: dict[str, Any],
+    source_step_id: str,
+) -> dict[str, Any]:
+    """Support both 3-arg legacy callbacks and 4-arg source-step-aware callbacks."""
+    sig = inspect.signature(handler)
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+    if has_varargs or len(positional) >= 4:
+        return handler(tool_id, action, params, source_step_id)
+    return handler(tool_id, action, params)
 
 
 def _saved_compensation(run: AgentRun, source_step_id: str) -> tuple[AgentStep | None, str]:
@@ -234,6 +275,92 @@ def _saved_compensation(run: AgentRun, source_step_id: str) -> tuple[AgentStep |
     return None, saved_id or ("ambiguous_original_compensation" if matches else "")
 
 
+def registered_compensation_steps(run: AgentRun) -> list[Any]:
+    """Identify only host-admitted undo steps, never a model-chosen node prefix."""
+    admissions = [
+        event.data
+        for event in getattr(run, "events", ())
+        if event.event_type == "compensation.admitted"
+    ]
+    if not admissions:
+        return []
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.result_verification import _binding_valid, _scope
+
+    planned = {node.get("node_id") for node in (run.metadata.get("plan") or {}).get("nodes", [])}
+    steps = {step.step_id: step for step in run.steps}
+    calls = {call.call_id: call for call in run.tool_calls}
+    context = run.metadata.get("runtime_context") or {}
+    result = []
+    for step in run.steps:
+        if step.node_id in planned:
+            continue
+        records = [
+            admission for admission in admissions if admission.get("step_id") == step.step_id
+        ]
+        if len(records) != 1:
+            continue
+        admission = records[0]
+        identity = canonical_hash(
+            {
+                "run_id": run.run_id,
+                "tool_id": step.tool_id,
+                "action": step.action,
+                "params": step.params,
+            }
+        )
+        if (
+            (step.step_id, step.node_id)
+            != (f"step_compensation_{identity}", f"compensation_{identity}")
+            or admission.get("scope") != _scope(run, context)
+            or admission.get("input_sha256") != canonical_hash(step.params)
+            or admission.get("risk") != step.risk
+            or admission.get("idempotent") is not step.idempotent
+            or not admission.get("source_calls")
+        ):
+            continue
+        try:
+            sources_match = True
+            for source in admission["source_calls"]:
+                call = calls[source["call_id"]]
+                original = replace(steps[call.step_id], params=call.params, output=call.output)
+                contract = call.metadata.get("verification_contract")
+                if source != {
+                    "call_id": call.call_id,
+                    "contract_sha256": (contract or {}).get("contract_sha256"),
+                    "output_sha256": call.metadata.get("verification_output_sha256"),
+                } or not _binding_valid(run, original, call, context, contract):
+                    sources_match = False
+                    break
+            bound_calls = [call for call in run.tool_calls if call.step_id == step.step_id]
+            for call in bound_calls:
+                contract = call.metadata.get("verification_contract") or {}
+                if (
+                    {
+                        key: contract.get(key)
+                        for key in ("tool_version", "read_only", "output_schema")
+                    }
+                    != admission.get("execution_contract")
+                    or contract.get("contract_sha256")
+                    != canonical_hash(
+                        {key: value for key, value in contract.items() if key != "contract_sha256"}
+                    )
+                    or contract.get("scope") != admission["scope"]
+                    or (contract.get("step_id"), contract.get("node_id"), contract.get("call_id"))
+                    != (step.step_id, step.node_id, call.call_id)
+                    or (call.tool_id, call.action, call.params)
+                    != (step.tool_id, step.action, step.params)
+                    or contract.get("input_sha256") != admission["input_sha256"]
+                ):
+                    sources_match = False
+                    break
+            if sources_match:
+                result.append(step)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return result
+
+
 def execute_authorized_compensation(
     orchestrator: Any,
     run: AgentRun,
@@ -243,6 +370,7 @@ def execute_authorized_compensation(
     *,
     runtime_context: dict[str, Any],
     source_step_id: str = "",
+    reconcile_only: bool = False,
 ) -> dict[str, Any]:
     """Undo is a new action, not authority inherited from an approved create."""
     from app.application.agent_orchestrator.budget import budget_exceeded_payload
@@ -293,6 +421,17 @@ def execute_authorized_compensation(
     denial = actor_tool_denial(tool_id, spec.action, context, concrete)
     if denial is not None:
         return denial
+    if "_actor_authorization" in context:
+        from app.application.capability_catalog import authorized_tool_specs
+
+        scoped = authorized_tool_specs(
+            context, include_aiopen=True, specs={(tool_id, spec.action): spec}
+        )
+        scoped_spec = scoped.get((tool_id, spec.action))
+        if scoped_spec is None:
+            return {"success": False, "error_code": "compensation_contract_invalid"}
+        spec = scoped_spec
+    context["tool_schema_digest"] = spec.schema_digest
     original_identity = {
         "run_id": run.run_id,
         "tool_id": tool_id,
@@ -317,7 +456,9 @@ def execute_authorized_compensation(
     )
     # The original step/plan's approval does not approve a compensating delete.
     # Never mint approval or call the unguarded business-dispatch facade here.
-    if not orchestrator._can_auto_execute(step):
+    from app.application.agent_orchestrator.run_repair import RunRepair
+
+    if not RunRepair.can_auto_execute(step, context):
         return {
             "success": False,
             "error_code": "compensation_approval_required",
@@ -335,6 +476,12 @@ def execute_authorized_compensation(
         previous = next(
             (item for item in run.steps if item.node_id == f"compensation_{legacy_identity}"), None
         )
+    if previous is None and reconcile_only:
+        return {
+            "success": False,
+            "reconciliation_required": True,
+            "error_code": "compensation_original_receipt_missing",
+        }
     lost_parent = False
     try:
         if previous is not None:
@@ -362,7 +509,37 @@ def execute_authorized_compensation(
             )
             if budget is not None:
                 return {"success": False, "error_code": "budget_exceeded"}
+            from app.application.agent_orchestrator.result_verification import _scope
+
+            run.add_event(
+                "compensation.admitted",
+                "宿主登记独立授权的补偿步骤",
+                {
+                    "step_id": step.step_id,
+                    "scope": _scope(run, context),
+                    "input_sha256": canonical_hash(concrete),
+                    "risk": step.risk,
+                    "idempotent": step.idempotent,
+                    "schema_digest": spec.schema_digest,
+                    "execution_contract": {
+                        "tool_version": str(spec.version),
+                        "read_only": bool(spec.is_read_only_call(concrete)),
+                        "output_schema": copy.deepcopy(spec.output_schema),
+                    },
+                    "source_calls": [
+                        {
+                            "call_id": call.call_id,
+                            "contract_sha256": (
+                                call.metadata.get("verification_contract") or {}
+                            ).get("contract_sha256"),
+                            "output_sha256": call.metadata.get("verification_output_sha256"),
+                        }
+                        for call in run.tool_calls
+                    ],
+                },
+            )
             run.steps.append(step)
+            orchestrator._repo.save(run)
             # Use the normal authorized execution and durable receipt boundary.
             orchestrator._execute_step(run, step, runtime_context=context, node_outputs={})
         return _compensation_result(run, step)
@@ -390,6 +567,7 @@ def _compensation_result(run: AgentRun, step: AgentStep) -> dict[str, Any]:
             reconciliation_required=True,
             error_code="compensation_verification_required",
         )
+    result["independently_verified"] = bool(result.get("success") is True)
     result["compensation_step_id"] = step.step_id
     result["call_id"] = call.call_id if call else ""
     result["verification"] = copy.deepcopy(call.metadata.get("verification") or {}) if call else {}
@@ -402,6 +580,7 @@ def apply_failure_compensations(
     *,
     plan: PlanGraph | None,
     runtime_context: dict[str, Any],
+    affected_node_ids: set[str] | None = None,
 ) -> None:
     lost_parent = False
     try:
@@ -417,7 +596,18 @@ def apply_failure_compensations(
                 runtime_context=runtime_context,
                 source_step_id=source_step_id,
             ),
+            reconcile=lambda tool_id, action, params, source_step_id="": execute_authorized_compensation(
+                orchestrator,
+                run,
+                tool_id,
+                action,
+                params,
+                runtime_context=runtime_context,
+                source_step_id=source_step_id,
+                reconcile_only=True,
+            ),
             runtime_context=runtime_context,
+            affected_node_ids=affected_node_ids,
         )
     except WorkerLeaseLost:
         lost_parent = True

@@ -1,5 +1,3 @@
-"""No network calls: verify every declared platform and the public release pointer."""
-
 from __future__ import annotations
 
 import hashlib
@@ -14,11 +12,9 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts/dev/verify_desktop_manif
 BASE = "https://xiu-ci.com"
 VERSION = "1.0.0.7"
 SHA = "a" * 40
-MANIFEST = f"{BASE}/xcagi-v{VERSION}/manifest.json"
-FILES = {
-    f"{BASE}/xcagi-v{VERSION}/enterprise/win.exe": b"win",
-    f"{BASE}/xcagi-v{VERSION}/enterprise/mac.dmg": b"mac",
-}
+MANIFEST = f"{BASE}/releases/builds/{VERSION}/{SHA}/manifest.json"
+ROOT = MANIFEST.removesuffix("/manifest.json")
+FILES = {f"{ROOT}/enterprise/win.exe": b"win", f"{ROOT}/enterprise/mac.dmg": b"mac"}
 
 
 def load():
@@ -41,6 +37,7 @@ def manifest():
     return {
         "schema": "xcagi.download_manifest/v1",
         "version": VERSION,
+        "release_ready": True,
         "git_sha": SHA,
         "release_id": f"xcagi-{VERSION}-{SHA}",
         "channels": {
@@ -86,8 +83,7 @@ def run(monkeypatch, tmp_path, m=None, p=None, full=False):
     if full:
         argv.append("--full-sha256")
     monkeypatch.setattr(sys, "argv", argv)
-    status = obj.main()
-    return status, json.loads(out.read_text())
+    return obj.main(), json.loads(out.read_text())
 
 
 @pytest.mark.parametrize("full", [False, True])
@@ -102,7 +98,10 @@ def test_all_platforms_are_verified(monkeypatch, tmp_path, full):
     [
         {"release_ready": False},
         {"git_sha": "b" * 40},
+        {"release_id": None},
         {"manifest_url": "https://evil.invalid/manifest.json"},
+        {"manifest_url": MANIFEST.replace(VERSION, "1.0.0.6")},
+        {"manifest_url": MANIFEST + "?download=1"},
     ],
 )
 def test_untrusted_or_unpublished_pointer_fails(monkeypatch, tmp_path, changed):
@@ -119,9 +118,9 @@ def test_empty_artifacts_fail_instead_of_zero_checks_pass(monkeypatch, tmp_path)
 @pytest.mark.parametrize("field", ["size", "sha256", "url"])
 def test_windows_dict_entry_is_validated(monkeypatch, tmp_path, field):
     payload = manifest()
-    payload["channels"]["official_download"]["enterprise"]["win"][field] = (
-        0 if field == "size" else "bad"
-    )
+    legacy = f"{BASE}/xcagi-v{VERSION}/enterprise/win.exe"
+    values = {"size": 0, "sha256": "bad", "url": legacy}
+    payload["channels"]["official_download"]["enterprise"]["win"][field] = values[field]
     status, result = run(monkeypatch, tmp_path, m=payload)
     assert status == 1
     assert any(v.get("reason") == "invalid_artifact_identity" for v in result["drift"])

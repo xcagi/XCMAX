@@ -41,6 +41,33 @@ _INSTRUCTIONS = (
 )
 
 
+_SMALL_TALK_INSTRUCTIONS = (
+    "\n\n本轮是问候或闲聊：直接给出自然回复，不要检索业务能力、不要检索会话历史、不要登记任务。"
+)
+_SMALL_TALK_MAX_CHARS = 12
+
+
+def _is_small_talk(message: str) -> bool:
+    """Reuse the product intent pipeline so greetings never enter business discovery."""
+    text = str(message or "").strip()
+    if not text or len(text) > _SMALL_TALK_MAX_CHARS:
+        return False
+    try:
+        from app.domain.shared_services.intent_recognition_pipeline import (
+            recognize_intents_impl,
+        )
+        from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+        intent = recognize_intents_impl(text)
+    except RECOVERABLE_ERRORS:  # 识别组件不可用时保持原有业务路径
+        return False
+    return bool(
+        (intent.get("is_greeting") or intent.get("is_goodbye") or intent.get("is_help"))
+        and not intent.get("all_matched_tools")
+        and not intent.get("is_confirmation")
+    )
+
+
 def stream_runtime_event(event: dict[str, Any]) -> None:
     from app.infrastructure.chat_stream_lifetime import (
         publish_stream_model_activity,
@@ -290,25 +317,36 @@ def _run_runtime_chat(
     """Run every general chat through the authenticated fixed task gateway."""
     run_id = str(context.get("agent_runtime_run_id") or "")
     session = str(context.get("session_id") or context.get("conversation_id") or "")
+    # 纯问候/闲聊：沿用意图识别结果直答，且不携带上一轮任务历史，避免被当成续办任务。
+    reply_only = (
+        not run_id
+        and not file_context
+        and "attachment_upload_ids" not in context
+        and _is_small_talk(message)
+    )
     try:
         from app.application.agent_runtime.gateway import run_runtime_task
 
         result = run_runtime_task(
             task=message,
-            system_prompt=_INSTRUCTIONS,
+            system_prompt=_INSTRUCTIONS + (_SMALL_TALK_INSTRUCTIONS if reply_only else ""),
             runtime_context=context,
-            history=context.get("_chat_history_messages") or [],
-            input_data={
-                **({"file_context": file_context} if file_context else {}),
-                **(
-                    {"attachment_upload_ids": context["attachment_upload_ids"]}
-                    if "attachment_upload_ids" in context
-                    else {}
-                ),
-            }
-            or None,
+            history=[] if reply_only else context.get("_chat_history_messages") or [],
+            input_data=(
+                None
+                if reply_only
+                else {
+                    **({"file_context": file_context} if file_context else {}),
+                    **(
+                        {"attachment_upload_ids": context["attachment_upload_ids"]}
+                        if "attachment_upload_ids" in context
+                        else {}
+                    ),
+                }
+                or None
+            ),
             run_id=run_id or None,
-            completion_mode="auto",
+            completion_mode="reply" if reply_only else "auto",
             on_event=stream_runtime_event,
             # Chat turn admission supplies a new stable turn_id for a genuine user answer.
             answer_to_waiting_input=bool(run_id),

@@ -134,6 +134,7 @@ class AgentTaskDispatcher:
         self._diagnostic_cursor: dict = {}
         self._diagnostic_continue = False
         self._goal_verification_cursor: dict[str, str] = {}
+        self._recovery_learning_cursor: dict[str, str] = {}
 
     @property
     def instance_id(self) -> str:
@@ -340,6 +341,12 @@ class AgentTaskDispatcher:
                 "app.application.agent_orchestrator.verification_recovery",
                 "reconcile_pending_verifications",
                 None,
+            ),
+            (
+                "recovery_learning",
+                "app.application.agent_orchestrator.recovery_learning",
+                "reconcile_recovery_learning",
+                self._recovery_learning_cursor,
             ),
             (
                 "outcome",
@@ -639,6 +646,17 @@ class AgentTaskDispatcher:
                     execution_count=execution.execution_count,
                     error_code=error_code,
                 )
+                if finished is not None:
+                    from app.application.agent_orchestrator.recovery_learning import (
+                        observe_recovery_learning,
+                    )
+
+                    try:
+                        committed = self._run_repo.get(execution.run_id)
+                        if committed is not None:
+                            observe_recovery_learning(self._run_repo, committed)
+                    except RECOVERABLE_ERRORS:
+                        logger.warning("settled recovery advice remains pending", exc_info=True)
                 if finished is not None and finished.state == "succeeded":
                     from app.application.enterprise_cognition.outcomes import (
                         recover_terminal_outcome,
