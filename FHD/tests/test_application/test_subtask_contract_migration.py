@@ -110,6 +110,7 @@ def test_migration_preserves_legacy_projection_and_is_idempotent(admission_env, 
     assert migrated.status == status
     assert migrated.run_id == original.run_id
     assert migrated.metadata["task_context"] == original.metadata["task_context"]
+
     def _content(event):
         # The migration commit assigns the durable event order; the legacy
         # projection content must otherwise stay identical.
