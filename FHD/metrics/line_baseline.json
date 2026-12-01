@@ -1,5 +1,5 @@
 {
-  "lines": 2889159,
+  "lines": 2889168,
   "updated": "2026-12-01",
-  "note": "PR #3850 补充 import ortools 并更新基线"
+  "note": "PR #3850 移除 type: ignore 并在测试中屏蔽 sys.modules ortools"
 }
