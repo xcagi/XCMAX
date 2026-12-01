@@ -382,7 +382,24 @@ def _actions_fhd(
     if isinstance(raw_input, dict) and str(raw_input.get("handler") or "").strip() == "specialized":
         ws = str(workspace_root or os.getcwd())
         spec_ctx = _build_enriched_ctx(employee_id, ws)
-        spec_out = _run_maybe_async(handle_specialized, employee_id, raw_input, spec_ctx)
+        from app.application.agent_orchestrator.verification_development import (
+            specialized_development_context,
+        )
+
+        try:
+            bound = specialized_development_context(
+                employee_id, raw_input, dict(runtime_context or {})
+            )
+            spec_ctx.update(bound)
+            spec_ctx["employee_id"] = employee_id
+            spec_out = _run_maybe_async(handle_specialized, employee_id, raw_input, spec_ctx)
+        except PermissionError as exc:
+            spec_out = {
+                "ok": False,
+                "error": str(exc),
+                "retryable": False,
+                "execution": {"outcome": "not_executed", "committed": False},
+            }
         return {
             "task": task,
             "handlers": ["specialized"],
@@ -479,14 +496,39 @@ def execute_employee_task_local(
     from app.application.tools.workflow_spreadsheet_scope import (
         office_reader_input,
         publish_reader_output,
-        publish_written_workbook,
+        publish_workbook_output,
         workbook_writer_input,
     )
-    from app.domain.workbook_write_contract import WORKBOOK_WRITER
+    from app.domain.workbook_write_contract import WORKBOOK_READER, WORKBOOK_WRITER
     from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError
 
-    context = runtime_context or {}
-    candidates = candidate_pack_ids(employee_id)
+    context = dict(runtime_context or {})
+    from app.application.agent_orchestrator.verification_development import (
+        development_action,
+        publish_development_result,
+        specialized_development_context,
+    )
+
+    development = bool(
+        not context_only
+        and development_action({"employee_id": employee_id, "input": input_data or {}})[1]
+        and any(
+            key in context for key in ("_actor_authorization", "_development_contract", "run_id")
+        )
+    )
+    if development:
+        try:
+            context = specialized_development_context(employee_id, input_data or {}, context)
+            workspace_root = context["workspace_root"]
+        except (OSError, ValueError, TypeError) as exc:
+            return {
+                "success": False,
+                "error_code": "development_execution_denied",
+                "error": str(exc),
+                "retryable": False,
+                "execution": {"outcome": "not_executed", "committed": False},
+            }
+    candidates = candidate_pack_ids(employee_id) if "_actor_authorization" in context else []
     if denial := host_employee_denial(candidates, input_data or {}, context):
         return denial
     reader = next((pack for pack in candidates if pack in EMPLOYEE_BY_SUFFIX.values()), None)
@@ -525,8 +567,13 @@ def execute_employee_task_local(
                 "input_schema": WORKBOOK_WRITE_INPUT,
             }
         reader, input_data = None, None
+    scoped_workbook = (
+        context.get("source") == "xiaox_runtime"
+        and employee_id in (WORKBOOK_READER, WORKBOOK_WRITER)
+        and not context_only
+    )
     scope = (
-        office_reader_input(reader, input_data or {}, context)
+        office_reader_input(reader, input_data or {}, context, ephemeral=scoped_workbook)
         if reader
         else workbook_writer_input(input_data or {}, context)
         if writer
@@ -534,6 +581,7 @@ def execute_employee_task_local(
     )
     try:
         with scope as payload:
+            output_name = payload.pop("output_name", None) if writer and payload else None
             result = EmployeeAgent(employee_id).run(
                 task,
                 payload,
@@ -542,10 +590,19 @@ def execute_employee_task_local(
                 if (reader or writer) and payload
                 else workspace_root,
                 session_id=session_id,
-                runtime_context=runtime_context,
+                runtime_context=context,
+                scoped_workbook=scoped_workbook,
             )
-            if writer and payload and result.get("success") is True:
-                return publish_written_workbook(result, context, payload["workspace_root"])
+            if development:
+                return publish_development_result(result, context)
+            if (writer or scoped_workbook) and payload and result.get("success") is True:
+                return publish_workbook_output(
+                    reader or WORKBOOK_WRITER,
+                    result,
+                    context,
+                    payload["workspace_root"],
+                    output_name=output_name,
+                )
             if reader and payload and result.get("success") is True:
                 return publish_reader_output(reader, result, context, payload["workspace_root"])
             return result

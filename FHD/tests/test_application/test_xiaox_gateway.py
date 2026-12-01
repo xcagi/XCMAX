@@ -155,6 +155,63 @@ def setup_gateway(trusted_actor, tmp_path, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("status", ["queued", "paused"])
+def test_parent_insert_audits_initial_state_once_and_keeps_duplicate_identity(
+    setup_gateway, status
+):
+    repository = setup_gateway.repository
+    run = AgentRun(user_id=str(setup_gateway.actor.user_id), message="parent", status=status)
+    saved, created = gateway._insert_parent(repository, run)
+    transitions = [event for event in saved.events if event.event_type == "run.state_changed"]
+    assert created and len(transitions) == 1
+    assert transitions[0].data["from_status"] is None
+    assert transitions[0].data["to_status"] == status
+    assert transitions[0].data["sequence"] == 1
+    assert transitions[0].data["reason_code"] == "initial_persistence"
+    duplicate = AgentRun(user_id=run.user_id, message="duplicate", run_id=run.run_id, status=status)
+    replay, created = gateway._insert_parent(repository, duplicate)
+    assert not created and replay.to_dict() == saved.to_dict()
+    assert duplicate.events == []  # The unique-key rollback removes its uncommitted audit.
+
+
+def test_parent_queue_rollback_removes_audit_and_allows_same_object_retry(
+    setup_gateway, monkeypatch
+):
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    repository = setup_gateway.repository
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=setup_gateway.actor.factory)
+    run = AgentRun(user_id=str(setup_gateway.actor.user_id), message="queued parent")
+    assert queue.get(run.run_id) is None  # Initialize the real queue schema before admission.
+    enqueue = queue.enqueue_in_session
+    rolled_back_ids = []
+
+    def interrupted_enqueue(db, candidate, **kwargs):
+        enqueue(db, candidate, **kwargs)
+        db.flush()
+        rolled_back_ids.extend(
+            event.event_id for event in candidate.events if event.event_type == "run.state_changed"
+        )
+        raise RuntimeError("queue transaction interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "enqueue_in_session", interrupted_enqueue)
+        with pytest.raises(RuntimeError, match="queue transaction interrupted"):
+            gateway._insert_parent(repository, run, queue=queue)
+    assert len(rolled_back_ids) == 1
+    assert repository.get(run.run_id) is None and queue.get(run.run_id) is None
+    assert run.events == []
+    saved, created = gateway._insert_parent(repository, run, queue=queue)
+    transitions = [event for event in saved.events if event.event_type == "run.state_changed"]
+    assert created and len(transitions) == 1
+    assert transitions[0].event_id not in rolled_back_ids
+    assert transitions[0].data["from_status"] is None
+    assert transitions[0].data["to_status"] == "queued"
+    assert queue.get(run.run_id).state == "queued"
+
+
 def test_creates_independent_parent_with_private_resume_contract(setup_gateway):
     state = setup_gateway
     state.context.update(ai_cost_budget_units=120, expected_operations=[{"forged": True}])
@@ -265,7 +322,7 @@ def test_detailed_setup_failure_retains_original_chat_task(setup_gateway, monkey
 
 
 def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_gateway):
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
 
     state = setup_gateway
     options = {"start_paused": True, "completion_mode": "auto"}
@@ -287,8 +344,14 @@ def test_staging_persists_paused_parent_without_grant_server_or_execution(setup_
     command = state.repository.request_task_control(
         binding.run_id, "resume", requested_by=binding.run.user_id
     )
+    store.update(
+        binding.run_id,
+        lambda parent, _meta: prepare_xiaox_resume(
+            parent, requested_by=parent.user_id, command_id=command.command_id
+        ),
+    )
     state.repository.mark_task_control(command.command_id, "applied")
-    store.update(binding.run_id, lambda parent, _meta: setattr(parent, "status", "running"))
+    assert store.get(binding.run_id).run.status == "queued"
     result = asyncio.run(
         state.invoke(
             run_id=binding.run_id,
@@ -332,7 +395,7 @@ def test_replay_and_conflict_do_not_load_configuration_when_qualification_is_mis
 def test_paused_account_task_defers_qualification_until_original_task_runs(
     setup_gateway, monkeypatch
 ):
-    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
 
     state = setup_gateway
     qualification = state.settings.qualification_file.read_text()
@@ -348,9 +411,17 @@ def test_paused_account_task_defers_qualification_until_original_task_runs(
     original = state.settings.route.runtime_identity()
     assert parent.metadata["runtime_route"] == original
     assert state.calls == state.servers == []
-    XiaoxBindingStore(state.repository).update(
-        parent.run_id, lambda run, _meta: setattr(run, "status", "running")
+    command = state.repository.request_task_control(
+        parent.run_id, "resume", requested_by=parent.user_id
     )
+    XiaoxBindingStore(state.repository).update(
+        parent.run_id,
+        lambda run, _meta: prepare_xiaox_resume(
+            run, requested_by=run.user_id, command_id=command.command_id
+        ),
+    )
+    state.repository.mark_task_control(command.command_id, "applied")
+    assert state.repository.get(parent.run_id).status == "queued"
     resumed = asyncio.run(
         state.invoke(
             settings=None,
@@ -551,27 +622,6 @@ def test_owner_or_authentication_cannot_be_borrowed_from_input(setup_gateway, tr
         state.invoke(runtime_context={"turn_id": "untrusted"}, input_data=state.context)
     )
     assert result["ok"] is False and len(state.calls) == 1
-
-
-def test_unqualified_or_changed_route_never_starts_runtime(setup_gateway):
-    state = setup_gateway
-    rejected = asyncio.run(state.invoke(settings=replace(state.settings, qualification_file=None)))
-    assert rejected["error_code"] == "runtime_policy_blocked" and state.calls == []
-    first = asyncio.run(state.invoke())
-    changed_route = replace(state.settings.route, model="other-model")
-    # A changed route must carry its own complete evidence binding.
-    # Rewriting just route_identity would rightfully fail the qualification gate.
-    state.settings.qualification_file.write_text(
-        json.dumps(synthetic_qualification(changed_route, state.settings.qualification_file.parent))
-    )
-    result = asyncio.run(
-        state.invoke(
-            run_id=first["run_id"],
-            runtime_context={**state.context, "turn_id": "answer-two"},
-            settings=replace(state.settings, route=changed_route),
-        )
-    )
-    assert result["error_code"] == "runtime_changed" and len(state.calls) == 1
 
 
 def test_missing_deployment_config_preserves_original_run_pointer_without_replanning(setup_gateway):

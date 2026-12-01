@@ -38,12 +38,13 @@ from app.application.agent_orchestrator.unified_task import task_capabilities
 from app.application.agent_orchestrator.unified_task import (
     task_scope_matches as task_scope_matches,
 )
-from app.domain.task_lifecycle.adapters import canonical_execution_state
+from app.domain.task_lifecycle.adapters import canonical_execution_state, canonicalize
 from app.infrastructure.auth.agent_principal import AgentPrincipal
 from app.infrastructure.xiaox.binding import (
     XiaoxBindingError,
     XiaoxBindingStore,
     canonical_digest,
+    prepare_xiaox_resume,
 )
 from app.utils.json_safe import json_safe
 
@@ -60,6 +61,7 @@ _XIAOX_CONTROL_MESSAGES = {
 }
 _INTERNAL_ERROR_KEYS = frozenset({"error", "exception", "stack_trace", "traceback"})
 _XIAOX_PUBLIC_CONTROL_CODES = {
+    "autonomy_level_denied": "autonomy_level_denied",
     "binding_conflict": "binding_conflict",
     "binding_missing": "binding_missing",
     "budget_exceeded": "budget_exceeded",
@@ -148,6 +150,7 @@ def without_runtime_identity(raw: dict[str, Any]) -> dict[str, Any]:
         "node_outputs",
         "active_skills",
         "tenant_id",
+        "execution_autonomy_level",
         "user_id",
         "actor_id",
         "local_user_id",
@@ -156,6 +159,7 @@ def without_runtime_identity(raw: dict[str, Any]) -> dict[str, Any]:
         "_actor_authorization",
         "_credential_authorization",
         "_tool_approval_scope",
+        "_workbook_write_review",
         "_bulk_preview_scope",
         "_bulk_preview_scopes",
         "mutation_policy",
@@ -456,9 +460,13 @@ def control_xiaox_run(
             # revoke the grant before stopping any already-published child.
             method = orchestrator.pause_run if action == "pause" else orchestrator.cancel_run
             controlled = method(run.run_id, requested_by=principal.user_id)
+            if controlled is not None:
+                sync_execution_terminal_state(controlled)
             store.close(run.run_id, "paused" if action == "pause" else "cancelled")
             for child in _children(store, store.repository.get(run.run_id)):
-                method(child.run_id, requested_by=principal.user_id)
+                controlled_child = method(child.run_id, requested_by=principal.user_id)
+                if controlled_child is not None:
+                    sync_execution_terminal_state(controlled_child)
             if (controlled.metadata.get("xiaox_runtime") or {}).get("calls"):
                 store.receipt_snapshot(run.run_id)
             return JSONResponse(run_response(store.repository.get(run.run_id), principal=principal))
@@ -556,18 +564,26 @@ def control_xiaox_run(
                     "rejected",
                 }:
                     raise XiaoxBindingError("binding_conflict", "原任务状态已变化")
-                parent.status = "running"
-                parent.error = ""
-                parent.metadata["control"] = {
-                    "state": "running",
-                    "requested_by": principal.user_id,
-                    "command_id": command.command_id,
-                }
-                parent.add_event(
-                    "run.resumed", "原 Xiaox 任务恢复", {"command_id": command.command_id}
+                previous_status = parent.status
+                prepare_xiaox_resume(
+                    parent, requested_by=principal.user_id, command_id=command.command_id
                 )
+                if canonicalize("agent", previous_status) == "running":
+                    # Record intent only: enqueue_resume must verify the yielded
+                    # execution and persist its wait before requeueing this run.
+                    parent.status = previous_status
 
-            store.update(run.run_id, resume)
+            try:
+                store.update(
+                    run.run_id,
+                    resume,
+                    retry_failed=action == "retry" and run.status == "failed",
+                )
+            except (XiaoxBindingError, ValueError):
+                store.repository.mark_task_control(
+                    command.command_id, "rejected", applied_at=utc_now_iso()
+                )
+                raise
             # The parent command is the authority to resume its still-reserved
             # paused child through the original frozen-plan transaction.
             from app.fastapi_routes.domains.agent.agent_routes import _control_agent_run

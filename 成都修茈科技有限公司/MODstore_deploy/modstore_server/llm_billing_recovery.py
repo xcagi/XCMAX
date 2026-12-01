@@ -70,6 +70,9 @@ def complete_receipt(
     if locked.state != "settling":
         raise RuntimeError("billable request not settling")
     receipt = dict(receipt)
+    if receipt["operation"] == "responses" and receipt.get("rejection"):
+        ledger.finish(db, locked, receipt)
+        return receipt
     usage = receipt["usage"]
     if receipt["operation"] == "chat":
         receipt["conversation_id"] = save_chat(
@@ -134,10 +137,17 @@ async def recover_receipt(
     is_pat = pat_user_id is not None
     if is_pat and pat_user_id != user_id:
         return None
-    # BYOK Responses have exact provider usage but no platform wallet charge.
-    # The pending receipt was persisted only after the original stream ended.
-    if receipt["operation"] == "responses" and receipt.get("key_source") == "user_override":
-        if receipt.get("billed") is not False or receipt.get("charge_amount") != "0.00":
+    # A persisted terminal BYOK receipt has no platform wallet to read back.
+    # Recover the original receipt, never repeat the provider request.
+    if (
+        receipt["operation"] in {"chat", "responses"}
+        and receipt.get("key_source") == "user_override"
+    ):
+        try:
+            amount = Decimal(str(receipt.get("charge_amount")))
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        if receipt.get("billed") is not False or not amount.is_finite() or amount != 0:
             return None
         if is_pat:
             JavaWalletClient(request=request).validate_pat(authorization)
@@ -149,13 +159,16 @@ async def recover_receipt(
         )
     else:
         hold = await wallet.read_hold(authorization, receipt["hold_no"])
-    if hold is None or hold.get("status") != "settled":
+    rejected = receipt["operation"] == "responses" and bool(receipt.get("rejection"))
+    if hold is None or hold.get("status") != ("released" if rejected else "settled"):
         return None
     if any(
         hold.get(field) != receipt.get(field)
         for field in ("hold_no", "request_id", "provider", "model")
     ):
         return None
+    if rejected:
+        return complete_receipt(db, row, receipt)
     try:
         settled = Decimal(str(hold.get("settled_amount")))
         if not settled.is_finite() or settled != Decimal(str(receipt["charge_amount"])):
@@ -163,3 +176,40 @@ async def recover_receipt(
     except InvalidOperation:
         return None
     return complete_receipt(db, row, receipt)
+
+
+def response_receipt(db: Session, user_id: int, key: str) -> dict[str, Any] | None:
+    """Read only this account's durable Responses terminal; never dispatch a model."""
+    row = (
+        db.query(LlmClientRequest)
+        .filter_by(user_id=user_id, client_request_id=key, state="completed")
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    saved = json.loads(row.done_json or "{}")
+    if saved.get("operation") != "responses" or saved.get("client_request_id") != key:
+        return None
+    if isinstance(rejection := saved.get("rejection"), dict):
+        return {
+            "rejection": {
+                **rejection,
+                **{
+                    field: saved[field]
+                    for field in ("provider", "model", "key_source", "config_revision")
+                },
+            }
+        }
+    response = (saved.get("wire") or {}).get("response")
+    if not isinstance(response, dict) or response.get("status") not in {
+        "completed",
+        "failed",
+        "incomplete",
+    }:
+        return None
+    return {"response": response, "headers": saved.get("headers") or {}}
+
+
+def response_request_state(db: Session, user_id: int, key: str, state: str) -> dict[str, Any]:
+    terminal = response_receipt(db, user_id, key) if state == "completed" else None
+    return {"client_request_id": key, "state": state, **(terminal or {})}

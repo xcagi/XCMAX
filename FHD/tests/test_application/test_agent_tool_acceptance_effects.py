@@ -567,7 +567,7 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
     decision = orchestrator.reject_waiting_step(
         rejected.run_id, rejector="auditor", reason="金额不符"
     )
-    assert decision.status == "failed" and decision.tool_calls == []
+    assert decision.status == "rejected" and decision.tool_calls == []
     assert decision.metadata["approval_decision"]["rejector"] == "auditor"
     assert decision.metadata["approval_decision"]["reason"] == "金额不符"
     assert decision.metadata["approval_decision"]["rejected_at"]
@@ -793,7 +793,7 @@ def test_errors_are_not_reported_as_success(business, local_tools, monkeypatch):
                 "payload": {"customer_name": "EMPTY"},
             },
         ),
-        runtime_context=_ctx(actor, task_id="empty"),
+        runtime_context=_ctx(actor, task_id="empty", idempotency_key="empty-result"),
     )
     assert empty["success"] is False and empty["error_code"] == "empty_business_result"
 

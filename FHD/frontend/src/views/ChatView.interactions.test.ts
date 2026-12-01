@@ -4,6 +4,8 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
+import { XSender } from 'vue-element-plus-x'
+import { chatComposerText, fillChatComposer } from '@/test-stubs/chatComposer'
 import { setRuntimeTenantStorageScopeInput } from '@/utils/tenantStorageScopeRuntime'
 import { invalidateTenantStorageScopeCache } from '@/utils/tenantStorageScope'
 import { writeAiSessionIdToStorage } from '@/utils/chatStorageKeys'
@@ -340,20 +342,15 @@ const ChatHistoryModalStub = defineComponent({
 const ChatInputToolbarStub = defineComponent({
   name: 'ChatInputToolbar',
   props: {
-    proactiveSuggestionsEnabled: { type: Boolean, default: false },
-    ttsEnabled: { type: Boolean, default: false },
     attachmentUploading: { type: Boolean, default: false },
     multimodalPendingCount: { type: Number, default: 0 },
     officeDockingProcessing: { type: Boolean, default: false },
   },
-  emits: ['new-conversation', 'trigger-office-docking', 'attachment-file-change', 'proactive-suggestions-change', 'toggle-tts'],
+  emits: ['trigger-office-docking', 'attachment-file-change'],
   setup(_props, { emit }) {
     return () => h('div', { class: 'input-toolbar' }, [
-      button('stub-new-conversation', '新对话', () => emit('new-conversation')),
       button('stub-office-docking', '办公对接', () => emit('trigger-office-docking')),
       button('stub-excel-change', '上传 Excel', () => emit('attachment-file-change', { target: { files: [] } })),
-      button('stub-proactive-toggle', '主动意识', () => emit('proactive-suggestions-change', true)),
-      button('stub-tts-toggle', '朗读', () => emit('toggle-tts', true)),
     ])
   },
 })
@@ -531,10 +528,10 @@ function fakeDirectoryEntry(children: any[]) {
   }
 }
 
-async function dropFiles(wrapper: VueWrapper, dataTransfer: unknown) {
+async function dropFiles(wrapper: VueWrapper, dataTransfer: unknown, target = '.input-area') {
   const event = new Event('drop', { bubbles: true, cancelable: true })
   Object.defineProperty(event, 'dataTransfer', { value: dataTransfer })
-  wrapper.get('.input-area').element.dispatchEvent(event)
+  wrapper.get(target).element.dispatchEvent(event)
   await flushPromises()
 }
 
@@ -590,7 +587,7 @@ describe('ChatView interactions', () => {
     await flushPromises()
     expect(mockChatViewApi.newConversation).toHaveBeenCalledTimes(1)
     expect(showAppToast).toHaveBeenCalledWith(expect.stringContaining('原授权与审批'), 'info')
-    await wrapper.get('#messageInput').setValue('尚未发送的任务目标')
+    await fillChatComposer(wrapper, '尚未发送的任务目标')
     window.dispatchEvent(new Event('xcagi:workspace-new-task'))
     await flushPromises()
     expect(mockChatViewApi.newConversation).toHaveBeenCalledTimes(1)
@@ -831,7 +828,7 @@ describe('ChatView interactions', () => {
     expect(voiceUi.stopVoiceRecording).toHaveBeenCalledWith(false)
     await button.trigger('touchcancel')
     expect(voiceUi.stopVoiceRecording).toHaveBeenCalledWith(true)
-    expect(wrapper.get('.voice-input-btn').text()).toContain('语音')
+    expect(wrapper.get('.voice-input-btn').attributes('aria-label')).toContain('语音')
   })
 
   it('侧边栏切换视图与打开发货记录派发全局事件', async () => {
@@ -871,13 +868,13 @@ describe('ChatView interactions', () => {
     expect(showHistoryRef.value).toBe(false)
   })
 
-  it('拖入支持的表格文件进入统一上传入口', async () => {
+  it.each(['发货明细.xlsx', '对账单.docx'])('拖入 %s 进入统一上传入口', async (filename) => {
     const wrapper = await mountChatView()
-    const file = new File(['a'], '发货明细.xlsx')
+    const file = new File(['a'], filename)
     await dropFiles(wrapper, { items: [], files: [file] })
     expect(mockChatViewApi.onAttachmentFileChange).toHaveBeenCalledTimes(1)
     const event = mockChatViewApi.onAttachmentFileChange.mock.calls[0][0] as any
-    expect(event.target.files.map((item: File) => item.name)).toEqual(['发货明细.xlsx'])
+    expect(event.target.files.map((item: File) => item.name)).toEqual([filename])
     expect(event.target.value).toBe('')
   })
 
@@ -886,7 +883,16 @@ describe('ChatView interactions', () => {
     await dropFiles(wrapper, { items: [], files: [new File(['a'], 'setup.exe')] })
     expect(mockChatViewApi.onAttachmentFileChange).not.toHaveBeenCalled()
     expect(mockChatViewApi.addAndSaveMessage).toHaveBeenCalledWith(
-      '[附件] 不支持的文件类型，请拖入 Excel、图片、PDF 或包含它们的文件夹', 'ai')
+      '[附件] 不支持的文件类型，请拖入 Excel、Word（.docx）、图片、PDF 或包含它们的文件夹', 'ai')
+  })
+
+  it('直接拖到输入文字区域仍走原附件上传入口', async () => {
+    const wrapper = await mountChatView()
+    const file = new File(['a'], '原附件.xlsx')
+    await dropFiles(wrapper, { items: [], files: [file] }, '#messageInput')
+    expect(mockChatViewApi.onAttachmentFileChange).toHaveBeenCalledTimes(1)
+    expect(mockChatViewApi.onAttachmentFileChange.mock.calls[0][0].target.files).toEqual([file])
+    expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
   })
 
   it('拖入文件夹时递归收集受支持文件', async () => {
@@ -1023,24 +1029,23 @@ describe('ChatView interactions', () => {
     expect(wrapper.get('.sheet-link-bar .sheet-link-btn').classes()).toContain('active')
   })
 
-  it('工具栏按钮触发新对话、办公对接、上传与朗读开关', async () => {
+  it('附件操作保持独立，语音播报图标反映状态并切换播报', async () => {
     const wrapper = await mountChatView()
-    await wrapper.get('.stub-new-conversation').trigger('click')
     await wrapper.get('.stub-office-docking').trigger('click')
     await wrapper.get('.stub-excel-change').trigger('click')
-    await wrapper.get('.stub-tts-toggle').trigger('click')
-    expect(mockChatViewApi.newConversation).toHaveBeenCalled()
+    const toggle = wrapper.get('.chat-speech-controls button')
+    expect(toggle.attributes('aria-pressed')).toBe('false')
+    expect(toggle.get('i').classes()).toContain('speech-icon--muted')
+    await toggle.trigger('click')
+    expect(mockChatViewApi.setTtsEnabled).toHaveBeenCalledWith(true)
+    ttsEnabledRef.value = true
+    await wrapper.vm.$nextTick()
+    expect(toggle.attributes('aria-pressed')).toBe('true')
+    expect(toggle.get('i').classes()).not.toContain('speech-icon--muted')
+    await toggle.trigger('click')
+    expect(mockChatViewApi.setTtsEnabled).toHaveBeenCalledWith(false)
     expect(officeDocking.triggerOfficeDocking).toHaveBeenCalled()
     expect(mockChatViewApi.onAttachmentFileChange).toHaveBeenCalledWith({ target: { files: [] } })
-    expect(mockChatViewApi.setTtsEnabled).toHaveBeenCalledWith(true)
-  })
-
-  it('主动意识开关写入本地偏好', async () => {
-    const wrapper = await mountChatView()
-    await wrapper.get('.stub-proactive-toggle').trigger('click')
-    expect(localStorage.getItem('xcagi_proactive_suggestions')).toBe('1')
-    const toolbar = wrapper.findComponent({ name: 'ChatInputToolbar' })
-    expect(toolbar.props('proactiveSuggestionsEnabled')).toBe(true)
   })
 
   it('办公文件复核面板可切换入库目标、选择模板、提交与关闭', async () => {
@@ -1102,9 +1107,10 @@ describe('ChatView interactions', () => {
     await flushPromises()
     expect((wrapper.vm as any).messageInput).toBe('查库存')
     expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
-    const textarea = document.getElementById('messageInput') as HTMLTextAreaElement
-    expect(document.activeElement).toBe(textarea)
-    expect(textarea.selectionStart).toBe('查库存'.length)
+    const input = document.getElementById('messageInput') as HTMLElement
+    expect(document.activeElement).toBe(input)
+    expect(document.getSelection()?.focusOffset).toBe('查库存'.length)
+    expect(input.contains(document.getSelection()?.focusNode ?? null)).toBe(true)
   })
 
   it('语音反馈文本覆盖编辑状态并标记错误', async () => {
@@ -1119,14 +1125,14 @@ describe('ChatView interactions', () => {
     isLoadingRef.value = true
     const wrapper = await mountChatView()
     expect(wrapper.get('#chat-composer-status').text()).toContain('可停止回复或发送纠正')
-    expect(wrapper.get('#sendMessageBtn').text()).toBe('发送纠正')
+    expect(wrapper.get('#sendMessageBtn').attributes('aria-label')).toBe('发送纠正')
     await wrapper.get('[data-testid="stop-reply"]').trigger('click')
     expect(mockChatViewApi.stopReply).toHaveBeenCalled()
   })
 
   it('拖动任务面板分隔条与重置会走布局逻辑', async () => {
     const wrapper = await mountChatView()
-    expect(wrapper.get('.chat-container').attributes('style')).toContain('--chat-right-pane-width')
+    expect(wrapper.get('#view-chat').attributes('style')).toContain('--chat-right-pane-width')
     await wrapper.get('.stub-resize-start').trigger('click')
     await wrapper.get('.stub-resize-reset').trigger('click')
     expect(wrapper.get('.chat-pane-handle-slot').exists()).toBe(true)
@@ -1191,7 +1197,7 @@ describe('ChatView interactions', () => {
     await host.__VUE_CHAT_SEND__('通过宿主发送')
     expect(mockChatViewApi.sendMessage).toHaveBeenCalledWith('通过宿主发送')
     expect(host.__VUE_CHAT_FILL__('填充到输入框')).toBe(true)
-    expect((document.getElementById('messageInput') as HTMLTextAreaElement).value).toBe('填充到输入框')
+    expect(chatComposerText(document.getElementById('messageInput')!)).toBe('填充到输入框')
     expect(await host.__VUE_CHAT_SEND__('   ')).toBe(false)
   })
 
@@ -1205,7 +1211,7 @@ describe('ChatView interactions', () => {
   it('输入法确认与 Shift+Enter 不触发发送或阻止默认行为', async () => {
     const wrapper = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('正在输入中文')
+    await fillChatComposer(wrapper, '正在输入中文')
     for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }]) {
       const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })
       if ('keyCode' in init) Object.defineProperty(event, 'keyCode', { configurable: true, value: 229 })
@@ -1220,7 +1226,7 @@ describe('ChatView interactions', () => {
   it('输入法结束组合输入后紧随的回车仍不会误发送', async () => {
     const wrapper = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('候选词已确认')
+    await fillChatComposer(wrapper, '候选词已确认')
     input.element.dispatchEvent(new Event('compositionstart', { bubbles: true }))
     const candidate = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
     input.element.dispatchEvent(candidate)
@@ -1234,11 +1240,55 @@ describe('ChatView interactions', () => {
     expect((wrapper.vm as any).messageInput).toBe('候选词已确认')
   })
 
-  it('回车发送与输入内容联动', async () => {
+  it.each([false, true])('Tab 保留浏览器原焦点导航（shiftKey=%s）', async (shiftKey) => {
     const wrapper = await mountChatView()
-    await wrapper.get('#messageInput').setValue('补发这批订单')
+    await fillChatComposer(wrapper, '保留草稿')
+    const input = wrapper.get('#messageInput')
+    const key = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })
+    input.element.dispatchEvent(key)
+    expect(key.defaultPrevented).toBe(false)
+    expect((wrapper.vm as any).messageInput).toBe('保留草稿')
+    expect(chatComposerText(input.element)).toBe('保留草稿')
+    expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('Shift+Enter 用原编辑器保留精确换行', async () => {
+    const wrapper = await mountChatView()
+    await fillChatComposer(wrapper, '第一行')
+    const input = wrapper.get('#messageInput')
+    const key = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
+    input.element.dispatchEvent(key)
+    expect(key.defaultPrevented).toBe(false)
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    const changed = new Promise<void>(resolve => sender.bus.on('line-break-test', wrapper.getComponent(XSender).vm.getPlugin().EventSet.EVENT_COMMON_CHANGE, resolve))
+    const before = new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true })
+    input.element.dispatchEvent(before)
+    await changed
+    expect(before.defaultPrevented).toBe(true)
+    expect(chatComposerText(input.element)).toBe('第一行\n')
+    expect((wrapper.vm as any).messageInput).toBe('第一行\n')
+    expect(mockChatViewApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('输入后立即回车仍发送最新原文并清空原草稿', async () => {
+    const wrapper = await mountChatView()
+    await fillChatComposer(wrapper, '旧内容')
+    const input = wrapper.get('#messageInput')
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    sender.getCurrentNode().node.textContent = '最新输入'
+    input.element.dispatchEvent(new InputEvent('input', { bubbles: true, data: '入' }))
+    input.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(mockChatViewApi.sendMessage).toHaveBeenCalledWith('最新输入')
+    expect((wrapper.vm as any).messageInput).toBe('')
+    expect(chatComposerText(input.element)).toBe('')
+  })
+
+  it('Sender 提交与输入内容联动', async () => {
+    const wrapper = await mountChatView()
+    await fillChatComposer(wrapper, '补发这批订单')
     expect(wrapper.get('#sendMessageBtn').attributes('disabled')).toBeUndefined()
-    await wrapper.get('#messageInput').trigger('keydown', { key: 'Enter', shiftKey: false })
+    wrapper.getComponent(XSender).vm.$emit('submit')
     await flushPromises()
     expect(mockChatViewApi.sendMessage).toHaveBeenCalledWith('补发这批订单')
     expect((wrapper.vm as any).messageInput).toBe('')

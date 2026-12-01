@@ -87,7 +87,7 @@ export function readRegular(filename) {
   return readFileSync(filename)
 }
 
-export function verifyArtifacts(directory, total, expectedIdentity, expectedFiles, expectedVersion, configSha) {
+export function verifyArtifacts(directory, total, expectedIdentity, expectedFiles, expectedVersion, configSha, scopeSha = null) {
   assert(Number.isInteger(total) && total > 0, 'Invalid shard total')
   const directories = readdirSync(directory)
   assert.equal(directories.length, total, 'Missing or extra shard artifact')
@@ -101,6 +101,7 @@ export function verifyArtifacts(directory, total, expectedIdentity, expectedFile
     for (const key of IDENTITY_KEYS) assert.equal(manifest[key], expectedIdentity[key], `Foreign ${key}`)
     assert.equal(manifest.vitest_version, expectedVersion, 'Foreign Vitest version')
     assert.equal(manifest.config_sha256, configSha, 'Foreign coverage/test configuration')
+    assert.equal(manifest.scope_sha256 ?? null, scopeSha, 'Foreign PR test scope')
     assert.equal(manifest.total, total, 'Foreign shard total')
     assert(Number.isInteger(manifest.index) && manifest.index >= 1 && manifest.index <= total, 'Invalid shard index')
     assert(!indices.has(manifest.index), 'Duplicate shard index')

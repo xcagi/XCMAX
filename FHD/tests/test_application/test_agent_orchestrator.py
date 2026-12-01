@@ -23,6 +23,13 @@ def _isolated_agent_usage_ledger(tmp_path, monkeypatch):
         "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
         lambda *_args: (None, None),
     )
+    # Synthetic actors have no live account catalogue. Preserve the exact
+    # registered schemas at this mocked-dispatch boundary; real scoped schema
+    # and revocation checks remain in test_approval_scope_binding.
+    monkeypatch.setattr(
+        "app.application.capability_catalog.authorized_tool_specs",
+        lambda _context, *, include_aiopen=False, specs=None: specs or {},
+    )
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "model_usage_ledger.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     monkeypatch.delenv("MODEL_USAGE_WALLET_REQUIRED", raising=False)
@@ -188,7 +195,10 @@ def test_agent_tool_executor_restores_durable_purchase_tenant_scope():
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
         side_effect=_execute,
     ) as mock_execute:
-        result = AgentToolExecutor().execute(step, runtime_context={"tenant_id": "7"})
+        result = AgentToolExecutor().execute(
+            step,
+            runtime_context={"tenant_id": "7", "idempotency_key": f"purchase:{step.step_id}"},
+        )
 
     assert result["success"] is True
     assert observed_tenant_ids == [7]
@@ -240,7 +250,13 @@ def test_inventory_tool_restores_and_validates_runtime_tenant(tenant_id):
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", side_effect=execute
     ):
-        result = AgentToolExecutor().execute(step, runtime_context={"tenant_id": tenant_id})
+        result = AgentToolExecutor().execute(
+            step,
+            runtime_context={
+                "tenant_id": tenant_id,
+                "idempotency_key": f"inventory:{step.step_id}",
+            },
+        )
     valid = tenant_id in (7, "7")
     assert result["success"] is valid
     assert seen == ([7] if valid else [])
@@ -484,7 +500,10 @@ def test_agent_orchestrator_ignores_continue_for_non_waiting_step():
     ):
         orchestrator = AgentOrchestrator(repository=repo)
         waiting = orchestrator.start_run_from_plan(
-            plan=_business_plan(write=True), user_id="u1", message="请把客户 星光贸易 写入数据库"
+            plan=_business_plan(write=True),
+            user_id="u1",
+            message="请把客户 星光贸易 写入数据库",
+            auto_execute=False,
         )
         waiting.status = "running"
         waiting.steps[0].status = "pending"

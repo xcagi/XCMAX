@@ -1,7 +1,7 @@
-"""独立 Excel 质检：核对计划、保护区、统计、公式、追溯及结构。
+"""独立读取 Excel 产物并核对计划、保护区、规则和原模板。
 
-只读取 plan/rules/write_report 和 XLSX，不导入映射员或写入员代码。
-缺少核验输入时明确跳过或警告；失败优先于警告，问责路由见 _BLAME。
+质检不依赖写入员或映射员实现，缺少输入的检查应说明原因。
+报告章节和问责路由见员工包 README。
 """
 
 from __future__ import annotations
@@ -10,12 +10,23 @@ import hashlib
 import json
 import re
 from datetime import date, datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .chart_integrity import check_inserted_charts
+from openpyxl.cell.cell import get_time_format
+from openpyxl.styles.numbers import is_date_format
+from openpyxl.utils.cell import column_index_from_string, range_boundaries
+
+from app.mod_sdk.workbook_controls import (
+    WORKBOOK_STRUCTURAL_PHASES,
+)
+
+from .chart_integrity import _chart_title_text as _chart_title_text
+from .chart_integrity import _check_native_chart, check_inserted_charts
 from .conditional_formats import check_inserted_conditionals
 from .geometry_preservation import check_preserved_geometry, check_printer_settings
+from .insertion_integrity import check_inserted_rows
 from .plan_coordinates import (
     affected_reserved_names as _affected_reserved_names,
 )
@@ -65,15 +76,27 @@ from .plan_coordinates import (
     unsafe_named_control_order as _unsafe_named_control_order,
 )
 from .preservation import StyleProjection, check_preserved_cells, declared_merges
-from .styles import check_cell_styles as _check_cell_styles
+from .styles import _check_cell_styles
 from .styles import style_signature as _style_signature
-from .table_integrity import check_inserted_tables
-from .three_dimensional import check_three_dimensional_references
+from .table_integrity import _check_native_table
 
 _MAX_SAMPLES = 8
 _NUM_TOL = 1e-6
 
 _REF_ERR_RE = re.compile(r"#REF!")
+_SHEET_REF_RE = re.compile(r"(?:'([^']+)'|([A-Za-z0-9\u4e00-\u9fff_]+))!")
+_RANGE_RE = re.compile(r"^(?:'?([^'!]+)'?!)?([A-Z]{1,3})?(\d+)?(?::([A-Z]{1,3})?(\d+)?)?$")
+_CellTarget = tuple[str, int, int]
+_CellExpectations = dict[_CellTarget, tuple[str, Any]]
+_ClearedArea = tuple[str, int, int, int, int]
+_FORMULA_EXPECTATIONS = {"formula_writes", "table_formula"}
+
+
+def _ref_to_tuple(ref: str) -> Tuple[int, int]:
+    m = re.match(r"^([A-Z]{1,3})(\d+)$", ref.strip().upper())
+    if not m:
+        raise ValueError(f"非法单元格引用：{ref!r}")
+    return int(m.group(2)), column_index_from_string(m.group(1))
 
 
 def canonical_rules_sha256(rules: Dict[str, Any]) -> str:
@@ -165,76 +188,27 @@ def _values_match(planned: Any, actual: Any) -> bool:
     return str(planned) == str(actual) if planned is not None else actual is None
 
 
+# ---------------------------------------------------------------------------
 # 六节检查
+# ---------------------------------------------------------------------------
 
 
-_STRUCTURAL_PHASES = {"insert_rows", "merge_cells", "set_row_height", "freeze_panes"}
+def _row_insertion(phase: dict) -> tuple[str, int, int]:
+    sheet, row, count = (
+        str(phase["sheet"]).strip().strip("'"),
+        int(phase["row"]),
+        int(phase["count"]),
+    )
+    if not (1 <= row <= 1_048_576 and 1 <= count <= min(10000, 1_048_577 - row)):
+        raise ValueError("插入行的范围超出 Excel 行上限")
+    return sheet, row, count
 
 
-def _check_validations(wb, template_wb, plan, finding):
-    from collections import Counter
-
-    from openpyxl.worksheet.datavalidation import DataValidation
-    from openpyxl.xml.functions import tostring
-
-    for ws in wb.worksheets:
-        original = template_wb[ws.title] if ws.title in template_wb.sheetnames else None
-        validations = list(original.data_validations.dataValidation) if original is not None else []
-        for phase in _plan_phases(plan):
-            for target, row, count in _insertions({"phases": [phase]}):
-                for item in validations:
-                    if target.casefold() == ws.title.casefold() and any(
-                        row <= area.max_row for area in item.sqref.ranges
-                    ):
-                        label = "下拉验证" if item.type == "list" else "数据验证"
-                        finding.fail(
-                            f"既有{label}的应用范围受插行影响，暂不支持迁移",
-                            sheet=ws.title,
-                            range=str(item.sqref),
-                        )
-                    for value in (item.formula1, item.formula2):
-                        if value is None:
-                            continue
-                        formula = str(value)
-                        formula = formula if formula.startswith("=") else "=" + formula
-                        if (
-                            _shift_formula_rows(formula, ws.title, [(target, row, count)])
-                            != formula
-                        ):
-                            finding.fail(
-                                "既有数据验证的公式引用受插行影响，暂不支持迁移",
-                                sheet=ws.title,
-                                range=str(item.sqref),
-                            )
-            if phase.get("phase") == "data_validation" and phase.get("sheet") == ws.title:
-                try:
-                    if phase["rule"] == "list":
-                        options = {"formula1": phase["name"]}
-                    elif phase["rule"] == "whole":
-                        if phase["minimum"] > phase["maximum"]:
-                            raise ValueError("整数验证下限不得大于上限")
-                        options = {
-                            "operator": "between",
-                            "formula1": str(phase["minimum"]),
-                            "formula2": str(phase["maximum"]),
-                        }
-                    else:
-                        raise ValueError("未知数据验证规则")
-                    item = DataValidation(
-                        type=phase["rule"],
-                        showErrorMessage=True,
-                        errorStyle="stop",
-                        error=phase["error"],
-                        **options,
-                    )
-                    item.add(str(phase["range"]).upper().replace("$", ""))
-                    validations.append(item)
-                except (KeyError, TypeError, ValueError) as exc:
-                    finding.fail("声明的数据验证元数据无法核验", sheet=ws.title, reason=str(exc))
-        expected = Counter(tostring(item.to_tree()) for item in validations)
-        actual = Counter(tostring(item.to_tree()) for item in ws.data_validations.dataValidation)
-        if actual != expected:
-            finding.fail("既有数据验证元数据改变、缺失或出现未声明追加", sheet=ws.title)
+def _in_ranges(ranges, sheet: str, row: int, col: int) -> bool:
+    return any(
+        (not name or name == sheet) and top <= row <= bottom and left <= col <= right
+        for name, top, left, bottom, right in ranges
+    )
 
 
 def _check_defined_names(wb, template_wb, plan, finding):
@@ -349,17 +323,14 @@ def _check_original_content(wb, plan, template_wb, planned_targets, f, projectio
     return checked
 
 
-def _check_structural(wb, plan, template_wb, planned_targets, f) -> int:
-    from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+def _check_structural(wb, plan, template_wb, planned_targets, cleared, f) -> int:
+    from openpyxl.utils.cell import column_index_from_string, range_boundaries
 
     checked = 0
-    checked_insertions = False
-    final_geometry = set()
-    phases = _plan_phases(plan)
-    for index in reversed(range(len(phases))):
-        ph = phases[index]
+    insertions: list[tuple[str, int, int]] = []
+    for index, ph in enumerate(_plan_phases(plan)):
         kind = str(ph.get("phase"))
-        if kind not in _STRUCTURAL_PHASES:
+        if kind not in WORKBOOK_STRUCTURAL_PHASES:
             continue
         checked += 1
         sheet = str(ph.get("sheet") or "").strip().strip("'")
@@ -368,14 +339,13 @@ def _check_structural(wb, plan, template_wb, planned_targets, f) -> int:
             continue
         ws = wb[sheet]
         try:
-            if kind == "insert_rows":
-                row, count = int(ph.get("row")), int(ph.get("count"))
-                if row < 1 or count < 1:
-                    raise ValueError("插行位置与数量必须为正数")
-                if not checked_insertions:
-                    if template_wb is None:
-                        f.warn("未提供原模板，插入行后的数据与公式迁移无法独立核验")
-                    checked_insertions = True
+            if kind == "create_sheet":
+                if template_wb is None:
+                    f.fail("缺少原模板，无法核验新增工作表", sheet=sheet)
+                elif sheet.casefold() in {name.casefold() for name in template_wb.sheetnames}:
+                    f.fail("计划新增的工作表已存在于原模板", sheet=sheet)
+            elif kind == "insert_rows":
+                insertions.append(_row_insertion(ph))
             elif kind == "merge_cells":
                 left, top, right, bottom = range_boundaries(str(ph.get("range")).upper())
                 later = tuple(_insertions(plan, index + 1))
@@ -401,6 +371,15 @@ def _check_structural(wb, plan, template_wb, planned_targets, f) -> int:
                         planned=str(ph.get("height")),
                         actual=str(height),
                     )
+            elif kind == "set_column_width":
+                column = column_index_from_string(ph["column"].upper())
+                dimensions = [d for d in ws.column_dimensions.values() if d.min <= column <= d.max]
+                if (
+                    len(dimensions) != 1
+                    or dimensions[0].bestFit
+                    or (abs(dimensions[0].width - float(ph["width"])) > _NUM_TOL)
+                ):
+                    f.fail("列宽与计划不符", sheet=sheet, column=ph["column"], planned=ph["width"])
             else:
                 ref = str(ph.get("ref") or "").strip().upper()
                 coordinate_to_tuple(ref)
@@ -416,119 +395,217 @@ def _check_structural(wb, plan, template_wb, planned_targets, f) -> int:
                     )
         except (TypeError, ValueError, KeyError) as exc:
             f.fail(f"{kind} 计划无法核验：{exc}", sheet=sheet)
+    if insertions:
+        try:
+            check_inserted_rows(wb, plan, template_wb, planned_targets, f, _values_match)
+        except (TypeError, ValueError, KeyError) as exc:
+            f.fail(f"insert_rows 计划无法核验：{exc}")
+    return checked
+
+
+def _move_expected_rows(
+    cells: _CellExpectations,
+    formats: dict[_CellTarget, str],
+    cleared: list[_ClearedArea],
+    sheet: str,
+    row: int,
+    count: int,
+) -> None:
+    # A formula can refer to the inserted sheet from an unmoved or protected cell.
+    for target, (kind, value) in cells.items():
+        if kind != "s" and isinstance(value, str) and value.startswith("="):
+            cells[target] = kind, _shift_formula_rows(value, target[0], [(sheet, row, count)])
+    moved = [
+        target for target in set(cells) | set(formats) if target[0] == sheet and target[1] >= row
+    ]
+    for target in sorted(moved, reverse=True):
+        dest = (sheet, target[1] + count, target[2])
+        if target in cells:
+            cells[dest] = cells.pop(target)
+        if target in formats:
+            formats[dest] = formats.pop(target)
+    for index, (name, top, left, bottom, right) in enumerate(cleared):
+        if name == sheet and bottom >= row:
+            cleared[index] = (
+                sheet,
+                top + count if top >= row else top,
+                left,
+                bottom + count,
+                right,
+            )
+
+
+def _check_final_cells(
+    wb, cells: _CellExpectations, formats: dict[_CellTarget, str], f: _Finding
+) -> int:
+    checked = 0
+    for (sheet, row, col), (kind, expected) in cells.items():
+        if sheet not in wb.sheetnames:
+            f.fail(f"计划写入的 sheet 不在输出中：{sheet!r}", row=row, col=col)
+            continue
+        cell = wb[sheet].cell(row, col)
+        checked += 1
+        if kind in _FORMULA_EXPECTATIONS:
+            if cell.data_type != "f" or cell.value != expected:
+                detail = (
+                    "表格计算列或合计公式与计划不符"
+                    if kind == "table_formula"
+                    else "公式与计划不符"
+                )
+                f.fail(
+                    detail,
+                    sheet=sheet,
+                    row=row,
+                    col=col,
+                    planned=str(expected)[:80],
+                    actual=str(cell.value)[:80],
+                )
+        elif not _values_match(expected, cell.value):
+            f.fail(
+                "格值与计划不符",
+                sheet=sheet,
+                row=row,
+                col=col,
+                planned=str(expected),
+                actual=str(cell.value),
+            )
+    for (sheet, row, col), expected in formats.items():
+        if sheet in wb.sheetnames:
+            actual = wb[sheet].cell(row, col).number_format
+            if actual != expected:
+                f.warn(
+                    "number_format 与计划不符",
+                    sheet=sheet,
+                    row=row,
+                    col=col,
+                    planned=expected,
+                    actual=actual,
+                )
     return checked
 
 
 def _check_conformance(
     wb, plan: Dict[str, Any], write_report: Optional[Dict[str, Any]], template_wb=None
 ) -> _Finding:
-    f = _Finding("conformance")
-    cell_writes = _final_writes(plan, "cell_writes")
-    formula_writes = _final_writes(plan, "formula_writes")
-    planned_targets: set[Tuple[str, int, int]] = set()
-
-    checked = 0
-    for kind, writes in (("cell_writes", cell_writes), ("formula_writes", formula_writes)):
-        formula = kind == "formula_writes"
-        for w in writes:
-            try:
-                sheet, row, col = _target(w)
-            except (TypeError, ValueError, KeyError) as exc:
-                f.fail(f"计划 {kind} 条目非法：{exc}", write=w)
-                continue
-            planned_targets.add((sheet, row, col))
-            location = {"sheet": sheet, "row": row, "col": col}
-            if sheet not in wb.sheetnames:
-                noun = "公式" if formula else "写入"
-                f.fail(f"计划{noun}的 sheet 不在输出中：{sheet!r}", row=row, col=col)
-                continue
-            cell = wb[sheet].cell(row, col)
-            actual, raw = cell.value, w.get("formula" if formula else "value")
-            planned = raw if formula else _coerce_planned(raw, str(w.get("value_type") or ""))
-            matches = str(actual) == str(planned) if formula else _values_match(planned, actual)
-            checked += 1
-            if not matches:
-                detail, limit = ("公式与计划不符", 80) if formula else ("格值与计划不符", None)
-                f.fail(detail, **location, planned=str(raw)[:limit], actual=str(actual)[:limit])
-            nf = w.get("number_format")
-            if nf and cell.number_format != str(nf):
-                f.fail(
-                    "number_format 与计划不符",
-                    **location,
-                    planned=str(nf),
-                    actual=str(cell.number_format),
-                )
-
     from app.mod_sdk.workbook_controls import (
         WORKBOOK_CONTROL_PHASES,
         WORKBOOK_NATIVE_PHASES,
         control_matches,
     )
-    from app.mod_sdk.workbook_qc_objects import check_native_chart, check_native_table
 
-    native_checked = 0
-    for ph in _plan_phases(plan):
-        kind = ph.get("phase")
-        if kind not in WORKBOOK_NATIVE_PHASES:
-            continue
-        native_checked += 1
-        try:
-            ws = wb[ph["sheet"]]
-            if ws not in wb.worksheets:
-                raise ValueError("目标不是工作表")
-            if kind in WORKBOOK_CONTROL_PHASES:
-                if not control_matches(wb, ph):
-                    f.fail("工作表控制规则与计划不符", phase=kind, sheet=ws.title)
-            elif kind == "create_table":
-                check_native_table(ws, ph, f, planned_targets)
-            elif template_wb is not None and ws.title.casefold() in {
-                name.casefold() for name in template_wb.sheetnames
-            }:
-                f.fail("图表未放在新工作表", sheet=ws.title)
-            else:
-                check_native_chart(wb, ws, ph, f)
-        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-            f.fail("工作簿原生对象缺失或无法核验", phase=kind, sheet=ph.get("sheet"))
+    f = _Finding("conformance")
+    # Sheet operations can replace a value without replacing its number format.
+    # Track both obligations until the ordered plan reaches the saved workbook.
+    cells: _CellExpectations = {}
+    formats: dict[_CellTarget, str] = {}
+    cleared: list[_ClearedArea] = []
+    planned = {"cell_writes": 0, "formula_writes": 0}
+    native_checked = styled_checked = 0
 
-    residues = 0
-    for sheet, min_row, min_col, max_row, max_col, _ in _declared_ranges(
-        plan, "clear_ranges", wb, f
-    ):
-        ws = wb[sheet]
-        for r in range(min_row, min(max_row, ws.max_row or max_row) + 1):
-            for c in range(min_col, max_col + 1):
-                if (sheet, r, c) in planned_targets:
+    for index, phase in enumerate(_plan_phases(plan)):
+        kind = str(phase.get("phase"))
+        if kind in planned:
+            for write in phase.get("writes") or []:
+                if not isinstance(write, dict):
                     continue
-                if ws.cell(r, c).value is not None:
+                planned[kind] += 1
+                try:
+                    target = _target(write)
+                except (TypeError, ValueError, KeyError) as exc:
+                    f.fail(f"计划 {kind} 条目非法：{exc}", write=write)
+                    continue
+                value = (
+                    str(write.get("formula") or "").strip()
+                    if kind == "formula_writes"
+                    else _coerce_planned(write.get("value"), str(write.get("value_type") or ""))
+                )
+                cells[target] = kind, value
+                if number_format := write.get("number_format"):
+                    formats[target] = str(number_format)
+                elif (
+                    isinstance(value, date)
+                    and target in formats
+                    and not is_date_format(formats[target])
+                ):
+                    formats[target] = get_time_format(type(value))
+        elif kind == "clear_ranges":
+            for token in phase.get("ranges") or []:
+                text = str(token)
+                sheet = text.split("!", maxsplit=1)[0].strip("'") if "!" in text else ""
+                if sheet and sheet not in wb.sheetnames:
+                    f.warn(f"clear 范围 sheet 不在输出中：{sheet!r}")
+                    continue
+                ws = wb[sheet] if sheet else wb.active
+                try:
+                    _, top, left, bottom, right = _range_bounds(ws, token)
+                except ValueError:
+                    f.warn(f"clear 范围无法解析：{token!r}")
+                    continue
+                area = (ws.title, top, left, bottom, right)
+                cleared.append(area)
+                for target in list(cells):
+                    if _in_ranges((area,), *target):
+                        del cells[target]
+        elif kind == "cell_styles":
+            styled_checked += _check_cell_styles(
+                wb, phase, formats, f, tuple(_insertions(plan, index + 1))
+            )
+        elif kind == "insert_rows":
+            try:
+                _move_expected_rows(cells, formats, cleared, *_row_insertion(phase))
+            except (TypeError, ValueError, KeyError) as exc:
+                f.fail(f"插入行后的计划引用无法核验：{exc}", sheet=phase.get("sheet"))
+        elif kind == "retain_sheets":
+            wanted = [str(name) for name in (phase.get("names") or [])]
+            extra = [name for name in wb.sheetnames if name not in wanted]
+            if extra:
+                f.fail(f"retain_sheets 后仍存在多余 sheet：{extra}")
+        elif kind in WORKBOOK_NATIVE_PHASES:
+            native_checked += 1
+            try:
+                ws = wb[phase["sheet"]]
+                if ws not in wb.worksheets:
+                    raise ValueError("目标不是工作表")
+                if kind in WORKBOOK_CONTROL_PHASES:
+                    if not control_matches(wb, phase):
+                        f.fail("工作表控制规则与计划不符", phase=kind, sheet=ws.title)
+                elif kind == "create_table":
+                    _check_native_table(ws, phase, f, cells, formats)
+                elif template_wb is not None and ws.title.casefold() in {
+                    name.casefold() for name in template_wb.sheetnames
+                }:
+                    f.fail("图表未放在新工作表", sheet=ws.title)
+                else:
+                    _check_native_chart(wb, ws, phase, f)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                f.fail("工作簿原生对象缺失或无法核验", phase=kind, sheet=phase.get("sheet"))
+
+    checked = _check_final_cells(wb, cells, formats, f)
+    residues = 0
+    for sheet, top, left, bottom, right in cleared:
+        ws = wb[sheet]
+        for row in range(top, min(bottom, ws.max_row or bottom) + 1):
+            for col in range(left, right + 1):
+                cell = ws.cell(row, col)
+                if (sheet, row, col) not in cells and cell.value is not None:
                     residues += 1
                     if residues <= _MAX_SAMPLES:
                         f.fail(
                             "clear 范围内存在计划外残值",
                             sheet=sheet,
-                            row=r,
-                            col=c,
-                            actual=str(ws.cell(r, c).value)[:40],
+                            row=row,
+                            col=col,
+                            actual=str(cell.value)[:40],
                         )
-
-    for ph in _plan_phases(plan):
-        if str(ph.get("phase")) == "retain_sheets":
-            wanted = [str(n) for n in (ph.get("names") or [])]
-            extra = [n for n in wb.sheetnames if n not in wanted]
-            if extra:
-                f.fail(f"retain_sheets 后仍存在多余 sheet：{extra}")
 
     projection = (
         StyleProjection(wb, template_wb, plan, _coerce_planned) if template_wb is not None else None
     )
-    styled_checked = _check_cell_styles(wb, plan, f, projection)
-    structural_checked = _check_structural(wb, plan, template_wb, planned_targets, f)
-    original_checked = _check_original_content(
-        wb, plan, template_wb, planned_targets, f, projection
-    )
-
+    structural_checked = _check_structural(wb, plan, template_wb, cells, cleared, f)
+    original_checked = _check_original_content(wb, plan, template_wb, set(cells), f, projection)
     f.stats = {
-        "cell_writes_planned": len(cell_writes),
-        "formula_writes_planned": len(formula_writes),
+        "cell_writes_planned": planned["cell_writes"],
+        "formula_writes_planned": planned["formula_writes"],
         "cells_checked": checked,
         "style_cells_checked": styled_checked,
         "clear_residues": residues,
@@ -541,9 +618,9 @@ def _check_conformance(
         f.stats["structural_phases_checked"] = structural_checked
     if write_report:
         rep_cells = write_report.get("cells_written")
-        if rep_cells is not None and int(rep_cells) != len(cell_writes):
+        if rep_cells is not None and int(rep_cells) != planned["cell_writes"]:
             f.warn(
-                f"write_report 自述 cells_written={rep_cells} 与计划条数 {len(cell_writes)} 不符"
+                f"write_report 自述 cells_written={rep_cells} 与计划条数 {planned['cell_writes']} 不符"
             )
         if write_report.get("violations"):
             f.warn(
@@ -562,42 +639,85 @@ def _check_protection(wb, plan: Dict[str, Any], template_wb) -> _Finding:
     if template_wb is None:
         f.skip("未提供原模板，无法对照保护区（建议 payload.template_path 传入）")
         return f
+    try:
+        insertions = [
+            _row_insertion(phase)
+            for phase in _plan_phases(plan)
+            if phase.get("phase") == "insert_rows"
+        ]
+    except (TypeError, ValueError, KeyError) as exc:
+        f.fail(f"插入行后的保护区无法核验：{exc}")
+        return f
     diffs = 0
-    insertions = tuple(_insertions(plan))
     for token in tokens:
-        sheet = str(token).split("!")[0].strip("'") if "!" in str(token) else ""
+        name, _, bounds = token.strip().partition("!")
+        sheet = name.strip().strip("'")
         if not sheet or sheet not in wb.sheetnames or sheet not in template_wb.sheetnames:
             f.warn(f"保护区 sheet 无法对照：{token!r}")
             continue
         ws_out, ws_tpl = wb[sheet], template_wb[sheet]
         try:
-            _, min_row, min_col, max_row, max_col = _range_bounds(ws_tpl, token)
+            c1, r1, c2, r2 = range_boundaries(bounds.strip())
         except ValueError:
             f.warn(f"保护区范围无法解析：{token!r}")
             continue
-        max_row = min(max_row, max(ws_tpl.max_row or 1, ws_out.max_row or 1))
-        first, last = _moved_row(sheet, min_row, insertions), _moved_row(sheet, max_row, insertions)
-        for target_row in range(first, last + 1):
-            r = _original_row(sheet, target_row, insertions)
-            for c in range(min_col, max_col + 1):
-                original = ws_tpl.cell(r, c) if r is not None else None
-                actual = ws_out.cell(target_row, c)
-                tpl_v, out_v = original.value if original is not None else None, actual.value
-                if isinstance(tpl_v, str) and tpl_v.startswith("="):
-                    tpl_v = _shift_formula_rows(tpl_v, sheet, insertions)
-                if str(tpl_v) != str(out_v) or (
-                    original is not None and _style_signature(original) != _style_signature(actual)
-                ):
-                    diffs += 1
-                    if diffs <= _MAX_SAMPLES:
-                        f.fail(
-                            "保护区格与原模板不一致",
-                            sheet=sheet,
-                            row=target_row,
-                            col=c,
-                            template=str(tpl_v)[:40],
-                            actual=str(out_v)[:40],
-                        )
+        ranges = [(sheet, r1 or 1, c1 or 1, r2 or 1_048_576, c2 or 16_384)]
+
+        def values(ws) -> _CellExpectations:
+            _, top, left, bottom, right = ranges[0]
+            return {
+                (sheet, row, col): (cell.data_type, cell.value)
+                for (row, col), cell in ws._cells.items()
+                if top <= row <= bottom and left <= col <= right and cell.value is not None
+            }
+
+        # Reuse ordered coordinate translation for protected values and the full
+        # zone, so new cells inserted inside a protected range remain blank.
+        expected = values(ws_tpl)
+        _, top, left, bottom, right = ranges[0]
+        expected_styles = {
+            (sheet, _moved_row(sheet, row, insertions), col): _style_signature(cell)
+            for (row, col), cell in ws_tpl._cells.items()
+            if top <= row <= bottom
+            and left <= col <= right
+            and (cell.value is not None or cell.has_style)
+        }
+        try:
+            for insertion in insertions:
+                _move_expected_rows(expected, {}, ranges, *insertion)
+        except ValueError as exc:
+            f.fail(f"插入行后的保护区无法核验：{exc}", sheet=sheet)
+            continue
+        actual = values(ws_out)
+        _, top, left, bottom, right = ranges[0]
+        actual_styles = {
+            (sheet, row, col): _style_signature(cell)
+            for (row, col), cell in ws_out._cells.items()
+            if top <= row <= bottom
+            and left <= col <= right
+            and (cell.value is not None or cell.has_style)
+        }
+        for target in sorted(
+            set(expected) | set(actual) | set(expected_styles) | set(actual_styles)
+        ):
+            old_type, old = expected.get(target, ("blank", None))
+            new_type, new = actual.get(target, ("blank", None))
+            if (
+                old_type == new_type
+                and old_type == "f"
+                and type(old) is type(new)
+                and not isinstance(old, str)
+            ):
+                old, new = vars(old), vars(new)
+            if (
+                old_type == new_type
+                and old == new
+                and expected_styles.get(target) == actual_styles.get(target)
+            ):
+                continue
+            diffs += 1
+            if diffs <= _MAX_SAMPLES:
+                f.fail("保护区格与原模板不一致", sheet=sheet, row=target[1], col=target[2])
     f.stats = {"protected_ranges": len(tokens), "diffs": diffs}
     return f
 
@@ -770,7 +890,9 @@ def _check_structure(wb, rules: Optional[Dict[str, Any]]) -> _Finding:
     return f
 
 
+# ---------------------------------------------------------------------------
 # 汇总
+# ---------------------------------------------------------------------------
 
 _BLAME = {
     "conformance": "writer_or_plan",
@@ -783,7 +905,9 @@ _BLAME = {
 }
 
 
-def _summarize(report):
+def merge_semantic_section(report: Dict[str, Any], semantic: Dict[str, Any]) -> Dict[str, Any]:
+    """把 LLM 语义审查节并入报告并重算 verdict/blame（确定性节结论不受影响）。"""
+    report["sections"]["semantic"] = semantic
     statuses = {name: s.get("status") for name, s in report["sections"].items()}
     if any(s == "fail" for s in statuses.values()):
         report["verdict"] = "FAIL"
@@ -794,17 +918,55 @@ def _summarize(report):
     report["blame"] = sorted(
         {_BLAME[name] for name, s in statuses.items() if s == "fail" and name in _BLAME}
     )
+    if semantic.get("human_summary"):
+        report["human_summary"] = semantic["human_summary"]
     summary_bits = [f"{name}:{status}" for name, status in statuses.items()]
     report["summary"] = f"QC {report['verdict']}（" + "，".join(summary_bits) + "）"
     return report
 
 
-def merge_semantic_section(report: Dict[str, Any], semantic: Dict[str, Any]) -> Dict[str, Any]:
-    """并入语义审查，保留各确定性节的原结论。"""
-    report["sections"]["semantic"] = semantic
-    if semantic.get("human_summary"):
-        report["human_summary"] = semantic["human_summary"]
-    return _summarize(report)
+def _cell_changes(before, after, limit: int = 100_000) -> dict:
+    """Compare saved values at the same address without copying business values into receipts."""
+    sheets = {ws.title: ws for ws in before.worksheets}
+    output = {ws.title: ws for ws in after.worksheets}
+    changes: dict[tuple[str, str], dict] = {}
+    observed = 0
+    complete = True
+    for sheet in dict.fromkeys((*sheets, *output)):
+        # openpyxl's loaded-cell indexes allow sparse sheets without materializing a rectangle.
+        source = sheets[sheet]._cells if sheet in sheets else {}
+        result = output[sheet]._cells if sheet in output else {}
+        for key in chain(source, (key for key in result if key not in source)):
+            if observed == limit:
+                complete = False
+                break
+            observed += 1
+            left, right = source.get(key), result.get(key)
+            old, new = getattr(left, "value", None), getattr(right, "value", None)
+            kinds = (
+                left.data_type if old is not None else "blank",
+                right.data_type if new is not None else "blank",
+            )
+            # Array and data-table formulas are OOXML objects, including their formula text.
+            if kinds == ("f", "f") and not isinstance(old, str) and type(old) is type(new):
+                old, new = vars(old), vars(new)
+            if kinds[0] == kinds[1] and old == new:
+                continue
+            group = changes.setdefault(
+                kinds, {"from": kinds[0], "to": kinds[1], "count": 0, "examples": []}
+            )
+            group["count"] += 1
+            if len(group["examples"]) < _MAX_SAMPLES:
+                cell = right if right is not None else left
+                group["examples"].append({"sheet": sheet, "ref": cell.coordinate})
+        if not complete:
+            break
+    return {
+        "scope": "worksheet_values_at_matching_addresses",
+        "scan_complete": complete,
+        "scanned_addresses": observed,
+        "groups": list(changes.values()),
+    }
 
 
 def run_qc(
@@ -823,6 +985,7 @@ def run_qc(
     try:
         if template_path is not None and Path(template_path).is_file():
             template_wb = load_workbook(template_path, data_only=False, rich_text=True)
+        changes = _cell_changes(template_wb, wb) if template_wb is not None else None
         sections = {
             "conformance": _check_conformance(wb, plan, write_report, template_wb),
             "protection": _check_protection(wb, plan, template_wb),
@@ -840,14 +1003,26 @@ def run_qc(
         if template_wb is not None:
             template_wb.close()
 
-    return _summarize(
-        {
-            "sections": {name: s.as_dict() for name, s in sections.items()},
-            "inputs": {
-                "filled": str(filled_path),
-                "template": str(template_path or ""),
-                "rules_provided": rules is not None,
-                "write_report_provided": write_report is not None,
-            },
-        }
-    )
+    statuses = {name: s.status for name, s in sections.items()}
+    if any(s == "fail" for s in statuses.values()):
+        verdict = "FAIL"
+    elif any(s == "warn" for s in statuses.values()):
+        verdict = "WARN"
+    else:
+        verdict = "PASS"
+    blame = sorted({_BLAME[name] for name, s in statuses.items() if s == "fail"})
+
+    summary_bits = [f"{name}:{status}" for name, status in statuses.items()]
+    return {
+        "verdict": verdict,
+        "cell_changes": changes,
+        "blame": blame,
+        "sections": {name: s.as_dict() for name, s in sections.items()},
+        "summary": f"QC {verdict}（" + "，".join(summary_bits) + "）",
+        "inputs": {
+            "filled": str(filled_path),
+            "template": str(template_path or ""),
+            "rules_provided": rules is not None,
+            "write_report_provided": write_report is not None,
+        },
+    }

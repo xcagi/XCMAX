@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import UTC, datetime, timedelta
 
@@ -38,6 +39,173 @@ def expire(state, run_id):
     with state.actor.factory.begin() as db:
         row = db.get(AgentTaskExecutionRecord, run_id)
         row.lease_expires_at = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_qualification_receipt_only_claims_not_started_when_certain(uncertain):
+    from app.application.agent_runtime.chat import runtime_chat_payload
+
+    payload = runtime_chat_payload(
+        {
+            "ok": False,
+            "execution_state": "blocked",
+            "failure_stage": "runtime_setup",
+            "error_code": "runtime_qualification_evidence_missing",
+            "reconciliation_required": uncertain,
+        }
+    )
+    assert payload.get("execution_started") is (None if uncertain else False)
+    assert ("未通过运行验收" in payload["response"]) is not uncertain
+    assert payload["requires_reconciliation"] is uncertain
+
+
+@pytest.mark.parametrize("publication", ["completed", "interrupted", "old_history", "old_dedup"])
+def test_claimed_queue_worker_settles_chat_without_a_view(runtime_entry, monkeypatch, publication):
+    from app.application.agent_runtime.chat import runtime_chat_payload
+    from app.application.ai_chat.conversation_history import (
+        persist_chat_turn,
+        reconcile_queued_chat_reply,
+    )
+    from app.application.task_conversation_store import task_conversation_store
+    from app.db.models import AIConversation
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.infrastructure.xiaox.queued_runtime import _ClaimedRuntimeRepository
+
+    state = runtime_entry
+    monkeypatch.setattr(
+        "app.domain.shared_services.conversation_service.notify_user", lambda **_: None
+    )
+    context = {
+        **state.actor.context,
+        "local_user_id": state.actor.user_id,
+        "conversation_id": "queued-chat",
+        "turn_id": "scoped-queued-chat",
+        "_conversation_revision": 0,
+    }
+    task_conversation_store.prepare_revision(session_id="queued-chat", user_id=state.actor.user_id)
+    message = "解释库存含义"
+    request = {
+        "task": message,
+        "system_prompt": "回答问题",
+        "runtime_context": context,
+        "completion_mode": "reply",
+        "start_queued": True,
+    }
+    queued = gateway.run_runtime_task(**request)
+    assert queued.get("execution_state") == "queued", queued.get("error_code")
+    ack = persist_chat_turn(
+        str(state.actor.user_id), message, context, runtime_chat_payload(queued)
+    )
+
+    run_id = queued["run_id"]
+    if publication != "completed":
+
+        async def interrupted(**kwargs):
+            state.calls.append(kwargs)
+            store = kwargs["binding_store"]
+            grant = store.create(run_id, runtime_config=kwargs["runtime_config"])
+
+            def commit_unknown(parent, binding):
+                parent.status = "blocked"
+                parent.metadata.update(
+                    non_retryable=True, recovery={"state": "manual_reconciliation_required"}
+                )
+                binding.update(
+                    runtime_status="interrupted", model_requests={"unsettled": {"state": "unknown"}}
+                )
+                parent.final_output["xiaox_result"] = {
+                    "run_id": run_id,
+                    "ok": False,
+                    "exit_status": "unknown",
+                    "execution_state": "unknown",
+                    "reconciliation_required": True,
+                    "failure_kind": "model_usage_unknown",
+                }
+
+            store.update(run_id, commit_unknown)
+            store.close(run_id, "interrupted", generation=grant.binding.metadata["generation"])
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(gateway, "run_xiaox_agent", interrupted)
+
+    if publication.startswith("old_"):
+        execution = state.queue.claim("legacy-worker", lease_seconds=120)
+        run = state.repository.get(run_id)
+        pending = run.metadata["_xiaox_queued_request"]
+        with pytest.raises(asyncio.CancelledError):
+            gateway.run_runtime_task(
+                **{
+                    **request,
+                    "start_queued": False,
+                    "runtime_context": {**context, "turn_id": pending["worker_turn_id"]},
+                    "run_id": run_id,
+                    "_repository": _ClaimedRuntimeRepository(
+                        state.repository, execution, "legacy-worker"
+                    ),
+                }
+            )
+        assert state.queue.get(run_id).lease_owner == "legacy-worker"
+        assert not reconcile_queued_chat_reply(context, context["turn_id"], run_id)
+        duplicate = gateway.run_runtime_task(**request)
+        assert duplicate["deduplicated"] is True and duplicate["execution_state"] == "queued"
+        assert (
+            state.repository.get(run_id).metadata["runtime_requests"][pending["request_key"]][
+                "state"
+            ]
+            == "queued"
+        )
+        state.queue.finish(
+            run_id, "legacy-worker", "failed", execution_count=execution.execution_count
+        )
+        assert not reconcile_queued_chat_reply(
+            {**context, "tenant_id": 999}, context["turn_id"], run_id
+        )
+        if publication == "old_dedup":
+            assert gateway.run_runtime_task(**request)["reconciliation_required"] is True
+        timestamp = None
+        for _ in range(2):
+            with tenant_scope(state.actor.tenant_id):
+                history = task_conversation_store.get_history(
+                    session_id="queued-chat",
+                    user_id=state.actor.user_id,
+                    turn_id=context["turn_id"],
+                )
+            assert history["turn_receipt"]["requires_reconciliation"] is True
+            assert history["turn_receipt"]["message_id"] == ack["message_ids"][1]
+            run = state.repository.get(run_id)
+            returned = run.metadata["runtime_requests"][pending["request_key"]]
+            assert returned["state"] == "returned" and returned["returned_at"]
+            snapshot = (run.updated_at, returned["returned_at"])
+            if timestamp is None:
+                timestamp = snapshot
+            else:
+                assert timestamp == snapshot
+    else:
+        run = state.drain(run_id)
+
+    pending = run.metadata["_xiaox_queued_request"]
+    receipt = run.metadata["runtime_requests"][pending["request_key"]]
+    if publication == "completed":
+        assert run.status == "completed"
+        assert receipt["state"] == "returned"
+        reply = "库存表示可用产品的数量。"
+    else:
+        assert run.status == "blocked"
+        if publication == "interrupted":
+            assert receipt["state"] == "returned" and receipt["returned_at"]
+            assert state.queue.get(run_id).last_error_code == "needs_verification"
+        duplicate = gateway.run_runtime_task(**request)
+        assert duplicate["deduplicated"] is True and duplicate["execution_state"] == "unknown"
+        assert duplicate["reconciliation_required"] is True
+        assert len(state.calls) == 1
+        reply = runtime_chat_payload(duplicate)["response"]
+    with state.actor.factory() as db:
+        rows = db.query(AIConversation).order_by(AIConversation.id).all()
+        assert [row.id for row in rows] == ack["message_ids"]
+        assert [(row.role, row.content) for row in rows] == [
+            ("user", message),
+            ("assistant", reply),
+        ]
 
 
 @pytest.mark.parametrize("legacy_unstarted", [False, True])
@@ -232,31 +400,191 @@ def test_lost_worker_with_unconfirmed_receipt_never_replays(runtime_entry, unset
     saved = state.repository.get(run_id)
     assert saved.status == "blocked" and saved.metadata["non_retryable"] is True
     assert saved.final_output["xiaox_result"]["reconciliation_required"] is True
-    assert state.queue.get(run_id).state == "failed"
+    assert state.queue.get(run_id).state == "unknown"
     assert state.queue.get(run_id).last_error_code == "needs_verification"
+    assert state.queue.claim("another-worker", lease_seconds=120) is None
     assert state.calls == state.servers == []
+
+
+def _parked_runtime(state, monkeypatch):
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
+
+    async def pending_child(**kwargs):
+        state.calls.append(kwargs)
+        store, run_id = kwargs["binding_store"], kwargs["run_id"]
+        grant = store.create(run_id, runtime_config=kwargs["runtime_config"])
+        goal = build_goal_contract(grant.binding.run)
+
+        def started(parent, metadata):
+            parent.status = "running"
+            parent.metadata.update(
+                runtime_goal_contract=copy.deepcopy(goal), runtime_goal_digest=goal["digest"]
+            )
+            metadata.update(runtime_status="running", goal_digest=goal["digest"])
+            parent.add_event("runtime.xiaox.started", "测试运行器已开始执行原任务")
+
+        store.update(run_id, started)
+        result = {
+            "ok": False,
+            "run_id": run_id,
+            "execution_state": "running",
+            "exit_status": "running",
+        }
+        store.close(run_id, "completed", generation=grant.binding.metadata["generation"])
+        return result
+
+    monkeypatch.setattr(gateway, "run_xiaox_agent", pending_child)
+    run_id = create(state)
+    state.drain(run_id)
+    return run_id
 
 
 def test_pending_child_result_parks_the_queue_instead_of_reporting_worker_failure(
     runtime_entry, monkeypatch
 ):
     state = runtime_entry
-
-    async def pending_child(**kwargs):
-        state.calls.append(kwargs)
-        return {
-            "ok": False,
-            "run_id": kwargs["run_id"],
-            "execution_state": "running",
-            "exit_status": "running",
-        }
-
-    monkeypatch.setattr(gateway, "run_xiaox_agent", pending_child)
-    run_id = create(state)
-    state.drain(run_id)
+    run_id = _parked_runtime(state, monkeypatch)
     assert state.repository.get(run_id).status == "running"
     execution = state.queue.get(run_id)
     assert execution.state == "waiting_approval" and execution.last_error_code == ""
+
+
+def _stage_continuation(run, _metadata):
+    from app.infrastructure.xiaox.queued_runtime import stage_queued_request
+
+    key = "original-receipt-followup"
+    run.metadata["runtime_requests"][key] = {
+        "state": "admitted",
+        "digest": canonical_digest(run.metadata["runtime_goal_contract"]),
+        "source": "verified_child_receipts",
+    }
+    stage_queued_request(
+        run,
+        key,
+        {
+            "task": run.message,
+            "input_data": copy.deepcopy(run.metadata.get("_xiaox_input_data")),
+            "history": copy.deepcopy(run.metadata.get("_xiaox_history")),
+            "answer_to_waiting_input": False,
+        },
+    )
+
+
+@pytest.mark.parametrize("active_status", ["running", "claimed"])
+def test_yielded_queue_wait_is_persisted_before_the_same_parent_is_requeued(
+    runtime_entry, monkeypatch, active_status
+):
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.infrastructure.xiaox.queued_runtime import enqueue_resume
+
+    state = runtime_entry
+    run_id = _parked_runtime(state, monkeypatch)
+    previous = state.repository.get(run_id)
+    previous.status = active_status
+    previous = state.repository.save(previous)
+    execution = state.queue.get(run_id)
+    result = enqueue_resume(XiaoxBindingStore(state.repository), previous, _stage_continuation)
+    saved = state.repository.get(run_id)
+    assert result.status == saved.status == state.queue.get(run_id).state == "queued"
+    assert saved.metadata["xiaox_runtime"] == previous.metadata["xiaox_runtime"]
+    assert saved.metadata["runtime_goal_contract"] == previous.metadata["runtime_goal_contract"]
+    assert saved.metadata["runtime_goal_digest"] == previous.metadata["runtime_goal_digest"]
+    assert saved.tool_calls == previous.tool_calls and saved.steps == previous.steps
+    assert state.queue.get(run_id).execution_count == execution.execution_count
+    assert {
+        key: saved.metadata["runtime_requests"][key]
+        for key in previous.metadata["runtime_requests"]
+    } == previous.metadata["runtime_requests"]
+    changes = [event.data for event in saved.events if event.event_type == "run.state_changed"]
+    assert [(change["from_status"], change["to_status"]) for change in changes[-2:]] == [
+        (active_status, "waiting_approval"),
+        ("waiting_approval", "queued"),
+    ]
+    evidence = next(
+        event for event in saved.events if event.event_type == "runtime.queue_wait_observed"
+    )
+    assert evidence.data["queue_state"] == execution.state
+    assert evidence.data["execution_count"] == execution.execution_count
+    assert len(state.calls) == 1
+    with pytest.raises(XiaoxBindingError):
+        enqueue_resume(XiaoxBindingStore(state.repository), saved, _stage_continuation)
+    assert state.repository.get(run_id).to_dict() == saved.to_dict()
+
+
+@pytest.mark.parametrize(
+    "invalid", ["lease", "effect", "foreign_tenant", "no_queue", "queued", "model", "coordinator"]
+)
+def test_active_parent_requeue_requires_its_original_yielded_queue(
+    runtime_entry, monkeypatch, invalid
+):
+    from app.db.models.agent import AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.control import SessionBook
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.infrastructure.xiaox.queued_runtime import enqueue_resume
+
+    state = runtime_entry
+    run_id = _parked_runtime(state, monkeypatch)
+    if invalid in {"model", "coordinator"}:
+        run = state.repository.get(run_id)
+        if invalid == "model":
+            run.metadata["xiaox_runtime"]["model_requests"] = {"original": {"state": "unknown"}}
+        else:
+            run.metadata["xiaox_runtime"]["coordinator_active"] = True
+        state.repository.save(run)
+    else:
+        with state.actor.factory.begin() as db:
+            row = db.get(AgentTaskExecutionRecord, run_id)
+            if invalid == "lease":
+                row.lease_owner = "original-worker"
+                row.lease_expires_at = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+            elif invalid == "effect":
+                book = SessionBook(db)
+                body = book.get("agent", row.tenant_id, run_id)
+                body["effects"] = ["original-write"]
+                book.put("agent", row.tenant_id, run_id, body)
+            elif invalid == "foreign_tenant":
+                row.tenant_id = "other-tenant"
+            elif invalid == "no_queue":
+                db.delete(row)
+            else:
+                row.state = "queued"
+    previous = state.repository.get(run_id)
+    execution = state.queue.get(run_id)
+    queue_snapshot = execution.to_dict() if execution else None
+    with pytest.raises(XiaoxBindingError):
+        enqueue_resume(XiaoxBindingStore(state.repository), previous, _stage_continuation)
+    assert state.repository.get(run_id).to_dict() == previous.to_dict()
+    current = state.queue.get(run_id)
+    assert (current.to_dict() if current else None) == queue_snapshot
+    assert len(state.calls) == 1
+
+
+def test_failed_requeue_rolls_back_both_run_checkpoints_and_the_queue(runtime_entry, monkeypatch):
+    from app.infrastructure.xiaox.queued_runtime import enqueue_resume
+
+    state = runtime_entry
+    run_id = _parked_runtime(state, monkeypatch)
+    previous = state.repository.get(run_id)
+    execution = state.queue.get(run_id).to_dict()
+    task = state.repository.get_task(user_id=previous.user_id, task_id=run_id).to_dict()
+    enqueue = state.queue.enqueue_in_session
+
+    def fail(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise OperationalError("publish continuation", {}, OSError("fixture disconnect"))
+
+    monkeypatch.setattr(state.queue, "enqueue_in_session", fail)
+    with pytest.raises(OperationalError):
+        enqueue_resume(XiaoxBindingStore(state.repository), previous, _stage_continuation)
+    assert state.repository.get(run_id).to_dict() == previous.to_dict()
+    assert state.queue.get(run_id).to_dict() == execution
+    assert state.repository.get_task(user_id=previous.user_id, task_id=run_id).to_dict() == task
+    monkeypatch.setattr(state.queue, "enqueue_in_session", enqueue)
+    assert (
+        enqueue_resume(XiaoxBindingStore(state.repository), previous, _stage_continuation).status
+        == "queued"
+    )
+    assert len(state.calls) == 1
 
 
 def test_answer_queued_for_same_parent_preserves_new_input_and_original_scope(

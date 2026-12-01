@@ -15,20 +15,9 @@ from app.application.agent_orchestrator.run_model_support import (
     new_id,
     utc_now_iso,
 )
+from app.domain.task_lifecycle.machine import TaskState
 
-RunStatus = Literal[
-    "queued",
-    "planning",
-    "running",
-    "retrying",
-    "waiting_user",
-    "paused",
-    "blocked",
-    "completed",
-    "failed",
-    "cancelled",
-    "rejected",
-]
+RunStatus = TaskState | Literal["planning", "retrying", "claimed", "waiting_user", "completed"]
 
 AgentStepStatus = Literal[
     "pending",
@@ -522,6 +511,17 @@ class AgentRun:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+
+
+def active_plan_steps(run: AgentRun, *, include_compensations: bool = False) -> list[AgentStep]:
+    """Project executable steps; superseded receipts stay in the same run ledger."""
+    revision = run.metadata.get("plan_revision") or {}
+    superseded = set(revision.get("superseded_step_ids") or [])
+    if not include_compensations:
+        from app.application.agent_orchestrator.compensation import registered_compensation_steps
+
+        superseded.update(step.step_id for step in registered_compensation_steps(run))
+    return [step for step in run.steps if step.step_id not in superseded]
 
 
 def agent_run_from_dict(data: dict[str, Any]) -> AgentRun:

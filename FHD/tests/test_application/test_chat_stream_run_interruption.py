@@ -137,9 +137,33 @@ def test_unknown_readback_preserves_receipt_cost_and_later_real_completion(repos
     assert current.final_output["cost_units_total"] == 17
     assert current.metadata["cost_units_total"] == 17
     assert current.metadata["stream_interruption"]["business_outcome"] == "unknown"
-    assert len(repo.list_events(expected.run_id)) == 2
+    events = repo.list_events(expected.run_id)
+    assert [event.event_type for event in events] == [
+        "run.state_changed",
+        "run.observation_interrupted",
+        "run.observation_interrupted",
+        "run.state_changed",
+    ]
+    assert [event.data["worker_pending"] for event in events[1:3]] == [True, False]
+    assert [
+        (event.data["from_status"], event.data["to_status"]) for event in (events[0], events[-1])
+    ] == [
+        (None, "running"),
+        ("running", "blocked"),
+    ]
+    assert events[-1].data["reason_event_id"] == events[-2].event_id
     mark(expected, pending=True, reason="consumer_closed")
     assert repo.get(expected.run_id).metadata["stream_interruption"]["worker_pending"] is False
+    unverified = copy.deepcopy(current)
+    unverified.status = "completed"
+    with pytest.raises(ValueError):
+        repo.save(unverified)
+    assert repo.get(expected.run_id).to_dict() == current.to_dict()
+    # Only an original worker still running can settle after observation loss;
+    # an exited, unverified worker cannot manufacture its own completion.
+    expected = initial(repo)
+    mark(expected, pending=True, reason="consumer_closed")
+    current = repo.get(expected.run_id)
     current.status = "completed"
     current.final_output["confirmed_later"] = True
     repo.save(current)
@@ -206,7 +230,20 @@ def test_registration_after_workers_exit_and_concurrent_last_workers(repositorie
         thread.join(1)
     lifetime.observe(lambda **state: mark(expected, **state))
     assert repo.get(expected.run_id).status == "blocked"
-    assert len(repo.list_events(expected.run_id)) == 1
+    events = repo.list_events(expected.run_id)
+    assert [event.event_type for event in events] == [
+        "run.state_changed",
+        "run.observation_interrupted",
+        "run.state_changed",
+    ]
+    assert events[1].data["worker_pending"] is False
+    assert [
+        (event.data["from_status"], event.data["to_status"]) for event in (events[0], events[-1])
+    ] == [
+        (None, "running"),
+        ("running", "blocked"),
+    ]
+    assert events[-1].data["reason_event_id"] == events[1].event_id
 
 
 def test_sql_cas_with_two_connections_preserves_new_terminal_and_audit_fields(
@@ -312,12 +349,16 @@ def test_actual_retry_resume_and_background_recovery_refuse_unverified_interrupt
     assert runner._prepare_expired_execution_recovery(marked) is False
     runner.execute_dispatched_run(expected.run_id, recovered=True)
     runner.execute_dispatched_run(expected.run_id, recovered=False)
-    marked.status = "paused"
-    repo.save(marked)
+    # Pause the original active attempt before its observation is lost. A
+    # blocked unknown attempt cannot be relabelled paused to test resumption.
+    paused_expected = initial(repo)
+    runner.pause_run(paused_expected.run_id, requested_by=paused_expected.user_id)
+    observer(repo)(paused_expected, pending=pending, reason="consumer_closed")
+    assert repo.get(paused_expected.run_id).status == "paused"
     with pytest.raises(ValueError, match="人工核对"):
-        runner.resume_run(expected.run_id, requested_by=expected.user_id)
+        runner.resume_run(paused_expected.run_id, requested_by=paused_expected.user_id)
     with pytest.raises(ValueError, match="人工核对"):
-        runner.stage_resume_run(expected.run_id, requested_by=expected.user_id)
+        runner.stage_resume_run(paused_expected.run_id, requested_by=paused_expected.user_id)
     assert attempts == []
     assert repo.get(expected.run_id).final_output["receipt"] == expected.final_output["receipt"]
 
@@ -362,10 +403,12 @@ def test_transactional_resume_cannot_enqueue_interrupted_unknown_run(repositorie
     repo = repositories[1](session_factory=factory)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
     expected = initial(repo)
+    controller = load_source("run_lifecycle").RunLifecycleMixin()
+    controller._repo = repo
+    controller.pause_run(expected.run_id, requested_by=expected.user_id)
     observer(repo)(expected, pending=False, reason="consumer_closed")
     paused = repo.get(expected.run_id)
-    paused.status = "paused"
-    repo.save(paused)
+    assert paused.status == "paused"
     try:
         with pytest.raises(ApprovalGrantError, match="人工核对"):
             resume_and_enqueue(

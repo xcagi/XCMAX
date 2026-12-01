@@ -13,6 +13,9 @@ from app.application.agent_orchestrator.task_execution_repository import (
 )
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_agent_task_admission import (
+    admission_sessions as admission_sessions,
+)
 
 
 @pytest.fixture
@@ -69,6 +72,42 @@ def test_dispatcher_rejects_missing_persisted_plan(actor):
     assert blocked.status == "blocked"
     assert "计划图缺失" in blocked.error
     assert executor.contexts == []
+
+
+@pytest.mark.parametrize("status", ["planning", "running", "retrying", "unknown", "paused"])
+def test_dispatch_staging_cannot_requeue_an_existing_attempt(actor, status):
+    repository = InMemoryAgentRunRepository()
+    run = _queued_run(actor, "existing-attempt")
+    run.status = status
+    previous = repository.save(run)
+    service = AgentOrchestrator(repository=repository)
+    assert service.stage_run_for_dispatch(run.run_id).to_dict() == previous.to_dict()
+    assert repository.get(run.run_id).to_dict() == previous.to_dict()
+
+
+def test_dispatch_staging_is_idempotent_and_loses_to_concurrent_cancel(actor, monkeypatch):
+    repository = InMemoryAgentRunRepository()
+    service = AgentOrchestrator(repository=repository)
+    queued = repository.save(_queued_run(actor, "stage-once"))
+    first = service.stage_run_for_dispatch(queued.run_id)
+    assert first.status == "queued"
+    assert service.stage_run_for_dispatch(queued.run_id).to_dict() == first.to_dict()
+    assert sum(event.event_type == "task.queued" for event in first.events) == 1
+
+    other = repository.save(_queued_run(actor, "cancel-before-stage"))
+    save_cas = repository.save_if_unchanged
+
+    def cancel_before_cas(candidate, previous):
+        cancelled = repository.get(previous.run_id)
+        cancelled.status = "cancelled"
+        repository.save(cancelled)
+        return save_cas(candidate, previous)
+
+    monkeypatch.setattr(repository, "save_if_unchanged", cancel_before_cas)
+    stopped = service.stage_run_for_dispatch(other.run_id)
+    assert stopped.status == "cancelled"
+    assert "dispatch" not in stopped.metadata
+    assert not any(event.event_type == "task.queued" for event in stopped.events)
 
 
 class _ConcurrentExecutor:
@@ -319,6 +358,39 @@ def test_timeout_unknown_releases_worker_slot_and_prevents_repair_replay(monkeyp
         dispatcher.stop()
 
 
+@pytest.mark.parametrize("open_effect", [False, True])
+def test_worker_assertion_persists_matching_run_task_and_queue(monkeypatch, actor, open_effect):
+    repository = InMemoryAgentRunRepository()
+    queue = InMemoryTaskExecutionRepository()
+    run = _queued_run(actor, "worker-assertion")
+    repository.save(run)
+    queue.enqueue(run)
+    claim = queue.claim("worker", lease_seconds=30)
+
+    def fail_before_tool(*_args, **_kwargs):
+        if open_effect:
+            assert queue.mark_open_effect(
+                run.run_id, "external", owner_id="worker", execution_count=claim.execution_count
+            )
+        raise AssertionError("workflow initialization failed")
+
+    monkeypatch.setattr(AgentOrchestrator, "_execute_ready_steps", fail_before_tool)
+    AgentTaskDispatcher(execution_repository=queue, run_repository=repository)._execute_claim(
+        claim, "worker"
+    )
+    saved = repository.get(run.run_id)
+    task = repository.get_task(user_id=run.user_id, task_id="worker-assertion")
+    execution = queue.get(run.run_id)
+    assert saved.status == task.status == ("blocked" if open_effect else "failed")
+    assert execution.state == ("unknown" if open_effect else "failed")
+    assert execution.last_error_code == (
+        "needs_verification" if open_effect else "worker_execution_failed"
+    )
+    assert bool(saved.metadata.get("non_retryable")) is open_effect
+    assert not saved.tool_calls
+    assert queue.claim("another-worker", lease_seconds=30) is None
+
+
 @pytest.mark.parametrize(
     "status, tool, output, expected",
     [
@@ -406,3 +478,434 @@ def test_real_step_preserves_accepted_wait_without_inventing_unknown(actor, stat
     ) is uncertain
     assert len(calls) == 1
     assert queue.claim("another-worker", lease_seconds=30) is None
+
+
+@pytest.mark.parametrize(
+    ("receipt", "expected"),
+    [
+        ({"execution_state": "paused"}, ("paused", "")),
+        ({"execution_state": "blocked"}, ("blocked", "")),
+        (
+            {"execution_state": "blocked", "error_code": "runtime_policy_blocked"},
+            ("blocked", "runtime_policy_blocked"),
+        ),
+        (
+            {"execution_state": "blocked", "error_code": "owner_changed"},
+            ("blocked", "owner_changed"),
+        ),
+        ({"execution_state": "waiting_user", "needs_user_input": True}, ("waiting_input", "")),
+        ({"execution_state": "waiting_user", "requires_token": True}, ("waiting_auth", "")),
+        ({"execution_state": "waiting_user", "pending_approval": True}, ("waiting_approval", "")),
+        ({"execution_state": "waiting_input"}, ("waiting_input", "")),
+        ({"execution_state": "waiting_auth"}, ("waiting_auth", "")),
+        ({"execution_state": "waiting_approval"}, ("waiting_approval", "")),
+        ({"execution_state": "running"}, ("waiting_approval", "")),
+        ({"execution_state": "cancelled"}, ("cancelled", "")),
+        ({"execution_state": "rejected"}, ("rejected", "")),
+        ({"execution_state": "unknown"}, ("unknown", "needs_verification")),
+        ({"execution_state": "partial"}, ("unknown", "needs_verification")),
+        (
+            {"execution_state": "blocked", "reconciliation_required": True},
+            ("unknown", "needs_verification"),
+        ),
+        ({"execution_state": "completed", "ok": False}, ("unknown", "needs_verification")),
+        (
+            {"execution_state": "completed", "ok": True, "reconciliation_required": True},
+            ("unknown", "needs_verification"),
+        ),
+        ({"execution_state": "completed", "ok": True}, ("succeeded", "")),
+        ({"execution_state": "failed", "error_code": "model_error"}, ("failed", "model_error")),
+        ({"execution_state": "unexpected"}, ("unknown", "needs_verification")),
+    ],
+)
+def test_xiaox_queue_outcome_preserves_receipt_state(receipt, expected):
+    from app.application.agent_orchestrator.task_execution_models import xiaox_queue_outcome
+
+    assert xiaox_queue_outcome(receipt) == expected
+
+
+def _assert_time_ledger_dialect(setup, request):
+    selected = request.node.callspec.params["admission_sessions"]
+    expected = "postgresql" if selected == "postgres" else "sqlite"
+    with setup.store.repository.transaction(read_only=True) as db:
+        assert db.get_bind().dialect.name == expected
+    # The authenticated actor and its real host permissions keep their original
+    # SQLite isolation even while task/queue transactions exercise PostgreSQL.
+    with setup.actor.factory() as db:
+        assert db.get_bind().dialect.name == "sqlite"
+
+
+def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
+    from tests.test_application.test_xiaox_tools import _invoke
+
+    # Defer the synchronous dispatch only. Admission, frozen plan, call identity
+    # and queue are the original product paths; no business result is fabricated.
+    with monkeypatch.context() as pending:
+        pending.setattr(
+            setup.bridge.orchestrator,
+            "execute_dispatched_run",
+            setup.store.repository.get,
+        )
+        receipt = _invoke(
+            setup.bridge,
+            setup.grant.mcp_token,
+            "execute_action",
+            {
+                "tool_id": "customers",
+                "action": "query",
+                "params": {"keyword": call_id},
+                "call_id": call_id,
+            },
+        )
+    child = setup.store.repository.get(receipt["run_id"])
+    assert child.tool_calls == []
+    assert not ((child.metadata.get("execution") or {}).get("active_time") or {}).get("segments")
+    return child
+
+
+def _start_original_timed_attempt(repository, queue, child, *, owner, lease_seconds=6.0):
+    import copy
+
+    from app.application.agent_orchestrator.budget import start_child_time, time_budget_write
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+
+    queue.enqueue(child, requested_by=child.user_id)
+    claim = queue.claim(owner, lease_seconds=lease_seconds, run_id=child.run_id)
+    assert claim is not None
+    candidate = copy.deepcopy(repository.get(child.run_id))
+    previous = copy.deepcopy(candidate)
+    candidate.status = "running"
+    candidate.metadata.setdefault("execution", {}).update(state="active", started_at=utc_now_iso())
+    guarded = ClaimedRunRepository(repository, claim, owner)
+    with worker_claim_scope(repository, claim, owner), time_budget_write(child.run_id):
+        deadline = start_child_time(guarded, candidate)
+        assert guarded.save_if_unchanged(candidate, previous)
+    return claim, deadline
+
+
+def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail(
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+):
+    import copy
+
+    from app.application.agent_orchestrator.budget import (
+        finish_child_time,
+        runtime_time_remaining,
+        start_child_time,
+        time_budget_write,
+    )
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.worker_repository import (
+        ClaimedRunRepository,
+        WorkerLeaseLost,
+    )
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    clock = _controlled_runtime_clock(monkeypatch)
+    started = clock[0]
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    repository = setup.store.repository
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    first, deadline = _start_original_timed_attempt(
+        repository, queue, child, owner="crashed-worker"
+    )
+    assert deadline == started + 30.0
+    stale = repository.get(child.run_id)
+    clock[0] += 4.0
+    assert queue.heartbeat(
+        child.run_id, "crashed-worker", execution_count=first.execution_count, lease_seconds=4.0
+    )
+    observed = setup.store.reconcile_active_time(setup.run.run_id)
+    assert observed.metadata["active_seconds"] == 4.0
+    assert observed.metadata["active_reserved_seconds"] == 0.0
+
+    # The process does not report a finish. Reclaiming a lease cannot prove the
+    # already-started invocation stopped at lease expiry rather than its deadline.
+    clock[0] = started + 10.0
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    recovered_queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    replacement = recovered_queue.claim(
+        "replacement-worker", lease_seconds=90.0, run_id=child.run_id
+    )
+    assert replacement is not None and replacement.execution_count == first.execution_count + 1
+    store = XiaoxBindingStore(reopened)
+    frozen = store.reconcile_active_time(setup.run.run_id)
+    assert frozen.metadata["active_seconds"] == 4.0
+    assert frozen.metadata["active_reserved_seconds"] == 26.0
+    assert runtime_time_remaining(frozen.run, frozen.metadata) == 0.0
+    assert runtime_time_remaining(frozen.run, frozen.metadata, verification=True) == 10.0
+    pending = frozen.metadata["active_budget"]["unconfirmed"]
+    assert list(pending) == [f"{child.run_id}:1"]
+    assert pending[f"{child.run_id}:1"] == {
+        "start": started + 4.0,
+        "end": deadline,
+        "state": "lease_tail_unknown",
+    }
+    current = reopened.get(child.run_id)
+    assert current.tool_calls == []
+    with worker_claim_scope(reopened, replacement, "replacement-worker"):
+        with time_budget_write(child.run_id), pytest.raises(XiaoxBindingError) as error:
+            start_child_time(
+                ClaimedRunRepository(reopened, replacement, "replacement-worker"),
+                copy.deepcopy(current),
+            )
+    assert error.value.code == "runtime_budget_exhausted"
+    assert reopened.get(child.run_id).to_dict() == current.to_dict()
+
+    assert not recovered_queue.heartbeat(
+        child.run_id, "crashed-worker", execution_count=first.execution_count, lease_seconds=90.0
+    )
+    assert (
+        recovered_queue.finish(
+            child.run_id, "crashed-worker", "failed", execution_count=first.execution_count
+        )
+        is None
+    )
+    with worker_claim_scope(reopened, first, "crashed-worker"), time_budget_write(child.run_id):
+        with pytest.raises(WorkerLeaseLost):
+            finish_child_time(stale)
+            ClaimedRunRepository(reopened, first, "crashed-worker").save(stale)
+
+    changed = copy.deepcopy(frozen.run)
+    changed.metadata["xiaox_runtime"]["active_budget"]["unconfirmed"] = {}
+    with pytest.raises(ValueError):
+        reopened.save(changed)
+    for _ in range(2):
+        durable = store.reconcile_active_time(setup.run.run_id)
+        assert durable.metadata["active_seconds"] == 4.0
+        assert durable.metadata["active_reserved_seconds"] == 26.0
+        assert durable.metadata["active_budget"]["unconfirmed"] == pending
+    assert reopened.get(child.run_id).tool_calls == []
+
+
+def test_unrelated_live_worker_cannot_supply_child_time_authority(
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+):
+    import copy
+
+    from app.application.agent_orchestrator.budget import start_child_time, time_budget_write
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    _controlled_runtime_clock(monkeypatch)
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    original = setup.store.repository.get(child.run_id).to_dict()
+    unrelated = _queued_run(setup.actor, "different-root-same-owner")
+    setup.store.repository.save(unrelated)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    queue.enqueue(unrelated, requested_by=unrelated.user_id)
+    claim = queue.claim("other-root-worker", lease_seconds=60.0, run_id=unrelated.run_id)
+    assert claim is not None
+    with worker_claim_scope(setup.store.repository, claim, "other-root-worker"):
+        with time_budget_write(child.run_id), pytest.raises(XiaoxBindingError) as error:
+            start_child_time(setup.store.repository, copy.deepcopy(child))
+    assert error.value.code == "evidence_mismatch"
+    assert setup.store.repository.get(child.run_id).to_dict() == original
+    parent = setup.store.get(setup.run.run_id)
+    assert parent.metadata["active_seconds"] == 0.0
+    assert parent.metadata["active_reserved_seconds"] == 0.0
+
+
+def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read(
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+):
+    from app.application.agent_orchestrator.budget import finish_child_time, time_budget_write
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    clock = _controlled_runtime_clock(monkeypatch)
+    started = clock[0]
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    repository = setup.store.repository
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+    claim, _deadline = _start_original_timed_attempt(
+        repository, queue, child, owner="finishing-worker", lease_seconds=60.0
+    )
+    original_get = repository.get
+    interleaved = []
+
+    def get_then_finish(run_id):
+        snapshot = original_get(run_id)
+        if run_id == child.run_id and not interleaved:
+            interleaved.append(True)
+            fresh = SQLAlchemyAgentRunRepository(
+                session_factory=admission_sessions, auto_create=False
+            )
+            finished = fresh.get(child.run_id)
+            clock[0] = started + 5.0
+            finished.metadata["execution"].update(state="idle", finished_at=utc_now_iso())
+            with worker_claim_scope(fresh, claim, "finishing-worker"):
+                with time_budget_write(child.run_id):
+                    finish_child_time(finished)
+                    ClaimedRunRepository(fresh, claim, "finishing-worker").save(finished)
+            # The queue can heartbeat while the worker settles its ended attempt.
+            # That later heartbeat must not lengthen the already-finished child.
+            clock[0] = started + 8.0
+            assert queue.heartbeat(
+                child.run_id,
+                "finishing-worker",
+                execution_count=claim.execution_count,
+                lease_seconds=60.0,
+            )
+        return snapshot
+
+    monkeypatch.setattr(repository, "get", get_then_finish)
+    settled = setup.store.reconcile_active_time(setup.run.run_id)
+    assert interleaved == [True]
+    assert settled.metadata["active_seconds"] == 5.0
+    assert settled.metadata["active_reserved_seconds"] == 0.0
+    assert settled.metadata["active_budget"]["measured"] == [[started, started + 5.0]]
+    assert settled.metadata["active_budget"]["unconfirmed"] == {}
+    saved = original_get(child.run_id)
+    assert saved.metadata["execution"]["active_time"]["segments"][0]["finished_at"] == started + 5.0
+
+
+@pytest.mark.parametrize("old_evidence", ["started_attempt", "completed_call"])
+def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_parent(
+    trusted_actor, monkeypatch, tmp_path, old_evidence, admission_sessions, request
+):
+    import copy
+    import json
+
+    from app.application.agent_orchestrator.budget import (
+        record_runtime_time,
+        runtime_time_remaining,
+    )
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.db.models.agent import AgentRunRecord
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    clock = _controlled_runtime_clock(monkeypatch)
+    setup = _time_budget_bridge(
+        trusted_actor,
+        monkeypatch,
+        tmp_path,
+        ledger_factory=admission_sessions,
+        runtime_config={},
+    )
+    _assert_time_ledger_dialect(setup, request)
+    # The old scalar can include the synchronous child's time already. Missing
+    # interval provenance cannot establish which part of this seven seconds did.
+    # Freeze the pre-interval representation before any timed child is admitted;
+    # an already-initialized ledger must never be erased to recreate an old run.
+    setup.store.update(
+        setup.run.run_id,
+        lambda _run, metadata: metadata.update(
+            runtime_config={"max_active_seconds": 40.0}, active_seconds=7.0
+        ),
+    )
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    if old_evidence == "started_attempt":
+        queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+        _start_original_timed_attempt(
+            setup.store.repository, queue, child, owner="pre-upgrade-worker"
+        )
+    else:
+
+        def dispatch(tool, action, params):
+            clock[0] += 5.0
+            return {"success": True, "data": [{"unit_name": params["keyword"]}]}
+
+        monkeypatch.setattr(
+            "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+        )
+        completed = setup.bridge.orchestrator.execute_dispatched_run(child.run_id)
+        assert completed.status == "completed", completed.to_dict()
+        assert completed.tool_calls[0].status == "completed"
+        assert completed.tool_calls[0].metadata["verification"]["status"] == "not_required"
+    before = setup.store.repository.get(child.run_id)
+    calls = [call.to_dict() for call in before.tool_calls]
+    assert before.metadata["execution"]["active_time"]["segments"]
+    assert setup.store.get(setup.run.run_id).metadata["active_seconds"] == 7.0
+
+    # Represent the historical SQL shape at the upgrade boundary, retaining
+    # actual execution and QC evidence. Ordinary save is separately forbidden
+    # from removing this host-owned field on a newly measured task.
+    with setup.store.repository.transaction() as db:
+        row = db.get(AgentRunRecord, child.run_id)
+        payload = json.loads(row.payload_json)
+        payload["metadata"]["execution"].pop("active_time")
+        row.payload_json = json.dumps(payload, ensure_ascii=False)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=admission_sessions, auto_create=False)
+    store = XiaoxBindingStore(reopened)
+    settled = store.reconcile_active_time(setup.run.run_id)
+    accounting = settled.metadata["active_budget"]
+    assert settled.metadata["active_seconds"] == accounting["initial_seconds"] == 7.0
+    assert accounting["measured"] == []
+    assert accounting["legacy_unresolved"] == {
+        child.run_id: {
+            "reason": "missing_execution_intervals",
+            "parent_call_id": "deferred-read",
+        }
+    }
+    assert accounting["legacy_reserved_seconds"] == 23.0
+    assert settled.metadata["active_reserved_seconds"] == 23.0
+    assert runtime_time_remaining(settled.run, settled.metadata) == 0.0
+    assert runtime_time_remaining(settled.run, settled.metadata, verification=True) == 10.0
+    with pytest.raises(XiaoxBindingError) as error:
+        store.check_current(setup.run.run_id)
+    assert error.value.code == "time_reconciliation_required"
+    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls
+
+    changed = copy.deepcopy(settled.run)
+    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_unresolved"] = {}
+    changed.metadata["xiaox_runtime"]["active_budget"]["legacy_reserved_seconds"] = 0.0
+    with pytest.raises(ValueError):
+        reopened.save(changed)
+    clock[0] += 20.0
+    started = clock[0]
+    clock[0] += 4.0
+    store.update(
+        setup.run.run_id, lambda _run, metadata: record_runtime_time(metadata, started, clock[0])
+    )
+    again = store.reconcile_active_time(setup.run.run_id)
+    assert again.metadata["active_seconds"] == 11.0
+    assert again.metadata["active_budget"]["initial_seconds"] == 7.0
+    assert again.metadata["active_budget"]["legacy_reserved_seconds"] == 23.0
+    assert runtime_time_remaining(again.run, again.metadata, verification=True) == 6.0
+    assert [call.to_dict() for call in reopened.get(child.run_id).tool_calls] == calls

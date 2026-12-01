@@ -10,6 +10,7 @@ from tests.test_ci.test_self_heal_freshness import (
     OLD,
     REPO,
     RecoveryGitHub,
+    _bound_ci_run,
     _recover,
     heal,
 )
@@ -108,3 +109,87 @@ def test_original_worker_receipt_resumes_only_its_original_task(monkeypatch, fau
         assert dispatches[0][1] == {"target_branch": "feat/x", "control_task_id": control}
     else:
         assert result["state"] == "unresolved" and dispatches == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},  # Even matching live PR fields do not freeze the tested merge/base.
+        {"pull_requests": [{"number": 6}]},
+        {"pull_requests": [{"number": 5, "base": {"ref": "integration", "sha": "c" * 40}}]},
+        {"pull_requests": [{"number": 5, "head": {"ref": "feat/x", "sha": NEW}}]},
+        {"pull_requests": []},
+        {"pull_requests": [{"number": 5}, {"number": 6}]},
+        {"pull_requests": [{"number": True}]},
+    ],
+)
+def test_later_pr_live_metadata_never_authorizes_incident_closure(changes):
+    source = _bound_ci_run()
+    later = _bound_ci_run(id=8, conclusion="success", created_at="2026-10-10T11:00:00Z", **changes)
+    result, writes, dispatches = _recover(RecoveryGitHub(run=source, successes=[later]))
+    assert result["state"] == "unresolved"
+    assert writes == dispatches == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"repository": {"id": 2, "full_name": REPO}},
+        {"head_repository": {"id": 2, "full_name": "fork/r"}},
+        {"head_branch": "feat/other"},
+        {"path": ".github/workflows/other.yml"},
+        {"repository": None},
+        {"head_repository": {"id": True}},
+        {"head_branch": ""},
+        {"path": ""},
+    ],
+)
+def test_later_push_requires_original_repository_branch_and_workflow(changes):
+    source = _bound_ci_run(event="push", pull_requests=[])
+    later = _bound_ci_run(
+        event="push",
+        pull_requests=[],
+        id=8,
+        conclusion="success",
+        created_at="2026-10-10T11:00:00Z",
+        **changes,
+    )
+    result, writes, dispatches = _recover(
+        RecoveryGitHub(run=source, successes=[later], branch_head=OLD)
+    )
+    assert result["state"] == "unresolved" and writes == dispatches == []
+
+
+@pytest.mark.parametrize("missing", ["repository", "head_repository", "head_branch"])
+def test_unknown_original_ci_identity_does_not_borrow_later_success(missing):
+    source = _bound_ci_run(event="push", pull_requests=[])
+    later = _bound_ci_run(
+        event="push",
+        pull_requests=[],
+        id=8,
+        conclusion="success",
+        created_at="2026-10-10T11:00:00Z",
+    )
+    github = RecoveryGitHub(run=source, successes=[later])
+    github.run.pop(missing)
+    result, writes, dispatches = _recover(github)
+    assert result["state"] == "unresolved"
+    assert result["reason"].startswith("lookup_failed:")
+    assert writes == dispatches == []
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_bound_later_push_recovers_with_stable_repository_identity(renamed):
+    source = _bound_ci_run(event="push", pull_requests=[])
+    later = _bound_ci_run(
+        event="push",
+        pull_requests=[],
+        id=8,
+        conclusion="success",
+        created_at="2026-10-10T11:00:00Z",
+    )
+    if renamed:
+        later["repository"]["full_name"] = later["head_repository"]["full_name"] = "new-owner/r"
+    result, writes, dispatches = _recover(RecoveryGitHub(run=source, successes=[later]))
+    assert result["state"] == "recovered" and dispatches == []
+    assert writes[-1][2] == {"state": "closed", "state_reason": "completed"}

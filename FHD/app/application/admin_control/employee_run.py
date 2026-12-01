@@ -29,6 +29,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_outcome_unknown,
     execution_result_pending_state,
+    execution_result_wait_reason,
 )
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
@@ -211,7 +212,15 @@ def _assert_employee_identity(
 def _settle_receipt(run: AgentRun, result: dict[str, Any]) -> None:
     state = execution_result_pending_state(result) or _payload_status(result)
     terminal = state in {"completed", "failed", "cancelled", "rejected"}
-    run.status = _payload_status(result)
+    status = _payload_status(result)
+    if (
+        run.status == "running"
+        and status == "queued"
+        and run.metadata.get("admin_employee_child_run_id")
+    ):
+        # The parent invocation already started; only its bound child is queued.
+        status = "running"
+    run.status = status
     step = run.steps[0] if len(run.steps) == 1 else None
     call = run.tool_calls[0] if len(run.tool_calls) == 1 else None
     if step is not None:
@@ -310,13 +319,134 @@ def _refresh_receipt(service: AgentOrchestrator, run: AgentRun) -> AgentRun:
     _settle_receipt(run, result)
     run.add_event("employee.receipt_reconciled", "已核对原员工回执，未重新执行员工")
     try:
-        if service._repo.save_if_unchanged(run, previous):
+        if _save_child_receipt(service, run, previous):
             return run
     except RECOVERABLE_ERRORS:
         pass
     # Another writer owns the changed snapshot. Never return our uncommitted
     # completion as if the canonical run/task accepted it.
     return service.get_run(previous.run_id) or previous
+
+
+def _save_child_receipt(service: AgentOrchestrator, run: AgentRun, previous: AgentRun) -> bool:
+    """Release only the original child's wait, with no new execution or queue admission."""
+    from app.application.agent_orchestrator.resume_transaction import unresolved_effects
+    from app.application.agent_orchestrator.run_audit_scope import project_child_results
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_models import _task_id_of
+    from app.application.agent_orchestrator.task_models import tenant_id_of_run
+    from app.db.models.agent import AgentRunRecord, AgentTaskCommandRecord, AgentTaskExecutionRecord
+    from app.domain.task_lifecycle.adapters import canonical_execution_state, canonicalize
+    from app.domain.task_lifecycle.control import SessionBook
+
+    stored = previous.final_output.get("admin_employee_receipt")
+    result = run.final_output.get("admin_employee_receipt")
+    if not (
+        isinstance(stored, dict)
+        and isinstance(result, dict)
+        and execution_result_wait_reason(stored)
+        and not execution_result_wait_reason(result)
+        and previous.status == _payload_status(stored)
+        and run.status in {"queued", "running", "completed", "failed"}
+    ):
+        return bool(service._repo.save_if_unchanged(run, previous))
+    repository = service._repo
+    if (
+        not isinstance(repository, SQLAlchemyAgentRunRepository)
+        or previous.plan_id
+        or any(
+            previous.metadata.get(key)
+            for key in (
+                "control",
+                "control_request",
+                "approval_request_id",
+                "approval_request_db_id",
+                "approval_receipt",
+                "approval_decision",
+                "approval_timeout",
+                "dispatch",
+                "plan",
+            )
+        )
+        or (previous.metadata.get("execution") or {}).get("state") == "active"
+    ):
+        return False
+    child_id = str(previous.metadata.get("admin_employee_child_run_id") or "")
+    with repository.transaction() as db:
+        # The run fence also serializes independent pause/cancel requests.
+        db.query(AgentRunRecord).filter_by(run_id=previous.run_id).update(
+            {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+        )
+        record = db.get(AgentRunRecord, previous.run_id, populate_existing=True)
+        current = repository._record_to_run(record) if record is not None else None
+        body = SessionBook(db).get("agent", tenant_id_of_run(previous), previous.run_id)
+        if (
+            current is None
+            or current.to_dict() != previous.to_dict()
+            or body.get("effects")
+            or body.get("approval_requested_at")
+            # This wrapper never dispatches itself. Any queue row is independent authority.
+            or db.get(AgentTaskExecutionRecord, previous.run_id) is not None
+            or db.query(AgentTaskCommandRecord)
+            .filter_by(run_id=previous.run_id, status="requested")
+            .first()
+            is not None
+        ):
+            return False
+        # Workers acquire queue then run. A busy original child must not wait
+        # behind this parent fence or lend an unsettled completion to it.
+        child_execution = (
+            db.query(AgentTaskExecutionRecord)
+            .filter_by(run_id=child_id)
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        if child_execution is None and db.get(AgentTaskExecutionRecord, child_id) is not None:
+            return False
+        child_record = (
+            db.query(AgentRunRecord)
+            .filter_by(run_id=child_id)
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        child = repository._record_to_run(child_record) if child_record is not None else None
+        if (
+            child is None
+            or (child.metadata.get("execution") or {}).get("state") == "active"
+            or unresolved_effects(db, child)
+            or child_execution is not None
+            and (
+                (child_execution.task_id, child_execution.user_id, child_execution.tenant_id)
+                != (
+                    _task_id_of(child),
+                    child.user_id,
+                    tenant_id_of_run(child),
+                )
+                or child_execution.lease_owner
+                or child_execution.lease_expires_at
+                or child_execution.last_error_code == "needs_verification"
+                or canonical_execution_state(child_execution.state)
+                != canonicalize("agent", child.status)
+            )
+        ):
+            return False
+        projection = project_child_results(
+            previous,
+            lambda wanted: child if wanted == child_id else None,
+            require_verified_completion=True,
+        ).get(child_id)
+        if projection is None or projection != result.get("child_receipt"):
+            return False
+        queued = copy.deepcopy(previous)
+        queued.status = "queued"
+        if not repository.save_if_unchanged_in_session(db, queued, previous):
+            return False
+        queued.status = "running"
+        repository.save_in_session(db, queued, require_requested_status=True)
+        if run.status == "queued":
+            run.status = "running"
+        repository.save_in_session(db, run, require_requested_status=True)
+    return True
 
 
 def _receipt(run: AgentRun, *, replay: bool) -> dict[str, Any]:

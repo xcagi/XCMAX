@@ -1752,7 +1752,12 @@ def _expand_directory_paths(
             for entry in candidate.rglob("*"):
                 if len(names) >= _DIRECTORY_SCAN_LIMIT:
                     break
-                if entry.is_file() and entry.suffix.lower() in _IMPORT_SUFFIXES:
+                if (
+                    entry.is_file()
+                    and entry.suffix.lower() in _IMPORT_SUFFIXES
+                    # Excel 的 ~$ 锁文件不是业务数据，混入会占用批量预算并制造失败。
+                    and not entry.name.startswith("~$")
+                ):
                     names.append(entry.name)
         except OSError:
             names = []

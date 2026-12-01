@@ -1,6 +1,6 @@
 # 对外声称 vs 实测（CLAIMED_VS_ACTUAL）
 
-> 自动生成，请勿手改；源 `FHD/scripts/dev/gen_claimed_vs_actual.py`；生成于 2026-11-26T08:27:31Z
+> 自动生成，请勿手改；源 `FHD/scripts/dev/gen_claimed_vs_actual.py`；生成于 2026-12-01T06:02:26Z
 
 > 本文为「对外声称 vs 实测」对照的**单一事实来源（SSOT）**，由 `scripts/dev/gen_claimed_vs_actual.py` 从 `metrics/` 自动汇编。覆盖率唯一数字 SSOT 见 [`metrics/coverage-dual-summary.json`](../metrics/coverage-dual-summary.json)。生成时间只表示汇编时间；采样版本和日期取自原始凭据，不能作为当前 HEAD 的测试结果。
 
@@ -14,7 +14,7 @@
 | 前端行覆盖率（历史样本） | ≥80%（目标） | 93.21% | coverage-dual-summary.json#committed_head.frontend_line_pct | 🟡 |
 | 前端分支覆盖率（历史样本） | ≥75%（目标） | 82.45% | coverage-dual-summary.json#committed_head.frontend_branch_pct | 🟡 |
 | 前端函数覆盖率（历史样本） | ≥90%（floor） | 91.39% | coverage-dual-summary.json#committed_head.frontend_function_pct | 🟡 |
-| 真实模型任务验收 | 当前版本需绑定 SHA 与原始任务凭据 | 本版未验证；历史状态 NOT_RUN / 模型实测标记 False / 采集 2026-11-24T10:46:52.200137+08:00 / 来源 SHA 1a5e1d194f1b361ea488bf9bd781a788f767419f；基准报告缺失：本次运行未产出 task_benchmark_report.json | benchmark_run_mode.json | 🟡 |
+| 真实模型任务验收 | 当前版本需绑定 SHA 与原始任务凭据 | 本版未验证；历史状态 UNVERIFIED / 模型实测标记 False / 采集 2026-12-01T14:02:26.805430+08:00 / 来源 SHA ca5ced929be614d03e900a34f6df993e15f8eb0a；XCAGI_SKIP_INTENT_LLM=1（规则引擎口径），本报告不构成 LLM 实测验收 | benchmark_run_mode.json | 🟡 |
 | 后端行 floor（fail_under 交叉校验） | 棘轮 floor=78 | pyproject fail_under=78 | pyproject.toml fail_under vs coverage-dual-summary.json#ratchet_floors.backend_line | 🟢 |
 | 覆盖率趋势（历史 2026-06-26） | 保留历史采样，不代表当前版本 | 后端行 90.69% / 前端行 93.21% | coverage-history.jsonl（最后一行） | 🟡 |
 | 健康探针 /api/health | P50 < 500ms 预算 | 11.23ms（status 200） | sla-snapshot.json#probe.probe_result.health | 🟢 |

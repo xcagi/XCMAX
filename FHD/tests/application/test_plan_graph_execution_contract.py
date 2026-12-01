@@ -10,6 +10,7 @@ from app.application.workflow.workflow_types import (
     Branch,
     PlanGraph,
     WorkflowNode,
+    step_plan_nodes,
     validate_plan_graph,
 )
 from app.infrastructure.workflow.langgraph_runtime import XCAGILangGraphRuntime as WorkflowEngine
@@ -24,6 +25,12 @@ def _allow_synthetic_test_actor(monkeypatch):
     monkeypatch.setattr(
         "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
         lambda *_args, **_kwargs: (None, None),
+    )
+    # These graph-only actors have no live account. Mirror the synthetic
+    # permission stub at discovery while retaining the actual digest comparison.
+    monkeypatch.setattr(
+        "app.application.capability_catalog.authorized_tool_specs",
+        lambda _context, *, include_aiopen=False, specs=None: specs or {},
     )
 
 
@@ -85,6 +92,48 @@ def test_invalid_graph_has_zero_side_effects_across_runtimes(nodes):
     with pytest.raises(ValueError):
         WorkflowEngine(tool_dispatcher=lambda *a: calls.append(a)).run(plan)
     assert calls == []
+
+
+@pytest.mark.parametrize("cycle", [False, True])
+def test_deep_mixed_dependency_graph_is_checked_without_recursion(cycle):
+    # A long deterministic plan must be accepted/rejected before dispatch,
+    # rather than crashing the worker inside the former recursive cycle check.
+    nodes = [node(f"n{index}") for index in range(6000)]
+    for index, current in enumerate(nodes[1:], 1):
+        previous = nodes[index - 1]
+        if index % 3 == 0:
+            current.depends_on = [previous.node_id]
+        elif index % 3 == 1:
+            previous.next = current.node_id
+        else:
+            previous.branches = [Branch(current.node_id, {"key": "success", "equals": True})]
+    if cycle:
+        nodes[0].depends_on = [nodes[-1].node_id]
+    plan = PlanGraph(plan_id="deep-plan", intent="read", nodes=nodes[::-1])
+    ordered, error = step_plan_nodes(plan)
+    if cycle:
+        assert error and "形成环" in error
+        assert ordered == []
+        with patch(
+            "app.application.facades.tools_facade.execute_registered_workflow_tool"
+        ) as dispatch:
+            run = run_plan(plan)
+        assert run.status == "blocked"
+        dispatch.assert_not_called()
+    else:
+        assert error is None
+        assert [item.node_id for item in ordered] == [item.node_id for item in nodes]
+
+
+def test_topological_layers_keep_declared_order_and_all_prerequisites():
+    first, second, child, final = [node(name) for name in ("first", "second", "child", "final")]
+    child.depends_on = ["first"]
+    final.depends_on = ["child", "second"]
+    first.next = "child"
+    plan = PlanGraph(plan_id="layers", intent="read", nodes=[final, second, child, first])
+    ordered, error = step_plan_nodes(plan)
+    assert error is None
+    assert [item.node_id for item in ordered] == ["second", "first", "child", "final"]
 
 
 @pytest.mark.parametrize("available,chosen", [(True, "yes"), (False, "no")])
@@ -349,3 +398,142 @@ def test_partial_read_resume_preserves_each_attempt_output(parallel):
     attempts = [result for result in replay.node_results if result.node_id == "bad"]
     expected = [(False, False), (True, True)] if parallel else [(True, True)]
     assert [(result.success, result.output["success"]) for result in attempts] == expected
+
+
+@pytest.mark.parametrize("select_shared", [True, False])
+def test_local_router_failure_preserves_alternative_route(select_shared):
+    bad, good, shared, alternate = [node(name) for name in ("bad", "good", "shared", "alternate")]
+    bad.next = "shared"
+    good.branches = [Branch(target="shared", condition={"key": "selected", "equals": True})]
+    good.next = "alternate"
+    mandatory = node("mandatory", ["bad"])
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        calls.append(name)
+        if name == "bad":
+            return {"success": False, "error_code": "business_rule"}
+        return {"success": True, "selected": select_shared}
+
+    plan = PlanGraph(
+        plan_id="local-route-failure",
+        intent="test",
+        nodes=[bad, good, shared, alternate, mandatory],
+    )
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0)
+    assert not result.success
+    assert calls == ["bad", "good", "shared" if select_shared else "alternate"]
+    status = result.final_context["workflow_status"]
+    assert status["failed_nodes"] == ["bad"]
+    assert status["completed_nodes"] == sorted(calls[1:])
+    assert "mandatory" in status["blocked_nodes"]
+    assert "mandatory" not in calls
+
+
+def test_local_failure_with_multiple_affected_routers_blocks_shared_target():
+    root, left, right, shared, independent = [
+        node(name) for name in ("root", "left", "right", "shared", "independent")
+    ]
+    left.depends_on = ["root"]
+    right.depends_on = ["root"]
+    left.next = right.next = "shared"
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        calls.append(name)
+        if name == "root":
+            return {"success": False, "error_code": "business_rule"}
+        return {"success": True}
+
+    plan = PlanGraph(
+        plan_id="all-routes-affected",
+        intent="test",
+        nodes=[root, left, right, shared, independent],
+    )
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0)
+    assert not result.success
+    assert calls == ["root", "independent"]
+    assert result.final_context["workflow_status"]["blocked_nodes"] == ["left", "right", "shared"]
+
+
+def test_unknown_router_failure_does_not_release_independent_work():
+    bad, good, shared = [node(name) for name in ("bad", "good", "shared")]
+    bad.next = good.next = "shared"
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        calls.append(params["keyword"])
+        return {"success": False, "outcome": "unknown", "reconciliation_required": True}
+
+    plan = PlanGraph(plan_id="unknown-route", intent="test", nodes=[bad, good, shared])
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0)
+    assert not result.success
+    assert calls == ["bad"]
+    assert result.final_context["workflow_status"]["reconciliation_required_nodes"] == ["bad"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {"success": True, "requires_confirmation": True},
+        {"success": True, "requires_approval": True},
+        {"success": True, "requires_user_decision": True},
+        {"success": True, "execution_accepted": True},
+        {"success": True, "outcome": "unknown"},
+    ],
+)
+def test_unsettled_success_never_counts_as_completed(output):
+    assert not WorkflowEngine._settled_node_success(True, output)
+    assert WorkflowEngine._settled_node_success(True, {"success": True})
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "flag", ["requires_confirmation", "requires_approval", "requires_user_decision"]
+)
+def test_interaction_receipt_never_releases_dependent_node(parallel, nested, flag):
+    waiting, dependent = node("waiting"), node("dependent", ["waiting"])
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        calls.append(params["keyword"])
+        if params["keyword"] == "waiting":
+            receipt = {"success": True, flag: True}
+            return {"success": True, "result": receipt} if nested else receipt
+        return {"success": True}
+
+    plan = PlanGraph(plan_id="decision-wait", intent="test", nodes=[waiting, dependent])
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0, parallel=parallel)
+    assert not result.success
+    assert calls == ["waiting"]
+    expected = "waiting_approval" if flag == "requires_approval" else "waiting_user"
+    assert result.final_context["workflow_status"]["state"] == expected
+    assert result.final_context["workflow_status"]["waiting_node_ids"] == ["waiting"]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_local_failure_keeps_user_decision_unsettled(parallel):
+    bad, waiting, dependent = node("bad"), node("waiting"), node("dependent", ["waiting"])
+    calls = []
+
+    def dispatch(tool_id, action, params):
+        name = params["keyword"]
+        calls.append(name)
+        if name == "bad":
+            return {"success": False, "error_code": "business_rule"}
+        if name == "waiting":
+            return {"success": True, "requires_user_decision": True}
+        return {"success": True}
+
+    plan = PlanGraph(plan_id="failure-decision", intent="test", nodes=[bad, waiting, dependent])
+    result = WorkflowEngine(dispatch).run(plan, max_retries=0, parallel=parallel)
+    assert not result.success
+    assert set(calls) == {"bad", "waiting"}
+    status = result.final_context["workflow_status"]
+    assert status["completed_nodes"] == []
+    assert status["failed_nodes"] == ["bad"]
+    assert "waiting" in status["remaining_nodes"]
+    assert "dependent" in status["remaining_nodes"]

@@ -27,6 +27,7 @@ from tests.fixtures.xiaox_qualification import synthetic_qualification
 @pytest.fixture
 def account(monkeypatch, tmp_path):
     state = SimpleNamespace(
+        platform_url="https://market.test",
         calls=[],
         attempts=[],
         succeeds=True,
@@ -54,7 +55,13 @@ def account(monkeypatch, tmp_path):
 
     def response(request):
         state.calls.append(request)
-        assert request.url.path == "/api/llm/resolve-chat-default"
+        prefix = httpx.URL(state.platform_url).path.rstrip("/")
+        if request.url.path.startswith(prefix + "/api/llm/chat/requests/"):
+            assert request.method == "GET"
+            if request.headers["Authorization"] != "Bearer private-account-41":
+                return httpx.Response(404, json={"detail": "not found"})
+            return httpx.Response(200, json=state.receipt)
+        assert request.url.path == prefix + "/api/llm/resolve-chat-default"
         assert request.url.params["runtime"] == "codex"
         data = copy.deepcopy(state.snapshot)
         data["route_token"] = (
@@ -73,7 +80,12 @@ def account(monkeypatch, tmp_path):
                     synthetic_qualification(settings.route, settings.qualification_file.parent)
                 )
             )
-        return {"ok": state.succeeds, "error_code": state.error_code, "checks": state.checks}
+        return {
+            "ok": state.succeeds,
+            "error_code": state.error_code,
+            "checks": state.checks,
+            "pending_request_id": getattr(state, "pending_request_id", None),
+        }
 
     monkeypatch.setattr(
         configuration,
@@ -83,8 +95,11 @@ def account(monkeypatch, tmp_path):
     monkeypatch.setattr(
         configuration,
         "_account_connection",
-        lambda owner: Connection("https://market.test", f"private-account-{owner}", None, 5),
+        lambda owner: Connection(
+            state.platform_url.rstrip("/"), f"private-account-{owner}", None, 5
+        ),
     )
+    monkeypatch.setattr(configuration, "enterprise_model_for_actor", lambda _owner: None)
     monkeypatch.setattr(configuration, "get_desktop_state_dir", lambda **_kwargs: str(tmp_path))
     monkeypatch.setattr("app.infrastructure.xiaox.qualification.qualify_runtime", qualify)
     monkeypatch.delenv("XCAGI_AGENT_RUNTIME_CONFIG", raising=False)
@@ -132,6 +147,64 @@ def test_failed_setup_is_not_rebilled_on_each_chat_and_explicit_retry_is_bounded
     assert qualified.require_qualified() == qualified.route
     configuration.get_account_runtime_settings("41", retry=True)
     assert len(account.attempts) == 2
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "/", "/platform", "/platform/", "/tenant/v1", "/tenant%2Fname"]
+)
+@pytest.mark.parametrize("key_source", ["platform", "user_override"])
+def test_qualification_conflict_reads_only_original_receipt(account, prefix, key_source):
+    account.platform_url += prefix
+    account.snapshot["key_source"] = key_source
+    key = "a" * 32
+    account.pending_request_id = key
+    account.succeeds = False
+    account.error_code = "runtime_qualification_receipt_pending"
+    account.receipt = {"client_request_id": key, "state": "settling"}
+    with pytest.raises(configuration.RuntimeSetupError) as initial:
+        configuration.get_account_runtime_settings("41")
+    assert initial.value.code == account.error_code
+    settings = account.attempts[0][0]
+    attempt = settings.qualification_file.with_name("setup-attempt.json")
+    original = json.loads(attempt.read_text())
+    for _ in range(2):
+        status = configuration.get_account_runtime_status("41")
+        assert status["qualification"] == "in_progress" and status["retry_required"] is False
+        assert json.loads(attempt.read_text()) == original
+    account.receipt["state"] = "failed"  # Legacy lookup may infer this from age alone.
+    with pytest.raises(configuration.RuntimeSetupError) as retry:
+        configuration.get_account_runtime_settings("41", retry=True)
+    assert retry.value.code == account.error_code
+    attempt.write_text(json.dumps({**original, "pending_receipt_until": 0}))
+    status = configuration.get_account_runtime_status("41")
+    assert status["qualification"] == "blocked" and status["retry_required"] is False
+    assert status["error_code"] == "runtime_qualification_receipt_unknown"
+    assert json.loads(attempt.read_text())["pending_request_id"] == key
+    account.receipt.update(
+        state="completed",
+        rejection={
+            "code": "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "provider": "litellm",
+            "model": "team-model",
+            "response_model": "claude-fixture",
+            "key_source": key_source,
+            "config_revision": "7",
+            "billing_status": "byok" if key_source == "user_override" else "released",
+        },
+    )
+    status = configuration.get_account_runtime_status("41")
+    assert status["error_code"] == "runtime_model_quota_exhausted"
+    assert status["qualification"] == "failed" and status["retry_required"] is True
+    receipt_queries = len(account.calls)
+    assert configuration.get_account_runtime_status("41") == status
+    assert len(account.calls) == receipt_queries + 1  # Only the route is refreshed.
+    saved = json.loads(attempt.read_text())
+    assert saved["pending_request_id"] is None
+    assert saved["route_identity"] == original["route_identity"]
+    assert len(account.attempts) == 1
+    assert {
+        request.url.raw_path for request in account.calls if "/requests/" in request.url.path
+    } == {f"{prefix.rstrip('/')}/api/llm/chat/requests/{key}".encode()}
 
 
 @pytest.mark.parametrize("succeeds", [True, False])
@@ -326,10 +399,17 @@ def test_incomplete_platform_contract_does_not_start_a_qualification(account, mi
     assert account.attempts == []
 
 
-def test_resume_pins_original_model_and_rejects_config_change_before_probe(account):
+def test_resume_pins_original_model_and_rejects_config_change_before_probe(account, monkeypatch):
     original = configuration.get_account_runtime_settings("41")
     previous = original.route.runtime_identity()
     account.snapshot["model"] = "new-default"
+    monkeypatch.setattr(
+        configuration,
+        "enterprise_model_for_actor",
+        lambda _: ("litellm", "chosen-model", "platform"),
+    )
+    selected = configuration.get_account_runtime_settings("41", qualify=False)
+    assert selected.route.model == "litellm/chosen-model"
     same = configuration.get_account_runtime_settings("41", previous=previous)
     assert same.route.identity == original.route.identity
     assert account.calls[-1].url.params["provider"] == "litellm"
@@ -339,6 +419,9 @@ def test_resume_pins_original_model_and_rejects_config_change_before_probe(accou
         configuration.get_account_runtime_settings("41", previous=previous)
     assert exc.value.code == "runtime_changed"
     assert len(account.attempts) == 1
+    account.snapshot["key_source"] = "user_override"
+    with pytest.raises(configuration.RuntimeSetupError, match="密钥来源已变化"):
+        configuration.get_account_runtime_settings("41", qualify=False)
 
 
 def test_route_change_during_qualification_blocks_business_without_requalifying(
@@ -672,7 +755,7 @@ def test_incomplete_previous_binding_never_triggers_silent_paid_retry(account, d
 
 def test_turn_timeout_is_bounded_by_chat_budget(monkeypatch):
     monkeypatch.delenv("XCAGI_RUNTIME_TURN_TIMEOUT_SEC", raising=False)
-    assert configuration._turn_timeout_seconds() == 300
+    assert configuration._turn_timeout_seconds() == 540
     monkeypatch.setenv("XCAGI_RUNTIME_TURN_TIMEOUT_SEC", "540")
     assert configuration._turn_timeout_seconds() == 540
     monkeypatch.setenv("XCAGI_RUNTIME_TURN_TIMEOUT_SEC", "9999")

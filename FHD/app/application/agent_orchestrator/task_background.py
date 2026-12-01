@@ -34,12 +34,15 @@ def task_execution_context(run: AgentRun, step: Any) -> dict[str, Any]:
         from app.application.agent_orchestrator.business_action_ledger import canonical_hash
 
         preview_part = f":preview:{canonical_hash(step.params)}"
+    operation_step_id = (
+        (run.metadata.get("plan_revision") or {}).get("business_operation_step_ids") or {}
+    ).get(step.step_id, step.step_id)
     return {
         "task_id": str(task_context.get("task_id") or ""),
         "task_attempt": int(task_context.get("attempt") or 1),
-        "idempotency_key": f"agent:{run.run_id}{tenant_part}:{step.step_id}{preview_part}",
+        "idempotency_key": f"agent:{run.run_id}{tenant_part}:{operation_step_id}{preview_part}",
         **(
-            {"business_action_id": f"agent:{run.run_id}:{step.step_id}"}
+            {"business_action_id": f"agent:{run.run_id}:{operation_step_id}"}
             if step.tool_id == "catalog_products_v1"
             and step.action in {"append_price", "correct_price"}
             else {}
@@ -199,15 +202,12 @@ class BackgroundTaskExecutionMixin:
         *,
         requested_by: str = "",
     ) -> AgentRun | None:
-        run = self._repo.get(run_id)
-        if run is None or run.status not in {
-            "planning",
-            "running",
-            "queued",
-            "retrying",
-        }:
-            return cast("AgentRun | None", run)
-        run.status = "queued"
+        previous = self._repo.get(run_id)
+        if previous is None or previous.status != "queued":
+            return cast("AgentRun | None", previous)
+        if (previous.metadata.get("dispatch") or {}).get("state") == "queued":
+            return cast("AgentRun", previous)
+        run = copy.deepcopy(previous)
         run.error = ""
         run.metadata["dispatch"] = {
             "state": "queued",
@@ -220,7 +220,8 @@ class BackgroundTaskExecutionMixin:
             "任务已进入后台执行队列",
             {"requested_by": str(requested_by or "")},
         )
-        return cast("AgentRun | None", self._repo.save(run))
+        self._repo.save_if_unchanged(run, previous)
+        return cast("AgentRun | None", self._repo.get(run_id))
 
     def stage_approved_run(
         self,
@@ -345,18 +346,22 @@ class BackgroundTaskExecutionMixin:
             return cast("AgentRun | None", self._repo.save(run))
         if self._apply_requested_control(run):
             return cast("AgentRun | None", self._repo.get(run_id))
+        from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+
         dispatch = run.metadata.get("dispatch")
         dispatch = dict(dispatch) if isinstance(dispatch, dict) else {}
         approved_step_id = str(dispatch.get("approved_step_id") or "")
-        dispatch.update({"state": "running", "started_at": utc_now_iso()})
-        run.metadata["dispatch"] = dispatch
-        run.status = "running"
-        run.add_event(
-            "task.dispatched",
-            "后台工作线程开始执行任务",
-            {"recovered": bool(recovered)},
-        )
-        self._repo.save(run)
+        with time_budget_write(run.run_id):
+            prepare_child_time(self._repo, run)
+            dispatch.update({"state": "running", "started_at": utc_now_iso()})
+            run.metadata["dispatch"] = dispatch
+            run.status = "running"
+            run.add_event(
+                "task.dispatched",
+                "后台工作线程开始执行任务",
+                {"recovered": bool(recovered)},
+            )
+            self._repo.save(run)
         self._execute_with_durable_lease(
             run,
             runtime_context=dict(run.metadata.get("runtime_context") or {}),
@@ -367,24 +372,44 @@ class BackgroundTaskExecutionMixin:
         run.metadata["dispatch"] = dispatch
         return cast("AgentRun | None", self._repo.save(run))
 
-    def fail_dispatched_run(self, run_id: str) -> AgentRun | None:
+    def fail_dispatched_run(self, run_id: str, *, open_effects: bool = True) -> AgentRun | None:
         run = self._repo.get(run_id)
-        if run is None or run.status in {"completed", "failed", "cancelled", "rejected"}:
+        if run is None or run.status not in {"queued", "running", "retrying"}:
             return cast("AgentRun | None", run)
         previous = copy.deepcopy(run)
-        run.status = "blocked"
+        # A persisted tool-start marker always precedes dispatch. Once present,
+        # an exception cannot prove whether the operation took effect.
+        unsubmitted = (
+            bool(run.steps)
+            and not (open_effects or run.tool_calls or run.artifacts or run.final_output)
+            and not requires_retry_reconciliation(run)
+            and all(
+                step.status == "pending"
+                and not (step.started_at or step.attempt_count or step.output)
+                for step in run.steps
+            )
+        )
+        run.status = "failed" if unsubmitted else "blocked"
         run.error = _WORKER_EXECUTION_FAILED
-        recovery = run.metadata.get("recovery")
-        run.metadata["recovery"] = {
-            **(recovery if isinstance(recovery, dict) else {}),
-            "state": "manual_reconciliation_required",
-            "reason": _WORKER_EXECUTION_FAILED,
-        }
-        run.metadata["non_retryable"] = True
+        if isinstance(dispatch := run.metadata.get("dispatch"), dict):
+            dispatch.update(state=run.status, finished_at=utc_now_iso())
+        if not unsubmitted:
+            recovery = run.metadata.get("recovery")
+            run.metadata["recovery"] = {
+                **(recovery if isinstance(recovery, dict) else {}),
+                "state": "manual_reconciliation_required",
+                "reason": _WORKER_EXECUTION_FAILED,
+            }
+            run.metadata["non_retryable"] = True
         run.add_event(
             "task.worker_failed",
-            "执行工作线程已退出，原业务结果待核对，禁止自动重放",
-            {"error_code": _WORKER_EXECUTION_FAILED, "execution_state": "unknown"},
+            "工作流执行器在工具启动前失败"
+            if unsubmitted
+            else "执行工作线程已退出，原业务结果待核对，禁止自动重放",
+            {
+                "error_code": _WORKER_EXECUTION_FAILED,
+                "execution_state": "failed" if unsubmitted else "unknown",
+            },
         )
         self._repo.save_if_unchanged(run, previous)
         return cast("AgentRun | None", self._repo.get(run_id))
