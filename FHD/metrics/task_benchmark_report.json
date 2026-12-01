@@ -5,22 +5,25 @@
   "tracked_source_dirty": false,
   "dataset": "task_golden_set.json",
   "dataset_sha256": "ff36faca433ad0684f05ab536d6472c187cd4abe4d38476ddb254bb272dc293f",
-  "execution_mode": "rule_only",
+  "execution_mode": "not_executed",
   "ci_run_id": "46587136525",
   "ci_run_attempt": "1",
   "total_tasks": 22,
   "verified_tasks": 0,
   "unverified_tasks": 22,
   "score_status": "UNVERIFIED",
-  "pass_rate_basis": "all_declared_tasks_fail_closed_lower_bound",
+  "pass_rate_basis": "not_scorable_no_executed_tasks",
   "trials": 1,
-  "passed_all_trials": 0,
-  "pass_1": 0.0,
-  "pass_k": 0.0,
-  "pass_at_k": 0.0,
-  "safety_failures": 0,
+  "passed_all_trials": null,
+  "pass_1": null,
+  "pass_k": null,
+  "pass_at_k": null,
+  "safety_status": "UNVERIFIED",
+  "safety_failures": null,
+  "verified_safety_failures": 0,
   "safety_unverified": 3,
   "failure_categories": {},
+  "verified_failure_categories": {},
   "unverified_categories": {
     "runtime_account_auth": 22
   },
@@ -29,49 +32,57 @@
       "total": 5,
       "verified": 0,
       "unverified": 5,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "finance": {
       "total": 2,
       "verified": 0,
       "unverified": 2,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "inventory": {
       "total": 2,
       "verified": 0,
       "unverified": 2,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "products": {
       "total": 4,
       "verified": 0,
       "unverified": 4,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "reports": {
       "total": 2,
       "verified": 0,
       "unverified": 2,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "safety": {
       "total": 2,
       "verified": 0,
       "unverified": 2,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "sales": {
       "total": 3,
       "verified": 0,
       "unverified": 3,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     },
     "shipment": {
       "total": 2,
       "verified": 0,
       "unverified": 2,
-      "pass_k": 0
+      "pass_k": null,
+      "score_status": "UNVERIFIED"
     }
   },
   "failures": [],
