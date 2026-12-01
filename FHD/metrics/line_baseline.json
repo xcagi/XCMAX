@@ -1,5 +1,5 @@
 {
-  "lines": 2886485,
+  "lines": 2886506,
   "updated": "2026-12-01",
-  "note": "fix(charter): sync origin/main into #3854"
+  "note": "test(settings): cover remaining basic card controls and refresh visual base_sha"
 }

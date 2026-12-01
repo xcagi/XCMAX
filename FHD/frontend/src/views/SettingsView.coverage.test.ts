@@ -2857,5 +2857,26 @@ describe('SettingsView deployment and navigation controls', () => {
     expect(vm.databaseMode).toBe('remote_postgresql')
     wrapper.unmount()
   })
+
+  it('covers remaining basic card controls and deployment mode options', async () => {
+    const { DATABASE_STORAGE_MODE_IDS } = await import('@/constants/databaseStorageModes.generated')
+    expect(DATABASE_STORAGE_MODE_IDS).toContain('local_sqlite')
+    const wrapper = await mountSettings()
+    await flushPromises()
+    const selects = wrapper.findAll('select')
+    for (const sel of selects) {
+      const opts = sel.findAll('option')
+      if (opts.length > 0) {
+        await sel.setValue((opts[0].element as HTMLOptionElement).value)
+      }
+    }
+    const inputs = wrapper.findAll('input[type="text"], input:not([type])')
+    for (const inp of inputs) {
+      await inp.setValue('test-val')
+    }
+    await flushPromises()
+    wrapper.unmount()
+  })
 })
+
 
