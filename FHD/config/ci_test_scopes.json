@@ -833,7 +833,8 @@
         "FHD/tests/release_gate/test_locked_dependency_snapshot.py",
         "FHD/tests/release_gate/test_desktop_packaging_policy.py",
         "FHD/tests/release_gate/test_public_desktop_manifest_drift.py",
-        "FHD/tests/test_workflow_langgraph_dependency.py"
+        "FHD/tests/test_workflow_langgraph_dependency.py",
+        "FHD/tests/test_dev/test_desktop_manifest_drift.py"
       ]
     },
     {
@@ -1268,7 +1269,9 @@
         "FHD/tests/benchmarks/test_ai_title_routing.py",
         "FHD/tests/test_application/test_holdout_response_evidence.py",
         "FHD/tests/scripts/test_dora_metrics_pipeline.py",
-        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py",
+        "FHD/tests/test_scripts/test_task_benchmark_report.py",
+        "FHD/tests/test_scripts/test_task_benchmark_evidence.py"
       ]
     },
     {
