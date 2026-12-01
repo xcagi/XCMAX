@@ -64,7 +64,6 @@
         "end_line": 645
       }
     ],
-    "ours_imports": [],
     "theirs_symbols": [
       {
         "kind": "FunctionDef",
@@ -103,7 +102,6 @@
         "end_line": 442
       }
     ],
-    "theirs_imports": [],
     "overlap": [
       "RevisionConflict",
       "_verified_input_progress",
@@ -132,9 +130,8 @@
   {
     "path": "FHD/app/application/agent_orchestrator/run_knowledge.py",
     "hunk": 1,
-    "ours_syntax_error": "unexpected indent:3",
+    "ours_symbols": [],
     "theirs_symbols": [],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -142,8 +139,8 @@
   {
     "path": "FHD/app/application/agent_orchestrator/run_knowledge.py",
     "hunk": 2,
-    "ours_syntax_error": "unexpected indent:1",
-    "theirs_syntax_error": "unexpected indent:1",
+    "ours_syntax_error": "'{' was never closed:44",
+    "theirs_syntax_error": "'{' was never closed:67",
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -152,8 +149,7 @@
     "path": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
     "hunk": 1,
     "ours_symbols": [],
-    "ours_imports": [],
-    "theirs_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -161,9 +157,8 @@
   {
     "path": "FHD/app/application/agent_runtime/instructions.py",
     "hunk": 1,
-    "ours_syntax_error": "unexpected indent:1",
+    "ours_symbols": [],
     "theirs_symbols": [],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -171,8 +166,8 @@
   {
     "path": "FHD/app/application/workflow/planning_graph_policy.py",
     "hunk": 1,
-    "ours_syntax_error": "unexpected indent:1",
-    "theirs_syntax_error": "unexpected indent:1",
+    "ours_symbols": [],
+    "theirs_symbols": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -189,9 +184,8 @@
   {
     "path": "FHD/app/infrastructure/xiaox/receipts.py",
     "hunk": 1,
-    "ours_syntax_error": "unexpected indent:1",
+    "ours_symbols": [],
     "theirs_symbols": [],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -199,9 +193,8 @@
   {
     "path": "FHD/app/infrastructure/xiaox/receipts.py",
     "hunk": 2,
-    "ours_syntax_error": "unexpected indent:1",
+    "ours_syntax_error": "invalid syntax:1",
     "theirs_symbols": [],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -209,9 +202,8 @@
   {
     "path": "FHD/app/infrastructure/xiaox/tool_names.py",
     "hunk": 1,
-    "ours_syntax_error": "unexpected indent:1",
+    "ours_symbols": [],
     "theirs_symbols": [],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -220,7 +212,7 @@
     "path": "FHD/app/infrastructure/xiaox/tool_schemas.py",
     "hunk": 1,
     "ours_syntax_error": "unexpected indent:1",
-    "theirs_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -228,9 +220,8 @@
   {
     "path": "FHD/app/infrastructure/xiaox/tools.py",
     "hunk": 1,
-    "ours_syntax_error": "unexpected indent:1",
+    "ours_symbols": [],
     "theirs_symbols": [],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": []
@@ -245,31 +236,6 @@
         "line": 38,
         "end_line": 262
       }
-    ],
-    "ours_imports": [
-      "from __future__ import annotations",
-      "import copy",
-      "from types import SimpleNamespace",
-      "import pytest",
-      "from app.application.agent_orchestrator import set_agent_run_repository_for_tests",
-      "from app.application.agent_orchestrator.approval_grant import issue_approval_grant",
-      "from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue",
-      "from app.application.agent_orchestrator.orchestrator import AgentOrchestrator",
-      "from app.application.agent_orchestrator.redecomposition import recovery_learning_candidate",
-      "from app.application.agent_orchestrator.run_models import AgentRun",
-      "from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository",
-      "from app.application.agent_orchestrator.strategy_assessment import candidate_quality",
-      "from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher",
-      "from app.application.agent_orchestrator.task_execution_sql_repository import SQLAlchemyTaskExecutionRepository",
-      "from app.application.agent_orchestrator.tool_executor import AgentToolExecutor",
-      "from app.domain.task_lifecycle.agent_runtime_results import receipt_verified",
-      "from app.domain.task_lifecycle.results import execution_result_proven_not_executed",
-      "from app.infrastructure.tenant_scope import tenant_scope",
-      "from app.infrastructure.xiaox.binding import XiaoxBindingStore",
-      "from app.infrastructure.xiaox.tools import XiaoxToolBridge",
-      "from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor",
-      "from tests.test_application.test_tool_execution_deadline import isolated_circuit_state as isolated_circuit_state",
-      "from tests.test_application.test_xiaox_tools import _bind_goal, _invoke"
     ],
     "theirs_symbols": [
       {
@@ -290,33 +256,6 @@
         "line": 501,
         "end_line": 504
       }
-    ],
-    "theirs_imports": [
-      "from __future__ import annotations",
-      "import copy",
-      "from decimal import Decimal",
-      "from types import SimpleNamespace",
-      "import pytest",
-      "from app.application.agent_orchestrator import set_agent_run_repository_for_tests",
-      "from app.application.agent_orchestrator.approval_grant import issue_approval_grant",
-      "from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue",
-      "from app.application.agent_orchestrator.orchestrator import AgentOrchestrator",
-      "from app.application.agent_orchestrator.redecomposition import recovery_learning_candidate",
-      "from app.application.agent_orchestrator.run_models import AgentRun",
-      "from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository",
-      "from app.application.agent_orchestrator.strategy_assessment import candidate_quality",
-      "from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher",
-      "from app.application.agent_orchestrator.task_execution_sql_repository import SQLAlchemyTaskExecutionRepository",
-      "from app.application.agent_orchestrator.tool_executor import AgentToolExecutor",
-      "from app.domain.task_lifecycle.agent_runtime_results import receipt_verified",
-      "from app.domain.task_lifecycle.results import execution_result_proven_not_executed",
-      "from app.infrastructure.tenant_scope import tenant_scope",
-      "from app.infrastructure.xiaox.binding import XiaoxBindingStore",
-      "from app.infrastructure.xiaox.tools import XiaoxToolBridge",
-      "from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor",
-      "from tests.fixtures.xiaox_goal_review import complete_original_goal, goal, original_goal_runtime_config, review",
-      "from tests.test_application.test_tool_execution_deadline import isolated_circuit_state as isolated_circuit_state",
-      "from tests.test_application.test_xiaox_tools import _bind_goal, _invoke"
     ],
     "overlap": [
       "test_customer_replacement_keeps_one_business_write_and_requires_new_approval"
@@ -362,9 +301,6 @@
         "end_line": 267
       }
     ],
-    "ours_imports": [
-      "from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime"
-    ],
     "theirs_symbols": [
       {
         "kind": "FunctionDef",
@@ -403,10 +339,6 @@
         "end_line": 334
       }
     ],
-    "theirs_imports": [
-      "from tests.fixtures.xiaox_goal_review import complete_original_goal, goal, review",
-      "from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime"
-    ],
     "overlap": [
       "_exercise_writer_revision",
       "_revision_arguments",
@@ -423,7 +355,6 @@
     "path": "FHD/tests/test_application/test_xiaox_plan_revisions.py",
     "hunk": 1,
     "ours_symbols": [],
-    "ours_imports": [],
     "theirs_symbols": [
       {
         "kind": "FunctionDef",
@@ -456,7 +387,6 @@
         "end_line": 284
       }
     ],
-    "theirs_imports": [],
     "overlap": [],
     "ours_only": [],
     "theirs_only": [
