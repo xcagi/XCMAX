@@ -277,6 +277,7 @@
         "FHD/scripts/ci/para_pr_integration.py",
         "FHD/scripts/ci/para_pr_coordination.py",
         "FHD/scripts/ci/para_pr_state.py",
+        "FHD/scripts/ci/integration_receipt.py",
         "FHD/scripts/ci/pr_hygiene.py",
         "FHD/scripts/ci/ai_self_heal_sla.py",
         "FHD/scripts/dev/push_preflight.py",
@@ -308,13 +309,16 @@
         "FHD/scripts/ci/para_pr_coordination_store.py",
         "FHD/scripts/autonomy/runtime_tools/merge_worker.mjs",
         "FHD/scripts/autonomy/runtime_tools/merge_worker.test.mjs",
-        "FHD/scripts/ci/check_structure_gates.py"
+        "FHD/scripts/ci/check_structure_gates.py",
+        "FHD/.github/workflows/independent-review.yml",
+        ".github/workflows/fhd-independent-review.yml"
       ],
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
         "FHD/tests/test_ci/test_pr_test_scope.py",
         "FHD/tests/test_ci/test_trusted_backend_controls.py",
         "FHD/tests/test_ci/test_para_pr_integration.py",
+        "FHD/tests/test_ci/test_integration_receipt.py",
         "FHD/tests/test_ci/test_ai_self_heal_sla.py",
         "FHD/tests/test_ci/test_ai_self_heal_delivery.py",
         "FHD/tests/test_dev/test_push_preflight.py",
