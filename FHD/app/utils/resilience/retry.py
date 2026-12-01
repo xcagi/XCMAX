@@ -131,7 +131,7 @@ def retry_on_exception(
                 _RETRY_OWNER.reset(token)
 
         wrapper = asynchronous if inspect.iscoroutinefunction(func) else sync
-        setattr(wrapper, "retry_with", attempt.retry_with)
+        wrapper.__dict__["retry_with"] = attempt.retry_with
         return wrapper
 
     return decorate
