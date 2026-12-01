@@ -1,5 +1,5 @@
 {
-"lines": 2886610,
+  "lines": 2891795,
   "updated": "2026-12-01",
-  "note": "在 test_task_benchmark_execution.py 中为原生目标写入审批测试补充 state.assess 复杂度评估调用（净增 7 行）"
+  "note": "同步 origin/main（含已合入 #3854 移动端中继/宿主身份等）后并账净增 5185 行，全部来自主干既有变更"
 }
