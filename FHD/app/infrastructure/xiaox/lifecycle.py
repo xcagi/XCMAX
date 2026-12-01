@@ -527,10 +527,10 @@ def claim_call_in_store(
 ) -> tuple[dict[str, Any], bool]:
     import copy
 
+    from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
     from app.infrastructure.xiaox.binding import XiaoxBindingError
-    from app.utils.time import utc_now_iso
 
     if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
         raise XiaoxBindingError("invalid_call", "工具调用标识无效")
