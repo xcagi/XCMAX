@@ -1833,4 +1833,23 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     await expect(api.syncSessionMessages({ required: true })).rejects.toThrow('当前会话正在处理，请稍后重试')
     api.isExecuting.value = false
   })
+
+  it('covers mount/unmount lifecycle, retryModelOnly, confirmDestructive, and historySessions map', async () => {
+    const { defineComponent, ref } = await import('vue')
+    const { mount } = await import('@vue/test-utils')
+    const sessionId = ref('lifecycle-session')
+    let api!: ReturnType<typeof useChatOrchestration>
+    const Host = defineComponent({
+      setup() {
+        api = useChatOrchestration({ sessionId })
+        return {}
+      },
+      template: '<div />',
+    })
+    const wrapper = mount(Host)
+    await api.retryModelOnly('重试', 'turn-retry-1')
+    await api.confirmDestructive('确认', 'idem-confirm-1')
+    expect(Array.isArray(api.historySessions.value)).toBe(true)
+    wrapper.unmount()
+  })
 })

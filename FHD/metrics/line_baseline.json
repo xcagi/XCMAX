@@ -1,5 +1,5 @@
 {
-  "lines": 2884090,
+  "lines": 2884109,
   "updated": "2026-12-01",
-  "note": "PR #3874 补充 recallUserMessage/syncSessionMessages 覆盖率并更新基线"
+  "note": "在 useChatOrchestration.coverage.test.ts 中补充组件挂载卸载与 wrapper 覆盖测试，满足前端函数与语句覆盖率门禁（净增 19 行）"
 }
