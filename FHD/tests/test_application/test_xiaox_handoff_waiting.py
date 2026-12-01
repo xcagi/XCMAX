@@ -587,4 +587,3 @@ def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
     persisted = store.repository.get(run.run_id)
     assert [artifact.name for artifact in persisted.artifacts] == ["发货单.xlsx"]
     assert persisted.metadata["artifact_count"] == 1
-

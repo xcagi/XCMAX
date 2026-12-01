@@ -1,5 +1,5 @@
 {
-  "lines": 2882678,
+  "lines": 2882635,
   "updated": "2026-12-01",
-  "note": "fix(ci): update line baseline for #3874 after merge"
+  "note": "fix(ci): format backend files, restore main frontend trace/download utils, and reset visual approvals on #3874"
 }

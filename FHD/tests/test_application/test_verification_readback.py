@@ -737,9 +737,7 @@ def test_shipment_generate_verifies_generated_document_artifact(owner):
             "products": [{"model_number": "608AA", "tin_spec": "18", "quantity_tins": "1"}],
         },
     )
-    artifact = store_run_file(
-        case.run.run_id, _content("xlsx"), name="发货单_26-12-00002A.xlsx"
-    )
+    artifact = store_run_file(case.run.run_id, _content("xlsx"), name="发货单_26-12-00002A.xlsx")
     output = {
         "success": True,
         "doc_name": "发货单_26-12-00002A.xlsx",

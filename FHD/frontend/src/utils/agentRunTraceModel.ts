@@ -20,7 +20,6 @@
 
 import type { AgentRunEvent, ExecutionObservation } from '@/api/agentRuns'
 import { normalizeTaskDisplayText } from '@/utils/chatTaskLabels'
-import { actionDisplayName, toolDisplayName } from '@/utils/toolLabels'
 import { asString, asNonNegativeNumber, asRecord } from '@/utils/typeGuards'
 
 export type TracePhaseKind = 'planner' | 'tool' | 'run'
@@ -338,21 +337,17 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
     if (type === 'runtime.xiaox.item.started' || type === 'runtime.xiaox.item.completed') {
       if (asString(data.item_type) !== 'mcpToolCall') continue
       const nodeId = asString(data.item_id)
-      const mcpTool = asString(data.action) || asString(data.tool_id)
       if (type.endsWith('.started')) {
         phases.push({ ...observation, kind: 'tool', status: 'running',
           started_event_id: asString(ev.event_id), started_at: asString(ev.created_at),
-          node_id: nodeId, tool_id: mcpTool, action: '',
-          title: toolDisplayName(mcpTool) || '授权工具调用', observations: [],
+          node_id: nodeId, tool_id: asString(data.tool_id), action: asString(data.action),
+          title: asString(data.action) || '授权工具调用', observations: [],
           waiting_approval: false, retries: 0, repair_history: [] })
       } else {
         const phase = findToolPhase(nodeId)
         if (phase) {
-          // 一次 MCP 工具调用已经结束：通过即按“已完成”呈现，不再长期显示等待/暂停。
-          phase.status = data.status === 'failed' ? 'failed' : 'success'
-          phase.title = phase.status === 'failed'
-            ? '工具调用失败'
-            : toolDisplayName(phase.tool_id) || '工具调用已完成'
+          phase.status = data.status === 'failed' ? 'failed' : 'waiting'
+          phase.title = phase.status === 'failed' ? '工具调用失败' : '工具调用已结束，待回执核对'
         }
       }
       continue
@@ -435,8 +430,8 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
         node_id: nodeId,
         tool_id: toolId,
         action,
-        title: toolId ? `工具调用 · ${toolDisplayName(toolId)}` : '工具调用',
-        subtitle: action ? actionDisplayName(action) : undefined,
+        title: toolId ? `工具调用 · ${toolId}` : '工具调用',
+        subtitle: action || undefined,
         params_json: safeParamsJson(data),
         observations: [],
         waiting_approval: false,
@@ -461,8 +456,6 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
         }
       } else {
         // 没找到对应 started，补一条紧凑 tool phase
-        const fallbackToolId = pickString(data, 'tool_id', 'tool')
-        const fallbackAction = pickString(data, 'action', 'name')
         phases.push({
           ...observation,
           kind: 'tool',
@@ -471,10 +464,9 @@ export function buildAgentRunTraceFromEvents(events: AgentRunEvent[], runId: str
           started_at: asString(ev.created_at),
           duration_ms: pickNumber(data, 'duration_ms'),
           node_id: nodeId,
-          tool_id: fallbackToolId,
-          action: fallbackAction,
-          title: fallbackToolId ? toolDisplayName(fallbackToolId) : '工具调用',
-          subtitle: fallbackAction ? actionDisplayName(fallbackAction) : undefined,
+          tool_id: pickString(data, 'tool_id', 'tool'),
+          action: pickString(data, 'action', 'name'),
+          title: pickString(data, 'tool_id', 'tool') || '工具调用',
           params_json: safeParamsJson(data),
           output_preview: failed ? undefined : safeOutputPreview(data),
           error: failed ? toolFailureReason(data, ev.message) : undefined,
