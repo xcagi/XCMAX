@@ -200,6 +200,18 @@ async def api_payment_checkout(
                 ),
             )
 
+        contract = None
+        if plan_id:
+            from modstore_server.membership_contract import cents, quote_membership
+            from modstore_server.models import PlanTemplate
+
+            with sf() as session:
+                plan = session.get(PlanTemplate, plan_id)
+                if plan is None:
+                    raise HTTPException(409, "套餐已变化，请重新下单")
+                contract = quote_membership(session, int(user_id), plan)
+                if contract is not None and contract["charged_cents"] != cents(total_amount):
+                    raise HTTPException(409, "会员报价已变化，请重新下单")
         out_trade_no = f"MOD{int(time.time())}{user_id:06d}"
         order_result = payment_orders.create(
             out_trade_no=out_trade_no,
@@ -209,6 +221,7 @@ async def api_payment_checkout(
             item_id=item_id,
             plan_id=plan_id,
             order_kind=order_kind,
+            membership_contract=contract,
         )
         if not order_result["ok"]:
             raise HTTPException(500, f"创建订单失败: {order_result.get('message')}")

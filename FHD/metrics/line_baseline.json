@@ -1,5 +1,5 @@
 {
-  "lines": 2884109,
+  "lines": 2887284,
   "updated": "2026-12-01",
-  "note": "在 useChatOrchestration.coverage.test.ts 中补充组件挂载卸载与 wrapper 覆盖测试，满足前端函数与语句覆盖率门禁（净增 19 行）"
+  "note": "PR #3854 改在 test_upgrade_database.py 中保留已有 logger 并更新基线"
 }

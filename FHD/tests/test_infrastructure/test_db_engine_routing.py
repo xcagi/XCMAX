@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
@@ -25,86 +24,16 @@ def _reset_engine_cache():
         db_mod._session_local_cache.clear()
 
 
-def test_normalize_mod_for_env_strips_special_chars():
-    assert db_mod._normalize_mod_for_env("  my-mod! ") == "MY_MOD"
+@pytest.mark.parametrize("active_mod", ["", "erp-bridge", "sales"])
+def test_business_database_is_shared_by_all_mods(active_mod, tmp_path):
+    from app.request_active_mod_ctx import reset_request_active_mod_id, set_request_active_mod_id
 
-
-def test_mod_db_url_from_env_json():
-    payload = json.dumps({"MOD_A": "postgresql://u:p@localhost/mod_a"})
-    with patch.dict("os.environ", {"XCAGI_MOD_DATABASE_URLS": payload}, clear=False):
-        assert db_mod._mod_db_url_from_env("MOD_A") == "postgresql://u:p@localhost/mod_a"
-        assert db_mod._mod_db_url_from_env("MISSING") == ""
-
-
-def test_mod_db_url_from_env_per_mod_key():
-    with patch.dict(
-        "os.environ",
-        {"XCAGI_MOD_DATABASE_URL_MOD_B": "sqlite:///tmp/mod_b.db"},
-        clear=False,
-    ):
-        assert db_mod._mod_db_url_from_env("mod-b") == "sqlite:///tmp/mod_b.db"
-
-
-def test_mod_db_url_invalid_json_is_ignored():
-    with patch.dict("os.environ", {"XCAGI_MOD_DATABASE_URLS": "not-json"}, clear=False):
-        assert db_mod._mod_db_url_from_env("X") == ""
-
-
-def test_sqlite_url_with_mod_suffix_appends_token():
-    base = "sqlite:////data/xcagi.db"
-    out = db_mod._sqlite_url_with_mod_suffix(base, "erp-bridge")
-    assert out != base
-    assert "xcagi" in out.lower()
-
-
-def test_sqlite_url_memory_unchanged():
-    base = "sqlite:///:memory:"
-    assert db_mod._sqlite_url_with_mod_suffix(base, "mod") == base
-
-
-def test_postgres_url_with_mod_db_suffix():
-    base = "postgresql+psycopg://u:p@localhost:5432/xcagi"
-    out = db_mod._postgres_url_with_mod_db(base, "ERP")
-    assert out.endswith("__ERP") or "__erp" in out.lower()
-
-
-def test_database_url_for_active_mod_uses_env_override():
-    with patch.object(db_mod, "get_request_active_mod_id", return_value="M1"):
-        with patch.object(db_mod, "_mod_db_url_from_env", return_value="sqlite:///override.db"):
-            assert db_mod._database_url_for_active_mod("postgresql://localhost/x") == (
-                "sqlite:///override.db"
-            )
-
-
-def test_database_url_for_active_mod_host_base_exception_fallback():
-    with patch.object(db_mod, "get_request_active_mod_id", return_value="M1"):
-        with patch(
-            "app.db.host_base_db_api.should_use_base_database_for_path",
-            side_effect=ValueError("ctx"),
-        ):
-            with patch(
-                "app.http.request_context.get_current_http_request", side_effect=ValueError("ctx")
-            ):
-                base = "postgresql://localhost/xcagi"
-                assert db_mod._database_url_for_active_mod(base) != ""
-
-
-def test_postgres_url_with_mod_db_already_suffixed():
-    base = "postgresql+psycopg://u:p@localhost:5432/xcagi__erp"
-    assert db_mod._postgres_url_with_mod_db(base, "ERP") == base
-
-
-def test_database_url_for_active_mod_skips_when_base_path():
-    req = MagicMock()
-    req.url.path = "/api/host-base/something"
-    with patch.object(db_mod, "get_request_active_mod_id", return_value="M1"):
-        with patch(
-            "app.db.host_base_db_api.should_use_base_database_for_path",
-            return_value=True,
-        ):
-            with patch("app.http.request_context.get_current_http_request", return_value=req):
-                base = "postgresql://localhost/xcagi"
-                assert db_mod._database_url_for_active_mod(base) == base
+    base = f"sqlite:///{tmp_path}/xcagi.db"
+    token = set_request_active_mod_id(active_mod)
+    try:
+        assert db_mod._database_url_for_active_mod(base) == base
+    finally:
+        reset_request_active_mod_id(token)
 
 
 def test_get_database_url_uses_test_manager():
@@ -244,18 +173,6 @@ def test_engine_proxy_delegates_dialect():
         assert db_mod.engine.dialect.name == "sqlite"
 
 
-def test_postgres_isolated_mod_rewrites_database_name():
-    base = "postgresql+psycopg://u:p@localhost:5432/xcagi"
-    with patch.dict("os.environ", {"XCAGI_MOD_ISOLATED_DATABASES": "true"}, clear=False):
-        out = db_mod._postgres_url_with_mod_db(base, "erp")
-    assert "__" in out
-
-
-def test_mod_isolated_databases_enabled():
-    with patch.dict("os.environ", {"XCAGI_MOD_ISOLATED_DATABASES": "yes"}, clear=False):
-        assert db_mod._mod_isolated_databases_enabled() is True
-
-
 def test_database_url_for_active_extension_alias():
     with patch.object(
         db_mod, "_database_url_for_active_mod", return_value="sqlite:///x"
@@ -264,12 +181,10 @@ def test_database_url_for_active_extension_alias():
         mock_fn.assert_called_once_with("base")
 
 
-def test_sqlite_url_invalid_base_returns_unchanged():
-    assert db_mod._sqlite_url_with_mod_suffix("not-a-url", "mod") == "not-a-url"
-
-
 def test_resolve_host_database_url_ignores_active_mod():
-    with patch.object(db_mod, "get_request_active_mod_id", return_value="coating-industry"):
+    with patch(
+        "app.request_active_mod_ctx.get_request_active_mod_id", return_value="coating-industry"
+    ):
         host = db_mod._resolve_host_database_url()
         routed = db_mod._get_database_url()
         assert host
@@ -280,18 +195,6 @@ def test_host_session_local_uses_base_sqlite_file():
     with patch.object(db_mod, "_resolve_host_database_url", return_value="sqlite:///host_only.db"):
         factory = db_mod._get_host_session_local()
         assert factory is db_mod._get_host_session_local()
-
-    with patch.object(db_mod, "get_request_active_mod_id", return_value="M"):
-        with patch.object(db_mod, "_mod_db_url_from_env", return_value=""):
-            with patch.object(db_mod, "_mod_isolated_databases_enabled", return_value=True):
-                with patch.object(
-                    db_mod,
-                    "_sqlite_url_with_mod_suffix",
-                    return_value="sqlite:///mod.db",
-                ) as mock_sqlite:
-                    out = db_mod._database_url_for_active_mod("sqlite:///base.db")
-    assert out == "sqlite:///mod.db"
-    mock_sqlite.assert_called_once()
 
 
 def test_database_url_cache_key_fallback():

@@ -6,7 +6,6 @@ import com.modstore.model.User;
 import com.modstore.model.WalletHold;
 import com.modstore.repository.UserRepository;
 import com.modstore.repository.WalletHoldRepository;
-import com.modstore.repository.WalletRepository;
 import com.modstore.service.WalletService;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
@@ -37,7 +36,6 @@ import java.util.Set;
 public class LlmWalletServiceController {
     private final WalletService wallet;
     private final WalletHoldRepository holds;
-    private final WalletRepository wallets;
     private final UserRepository users;
     private final JdbcTemplate jdbc;
     private final ObjectMapper json = new ObjectMapper();
@@ -45,14 +43,13 @@ public class LlmWalletServiceController {
     private final String keyId;
     private final long maxCents;
 
-    public LlmWalletServiceController(WalletService wallet, WalletHoldRepository holds, WalletRepository wallets,
+    public LlmWalletServiceController(WalletService wallet, WalletHoldRepository holds,
             UserRepository users, JdbcTemplate jdbc,
             @Value("${llm.wallet.public-key-pem:}") String publicKeyPem,
             @Value("${llm.wallet.key-id:}") String keyId,
             @Value("${llm.wallet.max-cents:0}") long maxCents) {
         this.wallet = wallet;
         this.holds = holds;
-        this.wallets = wallets;
         this.users = users;
         this.jdbc = jdbc;
         this.publicKeyPem = publicKeyPem;
@@ -113,6 +110,9 @@ public class LlmWalletServiceController {
             if (!idem.equals(requestId + ":" + (operation.equals("preauthorize") ? "preauth" : operation))) throw denied();
             String opKey = operation + ":" + idem;
             User user = users.findById(userId).orElseThrow(LlmWalletServiceController::denied);
+            // The request INSERT also takes a User FK lock. Establish the same
+            // owner-first order as fulfillment before replay, hold or wallet rows.
+            wallet.lockOwner(user);
             jdbc.update("INSERT INTO llm_wallet_service_requests(operation_key,user_id,operation,request_digest) "
                     + "VALUES (?,?,?,?) ON CONFLICT (operation_key) DO NOTHING", opKey, userId, operation, digest);
             var record = jdbc.queryForMap("SELECT user_id,operation,request_digest,hold_no FROM llm_wallet_service_requests "
@@ -129,8 +129,6 @@ public class LlmWalletServiceController {
                 BigDecimal amount = amount(body, "amount", claimLimit, false);
                 Object boundHold = record.get("hold_no");
                 if (boundHold == null) {
-                    wallet.getOrCreateWallet(user);
-                    wallets.findByUserIdForUpdate(userId).orElseThrow(LlmWalletServiceController::denied);
                     if (holds.findByIdempotencyKey(idem).isPresent()) throw denied();
                 } else {
                     WalletHold prior = holds.findByHoldNoForUpdate(String.valueOf(boundHold))

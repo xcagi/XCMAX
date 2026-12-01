@@ -12,6 +12,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -29,6 +31,7 @@ import java.math.BigDecimal;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.sql.Connection;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -80,7 +83,7 @@ class LlmWalletServiceIntegrationTest {
 
     @BeforeEach void setUp() {
         jdbc.execute("CREATE TABLE IF NOT EXISTS llm_wallet_service_requests "
-                + "(operation_key VARCHAR(192) PRIMARY KEY, user_id BIGINT NOT NULL, operation VARCHAR(16) NOT NULL, request_digest VARCHAR(64) NOT NULL, hold_no VARCHAR(64) NULL)");
+                + "(operation_key VARCHAR(192) PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), operation VARCHAR(16) NOT NULL, request_digest VARCHAR(64) NOT NULL, hold_no VARCHAR(64) NULL)");
         jdbc.execute("CREATE TABLE IF NOT EXISTS llm_wallet_service_nonces "
                 + "(nonce VARCHAR(32) PRIMARY KEY, operation_key VARCHAR(192) NOT NULL REFERENCES llm_wallet_service_requests(operation_key))");
         long id = ids.incrementAndGet();
@@ -105,6 +108,102 @@ class LlmWalletServiceIntegrationTest {
                 .claim("username", user.getUsername()).expiration(Date.from(Instant.now().plusSeconds(60)))
                 .signWith(Keys.hmacShaKeyFor(syntheticSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8)), Jwts.SIG.HS256)
                 .compact();
+    }
+
+    @Test void serviceAdmissionLocksOwnerBeforeReplayInsertAndWallet() throws Exception {
+        String requestId = "owner-first-service-" + user.getId();
+        String operationKey = "preauthorize:" + requestId + ":preauth";
+        byte[] body = json.writeValueAsBytes(Map.of("amount", "5.00", "provider", "synthetic", "model", "model",
+                "request_id", requestId, "idempotency_key", requestId + ":preauth"));
+        String token = sign(body, "preauthorize", user.getId(), "modstore-llm-wallet", Instant.now().plusSeconds(40), null);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (var blocker = dataSource.getConnection(); var probe = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            int blockerPid = holdAccountWriteLock(blocker);
+            Future<Integer> response = pool.submit(() -> http.perform(post("/api/internal/llm-wallet/preauthorize")
+                    .header("X-Llm-Wallet-Assertion", token).contentType("application/json").content(body))
+                    .andReturn().getResponse().getStatus());
+            awaitBlockedBy(blockerPid);
+
+            probe.setAutoCommit(false);
+            try (var statement = probe.createStatement()) {
+                statement.execute("SET LOCAL lock_timeout = '500ms'");
+            }
+            // A request waiting for User must own neither the unique replay key nor
+            // Wallet. The production User FK remains enabled (KEY SHARE is allowed).
+            try (var insert = probe.prepareStatement("INSERT INTO llm_wallet_service_requests "
+                    + "(operation_key,user_id,operation,request_digest) VALUES (?,?,'preauthorize',?)")) {
+                insert.setString(1, operationKey);
+                insert.setLong(2, user.getId());
+                insert.setString(3, "0".repeat(64));
+                assertThat(insert.executeUpdate()).isEqualTo(1);
+            }
+            try (var lock = probe.prepareStatement("SELECT id FROM wallets WHERE user_id=? FOR UPDATE NOWAIT")) {
+                lock.setLong(1, user.getId());
+                try (var rows = lock.executeQuery()) { assertThat(rows.next()).isTrue(); }
+            }
+            probe.rollback();
+            blocker.commit();
+            assertThat(response.get(10, TimeUnit.SECONDS)).isEqualTo(200);
+            assertThat(wallet.getBalance(user)).isEqualByComparingTo("95.00");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM llm_wallet_service_requests WHERE operation_key=?",
+                    Long.class, operationKey)).isEqualTo(1);
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void originalSettlementAndReleaseLockOwnerBeforeHold(boolean release) throws Exception {
+        String requestId = "owner-first-hold-" + user.getId();
+        WalletHold hold = wallet.preauthorizeAiUsage(user, new BigDecimal("5.00"), "synthetic", "model",
+                requestId, requestId + ":preauth");
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try (var blocker = dataSource.getConnection(); var probe = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            int blockerPid = holdAccountWriteLock(blocker);
+            Future<WalletHold> response = pool.submit(() -> release
+                    ? wallet.releaseAiUsage(user, hold.getHoldNo(), "synthetic", requestId + ":release")
+                    : wallet.settleAiUsage(user, hold.getHoldNo(), new BigDecimal("2.00"), requestId + ":settle"));
+            awaitBlockedBy(blockerPid);
+            probe.setAutoCommit(false);
+            try (var lock = probe.prepareStatement("SELECT id FROM wallet_holds WHERE hold_no=? FOR UPDATE NOWAIT")) {
+                lock.setString(1, hold.getHoldNo());
+                try (var rows = lock.executeQuery()) { assertThat(rows.next()).isTrue(); }
+            }
+            probe.rollback();
+            blocker.commit();
+            assertThat(response.get(10, TimeUnit.SECONDS).getStatus()).isEqualTo(release ? "released" : "settled");
+            assertThat(wallet.getBalance(user)).isEqualByComparingTo(release ? "100.00" : "98.00");
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    private int holdAccountWriteLock(Connection connection) throws Exception {
+        // This is the mode used by lockOwner's non-key UPDATE. Unlike FOR UPDATE,
+        // it permits the request INSERT's FK, exposing an insert-before-owner regression.
+        try (var lock = connection.prepareStatement("SELECT id FROM users WHERE id=? FOR NO KEY UPDATE")) {
+            lock.setLong(1, user.getId());
+            try (var rows = lock.executeQuery()) { assertThat(rows.next()).isTrue(); }
+        }
+        try (var statement = connection.createStatement(); var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+            assertThat(rows.next()).isTrue();
+            return rows.getInt(1);
+        }
+    }
+
+    private void awaitBlockedBy(int blockerPid) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    + "WHERE ? = ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock')", Boolean.class, blockerPid))) return;
+            Thread.sleep(20);
+        }
+        throw new AssertionError("wallet operation did not wait for the account write lock");
     }
 
     @Test void accountBoundLifecycleAndReplay() throws Exception {

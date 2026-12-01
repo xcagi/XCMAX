@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 from sqlalchemy import inspect
 
 import app.db as db_mod
@@ -27,13 +28,19 @@ def test_mod_request_task_is_claimable_by_fresh_host_worker(tmp_path, monkeypatc
     monkeypatch.setenv("XCAGI_MOD_DATABASE_URL_REVIEW_MOD", mod_url)
     monkeypatch.setattr(db_mod, "_get_test_db_manager", lambda: None)
     monkeypatch.setattr("app.http.request_context.get_current_http_request", lambda: None)
+    from app.infrastructure.db.mod_database_url import UnreconciledModDatabase
+
+    with pytest.raises(UnreconciledModDatabase):
+        with db_mod.SessionLocal() as _:
+            pass
+    monkeypatch.delenv("XCAGI_MOD_DATABASE_URL_REVIEW_MOD")
     AgentApprovalConsumption.__table__.create(db_mod.get_host_engine())
     run = AgentRun(user_id="owner", message="durable Mod task", status="queued")
     token = set_request_active_mod_id("review-mod")
     try:
-        # Prove business sessions really select another database in this context.
+        # Business sessions share the single enterprise host store.
         with db_mod.SessionLocal() as business_db:
-            assert str(business_db.get_bind().url) == mod_url
+            assert str(business_db.get_bind().url) == host_url
         SQLAlchemyAgentRunRepository().save(run)
         SQLAlchemyTaskExecutionRepository().enqueue(run)
         assert _consumption_repository().consume(
