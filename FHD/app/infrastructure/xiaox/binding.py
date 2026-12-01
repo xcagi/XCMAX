@@ -503,15 +503,6 @@ class XiaoxBindingStore:
             and not polling
         )
         observation = _tool_observation(name, result)
-        signature = canonical_digest(
-            [
-                name,
-                {k: arguments[k] for k in ("tool_id", "action") if k in arguments}
-                if rejected
-                else {k: v for k, v in arguments.items() if k != "call_id"},
-                {"status": "not_started"} if rejected else observation,
-            ]
-        )
         outcome = canonical_digest([name, observation])
         record = build_observation_record(name, arguments, result, observation)
 

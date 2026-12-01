@@ -616,11 +616,11 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
     from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
     # Restore the real early verdict, which must never call a second model on this branch.
-    from tests.fixtures.xiaox_goal_review import verify_runtime_goal as actual_review
+    from tests.fixtures.xiaox_goal_review import verify_runtime_goal as fixture_review
 
-    assert verify_runtime_goal is not actual_review
+    assert verify_runtime_goal is not fixture_review
     monkeypatch.setattr(
-        "app.application.agent_runtime.goal_verifier.verify_runtime_goal", actual_review
+        "app.application.agent_runtime.goal_verifier.verify_runtime_goal", fixture_review
     )
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(()))
     invoke, _ = setup_runtime
