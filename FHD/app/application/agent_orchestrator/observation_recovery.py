@@ -15,11 +15,14 @@ from sqlalchemy import JSON, Float, case, cast, func, or_
 
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
+from app.domain.task_lifecycle.observation_recovery_policy import (
+    PENDING,
+    RECOVERY,
+    next_recovery_delay,
+)
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
-PENDING = "observation_recovery_pending"
-RECOVERY = "observation_recovery"
 
 
 def _pending_query(db):
@@ -104,7 +107,7 @@ def reconcile_pending_observations(
             recovery.update(attempts=attempts, last_attempt_at=current)
             if missing:
                 recovery.update(
-                    next_attempt_at=current + min(300, 5 * 2 ** min(attempts, 6)),
+                    next_attempt_at=current + next_recovery_delay(attempts),
                     error="original_receipt_unavailable",
                 )
             else:
@@ -127,7 +130,7 @@ def reconcile_pending_observations(
                 **recovery,
                 "attempts": attempts,
                 "last_attempt_at": current,
-                "next_attempt_at": current + min(300, 5 * 2 ** min(attempts, 6)),
+                "next_attempt_at": current + next_recovery_delay(attempts),
                 "error": type(exc).__name__,
             }
             try:
