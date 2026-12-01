@@ -1,5 +1,5 @@
 {
-  "lines": 2887284,
+  "lines": 2889278,
   "updated": "2026-12-01",
-  "note": "PR #3854 改在 test_upgrade_database.py 中保留已有 logger 并更新基线"
+  "note": "合并最新 origin/main 后按实测并账：#3874 管理端员工包迁移与桌面测试净增 1994 行，含主干同步的基线差异"
 }
