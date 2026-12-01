@@ -430,9 +430,7 @@ class XiaoxBindingStore:
             check_subtask_execution(run, self.repository.get)
         except SubtaskContractError as exc:
             raise XiaoxBindingError(exc.code, str(exc)) from exc
-        root_parent = str(
-            (run.metadata.get("runtime_context") or {}).get("parent_run_id") or ""
-        )
+        root_parent = str((run.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
         if root_parent and self.repository.get(root_parent) is None:
             # 历史未冻结合同的读取可降级放行，但新绑定的父任务必须仍存在。
             raise SubtaskContractError("subtask_parent_unavailable", "原父任务不存在")

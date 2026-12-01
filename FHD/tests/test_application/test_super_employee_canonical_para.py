@@ -19,8 +19,30 @@ from app.application.codex_super_employee_service import CodexSuperEmployeeServi
 from app.application.super_employee import canonical
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_super_employee_canonical import core as core
-from tests.test_application.test_super_employee_canonical_relay import approve_queued
 from tests.test_application.test_super_employee_dispatch_recovery import _ack
+
+
+def approve_queued(core, response):
+    from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue
+    from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=core.actor.factory)
+    queued = approve_and_enqueue(
+        core.repo,
+        queue,
+        run_id=response["run_id"],
+        token=response["approval"]["grant"],
+        principal_id=str(core.actor.user_id),
+        runtime_context={},
+    )
+    claim = queue.claim("fixture-original-worker", run_id=queued.run_id, lease_seconds=60)
+    AgentTaskDispatcher(run_repository=core.repo, execution_repository=queue)._execute_claim(
+        claim, "fixture-original-worker"
+    )
+    return core.repo.get(queued.run_id)
 
 
 @pytest.mark.parametrize("mutation", [None, "plan", "device", "remote_task"])
