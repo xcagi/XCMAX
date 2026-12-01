@@ -1,5 +1,5 @@
 {
-  "lines": 2933694,
+  "lines": 2933699,
   "updated": "2026-12-01",
-  "note": "fix(runtime): 收敛导入、mypy 修复与跨模块测试对齐 (#3809)"
+  "note": "chore: sync origin/main (#3906) into #3809"
 }
