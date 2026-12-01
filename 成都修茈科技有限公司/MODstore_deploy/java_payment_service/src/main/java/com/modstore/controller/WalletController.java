@@ -68,6 +68,7 @@ public class WalletController {
         int refYuan = walletService.getMembershipReferenceLineYuan(user);
         Map<String, Object> m = new HashMap<>();
         m.put("membership_reference_yuan", refYuan);
+        m.put("credit_balances", walletService.getAiCreditBalances(user));
         walletService.getWallet(user).ifPresentOrElse(
                 w -> {
                     m.put("balance", w.getBalance());

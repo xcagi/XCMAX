@@ -25,6 +25,8 @@ public interface TransactionRepository extends JpaRepository<Transaction, Long> 
 
     Optional<Transaction> findByIdempotencyKey(String idempotencyKey);
 
+    List<Transaction> findByUserAndTransactionTypeOrderByExpiresAtAscIdAsc(User user, String transactionType);
+
     @Query("SELECT t FROM Transaction t WHERE t.user = ?1 AND t.orderNo = ?2 ORDER BY t.createdAt DESC")
     List<Transaction> findByUserAndOrderNoOrderByCreatedAtDesc(User user, String orderNo);
 

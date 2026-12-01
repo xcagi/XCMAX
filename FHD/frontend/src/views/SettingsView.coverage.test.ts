@@ -2462,7 +2462,7 @@ describe('SettingsView – 行业与品牌计算属性', () => {
     const vm = wrapper.vm as any
     vm.deploymentMode = 'safe'
     await nextTick()
-    expect(vm.basicSettingsSummary).toContain('安全模式')
+    expect(vm.basicSettingsSummary).toContain('在线模型预设')
     wrapper.unmount()
   })
 
@@ -2471,7 +2471,7 @@ describe('SettingsView – 行业与品牌计算属性', () => {
     const vm = wrapper.vm as any
     vm.deploymentMode = 'absolute_safe'
     await nextTick()
-    expect(vm.basicSettingsSummary).toContain('绝对安全模式')
+    expect(vm.basicSettingsSummary).toContain('本地模型预设')
     wrapper.unmount()
   })
 
@@ -2790,17 +2790,21 @@ describe('SettingsView – watch activeModIndustry', () => {
 describe('SettingsView deployment and navigation controls', () => {
   beforeEach(resetSettingsTest)
   afterEach(() => { delete (window as any).xcagiDesktop })
-  it('keeps a PostgreSQL draft while switching deployment modes', async () => {
+  it('keeps PostgreSQL selection and its draft while independently changing the other axes', async () => {
     const wrapper = await mountSettings()
     await flushPromises()
-    await wrapper.get('#settings-ai-mode').setValue('performance')
+    ;(wrapper.vm as any).desktopDatabaseVisible = true
+    await nextTick()
+    await wrapper.get('#settings-database-mode').setValue('remote_postgresql')
     await wrapper.get('#settings-postgres-url').setValue('postgresql://localhost/workspace')
-    expect((wrapper.vm as any).postgresUrlDraft).toBe('postgresql://localhost/workspace')
-    expect((wrapper.vm as any).deploymentStatusMessage).toBe(settingsI18nT('settings.performanceNeedsPg'))
     await wrapper.get('#settings-ai-mode').setValue('absolute_safe')
-    expect(wrapper.find('#settings-postgres-url').exists()).toBe(false)
+    expect(wrapper.find('#settings-postgres-url').exists()).toBe(true)
+    expect((wrapper.vm as any).databaseMode).toBe('remote_postgresql')
     expect((wrapper.vm as any).aiMode).toBe('offline')
-    await wrapper.get('#settings-ai-mode').setValue('performance')
+    await wrapper.get('#settings-model-mode').setValue('online')
+    await wrapper.get('#settings-performance-profile').setValue('performance')
+    expect((wrapper.vm as any).networkScope).toBe('lan')
+    expect((wrapper.vm as any).aiMode).toBe('online')
     expect((wrapper.get('#settings-postgres-url').element as HTMLInputElement).value).toBe('postgresql://localhost/workspace')
     wrapper.unmount()
   })
@@ -2824,6 +2828,92 @@ describe('SettingsView deployment and navigation controls', () => {
     await flushPromises()
     expect(setAutoLaunch).toHaveBeenCalledWith(true)
     expect((wrapper.vm as any).autoLaunch).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('updates deployment axis models from basic card selects', async () => {
+    mockApiGet.mockImplementation(async (url: string) => {
+      if (url === '/api/desktop/deployment') {
+        return {
+          success: true,
+          currentMode: 'balanced',
+          effective: { aiMode: 'online', networkScope: 'public', performanceProfile: 'balanced', databaseMode: 'local_sqlite' },
+          database: { storageMode: 'local_sqlite', sqlitePath: '/tmp/xcagi.db', postgresUrlRedacted: '' },
+        }
+      }
+      return { data: {}, success: false }
+    })
+    const wrapper = await mountSettings()
+    await flushPromises()
+    await wrapper.get('#settings-model-mode').setValue('offline')
+    await wrapper.get('#settings-network-scope').setValue('lan')
+    await wrapper.get('#settings-performance-profile').setValue('performance')
+    await wrapper.get('#settings-database-mode').setValue('remote_postgresql')
+    await flushPromises()
+    const vm = wrapper.vm as any
+    expect(vm.aiMode).toBe('offline')
+    expect(vm.networkScope).toBe('lan')
+    expect(vm.performanceProfile).toBe('performance')
+    expect(vm.databaseMode).toBe('remote_postgresql')
+    wrapper.unmount()
+  })
+
+  it('covers remaining basic card controls and deployment mode options', async () => {
+    const { DATABASE_STORAGE_MODE_IDS } = await import('@/constants/databaseStorageModes.generated')
+    expect(DATABASE_STORAGE_MODE_IDS).toContain('local_sqlite')
+    const wrapper = await mountSettings()
+    await flushPromises()
+    const selects = wrapper.findAll('select')
+    for (const sel of selects) {
+      const opts = sel.findAll('option')
+      if (opts.length > 0) {
+        await sel.setValue((opts[0].element as HTMLOptionElement).value)
+      }
+    }
+    const inputs = wrapper.findAll('input[type="text"], input:not([type])')
+    for (const inp of inputs) {
+      await inp.setValue('test-val')
+    }
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('handles hash navigation, scroll spy, and cleanup on unmount', async () => {
+    const rafCallbacks: FrameRequestCallback[] = []
+    const origRaf = window.requestAnimationFrame
+    const origCaf = window.cancelAnimationFrame
+    window.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    })
+    window.cancelAnimationFrame = vi.fn()
+    window.location.hash = '#settings-group-system'
+    try {
+      const wrapper = await mountSettings()
+      await flushPromises()
+      document.dispatchEvent(new Event('scroll'))
+      expect(window.requestAnimationFrame).toHaveBeenCalled()
+      rafCallbacks.forEach(cb => cb(0))
+      document.dispatchEvent(new Event('scroll'))
+      wrapper.unmount()
+      expect(window.cancelAnimationFrame).toHaveBeenCalled()
+    } finally {
+      window.location.hash = ''
+      window.requestAnimationFrame = origRaf
+      window.cancelAnimationFrame = origCaf
+    }
+  })
+
+  it('triggers basic card save and check-updates buttons', async () => {
+    const wrapper = await mountSettings()
+    await flushPromises()
+    const buttons = wrapper.findAll('.settings-card button')
+    for (const btn of buttons) {
+      if (!(btn.element as HTMLButtonElement).disabled) {
+        await btn.trigger('click')
+      }
+    }
+    await flushPromises()
     wrapper.unmount()
   })
 })

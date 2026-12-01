@@ -19,6 +19,10 @@ class RelayTaskConflict(ValueError):
     """A stable request identity is already bound to a different relay task."""
 
 
+class RelayDesktopOffline(ValueError):
+    """No recent authenticated desktop poll permits a new business request."""
+
+
 class DesktopAuthentication(Protocol):
     def __call__(self, db: Session, *, relay_id: str, desktop_token: str) -> Payload | None: ...
 

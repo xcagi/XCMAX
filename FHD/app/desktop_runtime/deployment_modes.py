@@ -7,7 +7,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-PROFILE_VERSION = 1
+PROFILE_VERSION = 2
+DEPLOYMENT_AXES = {
+    "networkScope": {"lan", "public"},
+    "aiMode": {"online", "offline"},
+    "performanceProfile": {"conservative", "balanced", "performance"},
+}
 CATALOG_PATH = Path(__file__).resolve().parents[2] / "config" / "deployment_modes.generated.json"
 DATABASE_STORAGE_CATALOG_PATH = (
     Path(__file__).resolve().parents[2] / "config" / "database_storage_modes.generated.json"
@@ -60,7 +65,16 @@ def _normalize_profile(raw: dict[str, Any] | None, catalog: dict[str, Any]) -> d
     mode = str((raw or {}).get("mode") or "").strip()
     if not mode_by_id(catalog, mode):
         mode = fallback
-    return {"version": PROFILE_VERSION, "mode": mode}
+    preset = mode_by_id(catalog, mode) or {}
+    # Old mode-only profiles are read compatibly, without rewriting their bytes.
+    return {
+        "version": PROFILE_VERSION,
+        "mode": mode,
+        **{
+            key: (raw or {}).get(key) if (raw or {}).get(key) in values else preset.get(key)
+            for key, values in DEPLOYMENT_AXES.items()
+        },
+    }
 
 
 def load_or_create_deployment_profile(
@@ -85,13 +99,18 @@ def save_deployment_profile(
     data_root: str | os.PathLike[str],
     mode: str,
     catalog: dict[str, Any] | None = None,
+    *,
+    axes: dict[str, str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     cat = catalog or load_deployment_catalog()
     if not mode_by_id(cat, mode):
         raise ValueError(f"unknown deployment mode: {mode}")
     path = deployment_profile_path(data_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    profile = {"version": PROFILE_VERSION, "mode": str(mode)}
+    for key, value in (axes or {}).items():
+        if key not in DEPLOYMENT_AXES or value not in DEPLOYMENT_AXES[key]:
+            raise ValueError(f"invalid deployment axis: {key}")
+    profile = _normalize_profile({"mode": mode, **(axes or {})}, cat)
     path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path, profile
 
@@ -105,8 +124,6 @@ def resolve_effective_mode_id(
     mode = str((profile or {}).get("mode") or "").strip()
     if mode_by_id(catalog, mode):
         return mode
-    if storage_mode == "remote_postgresql" and mode_by_id(catalog, "performance"):
-        return "performance"
     return default_mode_id(catalog)
 
 
@@ -129,6 +146,8 @@ def build_sqlite_to_postgres_sync_plan(
     return {
         "from": "local_sqlite",
         "to": "remote_postgresql",
+        "allowed": bool(policy.get("allowed", False)),
+        "requiresReconciliation": bool(policy.get("requires_reconciliation", True)),
         "requiresBackup": bool(policy.get("requires_backup", True)),
         "requiresAlembicUpgrade": bool(policy.get("requires_alembic_upgrade", True)),
         "restartRequired": bool(policy.get("restart_required", True)),

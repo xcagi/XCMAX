@@ -20,7 +20,7 @@
       "label": "PostgreSQL（PG）",
       "profileMode": "remote",
       "requiresDatabaseUrl": true,
-      "summary": "性能模式数据库，支持长期记忆、向量索引和高并发协作。",
+      "summary": "独立选择的企业数据库后端；切换前必须备份、迁移并核对已有数据。",
       "vectorIndexReady": true
     }
   ],
@@ -32,13 +32,15 @@
       "to": "local_sqlite"
     },
     "sqlite_to_postgresql": {
+      "allowed": false,
       "from": "local_sqlite",
       "profile_path": "<desktop-data-dir>/config/database.json",
       "requires_alembic_upgrade": true,
       "requires_backup": true,
+      "requires_reconciliation": true,
       "restart_required": true,
-      "sync_command": "python scripts/migrate_sqlite_to_postgres.py --sqlite-path <desktop-sqlite-db> --database-url <postgres-url>",
-      "sync_strategy": "copy_sqlite_tables_to_postgresql_then_switch_profile",
+      "sync_command": "",
+      "sync_strategy": "backup_migrate_reconcile_before_switch",
       "to": "remote_postgresql"
     }
   },

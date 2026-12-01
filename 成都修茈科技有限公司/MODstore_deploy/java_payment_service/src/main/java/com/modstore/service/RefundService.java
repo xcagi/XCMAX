@@ -139,6 +139,14 @@ public class RefundService {
         Order order = orderRepository.findByOutTradeNoForUpdate(refund.getOrder().getOutTradeNo())
                 .orElseThrow(() -> new IllegalArgumentException("订单不存在"));
         if ("approve".equals(normalizedAction) || "approved".equals(normalizedAction)) {
+            if (order.getMembershipContractJson() != null && !order.getMembershipContractJson().isBlank()) {
+                entitlementService.lockMembershipOwner(order.getUser());
+            }
+            if (order.getMembershipContractJson() != null && !order.getMembershipContractJson().isBlank()
+                    && (refund.getAmount().compareTo(order.getTotalAmount()) != 0
+                    || (order.getRefundedAmount() != null && order.getRefundedAmount().signum() != 0))) {
+                throw new IllegalArgumentException("partial membership refund requires reviewed settlement");
+            }
             if ("original".equals(normalizedTarget) || "alipay".equals(normalizedTarget)) {
                 executeOriginalChannelRefund(order, refund, normalizedTarget);
             } else if ("wallet".equals(normalizedTarget)) {

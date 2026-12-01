@@ -1,5 +1,5 @@
 {
-  "lines": 2882099,
+  "lines": 2887284,
   "updated": "2026-12-01",
-  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
+  "note": "PR #3854 改在 test_upgrade_database.py 中保留已有 logger 并更新基线"
 }
