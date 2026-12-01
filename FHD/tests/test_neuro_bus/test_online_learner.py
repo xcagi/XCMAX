@@ -245,7 +245,7 @@ def test_legacy_active_and_authorized_override_still_load(policy_files, monkeypa
         def to(self, device):
             assert device == "cpu"
 
-    setattr(Model, "eval", lambda _self: None)
+    Model.eval = lambda _self: None
 
     (policy_files.parent / "policy_v4.pt").write_bytes(b"legacy-fixture")
     monkeypatch.setenv("XCAGI_ROUTING_POLICY_VERSION", override)
