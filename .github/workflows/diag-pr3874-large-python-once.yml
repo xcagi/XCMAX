@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - name: List changed Python files crossing 40KB
+      - name: List changed Python files crossing 40000 bytes
         shell: bash
         run: |
           set -euo pipefail
@@ -25,6 +25,7 @@ jobs:
           import subprocess
           from pathlib import Path
 
+          threshold = 40_000
           base = "origin/main"
           changed = subprocess.check_output(
               ["git", "diff", "--name-only", f"{base}...HEAD", "--", "*.py"],
@@ -37,20 +38,22 @@ jobs:
                   continue
               head_size = path.stat().st_size
               try:
-                  base_bytes = subprocess.check_output(["git", "show", f"{base}:{name}"])
+                  base_bytes = subprocess.check_output(
+                      ["git", "show", f"{base}:{name}"], stderr=subprocess.DEVNULL
+                  )
                   base_size = len(base_bytes)
               except subprocess.CalledProcessError:
                   base_size = None
-              if head_size > 40 * 1024 or (base_size is not None and base_size > 40 * 1024):
+              if head_size > threshold or (base_size is not None and base_size > threshold):
                   rows.append({
                       "path": name,
                       "base_bytes": base_size,
                       "head_bytes": head_size,
-                      "crossed_40kb": head_size > 40 * 1024 and (base_size is None or base_size <= 40 * 1024),
+                      "crossed_40000": head_size > threshold and (base_size is None or base_size <= threshold),
                   })
           print("PR3874_LARGE_PYTHON=" + json.dumps(rows, ensure_ascii=False, sort_keys=True))
-          crossings = [row for row in rows if row["crossed_40kb"]]
-          print("PR3874_40KB_CROSSINGS=" + json.dumps(crossings, ensure_ascii=False, sort_keys=True))
+          crossings = [row for row in rows if row["crossed_40000"]]
+          print("PR3874_40000_CROSSINGS=" + json.dumps(crossings, ensure_ascii=False, sort_keys=True))
           if len(crossings) != 2:
               raise SystemExit(f"expected 2 threshold crossings, got {len(crossings)}")
           PY
