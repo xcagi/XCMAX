@@ -3,7 +3,8 @@ from __future__ import annotations
 import math
 import os
 import time
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -65,7 +66,10 @@ _PRODUCT_READ_ACTIONS = frozenset({("products", "exists"), ("products", "query")
 _CUSTOMER_READ_ACTIONS = frozenset({("customers", "query")})
 _SHIPMENT_READ_ACTIONS = frozenset({("shipment_records", "query"), ("shipment_records", "list")})
 _OWNED_READ_ACTIONS = _PRODUCT_READ_ACTIONS | _CUSTOMER_READ_ACTIONS | _SHIPMENT_READ_ACTIONS
-_REVIEWED_QUERY_ACTIONS = frozenset({("finance", "ledger_query")}) | _OWNED_READ_ACTIONS
+_REVIEWED_QUERY_ACTIONS = (
+    frozenset({("finance", "ledger_query"), ("inventory", "query_transactions")})
+    | _OWNED_READ_ACTIONS
+)
 _QUERY_IDENTITY_FIELDS = frozenset(
     {
         "tenant_id",
@@ -129,7 +133,10 @@ def _reviewed_query_tenant(
                 return None, _query_failure("tool_scope_unavailable")
         except HTTPException:
             return None, _query_failure("tool_permission_denied")
-    elif (spec.tool_id, spec.action) == ("finance", "ledger_query"):
+    elif (spec.tool_id, spec.action) in {
+        ("finance", "ledger_query"),
+        ("inventory", "query_transactions"),
+    }:
         if spec.permission not in get_auth_service().get_user_permissions(actor):
             return None, _query_failure("tool_permission_denied")
     else:
@@ -140,6 +147,18 @@ def _reviewed_query_tenant(
     if not tenant_text.isdigit() or int(tenant_text) <= 0:
         return None, _query_failure("tool_scope_unavailable")
     return int(tenant_text), None
+
+
+@contextmanager
+def _inventory_query_mod_base() -> Iterator[None]:
+    """Clear ambient Mod selection before applying the original inventory grant."""
+    from app.request_active_mod_ctx import reset_request_active_mod_id, set_request_active_mod_id
+
+    token = set_request_active_mod_id("")
+    try:
+        yield
+    finally:
+        reset_request_active_mod_id(token)
 
 
 def _dispatch_reviewed_query(tool_id: str, action: str, params: dict):
@@ -589,6 +608,20 @@ class AgentToolExecutor:
         )
         if approval_denied is not None:
             return approval_denied
+        from app.application.agent_orchestrator.verification_development import (
+            development_action,
+            development_preflight,
+        )
+
+        if (validation.tool_id, validation.action) == (
+            "employee",
+            "execute",
+        ) and development_action(params)[1]:
+            runtime_context, development_denied = development_preflight(
+                step, dict(runtime_context or {})
+            )
+            if development_denied is not None:
+                return _pre_dispatch_refusal(development_denied)
         employee_denied = _employee_runtime_gate_denial(
             validation.tool_id, validation.action or step.action, params, context
         )
@@ -667,6 +700,11 @@ class AgentToolExecutor:
                 else nullcontext()
             )
             with (
+                (
+                    _inventory_query_mod_base()
+                    if (validation.tool_id, action) == ("inventory", "query_transactions")
+                    else nullcontext()
+                ),
                 agent_mod_execution_scope(params["_runtime_context"].get("_mod_authorization")),
                 scope,
             ):

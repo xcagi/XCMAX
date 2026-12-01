@@ -189,6 +189,16 @@ def _identity(run: Any, rows: list[dict], output: str) -> dict[str, Any]:
 def verify_artifact_bytes(rows: list[dict[str, Any]]) -> None:
     """Reopen host artifacts; unchanged metadata is not proof of unchanged bytes."""
     from app.application.agent_orchestrator.artifact_files import read_verified_run_file
+    from app.application.agent_orchestrator.verification_development import (
+        verify_development_receipts,
+    )
+
+    try:
+        verify_development_receipts(rows)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise XiaoxBindingError(
+            "goal_development_changed", "原开发交付的源码、Git、测试或授权证据已变化"
+        ) from exc
 
     verified = {
         (artifact["run_id"], artifact["artifact_id"], artifact["metadata"]["sha256"])

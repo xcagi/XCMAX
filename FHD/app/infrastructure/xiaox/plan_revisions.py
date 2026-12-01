@@ -52,18 +52,19 @@ def bound_revision_child(bridge: Any, binding: Any, call_id: str) -> tuple[Any, 
 
 def recovery_context(bridge: Any, binding: Any, call_id: str) -> dict[str, Any]:
     binding, _call, child = bound_revision_child(bridge, binding, call_id)
-    from app.infrastructure.xiaox.plan_selection import selection_context
+    from app.application.agent_orchestrator.recovery_learning import effective_recovery_strategy
     from app.infrastructure.xiaox.receipts import _safe_output
 
+    recovery = build_redecomposition_context(child)
+    recovery["learned_strategy"] = effective_recovery_strategy(bridge.store.repository, child)
     return {
         "success": True,
         "call_id": call_id,
         "parent_run_id": binding.run_id,
         "original_goal": copy.deepcopy(binding.run.metadata.get("runtime_goal_contract") or {}),
-        "recovery": _safe_output(build_redecomposition_context(child)),
+        "recovery": _safe_output(recovery),
         "revision_schema": PlanRevision.model_json_schema(),
         "submission_tool": "revise_task_plan",
-        "selection": selection_context(bridge, binding, call_id),
         "capability_tools": ["capability_search", "capability_describe"],
         "strategies": strategy_context(bridge, binding, child),
     }
@@ -76,13 +77,7 @@ def strategy_context(bridge: Any, binding: Any, child: Any) -> dict[str, Any]:
 
 
 def preflight_revision(
-    bridge: Any,
-    binding: Any,
-    child: Any,
-    revision: PlanRevision,
-    digests: Any,
-    *,
-    selection_id: str | None = None,
+    bridge: Any, binding: Any, child: Any, revision: PlanRevision, digests: Any
 ) -> tuple[Any, Any, int, dict[str, Any]]:
     """Inspect a detached graph through the same gates used for activation.
 
@@ -91,7 +86,7 @@ def preflight_revision(
     """
     from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 
-    candidate = prepare_plan_revision(child, revision, selection_id=selection_id)
+    candidate = prepare_plan_revision(child, revision)
     graph = plan_from_dict(candidate.metadata["plan"])
     assert graph is not None
     if not isinstance(digests, dict) or set(digests) != {node.node_id for node in revision.nodes}:
@@ -181,10 +176,19 @@ def _parent_reservation(
         raise XiaoxBindingError("waiting_user", "原任务当前不能修改执行计划")
     if model_unsettled(metadata):
         raise XiaoxBindingError("reconciliation_required", "原模型请求或费用尚待核对")
+    from app.application.agent_orchestrator.budget import runtime_time_remaining
+
     deadline = metadata.get("execution_deadline_at", metadata.get("deadline_at"))
-    if deadline is not None and time.time() >= float(deadline):
+    remaining = (
+        runtime_time_remaining(binding.run, metadata)
+        if metadata.get("active_budget")
+        else float(deadline) - time.time()
+        if deadline is not None
+        else None
+    )
+    if remaining is not None and remaining <= 0:
         raise XiaoxBindingError("runtime_budget_exhausted", "原任务执行时限已耗尽")
-    if deadline is not None and duration_ms > max(float(deadline) - time.time(), 0) * 1000:
+    if remaining is not None and duration_ms > max(remaining, 0) * 1000:
         raise XiaoxBindingError("runtime_budget_exhausted", "候选预计用时超过原任务剩余时限")
     calls = metadata.get("calls") or {}
     current = calls[call_id]
@@ -224,12 +228,6 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
     """Validate, atomically publish, then notify the original AgentTaskDispatcher."""
     call_id = str(args.get("call_id") or "")
     binding, _call, child = bound_revision_child(bridge, binding, call_id)
-    from app.infrastructure.xiaox.plan_selection import (
-        recheck_selection_publication,
-        resolve_selected_revision,
-    )
-
-    args = resolve_selected_revision(bridge, binding, child, _call, args)
     proposal = args.get("revision")
     try:
         from app.infrastructure.xiaox.strategy_proposals import selection_evidence
@@ -313,12 +311,7 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
             raise XiaoxBindingError("revision_conflict", "原任务进展已变化，请重新读取证据")
         child = bridge.store.repository.get(child.run_id)
         candidate, _graph, cost, _specs = preflight_revision(
-            bridge,
-            binding,
-            child,
-            revision,
-            args.get("schema_digests"),
-            selection_id=args.get("selection_id"),
+            bridge, binding, child, revision, args.get("schema_digests")
         )
         # Re-read after validation: revocation, consumed budget or another model
         # action must win before the child and original reservation publish.
@@ -327,7 +320,6 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
             raise XiaoxBindingError("revision_conflict", "原任务已有新的回执或进度")
         if selected != selection_evidence(bridge, binding, child, args, proposal):
             raise XiaoxBindingError("strategy_context_stale", "候选选择依据已变化")
-        recheck_selection_publication(binding, _call, child, args)
         parent = _parent_reservation(
             binding,
             call_id,
@@ -335,6 +327,9 @@ def submit_revision(bridge: Any, binding: Any, args: dict[str, Any]) -> dict[str
             max(cost, revision.estimated_cost_units),
             duration_ms=revision.estimated_duration_ms,
         )
+        from app.application.agent_orchestrator.recovery_learning import bind_recovery_strategy
+
+        bind_recovery_strategy(bridge.store.repository, candidate, child)
         if not bridge.store.repository.commit_plan_revision(
             candidate,
             child,

@@ -120,6 +120,8 @@ def test_group_office_upload_requires_actual_owner(trusted_actor, monkeypatch, t
     from contextlib import contextmanager
     from io import BytesIO
 
+    from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
+    from app.application.ai_group_chat_service import AiGroupChatService
     from app.application.elt.service import get_elt_service
     from app.application.employee_runtime.agent import EmployeeAgent
     from app.application.group_chat.employee_registry import _default_employee_executor
@@ -128,8 +130,16 @@ def test_group_office_upload_requires_actual_owner(trusted_actor, monkeypatch, t
 
     set_request_active_mod_id(None)
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SECRET_KEY", "group-office-reader-test-secret")
     monkeypatch.delenv("XCAGI_MOD_ISOLATED_DATABASES", raising=False)
     owner, other = trusted_actor(), trusted_actor()
+    repository = SQLAlchemyAgentRunRepository(session_factory=owner.factory)
+    repository._ensure_schema()
+    for module in ("orchestrator", "run_repository"):
+        monkeypatch.setattr(
+            f"app.application.agent_orchestrator.{module}.get_agent_run_repository",
+            lambda: SQLAlchemyAgentRunRepository(session_factory=owner.factory, auto_create=False),
+        )
     with tenant_scope(owner.tenant_id), owner.factory.begin() as db:
         upload = get_elt_service().save_upload(
             db,
@@ -138,6 +148,28 @@ def test_group_office_upload_requires_actual_owner(trusted_actor, monkeypatch, t
             content_type="text/csv",
             stream=BytesIO(b"amount\n20\n"),
         )
+    with tenant_scope(owner.tenant_id):
+        groups = AiGroupChatService(
+            storage_root=tmp_path / "groups",
+            runtime_context=owner.context,
+            department_loader=lambda: {},
+            employee_loader=lambda: [],
+        )
+        group = groups.create_group(user_id=owner.user_id, name="文档复核")
+        work_order = groups._message_row(
+            user_id=owner.user_id,
+            group_id=group["id"],
+            role="ai",
+            sender_id="ai-group-dispatcher",
+            sender_name="工作流调度",
+            sender_avatar="",
+            body="读取已上传 CSV",
+            kind="work_order",
+            status="assigned",
+            work_order_id="original-office-order",
+            payload={"task": "read", "target_employee_ids": ["csv-full-read-employee"]},
+        )
+        groups._append_messages([work_order])
 
     @contextmanager
     def same_database():
@@ -153,12 +185,13 @@ def test_group_office_upload_requires_actual_owner(trusted_actor, monkeypatch, t
         same_database,
     )
     seen = []
+    original_run = EmployeeAgent.run
 
     def run(self, task, payload, **kwargs):
         from pathlib import Path
 
         seen.append(Path(payload["file_path"]).read_bytes())
-        return {"success": True}
+        return original_run(self, task, payload, **kwargs)
 
     monkeypatch.setattr(EmployeeAgent, "run", run)
     for actor, allowed in ((owner, True), (other, False)):
@@ -166,7 +199,11 @@ def test_group_office_upload_requires_actual_owner(trusted_actor, monkeypatch, t
             result = _default_employee_executor(
                 "csv-full-read-employee",
                 "read",
-                {"upload_id": upload["upload_id"]},
+                {
+                    "upload_id": upload["upload_id"],
+                    "group_id": group["id"],
+                    "work_order_id": work_order["work_order_id"],
+                },
                 actor.user_id,
                 runtime_context=actor.context,
             )

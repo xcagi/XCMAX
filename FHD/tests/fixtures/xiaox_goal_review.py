@@ -199,3 +199,113 @@ def verifier(monkeypatch):
 
     state.classify = classify
     return state
+
+
+def original_goal_runtime_config(tmp_path):
+    """Freeze the original coordinator configuration before any child is admitted."""
+    from app.infrastructure.xiaox import (
+        CODEX_RUNTIME_VERSION,
+        CODEX_SDK_VERSION,
+        XiaoxTransportConfig,
+    )
+
+    config = XiaoxTransportConfig(
+        runtime_root=tmp_path.resolve(),
+        scope_id="original-goal-fixture",
+        model="fixture-model",
+        provider_url="http://127.0.0.1:41111/api/agent-runtime/xiaox",
+        provider_token="unused-until-original-grant",
+        mcp_url="http://127.0.0.1:41111/mcp",
+        mcp_token="unused-until-original-grant",
+        context_window=32000,
+        auto_compact_token_limit=24000,
+        timeout_seconds=20,
+        turn_timeout_seconds=60,
+    )
+    pinned = {
+        "provider_id": "controlled-goal-provider",
+        "route_identity": "controlled-original-goal-route",
+        "runtime": "xiaox",
+        "model": config.model,
+        "runtime_version": CODEX_RUNTIME_VERSION,
+        "sdk_version": CODEX_SDK_VERSION,
+        "completion_mode": "business",
+        "max_active_seconds": float(config.turn_timeout_seconds),
+    }
+    return SimpleNamespace(config=config, runtime_config=pinned)
+
+
+def complete_original_goal(state, monkeypatch, *, output, reviewer):
+    """Resume the original SQL parent; replace only external SDK/model transports."""
+    import asyncio
+    import copy
+
+    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
+    from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
+    from tests.fixtures.xiaox_runtime import Transport, completed
+
+    original = state.repository.get(state.parent.run_id)
+    goal_contract = copy.deepcopy(original.metadata["runtime_goal_contract"])
+    rows = state.store.receipt_snapshot(original.run_id)
+    calls = {
+        row["child_run_id"]: [
+            call.to_dict() for call in state.repository.get(row["child_run_id"]).tool_calls
+        ]
+        for row in rows
+        if row.get("child_run_id")
+    }
+    generation = state.store.get(original.run_id).metadata["generation"]
+    state.store.close(original.run_id, "controlled-sdk-turn-yielded", generation=generation)
+    trace = SimpleNamespace(log=[], run=state.repository.get(original.run_id))
+    transport = Transport(trace, events=completed(output))
+    prompts = []
+    requests = []
+    actual_client = openai.OpenAI
+
+    def upstream(request):
+        body = json.loads(request.content)
+        assert body["tools"] == [] and body["store"] is False
+        prompt = json.loads(body["input"][1]["content"])
+        assert prompt["task"] == "verify_runtime_goal"
+        assert prompt["original_request"]["text"] == original.message
+        requests.append(request)
+        prompts.append(prompt)
+        return httpx.Response(200, json=response(reviewer(prompt)))
+
+    def client(**kwargs):
+        original_client = kwargs.pop("http_client")
+        assert original_client._trust_env is False
+        assert original_client.follow_redirects is False
+        original_client.close()
+        return actual_client(
+            **kwargs, http_client=httpx.Client(transport=httpx.MockTransport(upstream))
+        )
+
+    def no_execution(*_args, **_kwargs):
+        raise AssertionError("original goal review attempted another business dispatch")
+
+    with monkeypatch.context() as review_io:
+        review_io.setattr(openai, "OpenAI", client)
+        review_io.setattr(AgentToolExecutor, "execute", no_execution)
+        result = asyncio.run(
+            run_xiaox_agent(
+                run_id=original.run_id,
+                task=original.message,
+                system_prompt="Review this original task using its current host receipts.",
+                config=state.goal_runtime.config,
+                binding_store=state.store,
+                transport_factory=transport.factory,
+                runtime_config=state.goal_runtime.runtime_config,
+                completion_mode="business",
+            )
+        )
+    persisted = state.repository.get(original.run_id)
+    assert persisted.metadata["runtime_goal_contract"] == goal_contract
+    assert result["run_id"] == original.run_id
+    for child_id, original_calls in calls.items():
+        assert [
+            call.to_dict() for call in state.repository.get(child_id).tool_calls
+        ] == original_calls, "goal acceptance changed or replayed a child invocation"
+    return SimpleNamespace(
+        result=result, parent=persisted, prompts=prompts, requests=requests, transport=transport
+    )

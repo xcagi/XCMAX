@@ -346,18 +346,22 @@ class BackgroundTaskExecutionMixin:
             return cast("AgentRun | None", self._repo.save(run))
         if self._apply_requested_control(run):
             return cast("AgentRun | None", self._repo.get(run_id))
+        from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+
         dispatch = run.metadata.get("dispatch")
         dispatch = dict(dispatch) if isinstance(dispatch, dict) else {}
         approved_step_id = str(dispatch.get("approved_step_id") or "")
-        dispatch.update({"state": "running", "started_at": utc_now_iso()})
-        run.metadata["dispatch"] = dispatch
-        run.status = "running"
-        run.add_event(
-            "task.dispatched",
-            "后台工作线程开始执行任务",
-            {"recovered": bool(recovered)},
-        )
-        self._repo.save(run)
+        with time_budget_write(run.run_id):
+            prepare_child_time(self._repo, run)
+            dispatch.update({"state": "running", "started_at": utc_now_iso()})
+            run.metadata["dispatch"] = dispatch
+            run.status = "running"
+            run.add_event(
+                "task.dispatched",
+                "后台工作线程开始执行任务",
+                {"recovered": bool(recovered)},
+            )
+            self._repo.save(run)
         self._execute_with_durable_lease(
             run,
             runtime_context=dict(run.metadata.get("runtime_context") or {}),

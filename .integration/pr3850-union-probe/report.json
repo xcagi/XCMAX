@@ -1,0 +1,143 @@
+[
+  {
+    "path": "FHD/CHANGELOG.md",
+    "strategy": "main_non_python_baseline"
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/plan_revision_storage.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": [
+      {
+        "kind": "FunctionDef",
+        "names": [
+          "_selection_record_valid"
+        ],
+        "lines": [
+          351,
+          374
+        ]
+      },
+      {
+        "kind": "FunctionDef",
+        "names": [
+          "_validate_selection_transition"
+        ],
+        "lines": [
+          377,
+          457
+        ]
+      },
+      {
+        "kind": "FunctionDef",
+        "names": [
+          "_protect_selection_evidence"
+        ],
+        "lines": [
+          460,
+          505
+        ]
+      },
+      {
+        "kind": "FunctionDef",
+        "names": [
+          "bind_selected_activation"
+        ],
+        "lines": [
+          734,
+          761
+        ]
+      }
+    ]
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/redecomposition.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/run_knowledge.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/application/agent_runtime/instructions.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/application/workflow/planning_graph_policy.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/plan_revisions.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/receipts.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/tool_names.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/tool_schemas.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/tools.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/docs/architecture/PROCESS_FLOW_SSOT.md",
+    "strategy": "main_non_python_baseline"
+  },
+  {
+    "path": "FHD/metrics/line_baseline.json",
+    "strategy": "main_non_python_baseline"
+  },
+  {
+    "path": "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "FHD/tests/test_application/test_xiaox_plan_revisions.py",
+    "strategy": "main_python_plus_candidate_unique_top_level_symbols",
+    "extra_imports": [],
+    "extra_nodes": []
+  },
+  {
+    "path": "config/source_growth_reviews.json",
+    "strategy": "main_non_python_baseline"
+  }
+]

@@ -37,14 +37,15 @@ def object_digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def suite_configuration(root: Path) -> dict:
+def suite_configuration(root: Path, config_root: Path | None = None) -> dict:
     """Read pytest's supported directory discovery options without importing tests."""
-    if any((root / name).exists() for name in ("pytest.toml", ".pytest.toml")):
+    config_root = config_root or root
+    if any((config_root / name).exists() for name in ("pytest.toml", ".pytest.toml")):
         raise ValueError("Native pytest TOML configuration is unsupported by backend shards")
     options: dict | None = {}
     config_identity = None
     for name in ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"):
-        path = root / name
+        path = config_root / name
         if not path.is_file():
             continue
         if name == "pyproject.toml":
@@ -90,7 +91,12 @@ def suite_configuration(root: Path) -> dict:
 
 def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
     """Discover the current suite, including empty modules, without old node lists."""
-    configuration = suite_configuration(root)
+    config_root = (
+        Path(os.environ["CI_TRUSTED_PYTEST_CONFIG_ROOT"])
+        if os.environ.get("CI_TRUSTED_BACKEND_CONTROLS") in {"1", "postgresql"}
+        else None
+    )
+    configuration = suite_configuration(root, config_root)
     files = {}
     conftests = {}
     for directory in configuration["roots"]:
@@ -140,12 +146,15 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
 
     scope = read_scope(root.parent)
     if scope is not None:
-        selected = scope["lanes"]["backend"]["tests"]
+        from scripts.ci.trusted_backend_controls import execution_selection
+
+        selected, required, controls = execution_selection(scope)
+        configuration.update(controls)
         if not selected or not set(selected) <= set(files):
             raise ValueError("PR scope contains missing or undiscoverable backend tests")
         configuration["pr_scope_sha256"] = fingerprint(scope)
         configuration["scope_measurement"] = scope["measurement"]
-        configuration["required_backend_nodes"] = scope["required_backend_nodes"]
+        configuration["required_backend_nodes"] = required
         files = {name: files[name] for name in selected}
     return configuration, dict(sorted(files.items()))
 
@@ -249,7 +258,7 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def seal(directory: Path) -> None:
+def seal(directory: Path, modes: tuple[str, ...] = ("full", "behavior")) -> None:
     toolchain = validate_toolchain(
         {
             "coverage": importlib.metadata.version("coverage"),
@@ -258,7 +267,7 @@ def seal(directory: Path) -> None:
     )
     toolchain_path = directory / "report-toolchain.json"
     toolchain_path.write_text(json.dumps(toolchain, sort_keys=True), encoding="utf-8")
-    for mode in ("full", "behavior"):
+    for mode in modes:
         path = directory / f"{mode}.json"
         data = json.loads(path.read_text())
         data["coverage_sha256"] = digest(directory / f".coverage.{mode}")
@@ -467,6 +476,9 @@ def main() -> None:
             for mode in ("full", "behavior")
         ]
         verify_scopes(summaries)
+        from scripts.ci.trusted_backend_controls import verify_controls
+
+        verify_controls(args.directory, configured_total(), identity(), args.artifact_prefix)
         outputs = {"coverage_version": summaries[0]["report_toolchain"]["coverage"]}
     if output := os.environ.get("GITHUB_OUTPUT"):
         with Path(output).open("a", encoding="utf-8") as stream:
