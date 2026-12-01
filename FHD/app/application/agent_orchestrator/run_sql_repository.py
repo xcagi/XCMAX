@@ -247,6 +247,9 @@ def preserve_run_evidence(
     allow_plan_revision: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
+    from app.application.agent_orchestrator.budget import preserve_time_budget
+
+    preserve_time_budget(run, previous)
     _validate_run_status(run.status)
     if previous is None:
         if allow_verified_xiaox_recovery or allow_checkpoint_recovery:
@@ -674,10 +677,23 @@ class SQLAlchemyAgentRunRepository:
         )
 
     def save_if_unchanged(
-        self, run: AgentRun, previous: AgentRun, *, allow_safe_retry: bool = False
+        self,
+        run: AgentRun,
+        previous: AgentRun,
+        *,
+        allow_safe_retry: bool = False,
+        skip_unchanged: bool = False,
     ) -> bool:
         """CAS the complete snapshot, retaining the row lock through task persistence."""
         with self.transaction() as db:
+            if skip_unchanged:
+                return self.save_if_unchanged_in_session(
+                    db,
+                    run,
+                    previous,
+                    allow_safe_retry=allow_safe_retry,
+                    skip_unchanged=True,
+                )
             return self.save_if_unchanged_in_session(
                 db, run, previous, allow_safe_retry=allow_safe_retry
             )
@@ -834,10 +850,12 @@ class SQLAlchemyAgentRunRepository:
         allow_verified_xiaox_recovery: bool = False,
         checkpoint_recovery_at: str | None = None,
         allow_plan_revision: bool = False,
+        skip_unchanged: bool = False,
     ) -> bool:
+        from app.application.agent_orchestrator.budget import fence_time_observations
         from app.db.models.agent import AgentRunRecord
 
-        if run.run_id != previous.run_id:
+        if run.run_id != previous.run_id or not fence_time_observations(db, run):
             return False
         record = db.get(AgentRunRecord, previous.run_id)
         if record is None:
@@ -855,6 +873,8 @@ class SQLAlchemyAgentRunRepository:
         )
         if matched != 1:
             return False
+        if skip_unchanged and run.to_dict() == previous.to_dict():
+            return True
         try:
             self.save_in_session(
                 db,
@@ -883,11 +903,14 @@ class SQLAlchemyAgentRunRepository:
         allow_plan_revision: bool = False,
     ) -> None:
         """Lock then persist in the caller's transaction, preserving concurrent receipts."""
+        from app.application.agent_orchestrator.budget import fence_time_observations
         from app.application.agent_orchestrator.business_harness import (
             ensure_terminal_business_result,
         )
         from app.db.models.agent import AgentRunRecord
 
+        if not fence_time_observations(db, run):
+            raise ValueError("original activity evidence changed before SQL commit")
         db.query(AgentRunRecord).filter(AgentRunRecord.run_id == run.run_id).update(
             {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
         )

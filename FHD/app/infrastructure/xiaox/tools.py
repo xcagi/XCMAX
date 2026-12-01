@@ -506,6 +506,9 @@ class XiaoxToolBridge:
         review, approval_preview = {}, ""
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):
+            from app.application.agent_orchestrator.verification_development import (
+                trusted_development_reader,
+            )
             from app.application.agent_orchestrator.verification_workbook import (
                 WorkbookFormulaSyntaxError,
                 WorkbookPlanError,
@@ -514,6 +517,8 @@ class XiaoxToolBridge:
                 trusted_workbook_reader,
             )
 
+            if trusted_development_reader(params):
+                safe_read = True
             workbook_employee = scoped_workbook_employee(params)
             if workbook_employee == WORKBOOK_READER:
                 isolated_artifact = trusted_workbook_reader(params)

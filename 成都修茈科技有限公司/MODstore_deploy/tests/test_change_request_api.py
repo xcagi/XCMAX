@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import types
 import uuid
 from pathlib import Path
@@ -55,7 +57,7 @@ def admin_client(tmp_path, monkeypatch):
 
 def test_change_request_approve_applies_file(admin_client):
     client, tmp_path = admin_client
-    rel = "MODstore_deploy/modstore_server/api/_pytest_cr/note.txt"
+    rel = "MODstore_deploy/modstore_server/api/_pytest_cr/note.py"
     target = tmp_path / rel
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -69,6 +71,39 @@ def test_change_request_approve_applies_file(admin_client):
     r = client.post(f"/api/admin/change-requests/{cid}/approve")
     assert r.status_code == 200, r.text
     assert target.read_text(encoding="utf-8") == "approved-content"
+
+
+@pytest.mark.parametrize(("name", "enabled"), [("note.txt", "1"), ("note.py", "0")])
+def test_change_request_approve_cannot_certify_unvalidated_file(
+    admin_client, monkeypatch, name, enabled
+):
+    client, tmp_path = admin_client
+    monkeypatch.setenv("MODSTORE_CR_NARROW_CI_ENABLED", enabled)
+    rel = f"MODstore_deploy/modstore_server/api/_pytest_cr/{name}"
+    target = tmp_path / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    from modstore_server.employee_change_request_service import (
+        defer_write_as_change_request,
+    )
+    from modstore_server.models import EmployeeChangeRequest, get_session_factory
+
+    cid = defer_write_as_change_request(
+        "modstore-backend-api", str(tmp_path), rel, "approved-content"
+    )
+    response = client.post(f"/api/admin/change-requests/{cid}/approve")
+    assert response.status_code == 400
+    assert "file_bound_narrow_ci" in response.json()["detail"]
+    assert target.read_text(encoding="utf-8") == "approved-content"
+    with get_session_factory()() as session:
+        row = session.get(EmployeeChangeRequest, cid)
+        assert row is not None
+        assert row.status == "applied_unverified"
+        attempt = json.loads(row.diff_blob)["apply_attempt"]
+        assert attempt["stage"] == "applied_unverified"
+        assert attempt["file_receipt"]["sha256"] == hashlib.sha256(b"approved-content").hexdigest()
+        assert attempt["verification"]["ok"] is False
+        assert attempt["verification"]["narrow_ci"]["ok"] is False
 
 
 def test_change_request_reject(admin_client):

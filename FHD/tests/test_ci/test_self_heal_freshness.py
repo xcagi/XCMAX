@@ -211,19 +211,53 @@ def test_rerun_attempt_supersedes_failure() -> None:
     assert d.action == fr.SKIP and d.reason == "superseded_by_attempt_2:success"
 
 
-def test_later_success_on_same_sha_skips() -> None:
-    fields = {
-        "head_sha": OLD,
-        "workflow_id": 99,
-        "event": "pull_request",
-        "status": "completed",
-        "conclusion": "success",
+def _bound_ci_run(**changes: Any) -> dict:
+    repository = {"id": 1, "full_name": REPO}
+    return {
+        **FakeGitHub().run,
+        "repository": dict(repository),
+        "head_repository": dict(repository),
+        "pull_requests": [
+            {
+                "number": 5,
+                "head": {"ref": "feat/x", "sha": OLD, "repo": dict(repository)},
+                "base": {"ref": "main", "sha": NEW, "repo": dict(repository)},
+            }
+        ],
+        **changes,
     }
+
+
+@pytest.mark.parametrize(
+    ("event", "action", "reason"),
+    [
+        ("push", fr.SKIP, "same_sha_succeeded_in_run_8"),
+        (
+            "pull_request",
+            fr.BLOCK,
+            "lookup_failed:later PR success lacks immutable tested base evidence",
+        ),
+    ],
+)
+def test_later_success_on_same_sha_requires_tested_context(event, action, reason) -> None:
+    source = _bound_ci_run(event=event)
+    if event == "push":
+        source["pull_requests"] = []
+    fields = {**source, "conclusion": "success"}
     later = {**fields, "id": 8, "created_at": "2026-10-10T11:00:00Z"}
     earlier = {**fields, "id": 6, "created_at": "2026-10-10T09:00:00Z"}
-    assert _eval(FakeGitHub(pr_head=OLD, successes=[earlier])).action == fr.PROCEED
-    d = _eval(FakeGitHub(pr_head=OLD, successes=[earlier, later]))
-    assert (d.action, d.reason) == (fr.SKIP, "same_sha_succeeded_in_run_8")
+    assert (
+        _eval(
+            FakeGitHub(run=source, pr_head=OLD, branch_head=OLD, successes=[earlier]),
+            event=_event(event=event),
+        ).action
+        == fr.PROCEED
+    )
+    d = _eval(
+        FakeGitHub(run=source, pr_head=OLD, branch_head=OLD, successes=[earlier, later]),
+        event=_event(event=event),
+    )
+    assert (d.action, d.reason) == (action, reason)
 
 
 # 4. 重复事件只产生一个任务（标记查重）

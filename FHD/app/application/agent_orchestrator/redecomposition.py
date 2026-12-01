@@ -128,7 +128,12 @@ def _budget_check(
     # Existing native runs freeze the execution deadline separately from review.
     # A new plan cannot acquire a new wall-clock envelope.
     deadline = runtime.get("execution_deadline_at", runtime.get("deadline_at"))
-    if deadline is not None:
+    if runtime.get("active_budget"):
+        from app.application.agent_orchestrator.budget import runtime_time_remaining
+
+        if estimated_duration_ms / 1000 >= runtime_time_remaining(run, runtime):
+            raise RedecompositionBlocked("runtime_budget_exhausted", "原任务剩余时长不足以重拆")
+    elif deadline is not None:
         if type(deadline) not in (int, float) or not math.isfinite(deadline):
             raise RedecompositionBlocked("revision_budget_invalid", "原任务时限无效")
         if time.time() + estimated_duration_ms / 1000 >= deadline:
@@ -296,6 +301,7 @@ def build_redecomposition_context(run: AgentRun) -> dict[str, Any]:
             "未知副作用先核对原请求和业务事实；不得把超时当作未执行",
             "替代方案须比较成功依据、成本、风险、收益和粒度；目录发现不授予权限",
             "新动作仍通过原工具权限、审批、预算、去重和独立核验",
+            "学习建议仅来自原 SQL 独立留出证据，不授予权限或重置预算；方案仍由原决策线程选择",
         ],
     }
 

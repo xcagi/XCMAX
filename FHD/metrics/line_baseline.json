@@ -1,5 +1,5 @@
 {
-  "lines": 2867477,
+  "lines": 2886269,
   "updated": "2026-12-01",
-  "note": "Charter CI integration preserves shared-enterprise authority freshness, original tenant/task/employee and migration controls, real mobile Response no-store handling, original deployment/model save outcomes, and production-locked Windows filelock. Latest author HTTP owner, lazy exports, generated capability pages, and removal of temporary repair workflows are retained. Full non-sparse tree measured 2867477 lines with 0 missing counted files: 5032 above main d6a358e and 165 above published charter e6dc; all original gates and assertions remain, and no visual approval is added."
+  "note": "同步 origin/main 到 PR #3854 (charter-v11-convergence)"
 }

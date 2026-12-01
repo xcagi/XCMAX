@@ -380,6 +380,24 @@ def test_redline_approval_center_is_wired_without_new_write_endpoint(
     )
     assert created["ok"] is True
 
+    unauthorized = reject_redline_request(
+        int(created["cr_id"]), admin_user_id=42, reason="unregistered actor"
+    )
+    assert unauthorized["ok"] is False
+    with session_factory() as session:
+        request = session.get(models.EmployeeChangeRequest, int(created["cr_id"]))
+        assert request is not None and request.status == "pending"
+        session.add(
+            models.User(
+                id=42,
+                username="redline-audit-admin",
+                email="redline-audit-admin@example.test",
+                password_hash="fixture-not-a-login-credential",
+                is_admin=True,
+            )
+        )
+        session.commit()
+
     rejected = reject_redline_request(
         int(created["cr_id"]),
         admin_user_id=42,

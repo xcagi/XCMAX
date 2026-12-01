@@ -538,6 +538,9 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
         raise XiaoxBindingError("reconciliation_required", "原同步请求或调用尚未结清")
     config = metadata.get("runtime_config") or {}
     spent = metadata.get("active_seconds", 0)
+    reserved = metadata.get("active_reserved_seconds", 0)
+    if type(reserved) not in (int, float) or not math.isfinite(reserved) or reserved < 0:
+        raise XiaoxBindingError("runtime_budget_exhausted", "原任务未知活动占额无效")
     limit = config.get("max_active_seconds") if isinstance(config, dict) else None
     maximum_calls = config.get("max_model_calls") if isinstance(config, dict) else None
     if (
@@ -548,7 +551,7 @@ def _synchronous_continuation_calls(run: AgentRun) -> dict[str, Any]:
         or isinstance(limit, bool)
         or not math.isfinite(limit)
         or not 0 < limit <= 3570
-        or spent >= limit
+        or spent + reserved >= limit
         or type(maximum_calls) is not int
         or not 0 < maximum_calls <= 1000
         or len(models) >= maximum_calls

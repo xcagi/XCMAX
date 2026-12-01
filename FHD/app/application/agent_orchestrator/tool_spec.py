@@ -113,11 +113,14 @@ class ToolActionSpecV2:
         if (self.tool_id, self.action) == ("employee", "execute") and _validate_schema_payload(
             self.input_schema, params, subject="工具参数"
         )[0]:
+            from app.application.agent_orchestrator.verification_development import (
+                trusted_development_reader,
+            )
             from app.application.agent_orchestrator.verification_workbook import (
                 trusted_workbook_reader,
             )
 
-            if trusted_workbook_reader(params):
+            if trusted_workbook_reader(params) or trusted_development_reader(params):
                 return True
         return (
             bool(self.read_only_if_unset)
