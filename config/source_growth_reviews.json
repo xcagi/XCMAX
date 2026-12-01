@@ -1240,9 +1240,9 @@
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
       "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
       "base_blob": "93fb50585254657bea5961b9dbd5eb538027a101",
-      "head_blob": "1a9a27628c44d624cf20c094a4ab4819e746fffa",
+      "head_blob": "f8827689efd3eade996cfcc32f52d3b41335ca91",
       "before_lines": 801,
-      "after_lines": 817,
+      "after_lines": 813,
       "review_owner": "@42433422",
       "reason": "原独立目标核验崩溃恢复通过同一活动区间折叠保存真实已运行时间，并在原队列恢复事务前验证计时读集。",
       "boundary": "只接原recover_abandoned_goal_verification事务，复用原队列租约、检查点和goal_verifier；无新恢复引擎或核验循环。",

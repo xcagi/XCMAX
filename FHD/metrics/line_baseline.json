@@ -1,5 +1,5 @@
 {
-  "lines": 2933671,
+  "lines": 2933694,
   "updated": "2026-12-01",
-  "note": "fix(resilience): expose retry_with on retry_on_exception wrapper for checkpoint_bridge on #3809"
+  "note": "fix(runtime): 收敛导入、mypy 修复与跨模块测试对齐 (#3809)"
 }
