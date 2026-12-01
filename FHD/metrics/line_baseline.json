@@ -1,5 +1,5 @@
 {
-  "lines": 2882313,
+  "lines": 2882530,
   "updated": "2026-12-01",
-  "note": "feat(desktop): migrate admin employee packs to mods_admin root with plane isolation and test coverage"
+  "note": "feat(desktop): sync origin/main (#3899) into #3874"
 }
