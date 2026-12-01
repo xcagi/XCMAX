@@ -306,7 +306,15 @@ def _signals(
 ) -> dict[str, Signal]:
     digest = selection_digest(evidence)
 
-    def signal(value: float, source: Any, confidence: float) -> Signal:
+    from typing import Literal
+
+    def signal(
+        value: float,
+        source: Literal[
+            "measured", "independent_review", "catalog", "simulation", "model_estimate", "unknown"
+        ],
+        confidence: float,
+    ) -> Signal:
         return Signal(
             value=float(value), source=source, confidence=confidence, evidence_digest=digest
         )

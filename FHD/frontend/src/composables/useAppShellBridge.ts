@@ -34,15 +34,11 @@ export function navigateByDeepLink(router: Router, deepLink: DesktopDeepLink): v
   const isChatIntent = !host || host === 'chat' || host === 'home' || host === 'message'
 
   if (isChatIntent) {
-    void navigateFromSidebarKey(router, 'chat')
-    if (deepLink.params.q) {
-      const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
-      if (input) {
-        input.value = String(deepLink.params.q).slice(0, 500)
-        input.focus()
-        input.dispatchEvent(new Event('input', { bubbles: true }))
+    void navigateFromSidebarKey(router, 'chat').then((applied) => {
+      if (applied && deepLink.params.q && window.__VUE_CHAT_FILL__?.(String(deepLink.params.q).slice(0, 500))) {
+        document.getElementById('messageInput')?.focus()
       }
-    }
+    })
     return
   }
   void navigateFromSidebarKey(router, host).then((applied) => {
@@ -86,7 +82,7 @@ export function useAppShellBridge(router: Router) {
         shell.onVoiceInvoke?.(() => {
           void navigateFromSidebarKey(router, 'chat')
           window.setTimeout(() => {
-            const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
+            const input = document.getElementById('messageInput')
             input?.focus()
           }, 0)
         }) ?? null

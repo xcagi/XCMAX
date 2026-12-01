@@ -1,5 +1,5 @@
 {
-  "lines": 2888460,
+  "lines": 2882093,
   "updated": "2026-12-01",
-  "note": "fix(mypy): resolve mypy errors in plan_selection modules on #3850"
+  "note": "chore(deps): clear unused visual regression approvals on #3731"
 }

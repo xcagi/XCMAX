@@ -1,3 +1,4 @@
+import { readChatComposerText } from './helpers'
 import { test, expect } from '@playwright/test'
 import { deferred, installStartupReadinessMocks } from './startup-readiness-fixture'
 import { isFullStack } from './helpers'
@@ -40,7 +41,7 @@ test.describe('First usable workspace readiness', () => {
       await expect(page.locator('.app-shell.is-ready')).toBeVisible({ timeout: 25_000 })
       await expect(workspace(page)).not.toHaveAttribute('inert')
       await page.locator('#messageInput').fill(`${kind} startup`)
-      await expect(page.locator('#messageInput')).toHaveValue(`${kind} startup`)
+      await expect.poll(() => readChatComposerText(page.locator('#messageInput'))).toBe(`${kind} startup`)
       test.info().annotations.push({ type: 'synthetic-linux-chromium', description: `${kind}: usable after ${Date.now() - started}ms` })
     }
     expect(errors).toEqual([])
