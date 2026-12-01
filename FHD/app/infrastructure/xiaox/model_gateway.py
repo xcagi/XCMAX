@@ -627,7 +627,10 @@ def _claim(
                 unaccounted_child_budget,
             )
 
-            child_commitments = unaccounted_child_budget(run, store.repository.get)
+            repository = getattr(store, "repository", None)
+            child_commitments = unaccounted_child_budget(
+                run, repository.get if repository is not None else (lambda _run_id: None)
+            )
             if budget_exceeded_payload(
                 run,
                 additional_cost_units=held
