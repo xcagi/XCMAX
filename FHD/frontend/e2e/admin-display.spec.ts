@@ -1,3 +1,4 @@
+import { readChatComposerText } from './helpers'
 import { expect, test, type Page } from '@playwright/test'
 import fs from 'node:fs'
 import nodePath from 'node:path'
@@ -575,7 +576,7 @@ test.describe('admin mobile shell and chat', () => {
     await expect(history).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(chatDrawer).not.toBeVisible()
-    await expect(page.locator('#messageInput')).toHaveValue('仅做布局验收，不发送')
+    await expect.poll(() => readChatComposerText(page.locator('#messageInput'))).toBe('仅做布局验收，不发送')
     await chatToggle.click()
     await history.click()
     await expect(chatDrawer).not.toBeVisible()
@@ -608,7 +609,7 @@ test.describe('admin mobile shell and chat', () => {
       await test.step(`${viewport.width}x${viewport.height}`, async () => {
         await page.setViewportSize(viewport)
         await expect.poll(() => page.evaluate(() => {
-          const input = document.querySelector<HTMLTextAreaElement>('#messageInput')!
+          const input = document.querySelector<HTMLElement>('#messageInput')!
           const send = document.querySelector<HTMLElement>('.send-message-btn')!
           const messages = document.querySelector<HTMLElement>('.chat-messages-shell')!
           const inputBox = input.getBoundingClientRect(), sendBox = send.getBoundingClientRect(), messageBox = messages.getBoundingClientRect()
@@ -620,7 +621,7 @@ test.describe('admin mobile shell and chat', () => {
             mobileInputFont: window.innerWidth > 768 || parseFloat(getComputedStyle(input).fontSize) >= 16,
           }
         })).toEqual({ pageFits: true, messagesReadable: true, composerFits: true, mobileInputFont: true })
-        await expect(page.locator('#messageInput')).toHaveValue('只检查输入布局，不发送')
+        await expect.poll(() => readChatComposerText(page.locator('#messageInput'))).toBe('只检查输入布局，不发送')
         if (viewport.width <= 768) await expect(page.getByRole('button', { name: '打开管理端导航', exact: true })).toBeVisible()
         if (viewport.width <= 1023) await expect(page.locator('.chat-panel-toggle')).toBeVisible()
         else await expect(page.locator('#chat-side-panel')).toBeVisible()

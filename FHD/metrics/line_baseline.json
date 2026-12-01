@@ -1,5 +1,5 @@
 {
-  "lines": 2881411,
+  "lines": 2882093,
   "updated": "2026-12-01",
-  "note": "chore(ci): sync origin/main into MODstore duty CI scope mapping PR"
+  "note": "chore(deps): clear unused visual regression approvals on #3731"
 }

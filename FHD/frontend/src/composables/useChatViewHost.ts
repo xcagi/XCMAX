@@ -135,8 +135,6 @@ export function useChatViewHost(deps: UseChatViewHostDeps) {
       const text = String(message || '').trim()
       if (!text) return false
       messageInput.value = text
-      const domInput = document.getElementById('messageInput') as HTMLTextAreaElement | null
-      if (domInput) domInput.value = text
       return true
     }
     ;(window as Window & { handleAutoAction: (a: unknown, m?: string) => void }).handleAutoAction = (
