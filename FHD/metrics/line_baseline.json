@@ -1,5 +1,5 @@
 {
-  "lines": 2882099,
+  "lines": 2885334,
   "updated": "2026-12-01",
-  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
+  "note": "合并最新 origin/main 到 PR #3820（006自主恢复：生产+测试+文档净增3235行，保留origin/main与#3820双方变更，由006任务授权实施，待正式CI与人工架构复核）"
 }
