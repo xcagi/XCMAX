@@ -640,8 +640,15 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
     if exhausted == "attempts":
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     else:
+        from app.application.agent_orchestrator.budget import record_runtime_time
+
         runtime = state.crash_run.metadata["xiaox_runtime"]
-        runtime["active_seconds"] = runtime["runtime_config"]["max_active_seconds"]
+        limit = runtime["runtime_config"]["max_active_seconds"]
+        stopped = time.time()
+        # Persist the exhausted interval, not only its derived scalar, in the
+        # pre-crash snapshot that the original recovery path will reopen.
+        record_runtime_time(runtime, stopped - limit, stopped)
+        assert runtime["active_seconds"] >= limit
     _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
@@ -673,23 +680,24 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
     parent = state.repository.get(state.parent_id)
     call = next(iter(parent.metadata["xiaox_runtime"]["calls"].values()))
     assert call["receipt"]["verified"] is True
+    damaged_child = None
     if tamper in {"child_output", "child_parent"}:
+        import json
+
+        from app.db.models.agent import AgentRunRecord
+
         child = state.repository.get(call["child_run_id"])
         if tamper == "child_output":
-            import json
-
-            from app.db.models.agent import AgentRunRecord
-
-            # Normal repository saves correctly reject alteration of a verified
-            # receipt; inject storage corruption to exercise the recovery reader.
             child.tool_calls[0].output["success"] = False
-            with state.actor.factory.begin() as db:
-                db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(
-                    child.to_dict(), ensure_ascii=False
-                )
         else:
             child.metadata["runtime_context"]["parent_run_id"] = "another-original-parent"
-            state.repository.save(child)
+        # Ordinary saves reject changed verified receipts and parent identity.
+        # Inject storage corruption to exercise the original recovery reader.
+        with state.actor.factory.begin() as db:
+            db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(
+                child.to_dict(), ensure_ascii=False
+            )
+        damaged_child = child.to_dict()
     elif tamper == "intent":
         call["params"]["unit_name"] = "a-different-business-intent"
         call["fingerprint"] = canonical_digest(
@@ -712,6 +720,8 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
         after = SessionBook(db).get("agent", str(state.actor.tenant_id), state.parent_id)["effects"]
     assert after == before
     assert state.queue.get(state.parent_id).state == "unknown"
+    if damaged_child is not None:
+        assert state.repository.get(call["child_run_id"]).to_dict() == damaged_child
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
 
 

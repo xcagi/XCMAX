@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import pytest
 from sqlalchemy import create_engine
@@ -17,26 +19,33 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 @pytest.fixture(params=["sqlite", "postgres"])
 def admission_sessions(request, tmp_path):
-    admin = None
-    schema = "task_admission_" + uuid.uuid4().hex
-    if request.param == "postgres":
-        url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
-        if not url:
-            pytest.skip("requires CI PostgreSQL service")
-        admin = create_engine(url)
-        with admin.begin() as db:
-            db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
-    else:
-        engine = create_engine(f"sqlite:///{tmp_path / 'admission.db'}")
-    try:
-        yield sessionmaker(bind=engine)
-    finally:
-        engine.dispose()
-        if admin is not None:
+    from app.application.agent_orchestrator import task_execution_repository as task_queues
+
+    with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
+        # Retained failure tracebacks can keep queues alive after their schema is
+        # dropped. Restore discovery before disposing this test's database.
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_task_execution_repository", None)
+        if request.param == "postgres":
+            url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
+            if not url:
+                pytest.skip("requires CI PostgreSQL service")
+            admin = create_engine(url)
+            resources.callback(admin.dispose)
+            schema = "task_admission_" + uuid.uuid4().hex
             with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+                db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+            def drop_schema():
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+
+            resources.callback(drop_schema)
+            engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+        else:
+            engine = create_engine(f"sqlite:///{tmp_path / 'admission.db'}")
+        resources.callback(engine.dispose)
+        yield sessionmaker(bind=engine)
 
 
 def _scope_run(user_id: str, task_id: str, mod_id: str) -> AgentRun:
@@ -620,3 +629,111 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
         assert setup.get(runs[0].run_id).status == "completed"
     finally:
         engine.dispose()
+
+
+def test_unchanged_time_checks_preserve_the_complete_sql_snapshot(
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request
+):
+    from tests.test_application.test_task_dispatcher import _assert_time_ledger_dialect
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    clock = _controlled_runtime_clock(monkeypatch)
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
+    before = setup.store.repository.get(setup.run.run_id).to_dict()
+    clock[0] += 5.0
+    assert setup.store.reconcile_active_time(setup.run.run_id).run.to_dict() == before
+    assert (
+        setup.store.check_current(
+            setup.run.run_id, generation=setup.grant.binding.metadata["generation"]
+        ).run.to_dict()
+        == before
+    )
+    assert setup.store.repository.get(setup.run.run_id).to_dict() == before
+
+
+@pytest.mark.parametrize("changed_record", ["child", "parent"])
+def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
+    trusted_actor, monkeypatch, tmp_path, admission_sessions, request, changed_record
+):
+    from app.application.agent_orchestrator.budget import (
+        finish_child_time,
+        record_runtime_time,
+        time_budget_write,
+    )
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from app.infrastructure.xiaox.binding import XiaoxBindingStore
+    from tests.test_application.test_task_dispatcher import (
+        _admit_deferred_timed_child,
+        _assert_time_ledger_dialect,
+        _start_original_timed_attempt,
+    )
+    from tests.test_application.test_xiaox_plan_revisions import (
+        _controlled_runtime_clock,
+        _time_budget_bridge,
+    )
+
+    clock = _controlled_runtime_clock(monkeypatch)
+    started = clock[0]
+    setup = _time_budget_bridge(
+        trusted_actor, monkeypatch, tmp_path, ledger_factory=admission_sessions
+    )
+    _assert_time_ledger_dialect(setup, request)
+    child = _admit_deferred_timed_child(setup, monkeypatch)
+    repository = setup.store.repository
+    before = repository.get(setup.run.run_id).to_dict()
+    original_get = repository.get
+    interleaved = []
+
+    def get_then_publish_time(run_id):
+        snapshot = original_get(run_id)
+        if run_id == child.run_id and not interleaved:
+            interleaved.append(True)
+            fresh = SQLAlchemyAgentRunRepository(
+                session_factory=admission_sessions, auto_create=False
+            )
+            if changed_record == "child":
+                queue = SQLAlchemyTaskExecutionRepository(session_factory=admission_sessions)
+                claim, _deadline = _start_original_timed_attempt(
+                    fresh, queue, child, owner="new-time-worker", lease_seconds=60.0
+                )
+                clock[0] = started + 5.0
+                finished = fresh.get(child.run_id)
+                finished.metadata["execution"].update(state="idle", finished_at=utc_now_iso())
+                with worker_claim_scope(fresh, claim, "new-time-worker"):
+                    with time_budget_write(child.run_id):
+                        finish_child_time(finished)
+                        ClaimedRunRepository(fresh, claim, "new-time-worker").save(finished)
+                assert fresh.get(setup.run.run_id).to_dict() == before
+            else:
+                clock[0] = started + 5.0
+                XiaoxBindingStore(fresh).update(
+                    setup.run.run_id,
+                    lambda _run, metadata: record_runtime_time(metadata, started, clock[0]),
+                )
+            # The caller receives the genuinely earlier, unstarted child. Its
+            # first fold is unchanged; only the SQL read set/CAS exposes the race.
+        return snapshot
+
+    monkeypatch.setattr(repository, "get", get_then_publish_time)
+    settled = setup.store.reconcile_active_time(setup.run.run_id)
+    assert interleaved == [True]
+    assert settled.metadata["active_seconds"] == 5.0
+    assert settled.metadata["active_reserved_seconds"] == 0.0
+    assert settled.metadata["active_budget"]["measured"] == [[started, started + 5.0]]
+    assert settled.metadata["active_budget"]["unconfirmed"] == {}
+    persisted = original_get(setup.run.run_id)
+    assert persisted.to_dict() == settled.run.to_dict()
+    assert persisted.updated_at != before["updated_at"]
+    assert original_get(child.run_id).tool_calls == []

@@ -151,6 +151,13 @@ def freeze_verification_contract(
 
         if is_workbook_write(step.params):
             contract["workbook_template"] = capture_template(step.params, context)
+        from app.application.agent_orchestrator.verification_development import (
+            capture_development,
+            development_action,
+        )
+
+        if development_action(step.params)[1]:
+            contract["development"] = capture_development(run, step, context)
     if step.tool_id == "dataset_rag" and step.action in {
         "ingest_document",
         "rollback_version",

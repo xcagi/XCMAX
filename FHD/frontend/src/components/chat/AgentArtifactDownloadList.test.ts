@@ -178,4 +178,28 @@ describe('verified artifact delivery', () => {
     await flushPromises()
     expect(wrapper.find('.agent-preview-text').exists()).toBe(false)
   })
+
+  it('keeps same-address artifacts from different producers as independent rows', () => {
+    const sharedUri = '/api/shared/results/report.txt'
+    const projected = readAgentArtifactDownloads([
+      { ...file, run_id: 'run-parent', artifact_id: 'parent-output', name: 'parent.txt', uri: sharedUri },
+      { ...file, run_id: 'run-child', artifact_id: 'child-output', name: 'child.txt', uri: sharedUri },
+    ])
+
+    expect(projected).toHaveLength(2)
+    expect(projected.map(item => [item.run_id, item.artifact_id])).toEqual([
+      ['run-parent', 'parent-output'],
+      ['run-child', 'child-output'],
+    ])
+
+    const wrapper = mount(AgentArtifactDownloadList, {
+      props: { files: projected, scope: 'turn-shared-uri' },
+    })
+    expect(wrapper.findAll('.agent-artifact-file')).toHaveLength(2)
+    expect(wrapper.findAll('.agent-artifact-name').map(node => node.text())).toEqual([
+      'parent.txt',
+      'child.txt',
+    ])
+  })
+
 })

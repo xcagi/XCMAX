@@ -149,7 +149,10 @@ class _BrowserWorker:
                 return self.clean
             with self.memory_lock:
                 observed = self.memory_guard.descendants if self.memory_guard else ()
-            clean = self._owned.close(observed=observed)
+            clean = self._owned.close(
+                observed=observed,
+                receipt_timeout=max(3.0, min(15.0, float(self.config.timeout_seconds))),
+            )
             for connection in (self.commands, self.control, self.stream):
                 connection.close()
             if self.sender is not None and self.sender.ident is not None:

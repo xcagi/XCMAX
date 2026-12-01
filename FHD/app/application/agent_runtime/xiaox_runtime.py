@@ -788,10 +788,14 @@ async def run_xiaox_agent(
                 )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
+                from app.application.agent_orchestrator.budget import (
+                    fold_runtime_time,
+                    record_runtime_time,
+                )
+
+                fold_runtime_time(store.repository, run, metadata)
                 if started_at := metadata.pop("active_started_at", None):
-                    metadata["active_seconds"] = float(metadata.get("active_seconds", 0)) + max(
-                        0.0, time.time() - float(started_at)
-                    )
+                    record_runtime_time(metadata, float(started_at), time.time())
                 interrupted_verification(
                     run,
                     metadata,
@@ -979,10 +983,20 @@ async def run_xiaox_agent(
         limit = float(config.turn_timeout_seconds)
         if not math.isfinite(limit) or not 0 < limit <= 3570:
             raise XiaoxBindingError("invalid_timeout", "运行时限必须大于零且不超过 3570 秒")
+        from app.application.agent_orchestrator.budget import (
+            fold_runtime_time,
+            runtime_time_remaining,
+        )
+
+        if previous is not None:
+            previous = store.reconcile_active_time(run_id)
         spent = float(previous.metadata.get("active_seconds", 0)) if previous else 0.0
-        if previous and previous.metadata.get("active_started_at") is not None:
-            spent += max(0.0, time.time() - float(previous.metadata["active_started_at"]))
-        timeout = min(remaining_invocation_seconds(limit), limit - spent)
+        available = (
+            runtime_time_remaining(previous.run, previous.metadata, verification=True)
+            if previous and previous.metadata.get("active_budget")
+            else limit - spent
+        )
+        timeout = min(remaining_invocation_seconds(limit), available)
         if not math.isfinite(spent) or spent < 0 or timeout <= 0:
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         grant = store.create(
@@ -1019,9 +1033,16 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            nonlocal timeout
             from app.infrastructure.xiaox.model_gateway import model_call_ceiling
 
             now = time.time()
+            fold_runtime_time(store.repository, _run, metadata, now=now)
+            timeout = min(
+                timeout, runtime_time_remaining(_run, metadata, now=now, verification=True)
+            )
+            if timeout <= 0:
+                raise XiaoxBindingError("runtime_budget_exhausted", "原任务活动预算已耗尽")
             # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
             reserve = initialize_verification_budget(
                 _run,
@@ -1030,7 +1051,7 @@ async def run_xiaox_agent(
                 max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
                 total_seconds=limit,
             )
-            metadata.update(active_seconds=spent, active_started_at=now, deadline_at=now + timeout)
+            metadata.update(active_started_at=now, deadline_at=now + timeout)
             metadata["execution_deadline_at"] = now + max(0, timeout - reserve["seconds"])
             metadata["active_phase"] = "execution"
 

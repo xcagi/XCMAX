@@ -1,6 +1,6 @@
 <template>
   <div v-if="files.length" class="agent-artifact-downloads" aria-label="任务文件">
-    <div v-for="file in files" :key="file.uri" class="agent-artifact-file">
+    <div v-for="file in files" :key="artifactIdentity(file)" class="agent-artifact-file">
       <FileTypeIcon :name="file.name" :size="16" />
       <span class="agent-artifact-name" :title="file.name">{{ file.name }}</span>
       <button
@@ -8,13 +8,13 @@
         class="btn btn-secondary btn-sm"
         :disabled="Boolean(busyId)"
         @click.stop="preview(file)"
-      >{{ previewId === file.uri ? '预览中…' : '预览' }}</button>
+      >{{ previewId === artifactIdentity(file) ? '预览中…' : '预览' }}</button>
       <button
         type="button"
         class="btn btn-primary btn-sm agent-artifact-download"
         :disabled="Boolean(busyId)"
         @click.stop="download(file)"
-      >{{ downloadId === file.uri ? '下载中…' : '下载' }}</button>
+      >{{ downloadId === artifactIdentity(file) ? '下载中…' : '下载' }}</button>
     </div>
     <p v-if="downloadError" role="alert">{{ downloadError }}</p>
     <p v-if="downloadMessage" class="agent-download-result" role="status" aria-live="polite">{{ downloadMessage }}</p>
@@ -89,6 +89,10 @@ const activeSheet = ref(0)
 const activeRows = computed(() => previewSheets.value[activeSheet.value]?.rows || [])
 let downloadEpoch = 0
 
+function artifactIdentity(file: AgentArtifactDownload): string {
+  return `${file.run_id}:${file.artifact_id}`
+}
+
 function retire(): void {
   downloadEpoch++
   busyId.value = ''
@@ -104,7 +108,7 @@ function retire(): void {
   activeSheet.value = 0
 }
 
-const scopeKey = () => JSON.stringify([props.scope, props.files.map(file => [file.uri, file.metadata]),
+const scopeKey = () => JSON.stringify([props.scope, props.files.map(file => [file.run_id, file.artifact_id, file.uri, file.metadata]),
   getAuthSessionEpoch(), productReadScopeKey(readActiveModIdFromStorage())])
 watch(scopeKey, retire, { flush: 'sync' })
 onBeforeUnmount(retire)
@@ -147,8 +151,8 @@ async function download(file: AgentArtifactDownload): Promise<void> {
   const requestedScope = scopeKey()
   const epoch = ++downloadEpoch
   const isCurrent = () => epoch === downloadEpoch && requestedScope === scopeKey()
-  busyId.value = file.uri
-  downloadId.value = file.uri
+  busyId.value = artifactIdentity(file)
+  downloadId.value = artifactIdentity(file)
   downloadError.value = ''
   downloadMessage.value = ''
   try {
@@ -208,8 +212,8 @@ async function preview(file: AgentArtifactDownload): Promise<void> {
   const requestedScope = scopeKey()
   const epoch = ++downloadEpoch
   const isCurrent = () => epoch === downloadEpoch && requestedScope === scopeKey()
-  busyId.value = file.uri
-  previewId.value = file.uri
+  busyId.value = artifactIdentity(file)
+  previewId.value = artifactIdentity(file)
   downloadError.value = ''
   downloadMessage.value = ''
   const externalUrl = externalArtifactUrl(file.uri)
