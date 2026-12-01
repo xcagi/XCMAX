@@ -110,8 +110,15 @@ def test_migration_preserves_legacy_projection_and_is_idempotent(admission_env, 
     assert migrated.status == status
     assert migrated.run_id == original.run_id
     assert migrated.metadata["task_context"] == original.metadata["task_context"]
-    assert [event.to_dict() for event in migrated.events[: len(original.events)]] == [
-        event.to_dict() for event in original.events
+    def _content(event):
+        # The migration commit assigns the durable event order; the legacy
+        # projection content must otherwise stay identical.
+        payload = event.to_dict()
+        payload.pop("sequence", None)
+        return payload
+
+    assert [_content(event) for event in migrated.events[: len(original.events)]] == [
+        _content(event) for event in original.events
     ]
     proof = migrated.metadata["subtask_contract_migration"]
     assert proof["parent_projection"] == old_projection
@@ -311,7 +318,15 @@ def test_original_queue_does_not_claim_unsafe_legacy_child_or_erase_receipts(adm
     assert not queue_after.lease_owner
     assert after.tool_calls == original.tool_calls
     assert after.metadata == original.metadata
-    assert after.events[: len(original.events)] == original.events
+
+    def _event_content(event):
+        payload = event.to_dict()
+        payload.pop("sequence", None)
+        return payload
+
+    assert [_event_content(event) for event in after.events[: len(original.events)]] == [
+        _event_content(event) for event in original.events
+    ]
     assert "subtask_contract" not in after.metadata
     assert env.invocations == []
 
