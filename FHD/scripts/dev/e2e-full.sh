@@ -168,8 +168,10 @@ wait_http() {
   for _ in $(seq 1 "${attempts}"); do
     if ! { kill -0 "${pid}" && kill -0 "${MARKET_GUARD_PID}"; } 2>/dev/null; then
       if [[ "${label}" == "FastAPI" && -f "${BACKEND_LOG}" ]]; then
-        log "FastAPI 在就绪前退出，启动日志尾部如下（最多 160 行）"
-        tail -n 160 "${BACKEND_LOG}" >&2 || true
+        log "FastAPI 在就绪前退出，优先输出数据库初始化根因上下文"
+        if ! grep -n -F -B 40 -A 220 "数据库初始化失败 (DATABASE_URL=" "${BACKEND_LOG}" >&2; then
+          tail -n 240 "${BACKEND_LOG}" >&2 || true
+        fi
       fi
       fail "Owned service exited"
     fi
