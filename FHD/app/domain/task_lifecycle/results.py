@@ -176,8 +176,10 @@ def verification_supports_surface_completion(report: Any, contract: Any, output:
         or output.get("success") is not True
         or execution_result_error(output)
         or execution_result_requires_reconciliation(output)
-        or type(frozen_at) not in (int, float)
-        or type(observed_at) not in (int, float)
+        or isinstance(frozen_at, bool)
+        or not isinstance(frozen_at, (int, float))
+        or isinstance(observed_at, bool)
+        or not isinstance(observed_at, (int, float))
         or (isinstance(frozen_at, float) and not math.isfinite(frozen_at))
         or (isinstance(observed_at, float) and not math.isfinite(observed_at))
         or not 0 < frozen_at <= observed_at

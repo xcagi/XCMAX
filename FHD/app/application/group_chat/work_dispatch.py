@@ -359,7 +359,7 @@ class WorkDispatch:
                         run=run, step=step, call=receipt, context=observed
                     )
                 verified = bool(results[node_id]["success"] and verification.get("accepted"))
-                status = (
+                status: str = (
                     "done" if verified else "blocked" if step.status == "completed" else step.status
                 )
                 if (

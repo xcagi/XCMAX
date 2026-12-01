@@ -152,12 +152,14 @@ def _business_store(env, monkeypatch, tmp_path, storage):
     @contextmanager
     def business_session():
         with tenant_scope(env.actor.tenant_id), factory() as db:
+            committed = False
             try:
                 yield db
                 db.commit()
-            except BaseException:
-                db.rollback()
-                raise
+                committed = True
+            finally:
+                if not committed:
+                    db.rollback()
 
     monkeypatch.setattr("app.domain.shared_services.inventory_service.get_db", business_session)
     return factory

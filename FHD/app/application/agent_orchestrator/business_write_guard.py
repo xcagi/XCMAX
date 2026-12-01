@@ -402,6 +402,7 @@ def worker_write_guard(business_db):
         from sqlalchemy import event
 
         resources = ExitStack()
+        registered = False
         try:
             ownership_db = resources.enter_context(repository.transaction())
             if _same_database(ownership_db.get_bind(), business_db.get_bind()):
@@ -419,9 +420,10 @@ def worker_write_guard(business_db):
                 event.listen(business_db, "after_transaction_end", _after_business_transaction)
                 business_db.info[_WRITE_HOOKS] = True
             business_db.info[_WRITE_TRANSACTION] = state
-        except BaseException:
-            resources.close()
-            raise
+            registered = True
+        finally:
+            if not registered:
+                resources.close()
     with repository.transaction(read_only=True) as source_db:
         if not _same_database(source_db.get_bind(), state["authority_db"].get_bind()):
             raise WorkerLeaseLost("business transaction changed its original task store")

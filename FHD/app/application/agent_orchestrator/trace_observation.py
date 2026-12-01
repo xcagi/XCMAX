@@ -83,8 +83,8 @@ def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
         ):
             checkpoint["event_count"] = positions[checkpoint["last_event_id"]]
         previous_checkpoint = old.get("checkpoint") or {}
-        if positions.get(previous_checkpoint.get("last_event_id"), 0) > positions.get(
-            checkpoint.get("last_event_id"), 0
+        if positions.get(str(previous_checkpoint.get("last_event_id") or ""), 0) > positions.get(
+            str(checkpoint.get("last_event_id") or ""), 0
         ):
             checkpoint = copy.deepcopy(previous_checkpoint)
         if checkpoint:
@@ -150,7 +150,7 @@ def record_sdk_event(
                 run,
                 metadata,
                 event,
-                generation=metadata.get("generation"),
+                generation=int(metadata.get("generation") or 0),
                 host_attempt=round_number,
             )
         except RuntimeEventUnchanged:

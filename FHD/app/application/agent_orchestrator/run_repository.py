@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 class AgentRunRepository(Protocol):
     def create_task_run(
-        self, run: AgentRun, *, initial_only: bool = True
+        self, run: AgentRun, *, initial_only: bool = True, queue: Any = None
     ) -> tuple[AgentRun, bool]: ...
 
     def save(self, run: AgentRun) -> AgentRun: ...
@@ -131,7 +131,9 @@ class InMemoryAgentRunRepository:
         self._commands: dict[str, TaskControlCommand] = {}
         self._lock = threading.RLock()
 
-    def create_task_run(self, run: AgentRun, *, initial_only: bool = True) -> tuple[AgentRun, bool]:
+    def create_task_run(
+        self, run: AgentRun, *, initial_only: bool = True, queue: Any = None
+    ) -> tuple[AgentRun, bool]:
         """Publish once; False admits an exact attempt/child under its existing task."""
         with self._lock:
             if not initial_only:
