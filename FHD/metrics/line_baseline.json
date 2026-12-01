@@ -1,5 +1,5 @@
 {
-  "lines": 2883993,
+  "lines": 2884109,
   "updated": "2026-12-01",
-  "note": "同步 origin/main 后并账净增 1 行（2883993 对 2883992），仅纳入已合入主干内容和换行差异"
+  "note": "在 useChatOrchestration.coverage.test.ts 中补充组件挂载卸载与 wrapper 覆盖测试，满足前端函数与语句覆盖率门禁（净增 19 行）"
 }
