@@ -1,0 +1,64 @@
+name: Probe current main merge for PR 3854
+
+on:
+  push:
+    branches:
+      - "codex/charter-v11-convergence-20261130"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-pr3854-main-merge
+  cancel-in-progress: false
+
+jobs:
+  probe-merge:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      EXPECTED_PRODUCT_HEAD: 8227538fb38fd44dc31af99f29012dba9c2fb96f
+      EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
+    steps:
+      - name: Checkout exact probe commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify immutable inputs and probe merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_PRODUCT_HEAD"
+          git fetch --no-tags origin "$EXPECTED_MAIN:refs/remotes/origin/pr3854-main"
+          test "$(git rev-parse refs/remotes/origin/pr3854-main)" = "$EXPECTED_MAIN"
+          echo "product_head=$EXPECTED_PRODUCT_HEAD"
+          echo "main_head=$EXPECTED_MAIN"
+          echo "merge_base=$(git merge-base HEAD refs/remotes/origin/pr3854-main)"
+
+          set +e
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              merge --no-commit --no-ff refs/remotes/origin/pr3854-main
+          merge_rc=$?
+          set -e
+
+          if [ "$merge_rc" -ne 0 ]; then
+            echo 'CONFLICTS_BEGIN'
+            git diff --name-only --diff-filter=U | LC_ALL=C sort | tee /tmp/pr3854-conflicts.txt
+            echo 'CONFLICTS_END'
+            while IFS= read -r path; do
+              [ -n "$path" ] || continue
+              echo "::group::conflict $path"
+              git diff --cc -- "$path" || true
+              echo '::endgroup::'
+            done < /tmp/pr3854-conflicts.txt
+            git status --short
+            exit 1
+          fi
+
+          git diff --cached --check
+          echo 'MERGE_PROBE_CLEAN'
+          git merge --abort
