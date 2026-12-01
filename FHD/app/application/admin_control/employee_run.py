@@ -6,9 +6,8 @@ import copy
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any
 
 from app.application.admin_control.protocols import JsonObject
 from app.application.agent_orchestrator import AgentOrchestrator
@@ -25,6 +24,7 @@ from app.application.agent_orchestrator.unified_task import (
 )
 from app.application.employee_runtime.result_verifier import pending_employee_result
 from app.domain.task_lifecycle.control import RETRYABLE_CODES, failure_retries, jittered_delay
+from app.domain.task_lifecycle.employee_work import EmployeeBackend, EmployeeWork
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
     execution_result_outcome_unknown,
@@ -34,40 +34,6 @@ from app.domain.task_lifecycle.results import (
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class EmployeeWork:
-    employee_id: str
-    task: str
-    payload: JsonObject
-    user_id: int
-    tenant_id: int
-    session_id: str
-    workspace_root: str | None
-    idempotency_key: str = ""
-    runtime_context: JsonObject = field(default_factory=dict)
-
-
-class EmployeeBackend(Protocol):
-    def start(self, work: EmployeeWork) -> int: ...
-    def execute(self, work: EmployeeWork, run_id: int) -> object: ...
-    def verify(self, employee_id: str, result: JsonObject) -> tuple[bool, str]: ...
-    def requires_reconciliation(self, result: JsonObject) -> bool: ...
-    def awaits_approval(self, result: JsonObject) -> bool: ...
-    def finish(
-        self,
-        run_id: int,
-        *,
-        tenant_id: int,
-        status: str,
-        output: JsonObject,
-        error: str,
-        verified: bool,
-        attempts: int = 1,
-        error_code: str = "",
-        approver: str = "",
-    ) -> None: ...
 
 
 class EmployeeRunner:
