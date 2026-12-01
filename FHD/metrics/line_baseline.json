@@ -1,5 +1,5 @@
 {
-  "lines": 2881194,
+  "lines": 2881197,
   "updated": "2026-12-01",
-  "note": "收敛 #3893 为桌面清单、任务基准与聊天下载的唯一可信范围；保留 #3894 的确定性报告/证据消费者和 #3895 的历史显式版本负控，关闭重复映射"
+  "note": "chore(ci): map MODstore duty_workforce_contracts and employee_duty_filesystem_inputs in ci_test_scopes.json"
 }
