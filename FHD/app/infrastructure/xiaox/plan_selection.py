@@ -306,7 +306,7 @@ def _signals(
 ) -> dict[str, Signal]:
     digest = selection_digest(evidence)
 
-    def signal(value: float, source: str, confidence: float) -> Signal:
+    def signal(value: float, source: Any, confidence: float) -> Signal:
         return Signal(
             value=float(value), source=source, confidence=confidence, evidence_digest=digest
         )

@@ -491,6 +491,7 @@ def _protect_selection_evidence(
         return  # The original SQL revision reconstruction validates activation exactly.
     try:
         _validate_selection_transition(previous, before, after)
+        assert after is not None
         summary = {
             "decision_id": after["decision_id"],
             "candidate_set_digest": after["candidate_set_digest"],

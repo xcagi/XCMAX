@@ -258,10 +258,10 @@ def selection_outcome(run: AgentRun) -> dict[str, Any]:
     elif run.status == "failed":
         steps = {step.step_id: step for step in active_plan_steps(run) if step.status == "failed"}
         for call in calls:
-            step = steps.get(call.step_id)
+            found_step = steps.get(call.step_id)
             if (
-                step is not None
-                and latest_step_call(run, step) is call
+                found_step is not None
+                and latest_step_call(run, found_step) is call
                 and call.status == "failed"
                 and execution_result_proven_not_executed(call.output)
                 and _binding_valid(

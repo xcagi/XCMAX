@@ -1,5 +1,5 @@
 {
-  "lines": 2888461,
+  "lines": 2888460,
   "updated": "2026-12-01",
-  "note": "chore(ci): update line baseline after source_growth_reviews on #3850"
+  "note": "fix(mypy): resolve mypy errors in plan_selection modules on #3850"
 }

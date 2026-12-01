@@ -271,8 +271,8 @@ def _solve_schedule(
     rows: list[CandidateEvaluation], scores: dict[str, dict], policy: SelectionPolicy
 ) -> tuple[str, str | None, dict[str, list[int]], str, dict[str, Any]]:
     try:
-        import ortools
-        from ortools.sat.python import cp_model
+        import ortools  # type: ignore[import-not-found]
+        from ortools.sat.python import cp_model  # type: ignore[import-not-found]
     except ImportError:
         return "UNKNOWN", None, {}, "ortools_unavailable", {}
     model, solver = cp_model.CpModel(), cp_model.CpSolver()
@@ -458,12 +458,10 @@ def select_candidates(
             status=status, selected_candidate_id=selected, schedule=schedule, reason=reason
         )
     else:
-        selected = min(
-            eligible, key=lambda row: (-scores[row.candidate_id]["lower"], row.candidate_id)
-        )
+        best = min(eligible, key=lambda row: (-scores[row.candidate_id]["lower"], row.candidate_id))
         report.update(
             status="OPTIMAL",
-            selected_candidate_id=selected.candidate_id,
+            selected_candidate_id=best.candidate_id,
             reason="finite_candidate_enumeration",
         )
     selected_id, current = report["selected_candidate_id"], policy.current_candidate_id
@@ -678,11 +676,11 @@ def frozen_selection_obligations(
                 raise ValueError("selection_inventory_source_mismatch")
             if item.source_id.startswith("child:"):
                 continue  # Internal implementation contracts do not enlarge the parent goal.
-            source = sources.get(item.source_id)
+            src_row = sources.get(item.source_id)
             if (
-                not source
-                or item.source not in source["text"]
-                or item.kind not in source["allowed_kinds"]
+                not src_row
+                or item.source not in src_row["text"]
+                or item.kind not in src_row["allowed_kinds"]
             ):
                 raise ValueError("selection_obligation_source_mismatch")
             key = (item.source_id, item.kind, item.source)
