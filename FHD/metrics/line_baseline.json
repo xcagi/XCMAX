@@ -1,5 +1,5 @@
 {
-  "lines": 2886555,
+  "lines": 2882093,
   "updated": "2026-12-01",
-  "note": "fix(charter): ensure data_root dir exists, scope mod_database_url scan, update host storage test on #3854"
+  "note": "chore(deps): clear unused visual regression approvals on #3731"
 }
