@@ -16,7 +16,7 @@ from typing import Any, cast
 
 from sqlalchemy import func, or_, select
 
-from app.application.local_file_access.document_text import extract_text
+from app.infrastructure.document_parsing.local_text import extract_text
 from app.application.local_file_access.paths import iter_candidate_files
 from app.application.local_file_access.service import DATASET_ID, LocalFileAccessError
 from app.db.models.local_file import LocalFileDocument, LocalFileGrant
@@ -77,7 +77,7 @@ def schedule_local_file_observations(*, limit: int = 20) -> dict[str, Any]:
     device = get_stable_device_id()
     if not device:
         return {"status": "device_binding_required", "queued": 0}
-    from app.application.local_file_access.observations import reconcile_file_observations
+    from app.infrastructure.local_file_observations import reconcile_file_observations
     from app.infrastructure.enterprise_cognition_events import install_source_observer
 
     install_source_observer()

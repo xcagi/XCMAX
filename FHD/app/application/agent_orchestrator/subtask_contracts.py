@@ -115,7 +115,9 @@ def _without_execution_annotations(payload: Any) -> Any:
     cleaned = copy.deepcopy(payload)
     for node in cleaned["nodes"]:
         if isinstance(node, dict):
+            # 风险与幂等由服务端工具策略在审计后复核，不属于冻结输入。
             node.pop("idempotent", None)
+            node.pop("risk", None)
     return cleaned
 
 

@@ -319,10 +319,7 @@ class SuperEmployeeService:
             raise ValueError("message 不能为空")
         ctx = dict(context) if isinstance(context, dict) else {}
         self._grant = CapabilityGrant.resolve(ctx)
-        from app.application.desktop_relay.configuration import trusted_native_context
-
-        self._relay_cli_trusted = trusted_native_context(ctx)
-        ctx.pop("_verified_relay_execution", None)
+        self._relay_cli_trusted = ctx.get("force_cli_direct") is True
         token_attempt = bool(str(ctx.get(CONTEXT_TOKEN_KEY) or "").strip())
         ctx.pop(CONTEXT_TOKEN_KEY, None)
         if self._grant.is_factory:
@@ -580,10 +577,7 @@ class SuperEmployeeService:
                 yield {"type": "done", "result": result}
                 return
         self._grant = CapabilityGrant.resolve(ctx)
-        from app.application.desktop_relay.configuration import trusted_native_context
-
-        self._relay_cli_trusted = trusted_native_context(ctx)
-        ctx.pop("_verified_relay_execution", None)
+        self._relay_cli_trusted = ctx.get("force_cli_direct") is True
         ctx.pop(CONTEXT_TOKEN_KEY, None)
         canned = self._direct_reply_body(text)
         if canned:

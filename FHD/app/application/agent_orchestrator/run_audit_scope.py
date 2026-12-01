@@ -103,7 +103,11 @@ def attach_child_result(parent: Any, child: Any) -> bool:
         "source": "snapshot",
         "employee_id": child_context.get("employee_id"),
         **(
-            {"task_id": contract.task_id, "contract_digest": contract.digest}
+            {
+                "task_id": contract.task_id,
+                "contract_digest": contract.digest,
+                "contract_revision": contract.revision,
+            }
             if contract is not None
             else {}
         ),

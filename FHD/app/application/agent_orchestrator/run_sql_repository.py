@@ -1087,6 +1087,8 @@ class SQLAlchemyAgentRunRepository:
         from app.db.models.agent import AgentRunRecord
 
         if db.get(AgentRunRecord, run.run_id) is None:
+            # 终态业务结果属于子任务最终回执的一部分，必须先于父回执快照生成。
+            ensure_terminal_business_result(run)
             bind_new_subtask(db, self, run)
 
         if not fence_time_observations(db, run):

@@ -32,7 +32,7 @@ async def register_neuro_runtime() -> NeuroBus:
     )
 
     register_enterprise_subscriptions(bus)
-    from app.application.local_file_access.observations import register_file_observation_consumer
+    from app.infrastructure.local_file_observations import register_file_observation_consumer
 
     register_file_observation_consumer(bus)
     log_subscription_snapshot(bus)

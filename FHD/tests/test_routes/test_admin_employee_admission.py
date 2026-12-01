@@ -1058,16 +1058,20 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
                     approved_step_id="create",
                     runtime_context=context,
                 )
-                assert child.status == "completed", child.to_dict()
-                assert child.tool_calls[-1].metadata["verification"]["accepted"] is True
-                with tenant_scope(7), entry.factory() as db:
-                    rows = db.query(PurchaseUnit).filter_by(tenant_id=7).all()
-                    assert [(row.unit_name, row.tenant_id) for row in rows] == [
-                        ("original delegated customer", 7)
-                    ]
-                if outcome == "changed_business":
-                    with tenant_scope(7), entry.factory.begin() as db:
-                        db.query(PurchaseUnit).filter_by(tenant_id=7).delete()
+                if outcome == "waiting_control":
+                    # 父任务暂停会随冻结合同向子任务传播，子任务不得继续执行新效果。
+                    assert child.status == "blocked", child.to_dict()
+                else:
+                    assert child.status == "completed", child.to_dict()
+                    assert child.tool_calls[-1].metadata["verification"]["accepted"] is True
+                    with tenant_scope(7), entry.factory() as db:
+                        rows = db.query(PurchaseUnit).filter_by(tenant_id=7).all()
+                        assert [(row.unit_name, row.tenant_id) for row in rows] == [
+                            ("original delegated customer", 7)
+                        ]
+                    if outcome == "changed_business":
+                        with tenant_scope(7), entry.factory.begin() as db:
+                            db.query(PurchaseUnit).filter_by(tenant_id=7).delete()
             if outcome == "foreign_parent":
                 child.metadata["runtime_context"]["parent_run_id"] = "unrelated"
             if outcome == "foreign_mod":
@@ -1179,6 +1183,8 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     expected = (
         "completed"
         if outcome == "waiting_completed"
+        else "blocked"
+        if outcome == "waiting_control"
         else "waiting_approval"
         if outcome.startswith("waiting_")
         else outcome
@@ -1206,7 +1212,7 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
     if expected == "waiting_approval":
         assert parent.to_dict() == waiting_parent.to_dict()
         assert task.to_dict() == waiting_task
-    if outcome.startswith("waiting_"):
+    if outcome.startswith("waiting_") and outcome != "waiting_control":
         assert entry.repository.get(child.run_id).to_dict() == child_before
     if outcome == "waiting_completed":
         original_events = {event.event_id for event in waiting_parent.events}

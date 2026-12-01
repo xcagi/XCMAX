@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from tests.fixtures.relay_native import execute_native_worker
-
 """Branch-coverage tests for app.domain.shared_services.mobile_relay_desktop_client."""
 
 import json
@@ -356,12 +354,12 @@ class TestTerminalCodexMessage:
 class TestExecuteTask:
     def test_no_message_returns_error(self):
         task = {"kind": "codex.invoke", "payload": {}}
-        result = execute_native_worker(_execute_task, task)
+        result = _execute_task(task)
         assert "error" in result
 
     def test_unsupported_kind(self):
         task = {"kind": "sms.send", "payload": {"message": "hello"}}
-        result = execute_native_worker(_execute_task, task)
+        result = _execute_task(task)
         assert "error" in result
         assert "暂不支持" in result["error"]
 
@@ -372,12 +370,12 @@ class TestExecuteTask:
             "created_by_user_id": 1,
         }
         mock_svc = MagicMock()
-        mock_svc._invoke_native.return_value = {"dispatch": {"status": "completed"}}
+        mock_svc.invoke.return_value = {"dispatch": {"status": "completed"}}
         with patch(
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = execute_native_worker(_execute_task, task)
+            result = _execute_task(task)
         assert result.get("ok") is True
         assert result.get("_relay_status") == "completed"
 
@@ -387,12 +385,12 @@ class TestExecuteTask:
             "payload": {"message": "do something"},
         }
         mock_svc = MagicMock()
-        mock_svc._invoke_native.return_value = {"dispatch": {"accepted": False, "reason": "busy"}}
+        mock_svc.invoke.return_value = {"dispatch": {"accepted": False, "reason": "busy"}}
         with patch(
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = execute_native_worker(_execute_task, task)
+            result = _execute_task(task)
         assert "error" in result
         assert result.get("_relay_status") == "blocked"
 
@@ -403,7 +401,7 @@ class TestExecuteTask:
             "created_by_user_id": 2,
         }
         mock_svc = MagicMock()
-        mock_svc._invoke_native.return_value = {
+        mock_svc.invoke.return_value = {
             "dispatch": {"accepted": True, "request_id": "r1", "task_id": "t1"}
         }
         mock_svc.list_messages.return_value = []
@@ -421,7 +419,7 @@ class TestExecuteTask:
                 },
             ),
         ):
-            result = execute_native_worker(_execute_task, task)
+            result = _execute_task(task)
         assert result.get("_relay_status") == "blocked"
 
     def test_codex_invoke_exception(self):
@@ -430,12 +428,12 @@ class TestExecuteTask:
             "payload": {"message": "trigger error"},
         }
         mock_svc = MagicMock()
-        mock_svc._invoke_native.side_effect = OSError("boom")
+        mock_svc.invoke.side_effect = OSError("boom")
         with patch(
             "app.domain.shared_services.mobile_relay_desktop_client.CodexSuperEmployeeService",
             return_value=mock_svc,
         ):
-            result = execute_native_worker(_execute_task, task)
+            result = _execute_task(task)
         assert "error" in result
 
 
