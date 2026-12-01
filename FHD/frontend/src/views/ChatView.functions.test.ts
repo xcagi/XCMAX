@@ -1,8 +1,10 @@
+import { chatComposerText, fillChatComposer, replaceChatComposer } from '@/test-stubs/chatComposer'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { defineComponent, h, nextTick, ref } from 'vue'
+import { XSender } from 'vue-element-plus-x'
 import { writeAiSessionIdToStorage } from '@/utils/chatStorageKeys'
 import { invalidateTenantStorageScopeCache } from '@/utils/tenantStorageScope'
 import { setRuntimeTenantStorageScopeInput } from '@/utils/tenantStorageScopeRuntime'
@@ -272,6 +274,7 @@ async function mountChatView(props: { workspaceConversationId?: string } = {}, p
   const ChatView = (await import('./ChatView.vue')).default
   const wrapper = mount(ChatView, {
     props,
+    attachTo: document.body,
     global: {
       plugins: [router],
       provide,
@@ -406,18 +409,30 @@ describe('ChatView functions – sendMessage', () => {
     wrapper.unmount()
   })
 
+  it('即时卸载终止原编辑器在途帧且不再派发消息', async () => {
+    const { wrapper } = await mountChatView()
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    ;(wrapper.vm as any).messageInput = '未发送草稿'
+    await nextTick()
+    wrapper.unmount()
+    expect(typeof sender.getText).toBe('undefined')
+    await flushPromises()
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+  })
+
   it('从 DOM 获取消息内容', async () => {
     const { wrapper } = await mountChatView()
     const vm = wrapper.vm as any
     vm.messageInput = ''
-    // 模拟 DOM 中有内容
-    const textarea = document.createElement('textarea')
-    textarea.id = 'messageInput'
-    textarea.value = 'DOM消息'
-    document.body.appendChild(textarea)
+    // The native model/DOM is ready synchronously, before its change event.
+    const pending = replaceChatComposer(wrapper, 'DOM消息')
+    expect(vm.messageInput).toBe('')
+    expect(chatComposerText(wrapper.get('#messageInput').element)).toBe('DOM消息')
     await vm.sendMessage()
     expect(mockChatSendMessage).toHaveBeenCalledWith('DOM消息')
-    document.body.removeChild(textarea)
+    await pending
+    expect(chatComposerText(wrapper.get('#messageInput').element)).toBe('')
+    expect(vm.messageInput).toBe('')
     wrapper.unmount()
   })
 })
@@ -468,7 +483,7 @@ describe('ChatView composer keyboard', () => {
   it('Enter 键触发发送', async () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('测试')
+    await fillChatComposer(wrapper, '测试')
     const event = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
@@ -481,12 +496,31 @@ describe('ChatView composer keyboard', () => {
   it('Shift+Enter 不触发发送', async () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('测试')
+    await fillChatComposer(wrapper, '测试')
+    wrapper.getComponent(XSender).vm.focus('last')
+    expect(input.element.contains(window.getSelection()?.focusNode ?? null)).toBe(true)
     const event = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, shiftKey: true, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)
     await flushPromises()
     expect(event.preventDefault).not.toHaveBeenCalled()
+    const before = new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true })
+    input.element.dispatchEvent(before)
+    expect(before.defaultPrevented).toBe(true)
+    await vi.waitFor(() => expect(wrapper.getComponent(XSender).vm.getModelValue().text).toBe('测试\n'))
+    expect(mockChatSendMessage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('Tab 与 Shift+Tab 保留浏览器焦点导航（shift=%s）', async (shiftKey) => {
+    const { wrapper } = await mountChatView()
+    const sender = wrapper.getComponent(XSender).vm.getSender()!
+    await sender.setText('保留原草稿')
+    const event = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', shiftKey, bubbles: true, cancelable: true })
+    wrapper.get('#messageInput').element.dispatchEvent(event)
+    await flushPromises()
+    expect(event.defaultPrevented).toBe(false)
+    expect(sender.getText()).toBe('保留原草稿')
     expect(mockChatSendMessage).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -494,7 +528,7 @@ describe('ChatView composer keyboard', () => {
   it('非 Enter 键不触发发送', async () => {
     const { wrapper } = await mountChatView()
     const input = wrapper.get('#messageInput')
-    await input.setValue('测试')
+    await fillChatComposer(wrapper, '测试')
     const event = new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true, cancelable: true })
     vi.spyOn(event, 'preventDefault')
     input.element.dispatchEvent(event)

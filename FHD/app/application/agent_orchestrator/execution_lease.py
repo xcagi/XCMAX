@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from contextlib import ExitStack
 from typing import Any
 
@@ -50,7 +51,20 @@ class DurableExecutionLeaseMixin:
             }
         )
         run.metadata["execution"] = execution
-        if not self._repo.save_if_unchanged(run, previous):
+        from app.application.agent_orchestrator.budget import (
+            finish_child_time,
+            start_child_time,
+            time_budget_write,
+        )
+        from app.application.tool_execution_deadline import (
+            check_invocation_deadline,
+            invocation_deadline,
+        )
+
+        with time_budget_write(run.run_id):
+            deadline = start_child_time(self._repo, run)
+            saved = self._repo.save_if_unchanged(run, previous)
+        if not saved:
             # A competing control owns both the state and its execution marker.
             current = self._repo.get(run.run_id)
             if current is None:
@@ -69,6 +83,11 @@ class DurableExecutionLeaseMixin:
         with ExitStack() as cleanup:
             cleanup.push(release_browser)
             try:
+                if deadline is not None:
+                    cleanup.enter_context(
+                        invocation_deadline(time.monotonic() + max(0.0, deadline - time.time()))
+                    )
+                    check_invocation_deadline()
                 with observe_run_phase(run, "execution"):
                     self._execute_ready_steps(
                         run,
@@ -83,7 +102,9 @@ class DurableExecutionLeaseMixin:
                     execution = dict(run.metadata.get("execution") or {})
                     execution.update(state="idle", updated_at=now, finished_at=now)
                     run.metadata["execution"] = execution
-                    self._repo.save(run)
+                    with time_budget_write(run.run_id):
+                        finish_child_time(run)
+                        self._repo.save(run)
 
     @staticmethod
     def _release_browser_run_resources(

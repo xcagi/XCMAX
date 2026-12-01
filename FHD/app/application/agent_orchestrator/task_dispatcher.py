@@ -125,6 +125,7 @@ class AgentTaskDispatcher:
         self._feedback_status: dict[str, object] = {}
         self._feedback_started_at = 0.0
         self._feedback_completed_at = 0.0
+        self._recovery_learning_cursor: dict[str, str] = {}
 
     @property
     def instance_id(self) -> str:
@@ -289,6 +290,9 @@ class AgentTaskDispatcher:
         self._last_outcome_recovery = now
 
         def recover() -> None:
+            from app.application.agent_orchestrator.recovery_learning import (
+                reconcile_recovery_learning,
+            )
             from app.application.agent_orchestrator.verification_recovery import (
                 reconcile_pending_verifications,
             )
@@ -314,6 +318,14 @@ class AgentTaskDispatcher:
                 )
             except RECOVERABLE_ERRORS:
                 logger.warning("original result verification remains pending", exc_info=True)
+            try:
+                reconcile_recovery_learning(
+                    repository=self._run_repo,
+                    stopped=self._stop.is_set,
+                    cursor=self._recovery_learning_cursor,
+                )
+            except RECOVERABLE_ERRORS:
+                logger.warning("original recovery advice remains pending", exc_info=True)
             try:
                 reconcile_pending_outcomes(repository=self._run_repo, stopped=self._stop.is_set)
             except RECOVERABLE_ERRORS:
@@ -627,6 +639,17 @@ class AgentTaskDispatcher:
                     execution_count=execution.execution_count,
                     error_code=error_code,
                 )
+                if finished is not None:
+                    from app.application.agent_orchestrator.recovery_learning import (
+                        observe_recovery_learning,
+                    )
+
+                    try:
+                        committed = self._run_repo.get(execution.run_id)
+                        if committed is not None:
+                            observe_recovery_learning(self._run_repo, committed)
+                    except RECOVERABLE_ERRORS:
+                        logger.warning("settled recovery advice remains pending", exc_info=True)
                 if finished is not None and finished.state == "succeeded":
                     from app.application.enterprise_cognition.outcomes import (
                         recover_terminal_outcome,

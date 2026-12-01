@@ -432,3 +432,42 @@ def classify_runtime_result(
         runtime_completed=runtime_status == "completed",
     )
     return "completed"
+
+
+def revised_reader_calls(
+    row: dict[str, Any],
+    calls: list[Any],
+    params: dict[str, Any],
+    input_data: Any,
+    revision: dict[str, Any],
+    verified_files: set[Any],
+) -> list[dict[str, Any]]:
+    """Keep only current, independently checked reader calls for a revised child."""
+    active = {
+        (item.get("node_id"), item.get("tool_id"), item.get("action"))
+        for item in revision.get("active_operations") or []
+        if isinstance(item, dict)
+    }
+    excluded = revision.get("superseded_step_ids") or []
+    original = (row.get("tool_id"), row.get("action"))
+    return [
+        call
+        for call in calls
+        if isinstance(call, dict)
+        and original == ("employee", "execute")
+        and params.get("employee_id") == "excel-full-read-employee"
+        and isinstance(input_data, dict)
+        and isinstance(input_data.get("file_path"), str)
+        and input_data.get("file_path") in verified_files
+        and call.get("status") == "completed"
+        and call.get("step_id")
+        and call["step_id"] not in excluded
+        and (call.get("node_id"), call.get("tool_id"), call.get("action")) in active
+        and (call.get("tool_id"), call.get("action")) == original
+        and isinstance(call.get("params"), dict)
+        and (call.get("params") or {}).get("employee_id") == params["employee_id"]
+        and isinstance(call["params"].get("input"), dict)
+        and ((call.get("params") or {}).get("input") or {}).get("file_path")
+        == input_data["file_path"]
+        and ((call.get("metadata") or {}).get("verification") or {}).get("status") == "verified"
+    ]

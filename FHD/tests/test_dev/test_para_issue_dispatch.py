@@ -68,6 +68,17 @@ def _args(**kw):
     return SimpleNamespace(**{**base, **kw})
 
 
+def _candidate_pr():
+    return {
+        "number": 99,
+        "state": "open",
+        "merged": False,
+        "merged_at": None,
+        "head": {"ref": "devfleet/fix", "sha": "d" * 40, "repo": {"full_name": "o/r"}},
+        "base": {"ref": "main", "sha": "a" * 40, "repo": {"full_name": "o/r"}},
+    }
+
+
 @pytest.fixture
 def issue(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "REPORT_DIR", tmp_path)
@@ -93,6 +104,11 @@ def issue(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(mod, "_checked_diff", lambda *a: 2)
     monkeypatch.setattr(mod, "_existing_pr", lambda *a: {})
+    monkeypatch.setattr(
+        mod.impl,
+        "_gh_get",
+        lambda url, token: _candidate_pr() if url.endswith("/pulls/99") else pytest.fail(url),
+    )
     monkeypatch.setattr(mod.DispatchClient, "find_issue", lambda *a: None)
     return posts
 
@@ -782,6 +798,88 @@ def test_labels_api_list_response_keeps_success_receipt(issue, monkeypatch):
     assert "pr_created" in issue[-1][1]["body"]
 
 
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("state", "closed"),
+        ("state", None),
+        ("merged", True),
+        ("merged", None),
+        ("merged_at", "2026-11-30"),
+        ("number", 100),
+        ("head.ref", "other"),
+        ("base.ref", "other"),
+        ("head.repo.full_name", "o/other"),
+        ("base.repo.full_name", "o/other"),
+        ("head.sha", "e" * 40),
+        ("base.sha", ""),
+    ],
+)
+def test_pr_receipt_rejects_unavailable_or_changed_candidate(
+    issue, monkeypatch, tmp_path, existing, field, value
+):
+    _completed(monkeypatch)
+    monkeypatch.setattr(mod.DispatchClient, "find_issue", lambda *a: {"id": "ctl1"})
+    monkeypatch.setattr(mod.DispatchClient, "create", lambda *a: pytest.fail("must resume"))
+    if existing:
+        monkeypatch.setattr(mod, "_existing_pr", lambda *a: _candidate_pr())
+    current = target = _candidate_pr()
+    parts = field.split(".")
+    for key in parts[:-1]:
+        target = target[key]
+    target[parts[-1]] = value
+    monkeypatch.setattr(mod.impl, "_gh_get", lambda *a: current)
+    with pytest.raises(SystemExit) as exc:
+        mod.run(_args())
+    assert exc.value.code == 6
+    report = json.loads((tmp_path / "para_issue_dispatch_5.json").read_text())
+    assert not report["ok"] and report["pr_number"] == 99 and report["pr_url"]
+    assert report["control_task_id"] == "ctl1" and report["head_sha"] == "d" * 40
+    assert report["status"] == ("head_mismatch" if field == "head.sha" else "pr_failed")
+    assert not any(url.endswith("/labels") for url, _ in issue)
+    assert sum(url.endswith("/pulls") for url, _ in issue) == (0 if existing else 1)
+
+
+@pytest.mark.parametrize("stage", ["readback", "malformed", "labels"])
+def test_readback_and_label_failures_have_distinct_receipts(issue, monkeypatch, tmp_path, stage):
+    _completed(monkeypatch)
+    monkeypatch.setattr(mod, "_existing_pr", lambda *a: _candidate_pr())
+    original_post = mod.impl._gh_post
+
+    def fail(*args):
+        raise OSError("private upstream response")
+
+    if stage != "labels":
+        monkeypatch.setattr(mod.impl, "_gh_get", fail if stage == "readback" else lambda *a: [])
+    else:
+        monkeypatch.setattr(
+            mod.impl,
+            "_gh_post",
+            lambda url, *a: fail() if url.endswith("/labels") else original_post(url, *a),
+        )
+    with pytest.raises(SystemExit) as exc:
+        mod.run(_args())
+    assert exc.value.code == (0 if stage == "labels" else 6)
+    report = json.loads((tmp_path / "para_issue_dispatch_5.json").read_text())
+    assert report["pr_number"] == 99 and report["ok"] == (stage == "labels")
+    assert report["status"] == ("pr_created" if stage == "labels" else "pr_failed")
+    assert "private upstream response" not in issue[-1][1]["body"]
+    assert not any(url.endswith("/pulls") for url, _ in issue)
+
+
+def test_pr_supports_parent_base_and_repo_case(issue, monkeypatch):
+    _completed(monkeypatch)
+    current = _candidate_pr()
+    current["base"]["ref"] = "integration/parent"
+    for key in ("head", "base"):
+        current[key]["repo"]["full_name"] = "O/R"
+    monkeypatch.setattr(mod.impl, "_gh_get", lambda *a: current)
+    with pytest.raises(SystemExit) as exc:
+        mod.run(_args(base_branch="integration/parent"))
+    assert exc.value.code == 0
+
+
 def test_workflow_retry_keeps_same_idempotency_key(issue, monkeypatch):
     _completed(monkeypatch)
     keys = []
@@ -807,8 +905,11 @@ def test_resume_finds_receipt_after_first_comment_page(issue, monkeypatch):
         "body": issue.pop()[1]["body"],
     }
     monkeypatch.setattr(mod.impl, "_fetch_issue_comments", lambda *a: [{} for _ in range(100)])
+    original_get = mod.impl._gh_get
     monkeypatch.setattr(
-        mod.impl, "_gh_get", lambda url, token: [receipt] if "page=2" in url else pytest.fail(url)
+        mod.impl,
+        "_gh_get",
+        lambda url, token: [receipt] if "page=2" in url else original_get(url, token),
     )
     monkeypatch.setattr(mod.DispatchClient, "find_issue", lambda *a: {"id": "ctl1"})
     monkeypatch.setattr(mod.DispatchClient, "create", lambda *a: pytest.fail("must resume"))

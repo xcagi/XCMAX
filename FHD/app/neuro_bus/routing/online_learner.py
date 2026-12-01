@@ -17,7 +17,8 @@ from app.neuro_bus.routing.policy_nn import (
     get_policy,
     save_policy_state_dict,
 )
-from app.neuro_bus.routing.policy_paths import writable_policies_dir
+from app.neuro_bus.routing.policy_paths import resolve_policy_file, writable_policies_dir
+from app.neuro_bus.routing.recovery_evaluation import evaluate_recovery_strategy
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,10 @@ class OnlineLearner:
         self._total_count = 0
         self.last_candidate: dict[str, Any] | None = None
         self.last_error: str = ""
+
+    # Recovery advice uses the same pure scorer without importing this optional
+    # Torch learner or changing its active routing policy on the execution path.
+    evaluate_recovery_strategy = staticmethod(evaluate_recovery_strategy)
 
     def should_explore(self) -> bool:
         """Legacy sampling helper; no production router calls this exploration API."""

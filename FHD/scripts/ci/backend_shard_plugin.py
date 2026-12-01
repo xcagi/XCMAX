@@ -34,16 +34,18 @@ class ShardEvidence:
         mode = os.environ.get("BACKEND_SHARD_MODE", "full")
         roots = {(self.root / directory).resolve() for directory in configuration["roots"]}
         expected_config = configuration["config"]
+        trusted = bool(configuration.get("trusted_control_base_sha"))
+        config_root = Path(os.environ["CI_TRUSTED_PYTEST_CONFIG_ROOT"]) if trusted else self.root
         if (
             mode not in ("full", "behavior")
             or (config.inipath.resolve() if config.inipath else None)
-            != ((self.root / expected_config["path"]).resolve() if expected_config else None)
+            != ((config_root / expected_config["path"]).resolve() if expected_config else None)
             or {Path(arg).resolve() for arg in config.args} != roots
             or config.getini("python_files") != configuration["python_files"]
             or config.getini("norecursedirs") != configuration["norecursedirs"]
             or config.option.markexpr.strip() != ("not coverage_ramp" if mode == "behavior" else "")
             or any(
-                getattr(config.option, name, None)
+                getattr(config.option, name, None) and not (trusted and name == "inifilename")
                 for name in (
                     "keyword",
                     "deselect",
@@ -94,9 +96,12 @@ class ShardEvidence:
         self.phase_seconds: dict[str, float] = {}
 
     def pytest_ignore_collect(self, collection_path, config):
+        scoped = self.data["configuration"].get("pr_scope_sha256")
+        relative = collection_path.relative_to(self.root).as_posix()
+        if scoped and collection_path.is_dir():
+            return not any(name.startswith(relative + "/") for name in self.assigned)
         if collection_path.is_file():
-            relative = collection_path.relative_to(self.root).as_posix()
-            if relative in self.data["files"] and relative not in self.assigned:
+            if (scoped or relative in self.data["files"]) and relative not in self.assigned:
                 return True
         return None
 

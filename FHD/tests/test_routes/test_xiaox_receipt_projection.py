@@ -102,9 +102,11 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
     apply_task_context(parent, context)
     state.repository.save(parent)
-    state.queue.enqueue(parent)
-    claim = state.queue.claim("original-parent-worker", run_id=parent.run_id, lease_seconds=120)
-    assert claim is not None
+    claim = None
+    if scenario.get("queued_parent", True):
+        state.queue.enqueue(parent)
+        claim = state.queue.claim("original-parent-worker", run_id=parent.run_id, lease_seconds=120)
+        assert claim is not None
     store = XiaoxBindingStore(state.repository)
     grant = store.create(
         parent.run_id,
@@ -148,12 +150,13 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
 
     store.update(parent.run_id, wait)
     store.close(parent.run_id, "completed")
-    state.queue.finish(
-        parent.run_id,
-        "original-parent-worker",
-        "waiting_approval",
-        execution_count=claim.execution_count,
-    )
+    if claim is not None:
+        state.queue.finish(
+            parent.run_id,
+            "original-parent-worker",
+            "waiting_approval",
+            execution_count=claim.execution_count,
+        )
     state.parent_id, state.child_id, state.store = parent.run_id, receipt["run_id"], store
 
     def complete_child():
@@ -759,3 +762,80 @@ def test_failed_wakeup_transaction_recovers_after_reopen_without_losing_child(
     )
     assert state.queue.get(state.parent_id).state == "queued"
     assert state.resume_count == 0 and state.effect_count() == 1
+
+
+@pytest.mark.parametrize("action", ["resume", "retry"])
+def test_explicit_control_requeues_yielded_parent_once_after_verified_child(receipt_task, action):
+    state = receipt_task
+    state.complete_child()
+    response = state.client.get(f"/api/agent/runs/{state.parent_id}")
+    assert response.status_code == 200, response.text
+    parent = state.repository.get(state.parent_id)
+    execution = state.queue.get(state.parent_id)
+    rows = state.store.receipt_snapshot(state.parent_id)
+    assert parent.status == "running"
+    assert parent.final_output["xiaox_result"]["exit_status"] == "continuation_pending"
+    assert execution.state == "waiting_approval"
+    assert not execution.lease_owner and not execution.lease_expires_at
+    assert not parent.metadata["xiaox_runtime"]["coordinator_active"]
+    assert state.effect_count() == 1 and state.resume_count == 0
+    previous_events = {event.event_id for event in parent.events}
+
+    def transitions(run):
+        return [
+            (event.data["from_status"], event.data["to_status"])
+            for event in run.events
+            if event.event_type == "run.state_changed" and event.event_id not in previous_events
+        ]
+
+    url = f"/api/agent/runs/{state.parent_id}/{action}"
+    body = {"request_id": "yielded-parent-" + action}
+    accepted = state.client.post(url, json=body)
+    assert accepted.status_code == 202, accepted.text
+    queued = state.repository.get(state.parent_id)
+    queued_execution = state.queue.get(state.parent_id)
+    command = state.repository.latest_task_control(state.parent_id)
+    assert queued.status == queued_execution.state == "queued"
+    assert queued_execution.execution_count == execution.execution_count
+    assert command.action == "resume" and command.status == "applied"
+    assert queued.metadata["control"]["command_id"] == command.command_id
+    assert transitions(queued) == [("running", "waiting_approval"), ("waiting_approval", "queued")]
+    assert queued.metadata["runtime_goal_contract"] == parent.metadata["runtime_goal_contract"]
+    assert queued.metadata["runtime_goal_digest"] == parent.metadata["runtime_goal_digest"]
+    assert queued.metadata["xiaox_runtime"]["calls"] == parent.metadata["xiaox_runtime"]["calls"]
+    assert state.store.receipt_snapshot(state.parent_id) == rows
+    assert state.effect_count() == 1 and state.resume_count == 0
+
+    duplicate = state.client.post(url, json=body)
+    if action == "resume":
+        assert duplicate.status_code == 202, duplicate.text
+        assert duplicate.json()["runtime_result"]["deduplicated"] is True
+        assert (
+            state.repository.latest_task_control(state.parent_id).command_id == command.command_id
+        )
+    else:
+        # /retry has no request-body contract. Its new control request must
+        # leave the already admitted runtime request and queue untouched.
+        assert duplicate.status_code == 409
+        assert duplicate.json()["runtime_result"]["error_code"] == "binding_conflict"
+    assert state.queue.get(state.parent_id).to_dict() == queued_execution.to_dict()
+    unchanged = state.repository.get(state.parent_id)
+    assert unchanged.metadata["runtime_requests"] == queued.metadata["runtime_requests"]
+    assert unchanged.metadata["_xiaox_queued_request"] == queued.metadata["_xiaox_queued_request"]
+    assert transitions(unchanged) == transitions(queued)
+    assert state.effect_count() == 1 and state.resume_count == 0
+
+    completed = state.drain(state.parent_id)
+    assert completed.status == "completed", completed.final_output
+    assert completed.final_output["xiaox_result"]["business_completed"] is True
+    assert state.queue.get(state.parent_id).state == "succeeded"
+    assert state.queue.get(state.parent_id).execution_count == execution.execution_count + 1
+    assert completed.metadata["xiaox_runtime"]["thread_id"] == "original-thread"
+    assert state.store.receipt_snapshot(state.parent_id) == rows
+    assert transitions(completed) == [
+        ("running", "waiting_approval"),
+        ("waiting_approval", "queued"),
+        ("queued", "running"),
+        ("running", "completed"),
+    ]
+    assert state.effect_count() == state.resume_count == 1

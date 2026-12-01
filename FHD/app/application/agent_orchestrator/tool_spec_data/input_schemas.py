@@ -27,6 +27,11 @@ _ELT_FILE_PATHS = {
     "maxItems": 50,
     "description": "逐项列出本轮指定的文件名或上传 ID（最多 50 个）",
 }
+_ELT_PREVIEW_REVISION = {
+    "type": "string",
+    "pattern": "^[0-9a-f]{64}$",
+    "description": "引用已有预演执行时必须提供用户核对的精确版本；请先读取 elt_import.preview",
+}
 
 _SHIPMENT_PRODUCTS_SCHEMA = {
     "type": "array",
@@ -790,11 +795,7 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
         {
             "file_paths": _ELT_FILE_PATHS,
             "run_id": {"type": "string", "description": "单个预演编号"},
-            "preview_revision": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{64}$",
-                "description": "引用已有预演执行时必须提供用户核对的精确版本；请先读取 elt_import.preview",
-            },
+            "preview_revision": _ELT_PREVIEW_REVISION,
             "preview_revisions": {
                 "type": "object",
                 "minProperties": 1,
@@ -815,9 +816,29 @@ _SPECIAL_INPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
         },
     )
     | {"dependentRequired": {"run_id": ["preview_revision"], "run_ids": ["preview_revisions"]}},
-    ("excel_import", "execute_import"): _object_schema(
-        ["pending_import_id"], {"pending_import_id": {"type": "string"}}
-    ),
+    ("excel_import", "execute_import"): {
+        "type": "object",
+        "oneOf": [{"required": ["run_id"]}, {"required": ["pending_import_id"]}],
+        "dependentRequired": {"run_id": ["preview_revision"]},
+        "not": {
+            "anyOf": [
+                {"required": ["run_ids"]},
+                {"required": ["file_paths"]},
+                {"required": ["preview_revisions"]},
+            ]
+        },
+        "properties": {
+            "run_id": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": r"^[^,;，；\s]+$",
+                "description": "elt_import.preview 返回的预演编号，按已核对预演执行导入",
+            },
+            "preview_revision": _ELT_PREVIEW_REVISION,
+            "valid_rows_only": {"type": "boolean"},
+            "pending_import_id": {"type": "string"},
+        },
+    },
     ("excel_import", "import_records"): _object_schema(
         ["records"], {"records": {"type": "array"}, "source": {"type": "string"}}
     ),
