@@ -19,7 +19,7 @@ from app.infrastructure.xiaox import XiaoxTransportError
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -273,6 +273,11 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
+    # The controlled SDK explicitly submits semantics through the production
+    # bridge. Other tests keep their original no-assessment/read-only boundaries.
+    recognition = fixture_task_complexity(
+        source="创建名为 recovered-customer 的客户", tools=["customers.create"]
+    )
 
     def execute(name, call_id):
         pending = state.execute("customers", "create", {"unit_name": name}, call_id)
@@ -289,6 +294,8 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         return state.bridge.invoke(state.token, "task_evidence", {"call_id": call_id})
 
     def script(binding, text):
+        assessed = state.assess(recognition)
+        assert assessed["success"] is True, assessed
         first = execute("rejected-customer", "rejected-attempt")
         if unknown_write:
             assert first["status"] == "unknown" and first["success"] is False, first
@@ -296,7 +303,8 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
                 state.execute(
                     "customers", "create", {"unit_name": "recovered-customer"}, "changed-call"
                 )
-            assert rejected.value.code == "outcome_unknown"
+            state.observed_unknown_error = rejected.value.code
+            assert rejected.value.code == "reconciliation_required"
             return "模型声称已完成全部目标，但原失败写入仍未核验。"
         assert first["status"] == "failed" and first["success"] is False, first
         assert bool(first.get("execution")) is proven, first
@@ -306,6 +314,8 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         monkeypatch.setitem(
             rate_limiter._rate_limiters, endpoint, rate_limiter._InMemoryRateLimiter(120)
         )
+        reassessed = state.assess(recognition)
+        assert reassessed["success"] is True, reassessed
         second = execute("recovered-customer", "corrected-attempt")
         assert second["verified"] is True, second
         if failure == "model_unknown":
@@ -345,6 +355,10 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         prompt, kind="write", status="unmet" if failure == "goal_unmet" else "satisfied"
     )
     result = asyncio.run(state.invoke(task="创建名为 recovered-customer 的客户"))
+    if unknown_write:
+        # Assertions raised inside the SDK fixture are caught by the production
+        # runtime boundary. Check this negative control again outside that boundary.
+        assert getattr(state, "observed_unknown_error", None) == "reconciliation_required"
     parent = state.repository.get(result["run_id"])
     expected_names = ["rejected-customer"] if adapter_failure else []
     if not unknown_write:

@@ -16,7 +16,7 @@ from starlette.requests import Request
 from app.db.models import PurchaseUnit
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import finish_queued_chat
+from tests.fixtures.xiaox_http_runtime import finish_queued_chat, fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -64,6 +64,7 @@ def test_committed_customer_uncertainty_survives_real_entrypoint(
     def approve_while_turn_waits(binding):
         # The external runtime waits while the real owner approves the frozen
         # child through HTTP. Its next MCP poll reuses the same call identity.
+        runtime.assess(fixture_task_complexity(source=message, tools=["customers.ensure_exists"]))
         waiting = runtime.execute(
             "customers", "ensure_exists", {"unit_name": name}, "customer-fixture"
         )
@@ -146,6 +147,7 @@ def test_committed_customer_uncertainty_survives_real_entrypoint(
         assert state["postcommit_reads"] == 1
         assert state["inserts"] == 1  # No automatic duplicate within this request.
         assert len(runtime.admissions) == len(runtime.transports) == 1
+        assert len(runtime.assessments) == 1 and runtime.assessments[0]["success"] is True
         assert runtime.model_requests == []
     finally:
         event.remove(Engine, "after_cursor_execute", after_sql)

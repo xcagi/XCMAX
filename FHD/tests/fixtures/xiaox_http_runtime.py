@@ -174,6 +174,48 @@ def fixture_goal_review(
     }
 
 
+def fixture_task_complexity(*, source, tools):
+    """Explicit synthetic SDK report for a test-declared request, not recognition.
+
+    Callers choose the source/capabilities. This helper neither guesses a user's
+    meaning nor disables the real host's semantic, authority or budget gates.
+    """
+    from app.domain.task_lifecycle.task_complexity import DIMENSIONS
+
+    return {
+        "intent": "execution",
+        "explicit_goals": [
+            {
+                "goal_id": "fixture-goal",
+                "source_id": "request",
+                "source_excerpt": source,
+                "text": source,
+            }
+        ],
+        "implicit_prerequisites": [],
+        "constraints": [],
+        "conflicts": [],
+        "dimensions": {
+            name: {
+                "score": 0,
+                "confidence": 0.9,
+                "evidence": ["Explicit fixture classification of the test-declared request"],
+            }
+            for name in DIMENSIONS
+        },
+        "required_tools": list(tools),
+        "dependency_edges": [],
+        "collaboration": {
+            "needed": False,
+            "benefit": 0.0,
+            "cost": 0.0,
+            "reason": "Test declares one existing agent",
+        },
+        "persistent_goal": {"requested": False, "evidence": []},
+        "confidence": 0.9,
+    }
+
+
 def finish_queued_chat(state, ack):
     if ack["execution_state"] != "queued":
         return ack
@@ -197,6 +239,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
 
     state = runtime_entry
     state.model_requests, state.admissions, state.transports, state.receipts = [], [], [], []
+    state.assessments = []
     state.on_turn = lambda binding: None
     state.actions = None
     state.reply = "本轮模型已结束。"
@@ -320,6 +363,20 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             binding = bridge.store.authenticate(self.config.mcp_token)
             state.bridge, state.token = bridge, self.config.mcp_token
 
+            def assess(report):
+                current = bridge.invoke(self.config.mcp_token, "assess_task", {})["complexity"]
+                result = bridge.invoke(
+                    self.config.mcp_token,
+                    "assess_task",
+                    {
+                        "assessment": copy.deepcopy(report),
+                        "expected_revision": current["revision"],
+                        "observation_digest": current["observation_digest"],
+                    },
+                )
+                state.assessments.append(copy.deepcopy(result))
+                return result
+
             def execute(tool_id, action, params, call_id):
                 described = bridge.invoke(
                     self.config.mcp_token,
@@ -340,7 +397,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                 state.receipts.append(receipt)
                 return receipt
 
-            state.execute = execute
+            state.execute, state.assess = execute, assess
             state.on_turn(binding)
             if state.script is not None:
                 reply = state.script(binding, text)
@@ -348,6 +405,22 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                 assert state.actions is not None, (
                     "fixture must explicitly specify its Xiaox actions"
                 )
+                current_complexity = bridge.invoke(self.config.mcp_token, "assess_task", {})[
+                    "complexity"
+                ]
+                if current_complexity.get("status") in {
+                    "unknown",
+                    "blocked",
+                } or current_complexity.get("reassessment_required"):
+                    assess(
+                        fixture_task_complexity(
+                            source=binding.run.message,
+                            tools=[
+                                f"{operation['tool_id']}.{operation['action']}"
+                                for operation in state.actions
+                            ],
+                        )
+                    )
                 for operation in state.actions:
                     observed = execute(**operation)
                     if observed.get("status") in {

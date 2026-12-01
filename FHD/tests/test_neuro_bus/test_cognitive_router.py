@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from app.domain.neuro.processors.coordinator import ProcessorType, RoutingDecision
+from app.domain.task_lifecycle.task_complexity import POLICY_VERSION, TASK_COMPLEXITY_PROTOCOL
 from app.neuro_bus.routing.cognitive_router import (
     CognitiveRouter,
     get_cognitive_router,
@@ -151,6 +153,77 @@ class TestCognitiveRouterRoute:
 
         assert decision is None
         assert isinstance(trace_id, str)
+
+
+class TestCognitiveRouterTaskComplexity:
+    @staticmethod
+    def assessment(level="C0", **overrides):
+        return {
+            "protocol": TASK_COMPLEXITY_PROTOCOL,
+            "policy_version": POLICY_VERSION,
+            "run_id": "run-complexity",
+            "goal_digest": "a" * 64,
+            "status": "assessed",
+            "level": level,
+            "minimum_level": level,
+            "confidence": 0.9,
+            **overrides,
+        }
+
+    @pytest.mark.parametrize(
+        "level,processor",
+        [
+            ("C0", ProcessorType.REFLEX),
+            ("C1", ProcessorType.SUBCONSCIOUS),
+            ("C2", ProcessorType.CONSCIOUS),
+            ("C3", ProcessorType.CONSCIOUS),
+            ("C4", ProcessorType.CONSCIOUS),
+            ("C5", ProcessorType.CONSCIOUS),
+        ],
+    )
+    def test_host_assessment_is_pure_advice(self, clean_env, level, processor):
+        assessment = self.assessment(level)
+        original = deepcopy(assessment)
+        with (
+            patch("app.neuro_bus.routing.cognitive_router.decide_processor_with_policy") as mlp,
+            patch("app.neuro_bus.routing.cognitive_router.append_routing_decision") as log,
+        ):
+            decision = CognitiveRouter.route_task_complexity(assessment)
+        assert decision.processor_type is processor
+        assert decision.confidence == 0.9
+        assert decision.reason == f"host task complexity {level}"
+        assert assessment == original
+        assert CognitiveRouter.is_enabled() is False
+        mlp.assert_not_called()
+        log.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"protocol": "unrecognized"},
+            {"policy_version": "future"},
+            {"status": "unknown"},
+            {"status": "degraded"},
+            {"status": "blocked"},
+            {"level": None},
+            {"minimum_level": "C4"},
+            {"confidence": 0.59},
+            {"confidence": True},
+            {"confidence": float("nan")},
+            {"goal_digest": ""},
+            {"run_id": ""},
+        ],
+    )
+    def test_unverified_or_uncertain_assessment_never_uses_simple_path(self, overrides):
+        decision = CognitiveRouter.route_task_complexity(self.assessment(**overrides))
+        assert decision.processor_type is ProcessorType.CONSCIOUS
+        assert decision.confidence == 0.0
+        assert "unknown" in decision.reason
+
+    def test_trusted_flag_is_not_an_assessment(self):
+        decision = CognitiveRouter.route_task_complexity({"trusted": True, "level": "C0"})
+        assert decision.processor_type is ProcessorType.CONSCIOUS
+        assert decision.confidence == 0.0
 
 
 class TestCognitiveRouterRecordOutcome:

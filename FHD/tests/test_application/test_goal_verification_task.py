@@ -20,7 +20,7 @@ from tests.fixtures.goal_verification_task import _finish as _finish
 from tests.fixtures.goal_verification_task import _review as _review
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -399,12 +399,14 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
             lambda result: result,
         )
     turns, failed_children = [], []
+    original_task = ("查询" if kind == "read" else "创建") + "名为 recovered-customer 的客户"
 
     def names():
         with tenant_scope(state.actor.tenant_id), state.actor.factory() as db:
             return list(db.scalars(select(PurchaseUnit.unit_name)))
 
     def script(_binding, _text):
+        state.assess(fixture_task_complexity(source=original_task, tools=[f"customers.{action}"]))
         first = not turns
         turns.append(first)
         name = "rejected-customer" if first else "recovered-customer"
@@ -443,7 +445,7 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
     )
     result = asyncio.run(
         gateway.run_runtime_task_async(
-            task=("查询" if kind == "read" else "创建") + "名为 recovered-customer 的客户",
+            task=original_task,
             system_prompt="根据原请求、真实回执和独立核验继续。",
             runtime_context={**state.actor.context, "turn_id": "safe-failure-compensation"},
             completion_mode="auto",
@@ -451,6 +453,8 @@ def test_compensation_uses_original_sql_no_effect_receipt_without_replaying_fail
         )
     )
     assert len(turns) == (2 if eligible else 1), result
+    assert len(state.assessments) == len(turns)
+    assert all(row["success"] is True for row in state.assessments)
     assert len(state.model_requests) == (2 if eligible else 0), result
     assert result["ok"] is eligible, result
     assert names() == (["recovered-customer"] if failure == "write" else [])

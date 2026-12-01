@@ -8,7 +8,11 @@ from app.application.task_conversation_store import task_conversation_store
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import finish_queued_chat, fixture_goal_review
+from tests.fixtures.xiaox_http_runtime import (
+    finish_queued_chat,
+    fixture_goal_review,
+    fixture_task_complexity,
+)
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -605,6 +609,8 @@ def test_xiaox_business_dispatch_requires_real_approval_and_rejects_unproved_suc
 
     state = dynamic_chat_runtime
     state.actions = [{"tool_id": tool, "action": action, "params": params, "call_id": "operation"}]
+    recognition = fixture_task_complexity(source=message, tools=[f"{tool}.{action}"])
+    state.on_turn = lambda _binding: state.assess(recognition)
     state.review = lambda prompt: fixture_goal_review(prompt, kind="write")
     state.reply = "请求已处理。"
     dispatch = Mock(
@@ -625,6 +631,9 @@ def test_xiaox_business_dispatch_requires_real_approval_and_rejects_unproved_suc
         ack = chat.process_chat(str(state.actor.user_id), message, source=source, context=context)
         assert ack["execution_state"] == "queued", ack
         waiting = finish_queued_chat(state, ack)
+        assert len(state.assessments) == 1
+        assert state.assessments[0]["success"] is True, state.assessments
+        assert state.assessments[0]["complexity"]["status"] == "assessed"
         assert waiting["execution_state"] == "waiting_user", waiting
         parent_id = waiting["run_id"]
         child_id = waiting["data"]["data"]["approval_card"]["run_id"]

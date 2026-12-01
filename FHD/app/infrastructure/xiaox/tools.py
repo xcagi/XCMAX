@@ -276,11 +276,17 @@ class XiaoxToolBridge:
                 result,
                 generation=binding.metadata["generation"],
             )
-            return result
+            from app.application.agent_runtime.task_complexity import observe_complexity
+
+            return observe_complexity(self, binding, name, result)
 
     def _invoke_bound(
         self, binding: XiaoxBinding, name: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
+        if name == "assess_task":
+            from app.application.agent_runtime.task_complexity import assess_task
+
+            return assess_task(self, binding, arguments)
         if name == "capability_search":
             words = str(arguments.get("query") or "").strip().casefold()[:200].split()
             limit = arguments.get("limit", 12)
@@ -455,6 +461,10 @@ class XiaoxToolBridge:
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
+        from app.application.agent_runtime.task_complexity import execution_advice
+
+        if advice := execution_advice(binding, spec, params):
+            return advice
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
         from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 
