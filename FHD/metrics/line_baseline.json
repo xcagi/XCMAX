@@ -1,5 +1,5 @@
 {
-  "lines": 2932927,
+  "lines": 2932954,
   "updated": "2026-12-01",
-  "note": "refactor(runtime): update line baseline for #3809"
+  "note": "chore(ci): update line baseline after completing source_growth_reviews on #3809"
 }
