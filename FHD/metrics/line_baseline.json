@@ -1,5 +1,5 @@
 {
-  "lines": 2882099,
+  "lines": 2884051,
   "updated": "2026-12-01",
-  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
+  "note": "PR #3874 补充前端覆盖率测试并同步 main 更新基线"
 }
