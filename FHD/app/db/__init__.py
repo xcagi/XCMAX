@@ -7,138 +7,26 @@ from typing import cast
 
 from sqlalchemy import create_engine, event, inspection, pool
 from sqlalchemy.engine import Engine, make_url
-from sqlalchemy.exc import ArgumentError as SQLAlchemyArgumentError
 from sqlalchemy.orm import scoped_session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.db.db_base import Base
-from app.db.sqlite_mod_paths import mod_suffix_token, sqlite_filename_with_mod_suffix
-from app.request_active_mod_ctx import get_request_active_mod_id
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
-
-_DATABASE_URL_ERRORS: tuple[type[Exception], ...] = RECOVERABLE_ERRORS + (SQLAlchemyArgumentError,)
 
 # 与 app/config.py 保持一致：未设置 DATABASE_URL 时默认连接本机 PostgreSQL。
 _DEFAULT_DATABASE_URL = "postgresql+psycopg://xcagi:xcagi@localhost:5432/xcagi"
 
 
-def _normalize_mod_for_env(mod_id: str) -> str:
-    return (
-        "".join(ch if ch.isalnum() else "_" for ch in str(mod_id or "").strip()).strip("_").upper()
-    )
-
-
-def _mod_db_url_from_env(active_mod_id: str) -> str:
-    if not active_mod_id:
-        return ""
-    raw_json = (os.environ.get("XCAGI_MOD_DATABASE_URLS") or "").strip()
-    if raw_json:
-        try:
-            import json
-
-            obj = json.loads(raw_json)
-            if isinstance(obj, dict):
-                v = str(obj.get(active_mod_id) or "").strip()
-                if v:
-                    return v
-        except RECOVERABLE_ERRORS:
-            logger.warning("XCAGI_MOD_DATABASE_URLS is invalid JSON; ignored")
-    env_key = f"XCAGI_MOD_DATABASE_URL_{_normalize_mod_for_env(active_mod_id)}"
-    return str(os.environ.get(env_key) or "").strip()
-
-
-def _sqlite_url_with_mod_suffix(base_url: str, active_mod_id: str) -> str:
-    """支持 sqlite:///、sqlite+pysqlite:///、sqlite+aiosqlite:/// 等 SQLAlchemy 常见写法。"""
-    if not active_mod_id or not (base_url or "").strip():
-        return base_url
-    try:
-        u = make_url(base_url)
-    except _DATABASE_URL_ERRORS:
-        return base_url
-    if u.get_dialect().name != "sqlite":
-        return base_url
-    ident = (u.database or "").strip()
-    if not ident or ident == ":memory:":
-        return base_url
-    p = Path(ident)
-    new_name = sqlite_filename_with_mod_suffix(p.name, active_mod_id)
-    if new_name == p.name:
-        return base_url
-    try:
-        return u.set(database=str(p.with_name(new_name))).render_as_string(hide_password=False)
-    except RECOVERABLE_ERRORS:
-        logger.warning("无法为 SQLite URL 附加 Mod 后缀，已回退原 URL", exc_info=True)
-        return base_url
-
-
-def _mod_isolated_databases_enabled() -> bool:
-    """与 backend/mod_database_url.py、scripts/bootstrap_mod_postgres_databases.py 约定一致。"""
-    return (os.environ.get("XCAGI_MOD_ISOLATED_DATABASES") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
-def _postgres_url_with_mod_db(base_url: str, active_mod_id: str) -> str:
-    """PostgreSQL：库名改为 {原库名}__{mod_suffix}（须事先建库并迁移）。"""
-    if not active_mod_id or not (base_url or "").strip():
-        return base_url
-    suffix = mod_suffix_token(active_mod_id)
-    if not suffix:
-        return base_url
-    try:
-        u = make_url(base_url)
-    except RECOVERABLE_ERRORS:
-        return base_url
-    if u.get_dialect().name != "postgresql":
-        return base_url
-    base_db = (u.database or "xcagi").strip()
-    if base_db.endswith(f"__{suffix}"):
-        return base_url
-    try:
-        # 注意：str(URL) 会把密码打成 ***，必须用 render_as_string(hide_password=False)
-        return u.set(database=f"{base_db}__{suffix}").render_as_string(hide_password=False)
-    except RECOVERABLE_ERRORS:
-        logger.warning("无法为 PostgreSQL URL 附加 Mod 库名后缀，已回退原 URL", exc_info=True)
-        return base_url
-
-
 def _database_url_for_active_mod(base_url: str) -> str:
-    active_mod_id = get_request_active_mod_id()
-    if active_mod_id:
-        try:
-            from app.db.host_base_db_api import should_use_base_database_for_path
-            from app.http.request_context import get_current_http_request
+    from app.infrastructure.db.mod_database_url import resolve_database_url_for_active_mod
 
-            req = get_current_http_request()
-            if req is not None and should_use_base_database_for_path(
-                getattr(getattr(req, "url", None), "path", "") or ""
-            ):
-                active_mod_id = ""
-        except RECOVERABLE_ERRORS:
-            pass
-    if not active_mod_id:
-        return base_url
-    mapped = _mod_db_url_from_env(active_mod_id)
-    if mapped:
-        return mapped
-    try:
-        u = make_url(base_url)
-    except RECOVERABLE_ERRORS:
-        u = None
-    if u is not None and u.get_dialect().name == "sqlite" and _mod_isolated_databases_enabled():
-        return _sqlite_url_with_mod_suffix(base_url, active_mod_id)
-    if u is not None and u.get_dialect().name == "postgresql" and _mod_isolated_databases_enabled():
-        return _postgres_url_with_mod_db(base_url, active_mod_id)
-    return base_url
+    return resolve_database_url_for_active_mod(base_url)
 
 
 def database_url_for_active_extension(base_url: str) -> str:
-    """对任意基址连接串应用当前请求的扩展 Mod 选库规则（供客户库等复用）。"""
+    """Compatibility entry point for the enterprise's shared business database."""
     return _database_url_for_active_mod(base_url)
 
 
@@ -184,7 +72,7 @@ def _resolve_host_database_url() -> str:
     test_mgr = _get_test_db_manager()
     if test_mgr and test_mgr.is_enabled():
         return f"sqlite:///{test_mgr.resolved_test_db_path()}"
-    # 桌面模式必须用本机 SQLite，忽略外部环境残留的 DATABASE_URL（如开发机 PostgreSQL）
+    # 桌面选库只读显式 profile；新安装默认 SQLite，忽略父进程残留 DSN。
     if _sqlite_desktop_mode():
         from app.desktop_runtime.db import configure_sqlite_defaults
 
@@ -199,7 +87,7 @@ def _get_database_url(db_path: str | None = None) -> str:
     test_mgr = _get_test_db_manager()
     if test_mgr and test_mgr.is_enabled():
         return f"sqlite:///{test_mgr.resolved_test_db_path()}"
-    # 桌面模式优先：避免父进程 DATABASE_URL 把桌面后端拽到不可用的 PostgreSQL
+    # 桌面模式沿同一显式 profile 选库，不按 Mod 或部署预设改库。
     if _sqlite_desktop_mode():
         from app.desktop_runtime.db import configure_sqlite_defaults
 

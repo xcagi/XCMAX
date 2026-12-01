@@ -69,7 +69,7 @@ class TestInitializeDatabases:
 
 
 class TestEnsureSqlitePerModDatabaseCopies:
-    def test_copies_for_mod(self, tmp_path, monkeypatch):
+    def test_does_not_copy_for_mod(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
         (tmp_path / "products.db").write_bytes(b"mother_db")
 
@@ -82,7 +82,8 @@ class TestEnsureSqlitePerModDatabaseCopies:
             )
             ensure_sqlite_per_mod_database_copies(["test_mod"])
 
-        assert (tmp_path / "products__test_mod.db").exists()
+        assert not (tmp_path / "products__test_mod.db").exists()
+        assert (tmp_path / "products.db").read_bytes() == b"mother_db"
 
     def test_skips_existing(self, tmp_path, monkeypatch):
         monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
@@ -96,7 +97,8 @@ class TestEnsureSqlitePerModDatabaseCopies:
             mock_suffix.side_effect = lambda name, mod_id: (
                 f"products__{mod_id}.db" if mod_id else name
             )
-            ensure_sqlite_per_mod_database_copies(["test_mod"])
+            with pytest.raises(RuntimeError, match="人工核对"):
+                ensure_sqlite_per_mod_database_copies(["test_mod"])
 
         assert (tmp_path / "products__test_mod.db").read_bytes() == b"existing_mod_db"
 
@@ -139,7 +141,7 @@ class TestGetDbPath:
             ),
         ):
             result = get_db_path("products.db")
-            assert "products__test_mod.db" in result
+            assert result == str(tmp_path / "products.db")
 
 
 # ========================= get_distillation_db_path ======================
@@ -262,3 +264,18 @@ class TestBuildModDatabaseSeedPlan:
         mock_suffix.return_value = "products__test.db"
         result = build_mod_database_seed_plan()
         assert result["mods"] == []
+
+
+def test_seed_initialization_checks_legacy_data_before_any_file_creation(tmp_path, monkeypatch):
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    legacy = tmp_path / "products__sales.db"
+    legacy.write_bytes(b"unreconciled enterprise data")
+    with (
+        patch("app.db.init_db.get_app_data_dir", return_value=str(tmp_path)),
+        patch("app.db.init_db.shutil.copy2") as copy,
+        pytest.raises(RuntimeError, match="人工核对"),
+    ):
+        initialize_databases()
+    copy.assert_not_called()
+    assert legacy.read_bytes() == b"unreconciled enterprise data"
+    assert list(tmp_path.iterdir()) == [legacy]

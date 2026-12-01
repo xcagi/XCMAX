@@ -7,10 +7,10 @@ import logging
 import os
 import shutil
 
-from fastapi import APIRouter, Body, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from app.infrastructure.auth.dependencies import require_permission
+from app.infrastructure.auth.dependencies import get_logged_in_user, require_permission
 from app.traditional_mode_fs import (
     ROOT_DIR,
     copy_response,
@@ -484,11 +484,19 @@ def customers_batch_delete_delete(
 
 
 @router.delete("/api/preferences/{key}")
-def preferences_delete_key(key: str, user_id: str = Query(default="default")):
-    try:
-        from app.application.facades.conversation_facade import get_user_preference_service
+def preferences_delete_key(key: str, request: Request, user_id: str | None = Query(default=None)):
+    from app.application import tenant_workspace_prefs as prefs
 
-        success = get_user_preference_service().delete_preference(user_id, key)
+    owner = prefs.resolve_workspace_owner_id(request, get_logged_in_user(request))
+    if not owner:
+        raise HTTPException(401, "请先登录后再删除偏好")
+    if user_id is not None and user_id != owner:
+        raise HTTPException(403, "只能删除当前工作区的普通偏好")
+    key = key.strip()
+    if not key or len(key) > 120:
+        raise HTTPException(400, "偏好 key 不能为空且不超过 120 字符")
+    try:
+        success = prefs.delete_owner_preference(owner, key)
         return {"success": success, "message": "偏好已删除" if success else "删除失败"}
     except RECOVERABLE_ERRORS:
         logger.exception("preference delete failed")

@@ -174,6 +174,7 @@ def create(
     order_kind: str = "",
     qr_code: str | None = None,
     pay_type: str | None = None,
+    membership_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """创建订单记录。``order_kind``: ``plan`` | ``item`` | ``wallet``。"""
     if _reject_local_write("create", out_trade_no):
@@ -208,6 +209,8 @@ def create(
             "qr_code": qr_code,
             "pay_type": pay_type,
         }
+        if membership_contract is not None:
+            doc["membership_contract"] = membership_contract
         _write_order(p, doc)
         return {"ok": True, "order": doc}
 
@@ -223,6 +226,8 @@ def merge_fields(out_trade_no: str, **kwargs: Any) -> bool:
         if not doc:
             return False
         for k, v in kwargs.items():
+            if k == "membership_contract" and v != doc.get(k):
+                raise ValueError("paid membership terms cannot be replaced")
             if v is not None:
                 doc[k] = v
         doc["updated_at"] = _now_iso()

@@ -1,4 +1,4 @@
-# XCMAX 三产品线统一控制面 — 声明式真相源
+# XCAGI 三条工程交付轨道统一控制面 — 声明式真相源
 #
 # 本文件只声明「哪条线包含哪些路径 / 能力域 / 发布 SSOT」，**不写任何数字**。
 # 所有数字（版本、发布状态、能力分布、覆盖率、门禁结论）由
@@ -33,7 +33,7 @@ sources:
 # （catalog.json 的 10 个产品域）划归产品线的声明；同一域不得挂在两条线上。
 lines:
   - id: desktop-erp
-    name: 企业桌面 ERP + AI
+    name: XCAGI 桌面宿主
     priority: P0
     role: 主交付
     paths:
@@ -59,7 +59,7 @@ lines:
       - .github/workflows/fhd-release-desktop-mac-ota.yml
 
   - id: ai-store
-    name: AI 员工商店
+    name: 统一商店与平台服务
     priority: P1
     role: 商业化线
     paths:
@@ -77,9 +77,9 @@ lines:
       - .github/workflows/corp-marketing-site.yml
 
   - id: mobile-app
-    name: 移动 AI 协同 App
+    name: XCAGI 移动客户端
     priority: P2
-    role: 配套线
+    role: 移动交互交付
     paths:
       - FHD/mobile-flutter-poc/
     capability_domains:

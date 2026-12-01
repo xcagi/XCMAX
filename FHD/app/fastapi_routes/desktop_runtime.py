@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -57,7 +58,11 @@ class DownloadModelRequest(BaseModel):
 
 
 class DeploymentSettingsUpdate(BaseModel):
-    mode: str
+    mode: str | None = None
+    networkScope: Literal["lan", "public"] | None = None
+    aiMode: Literal["online", "offline"] | None = None
+    performanceProfile: Literal["conservative", "balanced", "performance"] | None = None
+    databaseMode: Literal["local_sqlite", "remote_postgresql"] | None = None
     postgresUrl: str | None = None
     postgres_url: str | None = None
 
@@ -263,7 +268,7 @@ def desktop_deployment_status(_user=Depends(_require_desktop_deployment_actor)):
     deployment_path, deployment_profile = load_or_create_deployment_profile(dirs["root"], catalog)
     db_profile_path, db_profile = load_or_create_profile(dirs["root"])
     db_url = os.environ.get("DATABASE_URL", "")
-    storage_mode = resolve_storage_mode(db_url, db_profile)
+    storage_mode = resolve_storage_mode("", db_profile)
     current_mode_id = resolve_effective_mode_id(
         catalog, deployment_profile, storage_mode=storage_mode
     )
@@ -295,13 +300,15 @@ def desktop_deployment_status(_user=Depends(_require_desktop_deployment_actor)):
         },
         "effective": {
             "mode": current_mode_id,
-            "networkScope": current_mode.get("networkScope"),
-            "aiMode": current_mode.get("aiMode"),
-            "databaseMode": current_mode.get("databaseMode"),
-            "mobileConnection": current_mode.get("mobileConnection"),
-            "performanceProfile": current_mode.get("performanceProfile"),
-            "allowsOutbound": current_mode.get("allowsOutbound"),
-            "requiresPostgresql": current_mode.get("requiresPostgresql"),
+            "networkScope": deployment_profile["networkScope"],
+            "aiMode": deployment_profile["aiMode"],
+            "databaseMode": storage_mode,
+            "mobileConnection": "lan_direct"
+            if deployment_profile["networkScope"] == "lan"
+            else "public_relay_with_lan_fallback",
+            "performanceProfile": deployment_profile["performanceProfile"],
+            "allowsOutbound": deployment_profile["networkScope"] == "public",
+            "requiresPostgresql": False,
         },
         "syncPlan": sync_plan,
         "restartRequired": False,
@@ -313,58 +320,97 @@ def update_desktop_deployment_settings(
     request: DeploymentSettingsUpdate,
     _user=Depends(_require_desktop_deployment_actor),
 ):
-    """Persist a desktop deployment mode and report any required restart or sync."""
+    """Persist independent deployment axes; database changes require explicit intent."""
+    from sqlalchemy.engine import make_url
+
+    from app.desktop_runtime.deployment_modes import DEPLOYMENT_AXES
+    from app.infrastructure.db.mod_database_url import (
+        UnreconciledModDatabase,
+        require_reconciled_mod_databases,
+    )
+
     dirs = ensure_desktop_dirs(os.environ.get("XCAGI_DATA_DIR"))
     catalog = load_deployment_catalog()
-    database_storage_catalog = load_database_storage_catalog()
-    mode_id = str(request.mode or "").strip()
+    _, previous = load_or_create_deployment_profile(dirs["root"], catalog)
+    mode_id = str(request.mode or previous["mode"]).strip()
     mode = mode_by_id(catalog, mode_id)
     if not mode:
-        raise HTTPException(status_code=400, detail=f"未知部署模式: {mode_id}")
-
-    _db_profile_path, db_profile = load_or_create_profile(dirs["root"])
-    remote = db_profile.get("remote") if isinstance(db_profile.get("remote"), dict) else {}
-    requested_pg_url = str(request.postgresUrl or request.postgres_url or "").strip()
-    if not isinstance(remote, dict):
-        remote = {}
+        raise HTTPException(status_code=400, detail="未知部署预设")
+    # Mode is a compatibility preset for these axes only. It never selects a store.
+    axes = {
+        key: getattr(request, key) or (mode[key] if request.mode else previous[key])
+        for key in DEPLOYMENT_AXES
+    }
+    _, db_profile = load_or_create_profile(dirs["root"])
+    storage_mode = resolve_storage_mode("", db_profile)
+    remote = db_profile.get("remote") or {}
     existing_pg_url = str(remote.get("database_url") or "").strip()
+    requested_pg_url = str(request.postgresUrl or request.postgres_url or "").strip()
     postgres_url = requested_pg_url or existing_pg_url
-
-    requires_postgresql = bool(mode.get("requiresPostgresql"))
-    if requires_postgresql:
-        if not is_valid_remote_database_url(postgres_url):
+    requested_storage = request.databaseMode or storage_mode
+    if requested_pg_url and request.databaseMode != "remote_postgresql":
+        raise HTTPException(status_code=400, detail="数据库地址须随独立 PostgreSQL 存储选择提交")
+    if requested_storage == "remote_postgresql" and not is_valid_remote_database_url(postgres_url):
+        raise HTTPException(status_code=400, detail="PostgreSQL 需要有效的数据库连接地址")
+    database_changed = requested_storage != storage_mode or (
+        requested_storage == "remote_postgresql" and postgres_url != existing_pg_url
+    )
+    if database_changed:
+        try:
+            require_reconciled_mod_databases(os.environ.get("DATABASE_URL", ""), dirs["root"])
+        except UnreconciledModDatabase as exc:
             raise HTTPException(
-                status_code=400,
-                detail="性能模式需要填写 postgresql/postgresql+psycopg 数据库连接地址",
+                status_code=409, detail={"code": "MIGRATION_REQUIRED", "message": str(exc)}
+            ) from exc
+        # No existing migration receipt proves backup and reconciliation. Never
+        # detach a persisted store or reuse a target by just editing its profile.
+        files = {
+            path
+            for directory in (dirs["root"], dirs["data"])
+            for pattern in (
+                "*.db",
+                "*.db-wal",
+                "*.sqlite",
+                "*.sqlite-wal",
+                "*.sqlite3",
+                "*.sqlite3-wal",
+            )
+            for path in directory.glob(pattern)
+        }
+        for variable in ("DATABASE_URL", "XCAGI_DESKTOP_DATABASE_URL"):
+            value = os.environ.get(variable, "")
+            if value.startswith("sqlite"):
+                database = make_url(value).database
+                if database and database != ":memory:":
+                    files.update(
+                        (Path(database).expanduser(), Path(f"{database}-wal").expanduser())
+                    )
+        persisted = any(path.is_file() and path.stat().st_size for path in files)
+        runtime_url = os.environ.get("DATABASE_URL", "")
+        if (
+            storage_mode == "remote_postgresql"
+            or persisted
+            or is_valid_remote_database_url(runtime_url)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "MIGRATION_REQUIRED",
+                    "message": "请先完成备份、受控迁移与独立数据核对；当前数据库及部署配置保持不变。",
+                },
             )
         save_profile(
             dirs["root"],
             {
-                "version": 1,
-                "mode": "remote",
-                "remote": {"enabled": True, "database_url": postgres_url},
+                "mode": "remote" if requested_storage == "remote_postgresql" else "local",
+                "remote": {
+                    "enabled": requested_storage == "remote_postgresql",
+                    "database_url": postgres_url,
+                },
             },
         )
-    else:
-        save_profile(
-            dirs["root"],
-            {
-                "version": 1,
-                "mode": "local",
-                "remote": {"enabled": False, "database_url": existing_pg_url},
-            },
-        )
-
-    deployment_path, deployment_profile = save_deployment_profile(dirs["root"], mode_id, catalog)
-    sqlite_path = str(dirs["data"] / "xcagi.db")
-    sync_plan = build_sqlite_to_postgres_sync_plan(
-        database_storage_catalog,
-        sqlite_path=sqlite_path,
-        postgres_url="<postgres-url>",
-        data_root=str(dirs["root"]),
-    )
-    restart_required = requires_postgresql or os.environ.get("DATABASE_URL", "").startswith(
-        "postgres"
+    deployment_path, deployment_profile = save_deployment_profile(
+        dirs["root"], mode_id, catalog, axes=axes
     )
     return {
         "success": True,
@@ -373,12 +419,13 @@ def update_desktop_deployment_settings(
         "deploymentProfilePath": str(deployment_path),
         "databaseProfilePath": str(dirs["root"] / "config" / "database.json"),
         "database": {
-            "storageMode": "remote_postgresql" if requires_postgresql else "local_sqlite",
-            "sqlitePath": sqlite_path,
+            "storageMode": requested_storage,
+            "sqlitePath": str(dirs["data"] / "xcagi.db"),
             "postgresUrlRedacted": redact_database_url(postgres_url),
         },
-        "syncPlan": sync_plan if requires_postgresql else None,
-        "restartRequired": restart_required,
+        "effective": {**axes, "databaseMode": requested_storage},
+        "syncPlan": None,
+        "restartRequired": database_changed,
     }
 
 

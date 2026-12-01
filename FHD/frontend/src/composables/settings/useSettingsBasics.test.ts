@@ -57,7 +57,7 @@ describe('Mac settings runtime boundaries', () => {
   it('loads deployment details, the redacted database address and the restart requirement', async () => {
     const ui = await open()
     boundary.get.mockResolvedValue({ data: { success: true, desktopMode: true, currentMode: 'performance', modes: DEPLOYMENT_MODES,
-      database: { storageMode: 'remote_postgresql', databaseUrlRedacted: 'postgresql://***@db/xcagi', postgresUrlRedacted: 'postgresql://***@db/xcagi' },
+      database: { storageMode: 'remote_postgresql', sqlitePath: '/inactive/xcagi.db', databaseUrlRedacted: 'postgresql://***@db/xcagi', postgresUrlRedacted: 'postgresql://***@db/xcagi' },
       syncPlan: { syncCommand: 'xcagi-sync --dry-run' }, restartRequired: true } })
     await ui.loadDesktopDatabaseStatus()
     expect(boundary.get).toHaveBeenCalledExactlyOnceWith('/api/desktop/deployment')
@@ -66,7 +66,7 @@ describe('Mac settings runtime boundaries', () => {
     expect(ui.postgresConfigured.value).toBe(true)
     expect(ui.deploymentRestartRequired.value).toBe(true)
     expect(ui.databaseStorageLabel.value).toBe('远程 PostgreSQL')
-    expect(ui.deploymentModeBadge.value).toContain('3级')
+    expect(ui.deploymentModeBadge.value).toContain('性能配置')
     expect(ui.deploymentTransitionText.value).not.toBe('')
   })
 
@@ -94,10 +94,11 @@ describe('Mac settings runtime boundaries', () => {
     expect(ui.databaseStorageLabel.value).toBe('')
   })
 
-  it('prevents performance-mode writes until a PostgreSQL connection is configured', async () => {
+  it('requires a connection only for an explicit PostgreSQL storage selection', async () => {
     const ui = await open()
     ui.desktopDatabaseVisible.value = true
-    ui.deploymentMode.value = 'performance'
+    ui.deploymentMode.value = 'safe'
+    ui.databaseMode.value = 'remote_postgresql'
     await ui.saveSettings()
     expect(boundary.put).not.toHaveBeenCalled()
     expect(boundary.post).not.toHaveBeenCalled()
@@ -109,6 +110,7 @@ describe('Mac settings runtime boundaries', () => {
     const ui = await open()
     ui.desktopDatabaseVisible.value = true
     ui.deploymentMode.value = 'performance'
+    ui.databaseMode.value = 'remote_postgresql'
     ui.postgresUrlDraft.value = '  postgresql://test@localhost/test_db  '
     ui.assistantName.value = '  Mac验收助手  '
     boundary.put.mockResolvedValue({ data: { success: true, database: { storageMode: 'remote_postgresql', databaseUrlRedacted: 'postgresql://***@localhost/test_db' }, restartRequired: true, syncPlan: { syncCommand: 'xcagi-sync --dry-run' } } })
@@ -116,7 +118,7 @@ describe('Mac settings runtime boundaries', () => {
     window.addEventListener('assistant-name-updated', notice)
     try {
       await ui.saveSettings()
-      expect(boundary.put).toHaveBeenCalledExactlyOnceWith('/api/desktop/deployment', { mode: 'performance', postgresUrl: 'postgresql://test@localhost/test_db' })
+      expect(boundary.put).toHaveBeenCalledExactlyOnceWith('/api/desktop/deployment', { mode: 'performance', networkScope: 'public', aiMode: 'online', performanceProfile: 'balanced', databaseMode: 'remote_postgresql', postgresUrl: 'postgresql://test@localhost/test_db' })
       expect(boundary.post).toHaveBeenCalledWith('/api/preferences', { user_id: 'default', key: 'assistantName', value: 'Mac验收助手' })
       expect(localStorage.getItem('assistantName')).toBe('Mac验收助手')
       expect(notice.mock.calls[0][0].detail.name).toBe('Mac验收助手')
@@ -134,10 +136,45 @@ describe('Mac settings runtime boundaries', () => {
     ui.currentDbPath.value = '/data/xcagi.db'
     boundary.put.mockResolvedValue({ success: true })
     await ui.saveDeploymentSettings()
-    expect(boundary.put).toHaveBeenCalledExactlyOnceWith('/api/desktop/deployment', { mode: 'safe' })
+    expect(boundary.put).toHaveBeenCalledExactlyOnceWith('/api/desktop/deployment', { mode: 'safe', networkScope: 'public', aiMode: 'online', performanceProfile: 'balanced', databaseMode: 'local_sqlite' })
     expect(ui.currentDbPath.value).toBe('/data/xcagi.db')
     expect(ui.deploymentRestartRequired.value).toBe(false)
     expect(ui.deploymentStatusMessage.value).toBe('部署模式配置已写入。')
+  })
+
+  it('saves independent axes without selecting PostgreSQL for a performance preset', async () => {
+    const ui = await open()
+    ui.desktopDatabaseVisible.value = true
+    ui.deploymentMode.value = 'performance'
+    ui.onDeploymentModeChange()
+    expect(ui.databaseMode.value).toBe('local_sqlite')
+    ui.networkScope.value = 'lan'
+    ui.aiMode.value = 'offline'
+    boundary.put.mockResolvedValue({ success: true, database: { storageMode: 'local_sqlite' } })
+    await ui.saveSettings()
+    expect(boundary.put).toHaveBeenCalledWith('/api/desktop/deployment', {
+      mode: 'performance', networkScope: 'lan', aiMode: 'offline', performanceProfile: 'performance', databaseMode: 'local_sqlite',
+    })
+    expect(boundary.post).toHaveBeenCalledWith('/api/preferences', { user_id: 'default', key: 'aiMode', value: 'offline' })
+  })
+
+  it('reads independent axes instead of overwriting them from a compatibility preset', async () => {
+    const ui = await open()
+    boundary.get.mockResolvedValue({ success: true, currentMode: 'absolute_safe',
+      effective: { networkScope: 'public', aiMode: 'online', performanceProfile: 'performance' },
+      database: { storageMode: 'remote_postgresql', postgresUrlRedacted: 'postgresql://***@db/company' } })
+    await ui.loadDesktopDatabaseStatus()
+    expect([ui.networkScope.value, ui.aiMode.value, ui.performanceProfile.value, ui.databaseMode.value])
+      .toEqual(['public', 'online', 'performance', 'remote_postgresql'])
+  })
+
+  it('explains the migration gate and does not submit model preferences after rejection', async () => {
+    const ui = await open()
+    ui.desktopDatabaseVisible.value = true
+    boundary.put.mockRejectedValue({ data: { detail: { code: 'MIGRATION_REQUIRED' } } })
+    await ui.saveSettings()
+    expect(boundary.post).not.toHaveBeenCalled()
+    expect(boundary.alert).toHaveBeenCalledWith(expect.stringContaining('受控迁移'))
   })
 
   it('does not save preferences or publish success after a failed deployment write', async () => {

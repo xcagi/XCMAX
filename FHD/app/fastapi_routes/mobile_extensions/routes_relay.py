@@ -18,7 +18,7 @@ from app.application.mobile_extensions.protocols import (
     RelayMobileAuthPayloadCall,
     UserDependency,
 )
-from app.application.mobile_relay_ports import RelayTaskConflict
+from app.application.mobile_relay_ports import RelayDesktopOffline, RelayTaskConflict
 from app.fastapi_routes.mobile_extensions.models import (
     RelayDesktopCompleteBody,
     RelayDesktopPollBody,
@@ -222,6 +222,16 @@ class RelayRoutes:
                         status_code=404,
                     )
                 return format_mobile_response(data={"task": task})
+            except RelayDesktopOffline:
+                return JSONResponse(
+                    format_mobile_response(
+                        None,
+                        "电脑离线，仅可查看已有任务回执；请连接电脑后重新发起。",
+                        success=False,
+                        code=409,
+                    ),
+                    status_code=409,
+                )
             except RelayTaskConflict:
                 return JSONResponse(
                     format_mobile_response(

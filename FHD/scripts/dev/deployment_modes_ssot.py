@@ -107,7 +107,7 @@ def render_ts(m: dict[str, Any]) -> str:
             "  summary: string;",
             "  networkScope: string;",
             "  aiMode: 'online' | 'offline';",
-            "  databaseMode: 'local_sqlite' | 'remote_postgresql';",
+            "  databaseMode: 'independent';",
             "  mobileConnection: string;",
             "  performanceProfile: string;",
             "  allowsOutbound: boolean;",

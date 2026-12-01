@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+import uuid
 from contextlib import contextmanager
 from textwrap import dedent
 from types import SimpleNamespace
@@ -44,7 +46,37 @@ def _paired(context, user_id, label):
         user_id=user_id, username=label, pairing_code=desktop["pairing_code"]
     )
     assert paired is not None
+    assert (
+        context.service.poll_desktop(
+            relay_id=desktop["relay_id"], desktop_token=desktop["desktop_token"]
+        )
+        is not None
+    )
     return desktop
+
+
+def _legacy_task(context, *, user_id, relay_id, kind, payload=None):
+    """Seed a pre-upgrade in-flight row; retired plaintext enqueue stays closed."""
+    from app.domain.shared_services.mobile_relay_utils import _utc_now
+
+    task_id = uuid.uuid4().hex
+    with context.database() as db:
+        db.execute(
+            text("""
+            INSERT INTO mobile_relay_tasks
+              (task_id, relay_id, kind, payload_json, created_by_user_id, created_at, updated_at)
+            VALUES (:task_id, :relay_id, :kind, :payload, :user_id, :now, :now)
+        """),
+            {
+                "task_id": task_id,
+                "relay_id": relay_id,
+                "kind": kind,
+                "payload": json.dumps(payload or {}),
+                "user_id": user_id,
+                "now": _utc_now(),
+            },
+        )
+    return context.service.get_task(user_id=user_id, task_id=task_id)
 
 
 @pytest.mark.parametrize("second_user", [7401, 7402])
@@ -52,7 +84,8 @@ def test_completion_cannot_read_or_notify_another_desktop(relay_queue, second_us
     own = _paired(relay_queue, 7401, "Synthetic device A")
     other = _paired(relay_queue, second_user, "Synthetic device B")
     service = relay_queue.service
-    task = service.create_task(
+    task = _legacy_task(
+        relay_queue,
         user_id=second_user,
         relay_id=other["relay_id"],
         kind="synthetic.invoke",
@@ -75,7 +108,9 @@ def test_completion_cannot_read_or_notify_another_desktop(relay_queue, second_us
 def test_completion_does_not_publish_a_task_when_the_update_was_not_applied(relay_queue):
     desktop = _paired(relay_queue, 7403, "Synthetic device")
     service = relay_queue.service
-    task = service.create_task(user_id=7403, relay_id=desktop["relay_id"], kind="synthetic.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7403, relay_id=desktop["relay_id"], kind="synthetic.invoke"
+    )
     with relay_queue.database() as db:
         # A real zero-row update models the optimistic-write failure boundary.
         db.execute(
@@ -103,7 +138,8 @@ def test_http_completion_rejects_a_task_owned_by_another_desktop(relay_queue, mo
 
     own = _paired(relay_queue, 7404, "Synthetic HTTP A")
     other = _paired(relay_queue, 7405, "Synthetic HTTP B")
-    task = relay_queue.service.create_task(
+    task = _legacy_task(
+        relay_queue,
         user_id=7405,
         relay_id=other["relay_id"],
         kind="synthetic.invoke",
@@ -130,7 +166,9 @@ def test_http_completion_rejects_a_task_owned_by_another_desktop(relay_queue, mo
 def test_completion_notifies_only_after_the_result_is_committed(relay_queue, monkeypatch):
     desktop = _paired(relay_queue, 7406, "Synthetic committed result")
     service = relay_queue.service
-    task = service.create_task(user_id=7406, relay_id=desktop["relay_id"], kind="synthetic.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7406, relay_id=desktop["relay_id"], kind="synthetic.invoke"
+    )
     observed = []
 
     def after_commit(completed):
@@ -160,7 +198,9 @@ def test_completion_notifies_only_after_the_result_is_committed(relay_queue, mon
 def test_expired_running_task_is_read_only_until_original_desktop_receipt(relay_queue):
     desktop = _paired(relay_queue, 7410, "Original desktop")
     service = relay_queue.service
-    task = service.create_task(user_id=7410, relay_id=desktop["relay_id"], kind="codex.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7410, relay_id=desktop["relay_id"], kind="codex.invoke"
+    )
     auth = {"relay_id": desktop["relay_id"], "desktop_token": desktop["desktop_token"]}
     assert service.poll_desktop(**auth)["task_count"] == 1
     with relay_queue.database() as db:
@@ -183,7 +223,9 @@ def test_expired_running_task_is_read_only_until_original_desktop_receipt(relay_
 def test_poll_never_dispatches_a_task_when_claim_compare_and_set_loses(relay_queue):
     desktop = _paired(relay_queue, 7411, "Concurrent desktop")
     service = relay_queue.service
-    task = service.create_task(user_id=7411, relay_id=desktop["relay_id"], kind="codex.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7411, relay_id=desktop["relay_id"], kind="codex.invoke"
+    )
     with relay_queue.database() as db:
         db.execute(
             text(
@@ -203,7 +245,9 @@ def test_poll_never_dispatches_a_task_when_claim_compare_and_set_loses(relay_que
 def test_unfinished_relay_receipt_never_has_completion_timestamp(relay_queue, state):
     desktop = _paired(relay_queue, 7412, "Unfinished desktop")
     service = relay_queue.service
-    task = service.create_task(user_id=7412, relay_id=desktop["relay_id"], kind="codex.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7412, relay_id=desktop["relay_id"], kind="codex.invoke"
+    )
     result = service.complete_desktop_task(
         relay_id=desktop["relay_id"],
         desktop_token=desktop["desktop_token"],
@@ -217,7 +261,8 @@ def test_unfinished_relay_receipt_never_has_completion_timestamp(relay_queue, st
 def test_retention_erases_expired_ciphertext_but_keeps_unresolved_task_identity(relay_queue):
     desktop = _paired(relay_queue, 7415, "Retention desktop")
     service = relay_queue.service
-    task = service.create_task(
+    task = _legacy_task(
+        relay_queue,
         user_id=7415,
         relay_id=desktop["relay_id"],
         kind="codex.invoke",
@@ -241,7 +286,9 @@ def test_retention_erases_expired_ciphertext_but_keeps_unresolved_task_identity(
 def test_terminal_relay_receipt_cannot_be_overwritten_or_notified_twice(relay_queue, terminal):
     desktop = _paired(relay_queue, 7413, "Terminal desktop")
     service = relay_queue.service
-    task = service.create_task(user_id=7413, relay_id=desktop["relay_id"], kind="codex.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7413, relay_id=desktop["relay_id"], kind="codex.invoke"
+    )
     auth = {
         "relay_id": desktop["relay_id"],
         "desktop_token": desktop["desktop_token"],
@@ -257,7 +304,9 @@ def test_terminal_relay_receipt_cannot_be_overwritten_or_notified_twice(relay_qu
 def test_cancel_only_reports_cancelled_when_task_was_not_claimed(relay_queue, claimed):
     desktop = _paired(relay_queue, 7414, "Cancellation desktop")
     service = relay_queue.service
-    task = service.create_task(user_id=7414, relay_id=desktop["relay_id"], kind="codex.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7414, relay_id=desktop["relay_id"], kind="codex.invoke"
+    )
     if claimed:
         service.poll_desktop(relay_id=desktop["relay_id"], desktop_token=desktop["desktop_token"])
     result = service.cancel_task(user_id=7414, task_id=task["task_id"])
@@ -268,7 +317,9 @@ def test_cancel_only_reports_cancelled_when_task_was_not_claimed(relay_queue, cl
 def test_failed_transaction_neither_changes_the_task_nor_notifies(relay_queue, monkeypatch):
     desktop = _paired(relay_queue, 7407, "Synthetic failed commit")
     service = relay_queue.service
-    task = service.create_task(user_id=7407, relay_id=desktop["relay_id"], kind="synthetic.invoke")
+    task = _legacy_task(
+        relay_queue, user_id=7407, relay_id=desktop["relay_id"], kind="synthetic.invoke"
+    )
 
     @contextmanager
     def failed_commit():
@@ -352,17 +403,24 @@ def test_pairing_and_queue_work_without_importing_the_service_facade(tmp_path):
             notify_task_creator=notifications.append,
             get_task=lambda user_id, task_id: tasks.get_task(user_id=user_id, task_id=task_id),
         ))
-        desktop = pairing.register_desktop(label='Synthetic isolated', device_id='isolated')
+        from app.application.desktop_relay import e2ee
+        key = e2ee.generate_private_key_b64()
+        public_key = e2ee.public_key_b64(key)
+        desktop = pairing.register_desktop(label='Synthetic isolated', device_id='isolated', public_key=public_key)
         assert pairing.bind_mobile_by_account(
             user_id=7408, username='Synthetic owner', pairing_code=desktop['pairing_code']
         ) is not None
-        task = tasks.create_task(user_id=7408, relay_id=desktop['relay_id'], kind='synthetic.invoke')
+        tasks.poll_desktop(relay_id=desktop['relay_id'], desktop_token=desktop['desktop_token'])
+        envelope, _, _ = e2ee.seal_payload({'synthetic': True}, public_key)
+        task = tasks.create_task(user_id=7408, relay_id=desktop['relay_id'], kind='synthetic.invoke', payload=envelope, client_request_id='component-request')
+        _, shared = e2ee.open_envelope(envelope, key)
+        sealed = e2ee.seal_result({'ok': True}, shared, ref=envelope['ref'])
         result = tasks.complete_desktop_task(
             relay_id=desktop['relay_id'], desktop_token=desktop['desktop_token'],
-            task_id=task['task_id'], status='completed', result={'ok': True},
+            task_id=task['task_id'], status='completed', result=sealed,
         )
         assert result['status'] == 'completed'
-        assert result['result'] == {'ok': True}
+        assert result['result'] == sealed
         assert notifications == [result]
         assert forbidden.isdisjoint(sys.modules)
         engine.dispose()

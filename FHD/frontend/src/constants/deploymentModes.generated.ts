@@ -11,7 +11,7 @@ export type DeploymentMode = {
   summary: string;
   networkScope: string;
   aiMode: 'online' | 'offline';
-  databaseMode: 'local_sqlite' | 'remote_postgresql';
+  databaseMode: 'independent';
   mobileConnection: string;
   performanceProfile: string;
   allowsOutbound: boolean;
@@ -29,59 +29,58 @@ export const DEPLOYMENT_MODES = [
   {
     "id": "absolute_safe",
     "level": 1,
-    "label": "绝对安全模式",
-    "badge": "1级 | 内网 + SQLite",
-    "summary": "数据最安全，桌面端与移动端优先局域网直连，AI 不走外网。",
+    "label": "本地模型预设",
+    "badge": "局域网 · 本地模型",
+    "summary": "选择本地模型与局域网连接偏好，数据库可独立配置。",
     "networkScope": "lan",
     "aiMode": "offline",
-    "databaseMode": "local_sqlite",
+    "databaseMode": "independent",
     "mobileConnection": "lan_direct",
     "performanceProfile": "conservative",
     "allowsOutbound": false,
     "requiresPostgresql": false,
     "features": [
-      "本地部署",
-      "零出网",
-      "最高数据安全"
+      "本地模型",
+      "局域网连接",
+      "独立存储选择"
     ]
   },
   {
     "id": "safe",
     "level": 2,
-    "label": "安全模式",
-    "badge": "2级 | 外网 + SQLite",
-    "summary": "解放 AI 能力，业务数据仍保留在本机 SQLite。",
+    "label": "在线模型预设",
+    "badge": "公网 · 在线模型",
+    "summary": "选择在线模型与公网连接偏好，数据库可独立配置。",
     "networkScope": "public",
     "aiMode": "online",
-    "databaseMode": "local_sqlite",
+    "databaseMode": "independent",
     "mobileConnection": "public_relay_with_lan_fallback",
     "performanceProfile": "balanced",
     "allowsOutbound": true,
     "requiresPostgresql": false,
     "features": [
-      "AI 能力增强",
-      "数据本地留存",
-      "安全与效率平衡"
+      "在线模型",
+      "公网连接",
+      "独立存储选择"
     ]
   },
   {
     "id": "performance",
     "level": 3,
-    "label": "性能模式",
-    "badge": "3级 | 外网 + PostgreSQL",
-    "summary": "全面释放 AI 性能、长期记忆能力与工具调用，适合真实 AI 员工协作。",
+    "label": "性能预设",
+    "badge": "公网 · 性能配置",
+    "summary": "选择在线模型与性能配置，数据库可独立配置。",
     "networkScope": "public",
     "aiMode": "online",
-    "databaseMode": "remote_postgresql",
+    "databaseMode": "independent",
     "mobileConnection": "public_relay_with_lan_fallback",
     "performanceProfile": "performance",
     "allowsOutbound": true,
-    "requiresPostgresql": true,
+    "requiresPostgresql": false,
     "features": [
-      "PostgreSQL 向量索引",
-      "长期记忆",
-      "工具调用",
-      "高性能协作"
+      "在线模型",
+      "性能配置",
+      "独立存储选择"
     ]
   }
 ] as DeploymentMode[];

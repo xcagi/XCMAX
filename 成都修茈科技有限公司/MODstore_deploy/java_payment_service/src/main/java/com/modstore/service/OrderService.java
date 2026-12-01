@@ -89,6 +89,17 @@ public class OrderService {
         order.setOrderKind(orderKind);
         order.setItemId(itemId);
         order.setPlanId(planId);
+        if ("plan".equals(orderKind) && planId != null) {
+            planTemplateRepository.findById(planId).ifPresent(plan -> {
+                Map<String, Object> contract = entitlementService.quoteMembership(user, plan);
+                if (contract != null) {
+                    if (MembershipContract.integer(contract, "charged_cents") != MembershipContract.cents(totalAmount)) {
+                        throw new IllegalArgumentException("membership quote changed; create a new order");
+                    }
+                    order.setMembershipContractJson(MembershipContract.encode(contract));
+                }
+            });
+        }
         order.setStatus("pending");
         order.setFulfilled(false);
         order.setRequestId(requestId);
@@ -146,7 +157,9 @@ public class OrderService {
                     .orElseThrow(() -> new IllegalArgumentException("套餐不存在"));
             resolved.put("order_kind", "plan");
             resolved.put("subject", plan.getName());
-            resolved.put("total_amount", plan.getPrice());
+            Map<String, Object> contract = entitlementService.quoteMembership(checkoutUser, plan);
+            resolved.put("total_amount", contract == null ? plan.getPrice()
+                    : BigDecimal.valueOf(MembershipContract.integer(contract, "charged_cents"), 2));
             resolved.put("plan_id", plan.getId());
             resolved.put("item_id", 0L);
             resolved.put("wallet_recharge", false);
@@ -463,11 +476,20 @@ public class OrderService {
                             "alipay_recharge", "支付宝充值", order.getOutTradeNo(), order.getOutTradeNo(),
                             null, "order:wallet-recharge:" + order.getOutTradeNo());
                 } else if ("plan".equals(order.getOrderKind())) {
+                    if (order.getMembershipContractJson() != null && !order.getMembershipContractJson().isBlank()) {
+                        // Match Python: owner before wallet, including the external-payment entries.
+                        entitlementService.lockMembershipOwner(order.getUser());
+                    }
                     walletService.recordExternalPayment(order);
                     walletService.recordOrderSpend(order);
                     PlanTemplate plan = planTemplateRepository.findById(order.getPlanId())
                             .orElseThrow(() -> new IllegalStateException("套餐不存在"));
-                    entitlementService.activatePlan(order.getUser(), plan, order.getOutTradeNo());
+                    if (order.getMembershipContractJson() == null || order.getMembershipContractJson().isBlank()) {
+                        entitlementService.activatePlan(order.getUser(), plan, order.getOutTradeNo());
+                    } else {
+                        entitlementService.activateContractedPlan(order.getUser(), plan, order.getOutTradeNo(),
+                                order.getTotalAmount(), order.getMembershipContractJson());
+                    }
                     walletService.grantPlanMembershipTokenAllowance(order);
                 } else if ("item".equals(order.getOrderKind())) {
                     walletService.recordExternalPayment(order);
