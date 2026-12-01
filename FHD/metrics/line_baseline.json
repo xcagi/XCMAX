@@ -1,5 +1,5 @@
 {
-  "lines": 2887284,
+  "lines": 2887287,
   "updated": "2026-12-01",
-  "note": "PR #3854 改在 test_upgrade_database.py 中保留已有 logger 并更新基线"
+  "note": "补齐结构门禁源码与原消费者测试的 CI 选测映射（ci_test_scopes.json +2 条路径），新增 CHANGELOG 说明；净增 3 行全部为必填映射与说明，无产品逻辑变更，由集成收口流程批准"
 }
