@@ -14,7 +14,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.application.agent_orchestrator import InMemoryAgentRunRepository
-from app.application.agent_orchestrator import observation_recovery as recovery
+from app.application.agent_orchestrator import observation_contract as recovery
 from app.application.agent_orchestrator.observation_contract import list_observations
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher

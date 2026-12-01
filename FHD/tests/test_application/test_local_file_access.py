@@ -279,7 +279,7 @@ def test_file_change_evidence_survives_bus_outage_and_duplicate_signals(tmp_path
     from sqlalchemy import event
     from sqlalchemy.orm import Session
 
-    from app.application.local_file_access import observation
+    from app.application.local_file_access import paths as observation
     from app.db.models.neuro_event_log import NeuroEventLog
     from app.db.session import get_host_db
     from app.infrastructure import enterprise_cognition_events as sources

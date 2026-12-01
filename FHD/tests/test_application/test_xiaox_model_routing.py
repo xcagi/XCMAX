@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.application.agent_runtime import configuration
-from app.application.agent_runtime import model_routing as routing
+from app.application.agent_runtime import model_feedback as routing
 from app.infrastructure.llm.model_router import RoutingRequest, get_model_router, reset_model_router
 from app.infrastructure.xiaox.policy import RuntimePolicyError
 from tests.test_application.test_xiaox_account_configuration import account as account

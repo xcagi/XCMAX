@@ -1,5 +1,5 @@
 {
   "lines": 2932984,
   "updated": "2026-12-01",
-  "note": "fix(ci): restore verification_budget re-exports and format tests on #3809"
+  "note": "fix(ci): update 3 submodule imports and regenerate capability center on #3809"
 }
