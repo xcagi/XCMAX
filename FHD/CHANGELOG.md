@@ -1,4 +1,5 @@
 ## Unreleased
+- 原任务候选评估、宿主选优与反馈闭环：新增 `plan_selection`、`plan_candidate_review` 与 `plan_selection_feedback`，保留原任务账本与独立目标核验。
 - 补齐结构门禁源码与其原消费者测试的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - 更新桌面端依赖锁文件 `cross-spawn` 至 7.1.2 以修复已知安全漏洞，不改变产品功能或运行逻辑。
 - 补齐桌面壳与 MODstore 市场四个 `package-lock.json` 锁文件的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或依赖逻辑。

@@ -1063,6 +1063,8 @@ async def run_xiaox_agent(
             scope_id=hashlib.sha256(run_id.encode()).hexdigest(),
             turn_timeout_seconds=timeout,
         )
+        if tool_bridge is not None:
+            tool_bridge.plan_review_config = actual_config
         from app.application.agent_runtime.goal_admission import (
             attach_context_evidence,
             prepare_runtime_goal,
