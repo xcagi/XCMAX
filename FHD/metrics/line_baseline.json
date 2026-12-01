@@ -1,5 +1,5 @@
 {
   "lines": 2883732,
   "updated": "2026-12-01",
-  "note": "chore(ci): sync #3874 with main after #3731"
+  "note": "fix(ci): restore main a11y-shell.spec.ts on #3874"
 }
