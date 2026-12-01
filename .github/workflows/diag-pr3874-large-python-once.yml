@@ -1,0 +1,56 @@
+name: diag-pr3874-large-python-once
+
+on:
+  push:
+    branches:
+      - autonomy/diag-pr3874-large-python-20261201
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: List changed Python files crossing 40KB
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main --no-tags
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          base = "origin/main"
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", f"{base}...HEAD", "--", "*.py"],
+              text=True,
+          ).splitlines()
+          rows = []
+          for name in changed:
+              path = Path(name)
+              if not path.is_file():
+                  continue
+              head_size = path.stat().st_size
+              try:
+                  base_bytes = subprocess.check_output(["git", "show", f"{base}:{name}"])
+                  base_size = len(base_bytes)
+              except subprocess.CalledProcessError:
+                  base_size = None
+              if head_size > 40 * 1024 or (base_size is not None and base_size > 40 * 1024):
+                  rows.append({
+                      "path": name,
+                      "base_bytes": base_size,
+                      "head_bytes": head_size,
+                      "crossed_40kb": head_size > 40 * 1024 and (base_size is None or base_size <= 40 * 1024),
+                  })
+          print("PR3874_LARGE_PYTHON=" + json.dumps(rows, ensure_ascii=False, sort_keys=True))
+          crossings = [row for row in rows if row["crossed_40kb"]]
+          print("PR3874_40KB_CROSSINGS=" + json.dumps(crossings, ensure_ascii=False, sort_keys=True))
+          if len(crossings) != 2:
+              raise SystemExit(f"expected 2 threshold crossings, got {len(crossings)}")
+          PY
