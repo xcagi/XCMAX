@@ -1,5 +1,5 @@
 {
-  "lines": 2886362,
+  "lines": 2886586,
   "updated": "2026-12-01",
-  "note": "fix(tests): 拆分 test_agent_run_repository_complexity 满足 py>40KB 门禁，并将依赖 pydantic 的 CLI 测试迁至 test_task_complexity_evaluation (#3829)"
+  "note": "fix(tests): sync origin/main (#3902) and align net-deletion baseline on #3829"
 }
