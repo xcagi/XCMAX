@@ -250,6 +250,13 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
             "max_active_seconds": float(state.settings.turn_timeout_seconds),
         },
     )
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
+
+    requirements = [{"source": "创建客户", "kind": "write"}]
+    if scenario.get("reply_goal"):
+        requirements.append({"source": scenario["reply_goal"], "kind": "reply"})
+    store.update(parent.run_id, lambda run, _metadata: freeze_inventory(run, requirements))
+    contract = store.get(parent.run_id).run.metadata["runtime_goal_contract"]
     store.record_thread(
         parent.run_id, "original-thread", generation=grant.binding.metadata["generation"]
     )
@@ -375,7 +382,7 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
         raw = {
             "goals": [
                 {
-                    "goal_id": "customer",
+                    "goal_id": contract["obligations"]["goals"][0]["goal_id"],
                     "source_id": "request",
                     "source": "创建客户",
                     "kind": "write",
@@ -391,7 +398,7 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
         if scenario.get("reply_goal"):
             raw["goals"].append(
                 {
-                    "goal_id": "verification_explanation",
+                    "goal_id": contract["obligations"]["goals"][1]["goal_id"],
                     "source_id": "request",
                     "source": scenario["reply_goal"],
                     "kind": "reply",
@@ -425,6 +432,7 @@ def fixture_goal_review(
     prompt, *, kind, source=None, evidence_ids=None, status="satisfied", feedback=""
 ):
     """Explicit fixture judgement; the production host still checks every proof."""
+    assert prompt["original_obligations"][0]["kind"] == kind
     if evidence_ids is None:
         evidence_ids = (
             ["response"]
@@ -438,14 +446,15 @@ def fixture_goal_review(
     return {
         "goals": [
             {
-                "goal_id": "fixture-goal",
-                "source_id": "request",
-                "source": source or prompt["original_request"]["text"],
-                "kind": kind,
+                **{key: item[key] for key in ("goal_id", "source_id", "source", "kind")},
+                **({"source": source} if source else {}),
                 "status": status,
-                "evidence_ids": evidence_ids,
+                "evidence_ids": ["response"]
+                if item["kind"] in {"reply", "constraint"}
+                else evidence_ids,
                 "reason": "Explicit synthetic model review of this test's declared original goal",
             }
+            for item in prompt["original_obligations"]
         ],
         "violations": [],
         "uncovered_sources": [],
@@ -519,6 +528,11 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
     state = runtime_entry
     state.model_requests, state.admissions, state.transports, state.receipts = [], [], [], []
     state.assessments = []
+    # These are actual, separately metered HTTP requests before the SDK starts.
+    # model_requests continues to name final-result reviews for legacy assertions.
+    state.inventory_requests = []
+    state.inventory_kind = "read"
+    state.inventory_requirements = None
     state.on_turn = lambda binding: None
     state.actions = None
     state.reply = "本轮模型已结束。"
@@ -553,9 +567,39 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         body = json.loads(request.content)
         assert body["tools"] == [] and body["store"] is False
         prompt = json.loads(body["input"][1]["content"])
-        assert prompt["task"] == "verify_runtime_goal"
-        state.model_requests.append(prompt)
-        reviewed = state.review(prompt)
+        if prompt["task"] == "verify_runtime_goal":
+            state.model_requests.append(prompt)
+            reviewed = state.review(prompt)
+        else:
+            state.inventory_requests.append(prompt)
+            if prompt["task"] == "extract_original_goal_obligations":
+                requirements = state.inventory_requirements
+                if callable(requirements):
+                    requirements = requirements(prompt)
+                requirements = requirements or [
+                    {"source": prompt["original_request"]["text"], "kind": state.inventory_kind}
+                ]
+                reviewed = {
+                    "obligations": [
+                        {"source_id": "request", "acceptance": item["source"], **item}
+                        for item in requirements
+                    ],
+                    "unresolved": [],
+                }
+            else:
+                assert prompt["task"] == "review_original_goal_obligations"
+                reviewed = {
+                    "obligations": [
+                        {
+                            "goal_id": item["goal_id"],
+                            "verdict": "supported",
+                            "reason": "Declared test input",
+                        }
+                        for item in prompt["candidate_obligations"]
+                    ],
+                    "omissions": [],
+                    "unresolved": [],
+                }
         return httpx.Response(
             200,
             json={

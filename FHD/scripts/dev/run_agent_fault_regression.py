@@ -105,6 +105,14 @@ CONTRACT_CASES = {
         APP
         + "test_xiaox_chat_delivery.py::test_delivery_cannot_publish_snapshot_cancelled_after_scan",
     ),
+    "C04": (
+        "tests/test_replanning_local_outcomes.py",
+        "tests/test_neuro_bus/test_replanning_experience.py"
+        "::test_original_local_outcome_writer_reaches_sql_feedback_without_routing_credit",
+        "tests/test_neuro_bus/test_replanning_experience.py"
+        "::test_original_local_outcome_loses_training_authority_when_original_source_is_removed",
+        "tests/test_neuro_bus/test_replanning_consumer.py",
+    ),
 }
 MEASURED_CASES = {
     "lease_takeover": (
@@ -429,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             "sqlalchemy",
             "httpx",
             "langgraph",
+            "torch",
             *(() if args.contracts_only else ("hypothesis",)),
         )
     }

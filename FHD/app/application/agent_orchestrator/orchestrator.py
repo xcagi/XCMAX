@@ -957,8 +957,14 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         run.intent = plan.intent
         plan_metadata = dict(plan.metadata or {})
         run.metadata["plan"] = plan_to_dict(plan)
+        from app.application.agent_orchestrator.run_trace_quality import (
+            freeze_trace_rules,
+            record_plan_quality,
+        )
         from app.application.workflow.workflow_types import step_plan_nodes
 
+        freeze_trace_rules(run)
+        record_plan_quality(run, plan)
         nodes, graph_error = step_plan_nodes(plan)
         required_approvals = plan_metadata.get("approval_required_node_ids")
         required_ids = (
@@ -1198,6 +1204,11 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 self._repo.save(run)
                 return
         registry = _execution_registry(runtime_context, plan)
+        from app.application.agent_orchestrator.run_trace_quality import record_plan_quality
+
+        # This observation does not grant authority. The original live preflight,
+        # approval and side-effect ledger remain the only execution gates.
+        record_plan_quality(run, plan, tool_registry=registry)
         plan_error = validate_plan_graph(plan) or validate_required_params(plan, registry)
         if plan_error:
             run.status, run.error = "blocked", f"执行前计划审核未通过：{plan_error}"

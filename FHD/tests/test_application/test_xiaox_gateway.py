@@ -303,6 +303,113 @@ def test_account_resume_refreshes_only_the_original_public_route(setup_gateway, 
     )
 
 
+def test_deployed_policy_only_changes_new_tasks_and_survives_sql_reopen(setup_gateway, monkeypatch):
+    from app.application.agent_runtime import instructions
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    state = setup_gateway
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_terminal_metrics.observed_source_sha",
+        lambda: "a" * 40,
+    )
+    original_strategy = instructions.REPLANNING_STRATEGY_PROMPT
+    original = asyncio.run(state.invoke())
+    repository = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
+    parent = repository.get(original["run_id"])
+    frozen = parent.metadata["runtime_decomposition_policy"]
+    prompt = state.calls[-1]["system_prompt"]
+    assert parent.metadata["runtime_decomposition_policy_digest"] == canonical_digest(frozen)
+    assert parent.metadata["_xiaox_developer_instructions"] == prompt
+    assert parent.metadata["runtime_developer_instruction_digest"] == canonical_digest(prompt)
+    assert parent.metadata["runtime_replanning_strategy_digest"] == canonical_digest(
+        original_strategy
+    )
+    assert parent.metadata["runtime_planning_source_sha"] == "a" * 40
+    candidate = copy.deepcopy(frozen)
+    candidate["recommendations"]["granularity"] = (
+        "candidate-specific independently reviewed guidance"
+    )
+    monkeypatch.setattr(instructions, "DECOMPOSITION_POLICY", json.dumps(candidate))
+    monkeypatch.setattr(instructions, "REPLANNING_STRATEGY_PROMPT", "new replanning candidate")
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_terminal_metrics.observed_source_sha",
+        lambda: "b" * 40,
+    )
+    resumed = asyncio.run(
+        state.invoke(
+            run_id=original["run_id"], runtime_context={**state.context, "turn_id": "policy-resume"}
+        )
+    )
+    assert resumed["run_id"] == original["run_id"]
+    assert state.calls[-1]["system_prompt"] == prompt
+    assert repository.get(original["run_id"]).metadata["runtime_decomposition_policy"] == frozen
+    resumed_parent = repository.get(original["run_id"])
+    assert resumed_parent.metadata["runtime_replanning_strategy_digest"] == canonical_digest(
+        original_strategy
+    )
+    assert resumed_parent.metadata["runtime_planning_source_sha"] == "a" * 40
+    fresh = asyncio.run(
+        state.invoke(runtime_context={**state.context, "turn_id": "new-policy-task"})
+    )
+    assert fresh["run_id"] != original["run_id"]
+    assert repository.get(fresh["run_id"]).metadata["runtime_decomposition_policy"] == candidate
+    assert candidate["recommendations"]["granularity"] in state.calls[-1]["system_prompt"]
+    fresh_parent = repository.get(fresh["run_id"])
+    assert fresh_parent.metadata["runtime_replanning_strategy_digest"] == canonical_digest(
+        "new replanning candidate"
+    )
+    assert fresh_parent.metadata["runtime_planning_source_sha"] == "b" * 40
+    assert "new replanning candidate" in state.calls[-1]["system_prompt"]
+
+
+def test_legacy_task_without_policy_does_not_adopt_current_candidate(monkeypatch):
+    from app.application.agent_runtime import instructions
+
+    original = AgentRun(user_id="legacy", message="original")
+    expected = instructions.goal_instructions("original server instructions")
+    monkeypatch.setattr(instructions, "DECOMPOSITION_POLICY", "invalid candidate")
+    assert (
+        gateway._frozen_developer_instructions(original, "original server instructions") == expected
+    )
+
+
+@pytest.mark.parametrize("field", ["runtime_decomposition_policy", "_xiaox_developer_instructions"])
+def test_changed_frozen_policy_or_instructions_block_before_runtime(setup_gateway, field):
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    result = asyncio.run(setup_gateway.invoke())
+    parent = setup_gateway.repository.get(result["run_id"])
+    if field == "runtime_decomposition_policy":
+        parent.metadata[field]["prompt"] = "unreviewed replacement"
+    else:
+        parent.metadata[field] = "unreviewed replacement"
+    with pytest.raises(XiaoxBindingError, match="分解策略或运行指令已变化"):
+        gateway._frozen_developer_instructions(parent, "可信服务器员工说明")
+
+
+@pytest.mark.parametrize(
+    "mutation", ["authority", "duplicate", "nonfinite", "unknown", "oversized"]
+)
+def test_policy_bundle_rejects_authority_fields_and_ambiguous_values(mutation):
+    from app.application.agent_runtime import instructions
+
+    bundle = instructions.parse_decomposition_policy(instructions.DECOMPOSITION_POLICY)
+    if mutation == "authority":
+        bundle["recommendations"]["approved"] = True
+    elif mutation == "unknown":
+        bundle["budget"] = 100000
+    elif mutation == "nonfinite":
+        bundle["prompt"] = float("nan")
+    elif mutation == "oversized":
+        bundle["prompt"] = "a" * 8001
+    else:
+        bundle = instructions.DECOMPOSITION_POLICY.replace(
+            '"protocol":', '"protocol":"forged","protocol":', 1
+        )
+    with pytest.raises(ValueError):
+        instructions.parse_decomposition_policy(bundle)
+
+
 @pytest.mark.parametrize(
     "code", ["runtime_billing_evidence_missing", "runtime_model_identity_mismatch"]
 )

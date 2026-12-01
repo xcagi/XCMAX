@@ -42,7 +42,18 @@ from app.application.agent_runtime.goal_verification_task import (
     file_citation_catalogue as _file_citation_catalogue,
 )
 from app.application.agent_runtime.goal_verification_task import (
+    goal_review_client as _goal_client,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    invoke_goal_inventory as invoke_goal_inventory,
+)
+from app.application.agent_runtime.goal_verification_task import (
     resolve_file_citations as _resolve_file_citations,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    restore_review_repair,
+    review_input_identity,
+    review_repair_checkpoint,
 )
 from app.application.agent_runtime.goal_verification_task import (
     verbatim_blocks as _verbatim_blocks,
@@ -87,10 +98,17 @@ from app.domain.task_lifecycle.goal_review_models import (
     preserves_source_bindings as _preserves_source_bindings,
 )
 from app.domain.task_lifecycle.goal_review_models import (
+    readonly_goal_response_text,
+    review_obligations,
+)
+from app.domain.task_lifecycle.goal_review_models import (
     review_evidence_view as _review_evidence_view,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     review_judgments as _review_judgments,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    unique_goal_json as _unique_json_object,
 )
 
 if TYPE_CHECKING:
@@ -130,7 +148,7 @@ def _verify_runtime_goal_batch(
     source_batch: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Tool-free review; one extra format request requires the original task's budget."""
-    from openai import APIError, APITimeoutError, DefaultHttpxClient, OpenAI
+    from openai import APIError, APITimeoutError
     from openai.types.responses import ResponseInputParam
 
     from app.application.agent_runtime.verification_budget import (
@@ -165,6 +183,14 @@ def _verify_runtime_goal_batch(
     }
     if hierarchy is not None:
         report["hierarchy_digest"] = hierarchy["hierarchy_digest"]
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+
+    try:
+        require_goal_inventory(binding.run)
+    except AgentRuntimeContractError as exc:
+        report.update(error_code=exc.code, feedback=str(exc))
+        return _finish_report(report)
     input_identity = review_input_identity(report)
     if replay_response is not None and (
         replay_response.get("state") != "response_received"
@@ -382,11 +408,12 @@ def _verify_runtime_goal_batch(
         source_block_ids=tuple(source_blocks),
         response_block_ids=tuple(response_blocks),
     )
-    # Source policy belongs to deterministic host validation, not format retry.
+    # Source/goal identity policy belongs to host validation, not format retry.
     # Keep the full policy in the advertised schema; validate wire citations here.
     wire_schema = copy.deepcopy(schema)
     assessment = wire_schema["$defs"]["GoalAssessment"]
-    assessment["properties"]["source_id"].pop("enum")
+    for identity in ("source_id", "goal_id"):
+        assessment["properties"][identity].pop("enum", None)
     assessment["allOf"] = [
         rule for rule in assessment["allOf"] if "source_id" not in rule["if"]["properties"]
     ]
@@ -396,6 +423,7 @@ def _verify_runtime_goal_batch(
         "rules": list(_RULES),
         "original_request": request_view,
         "source_catalogue": goal_source_catalogue(contract, answers),
+        "original_obligations": review_obligations(contract, answers),
         "host_constraints": contract["scope"].get("constraints") or {},
         **(
             {"requested_deliverable": contract["scope"]["requested_deliverable"]}
@@ -581,15 +609,7 @@ def _verify_runtime_goal_batch(
                         )
                     if client is None:
                         client = clients.enter_context(
-                            OpenAI(
-                                api_key=config.provider_token,
-                                base_url=config.provider_url,
-                                max_retries=0,
-                                timeout=min(request_limit, seconds),
-                                http_client=DefaultHttpxClient(
-                                    trust_env=False, follow_redirects=False
-                                ),
-                            )
+                            _goal_client(config, min(request_limit, seconds))
                         )
                     response = client.responses.create(
                         model=config.model,
@@ -649,25 +669,9 @@ def _verify_runtime_goal_batch(
                     feedback="目标核验已达时限，原任务未确认完成。",
                 )
                 break
-            items = raw.get("output")
-            if not isinstance(items, list) or any(
-                not isinstance(item, dict)
-                or item.get("type") not in {"message", "reasoning"}
-                or item.get("status") not in (None, "completed")
-                or (
-                    item.get("type") == "message"
-                    and (
-                        not isinstance(item.get("content"), list)
-                        or any(
-                            not isinstance(part, dict)
-                            or part.get("type") != "output_text"
-                            or not isinstance(part.get("text"), str)
-                            for part in item["content"]
-                        )
-                    )
-                )
-                for item in items
-            ):
+            try:
+                output_text = readonly_goal_response_text(raw)
+            except ValueError:
                 diagnostic["state"] = "invalid_output"
                 format_failure = False
                 report.update(
@@ -689,12 +693,6 @@ def _verify_runtime_goal_batch(
                 break
             recorded_segment = False
             try:
-                output_text = "".join(
-                    part["text"]
-                    for item in items
-                    if item["type"] == "message"
-                    for part in item["content"]
-                )
                 decoded = json.loads(
                     _review_json_text(output_text), object_pairs_hook=_unique_json_object
                 )

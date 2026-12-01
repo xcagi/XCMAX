@@ -300,6 +300,9 @@ def _preserve_llm_receipts(run: AgentRun, previous: AgentRun | None) -> None:
 
 def _preserve_hierarchy_evidence(run: AgentRun, previous: AgentRun | None, *, cas: bool) -> None:
     """A hierarchy is an original-run plan, not a replaceable display projection."""
+    from app.domain.task_lifecycle.replanning import preserve_replanning_evidence
+
+    preserve_replanning_evidence(run, previous, cas=cas)
     key, event_type = "runtime_hierarchy", "runtime.hierarchy.revised"
     prior = previous.metadata.get(key) if previous else None
     current = run.metadata.get(key)

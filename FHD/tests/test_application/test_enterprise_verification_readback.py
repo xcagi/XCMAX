@@ -32,6 +32,18 @@ def cognition(dynamic_chat_runtime, monkeypatch, tmp_path):
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     state = dynamic_chat_runtime
+    state.inventory_requirements = lambda prompt: [
+        {
+            "source": prompt["original_request"]["text"],
+            "kind": "constraint",
+            "acceptance": "保留原订单和审批边界；实际交付效果须由绑定objective的原业务回执核验。",
+        },
+        {
+            "source_id": "objective",
+            "source": prompt["host_scope"]["constraints"]["objective"],
+            "kind": "write",
+        },
+    ]
     actor = state.actor
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, _ = _seed_order(actor)

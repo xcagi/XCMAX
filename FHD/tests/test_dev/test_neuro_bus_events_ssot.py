@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ SCRIPT = FHD / "scripts" / "dev" / "neuro_bus_events_ssot.py"
 SOURCE = FHD / "config" / "neuro_bus_events.yaml"
 DERIVED_PY = FHD / "app" / "neuro_bus" / "event_types_generated.py"
 DERIVED_TS = FHD / "frontend" / "src" / "types" / "agentRunEvents.generated.ts"
-OPENAPI = FHD / "contracts" / "openapi.json"
+OPENAPI = FHD / "assets" / "contracts" / "openapi.json"
 
 
 def _run_check() -> subprocess.CompletedProcess:
@@ -35,6 +36,22 @@ def test_check_returns_zero_when_in_sync():
         + result.stdout
         + result.stderr
     )
+
+
+def test_public_quality_event_contract_cannot_silently_disappear():
+    original = OPENAPI.read_bytes()
+    payload = json.loads(original)
+    enum = payload["components"]["schemas"]["AgentRunEvent"]["properties"]["event_type"]["enum"]
+    assert "decomposition.quality.recorded" in enum
+    assert "decomposition.experience.recalled" in enum
+    try:
+        enum.remove("decomposition.quality.recorded")
+        OPENAPI.write_text(json.dumps(payload), encoding="utf-8")
+        assert _run_check().returncode == 1
+        OPENAPI.unlink()
+        assert _run_check().returncode == 1
+    finally:
+        OPENAPI.write_bytes(original)
 
 
 def test_generate_is_idempotent():

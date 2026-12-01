@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
-import random
 import time
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,11 @@ from typing import Any
 from app.domain.neuro.processors.coordinator import ProcessorType, RoutingDecision
 from app.neuro_bus.events.events_base import NeuroEvent
 from app.neuro_bus.routing.features import build_routing_features
-from app.neuro_bus.routing.policy_nn import predict_with_confidence, predict_with_receipt
+from app.neuro_bus.routing.policy_nn import (
+    get_policy,
+    predict_with_confidence,
+    predict_with_receipt,
+)
 from app.neuro_bus.routing.routing_log import append_routing_decision
 
 logger = logging.getLogger(__name__)
@@ -45,7 +49,7 @@ def _parse_canary_ratio(raw: str) -> float:
         val = float(raw)
     except (TypeError, ValueError):
         return 0.0
-    if val < 0.0:
+    if not math.isfinite(val) or val < 0.0:
         return 0.0
     if val > 1.0:
         return 1.0
@@ -67,7 +71,7 @@ def _load_canary_state(
         state = get_learning_store().state(scope) if release is None else release
         # Scoped learned policy releases are exclusively governed by the SQL
         # independent evaluation record, never a stale JSON file or env ratio.
-        return float(state.get("canary_ratio") or 0), str(state.get("mode") or "shadow")
+        return _parse_canary_ratio(state.get("canary_ratio")), str(state.get("mode") or "shadow")
     now = time.monotonic()
     if _canary_cache is not None and (now - _canary_cache_ts) < _CANARY_CACHE_TTL:
         return _canary_cache.get("canary_ratio", 0.0), _canary_cache.get("mode", "shadow")
@@ -119,16 +123,75 @@ def decide_processor_with_policy(
     if mode not in {"1", "true", "yes", "on", "shadow", "canary", "full"}:
         # 环境变量也没启用
         raw_env = (os.environ.get("XCAGI_ROUTING_POLICY_ENABLED") or "").strip().lower()
-        if raw_env not in {"1", "true", "yes", "on", "shadow", "canary", "full"}:
+        if scope or raw_env not in {"1", "true", "yes", "on", "shadow", "canary", "full"}:
             return None
         mode = raw_env
     shadow_mode = mode == "shadow"
 
     t0 = time.perf_counter()
     feats = build_routing_features(text, event, extra)
+    assignment = None
+    if scope and not shadow_mode:
+        from app.application.neuro_learning import pin_routing_release
+
+        # A release change cannot redraw a root task's cohort or replace its
+        # in-flight policy. The store resolves the root from original SQL, and
+        # writes the first assignment once; caller-supplied roots are ignored.
+        current = get_policy(scope=scope, release=release)
+        assignment = pin_routing_release(
+            identity=identity,
+            release={
+                **(release or {}),
+                "pinned_policy": dict(current.policy_identity) if current is not None else {},
+            },
+        )
+        if assignment is None:
+            return None
+        current_release = release or {}
+        release = assignment["release"]
+        canary_ratio, mode = _load_canary_state(scope, release)
+        pinned = release.get("pinned_policy")
+        if (
+            mode not in {"1", "true", "yes", "on", "canary", "full"}
+            or not isinstance(pinned, dict)
+            or not pinned.get("policy_version")
+            or not pinned.get("weights_sha256")
+        ):
+            return None
+        rejected = {"revoked", "rejected", "invalidated", "rolled_back"}
+        if (current_release.get("last_rollback") or {}).get("version") == pinned[
+            "policy_version"
+        ] or any(
+            isinstance(candidate, dict)
+            and candidate.get("version") == pinned["policy_version"]
+            and (candidate.get("stage") in rejected or candidate.get("lineage_status") == "INVALID")
+            for candidate in (
+                current_release.get("candidate"),
+                current_release.get("active_policy"),
+            )
+        ):
+            return None
     if scope:
-        idx, confidence, policy = predict_with_receipt(feats, scope=scope, release=release)
+        pinned = (release or {}).get("pinned_policy") if assignment else None
+        idx, confidence, policy = predict_with_receipt(
+            feats,
+            scope=scope,
+            release=release,
+            **({"policy_version": pinned["policy_version"]} if pinned else {}),
+        )
+        if pinned and any(
+            policy.get(key) != pinned.get(key) for key in ("policy_version", "weights_sha256")
+        ):
+            # The current manifest still owns authorization on every read.
+            # Revocation or changed bytes pauses use; it never rewrites the pin.
+            return None
         policy["release_epoch"] = (release or {}).get("release_epoch", "")
+        if assignment:
+            policy.update(
+                assignment_id=assignment["assignment_id"],
+                root_run_id=assignment["root_run_id"],
+                cohort_value=assignment["cohort_value"],
+            )
     else:
         idx, confidence = predict_with_confidence(feats)
         policy = {}
@@ -157,8 +220,11 @@ def decide_processor_with_policy(
         )
         return None
 
-    # 灰度模式：random.random() > canary_ratio 时回退规则路由
-    if canary_ratio < 1.0 and random.random() > canary_ratio:
+    # A live canary needs the durable root assignment, including the control
+    # arm. Stateless or legacy traffic cannot silently redraw on every retry.
+    if canary_ratio < 1.0 and (
+        assignment is None or assignment.get("assigned_to_policy") is not True
+    ):
         append_routing_decision(
             trace_id=tid,
             features=feats,
@@ -170,6 +236,7 @@ def decide_processor_with_policy(
             success=None,
             extra={
                 **identity,
+                **policy,
                 "source": "policy_mlp",
                 "confidence": confidence,
                 "shadow": False,
@@ -185,7 +252,9 @@ def decide_processor_with_policy(
 
         # The canary assignment probability is distinct from action propensity.
         # The rule fallback action was not sampled by this MLP: do not invent it.
-        policy["assignment_probability"] = canary_ratio
+        policy["assignment_probability"] = (
+            assignment["assignment_probability"] if assignment else canary_ratio
+        )
         if canary_ratio < 1:
             policy["behavior_probabilities"] = None
         original_decision = record_routing_decision_for_run(

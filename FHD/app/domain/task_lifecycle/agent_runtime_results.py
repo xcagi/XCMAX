@@ -308,6 +308,38 @@ def hierarchy_report_verified(
     )
 
 
+def failure_diagnostics(run: Any, result: dict[str, Any]) -> dict[str, str]:
+    """Describe the current failure; recovered attempts remain in their own ledger."""
+    stage = kind = reason = ""
+    if result.get("exit_status") in {"goal_verification_required", "goal_verification_invalid_gap"}:
+        report = run.metadata.get("runtime_goal_verification") or {}
+        stage = "goal_verification"
+        kind = str(
+            result["exit_status"]
+            if result["exit_status"] == "goal_verification_invalid_gap"
+            else report.get("error_code") or "goal_verification_required"
+        )
+        reason = str(report.get("feedback") or result.get("error") or "")
+    elif result.get("execution_state") == "unknown":
+        model_unknown = any(
+            model_unsettled(run.metadata.get(key) or {})
+            for key in ("xiaox_runtime", "codex_runtime")
+        )
+        stage = "model" if model_unknown else "business"
+        kind = "model_usage_unknown" if model_unknown else "business_outcome_unknown"
+        reason = str(result.get("error") or "")
+    elif not result.get("ok") and result.get("execution_state") in {"failed", "blocked"}:
+        stage = str(run.metadata.get("runtime_failure_stage") or "runtime")
+        kind = str(
+            run.metadata.get("runtime_failure_kind")
+            or result.get("error_code")
+            or result.get("exit_status")
+            or "runtime_failed"
+        )
+        reason = str(run.metadata.get("runtime_failure_reason") or result.get("error") or "")
+    return {"failure_stage": stage, "failure_kind": kind, "failure_reason": reason}
+
+
 def classify_runtime_result(
     result: dict[str, Any],
     rows: list[dict[str, Any]],

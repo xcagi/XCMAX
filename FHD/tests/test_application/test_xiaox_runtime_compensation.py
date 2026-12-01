@@ -24,8 +24,7 @@ from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
 
 def test_write_goal_without_any_action_requires_business_action(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
-    store.review_kind = "write"
+    store = Store(goal_kind="write")
     feedback = "原任务要求的写入尚无任何业务回执。"
     store.reviews = [
         review(
@@ -47,6 +46,7 @@ def test_write_goal_without_any_action_requires_business_action(setup_runtime):
     assert len(transport.inputs) == 4
     assert [json.loads(item)["feedback"] for item in transport.inputs[1:]] == [feedback] * 3
     assert all(json.loads(item)["remaining_goals"] for item in transport.inputs[1:])
+    assert all(json.loads(item)["decomposition_quality"] for item in transport.inputs[1:])
     assert transport.schemas == [None] * 4
     assert sum(event.event_type == "runtime.goal.verified" for event in store.run.events) == 1
     assert result["ok"] is False and result["business_completed"] is False
@@ -58,8 +58,7 @@ def test_write_goal_without_any_action_requires_business_action(setup_runtime):
 @pytest.mark.parametrize("previous_read", [False, True])
 def test_final_answer_proposal_never_becomes_a_host_tool_call(setup_runtime, previous_read):
     invoke, _ = setup_runtime
-    store = Store(rows=[receipt()] if previous_read else [])
-    store.review_kind = "write"
+    store = Store(rows=[receipt()] if previous_read else [], goal_kind="write")
     store.reviews = [
         review(
             goal(store.run.message, kind="write", status="unmet", evidence_ids=[]),
@@ -108,6 +107,13 @@ def test_compensation_preserves_a_completed_write_and_only_feedbacks_a_clear_mis
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals(
+        [
+            {"source": "建立销售登记", "kind": "write"},
+            {"source": "通知财务复核", "kind": "write"},
+        ]
+    )
+    contract = store.run.metadata["runtime_goal_contract"]
     completed_goal = goal(
         "建立销售登记",
         goal_id="registered",
@@ -139,8 +145,10 @@ def test_compensation_preserves_a_completed_write_and_only_feedbacks_a_clear_mis
     if boundary == "separate_goal":
         assert len(transport.inputs) == 4
         feedback = json.loads(transport.inputs[1])
-        assert feedback["completed_goal_ids"] == ["registered"]
-        assert [item["goal_id"] for item in feedback["remaining_goals"]] == ["notify"]
+        assert feedback["completed_goal_ids"] == [completed_goal["goal_id"]]
+        assert [item["goal_id"] for item in feedback["remaining_goals"]] == [
+            missing_goal["goal_id"]
+        ]
     else:
         assert len(transport.inputs) == 1
     assert store.rows == [row]
@@ -168,6 +176,13 @@ def test_invalid_original_gap_stops_before_another_sdk_turn_or_proposal(
     store.run.metadata.update(
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
+    store.declare_goals(
+        [
+            {"source": "整理销售数据", "kind": "read" if prior_effect == "none" else prior_effect},
+            {"source": "通知财务复核", "kind": "write"},
+        ]
+    )
+    contract = store.run.metadata["runtime_goal_contract"]
     original = copy.deepcopy(store.rows)
     completed_goals = (
         []
@@ -209,7 +224,7 @@ def test_invalid_original_gap_stops_before_another_sdk_turn_or_proposal(
     assert store.rows == original and store.run.metadata["runtime_goal_contract"] == contract
     job = store.run.metadata["runtime_goal_verification_task"]
     assert job["terminal_code"] == "goal_verification_invalid_gap"
-    assert [item["goal_id"] for item in job["gaps"]] == ["remaining"]
+    assert [item["goal_id"] for item in job["gaps"]] == [missing["goal_id"]]
 
 
 @pytest.mark.parametrize(
@@ -258,8 +273,7 @@ def test_failed_write_without_no_effect_proof_does_not_resume_execution(setup_ru
     failed = receipt(status="failed", verified=False, success=False)
     failed.update(**operation, read_only=False, fingerprint=canonical_digest(operation))
     failed["receipt"].update(retryable=True, message="非法 Excel 表格名称：'销售明细表'")
-    store = Store(rows=[failed])
-    store.review_kind = "write"
+    store = Store(rows=[failed], goal_kind="write")
     store.reviews = [
         review(
             goal(store.run.message, kind="write", status="unmet", evidence_ids=[]),

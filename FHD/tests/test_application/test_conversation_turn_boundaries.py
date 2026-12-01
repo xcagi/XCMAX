@@ -85,6 +85,7 @@ def runtime(dynamic_chat_runtime, monkeypatch, tmp_path):
 
 
 def _script_reply(runtime, message, reply):
+    runtime.compiled.inventory_kind = "reply"
     runtime.compiled.actions = []
     runtime.compiled.reply = reply
     runtime.compiled.review = lambda prompt: fixture_goal_review(

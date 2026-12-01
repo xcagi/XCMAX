@@ -5,37 +5,273 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+<<<<<<< HEAD
+=======
+import math
+>>>>>>> origin/codex/rp10-replanning-evolution-20261130
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import JSON, Float, cast, exists, func, select, update
 
+from app.application.replanning_experience import _record_replanning_outcomes, _replanning_decisions
 from app.db.models.agent import AgentRunRecord
 from app.db.models.neuro_event_log import NeuroEventLog
 from app.db.models.task_lifecycle import TaskLifecycleIdempotency, TaskLifecycleRecord
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES, SUCCEEDED_STATES
 from app.infrastructure.neuro_learning import (
+    ASSIGNMENT_MODULE,
     SOURCE_MODULE,
     LearningStore,
     canonical,
     digest,
     get_learning_store,
     insert_once,
+    logged_propensity,
+    scope_for,
+    validate_run_source,
 )
+<<<<<<< HEAD
 from app.utils.operational_errors import RECOVERABLE_ERRORS
+=======
+from app.infrastructure.neuro_learning import source_object as _object
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _run_source_adapter():
+    from pydantic import TypeAdapter
+
+    from app.application.agent_orchestrator.run_models import AgentRun
+
+    return TypeAdapter(AgentRun)
+>>>>>>> origin/codex/rp10-replanning-evolution-20261130
 
 
 def _source_key(record: AgentRunRecord) -> str:
     return record.run_id
 
 
-def _object(value: Any) -> dict[str, Any]:
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError("learning source metadata is not an object")
-    return value
+class _SourceTaskIdentityError(ValueError):
+    pass
+
+
+def _source_task_context(run) -> dict[str, Any]:
+    """Learning may use only the task identity frozen on its exact SQL source."""
+    task = run.metadata.get("task_context")
+    if not isinstance(task, dict) or any(
+        not isinstance(task.get(key), str) or not task[key].strip()
+        for key in ("task_id", "root_run_id")
+    ):
+        raise _SourceTaskIdentityError("source_task_identity_unavailable")
+    return dict(task)
+
+
+def _decomposition_kind(report: dict[str, Any], *, verified: bool, failed: bool) -> str:
+    observed = bool(
+        verified
+        and report.get("status") != "FAIL"
+        and (
+            report.get("plan_history_status") == "PASS"
+            or report.get("sdk_plan_observations", {}).get("status") == "PASS"
+        )
+        and report.get("rules_status") == "PASS"
+        and all(
+            report.get("dimensions", {}).get(key, {}).get("status") == "PASS"
+            for key in ("goal_coverage", "business_correctness")
+        )
+        and report.get("vetoes")
+        and all(value == "PASS" for value in report["vetoes"].values())
+    )
+    return (
+        "success_pattern"
+        if observed
+        else "failure_pattern"
+        if failed and report.get("status") == "FAIL"
+        else "diagnostic"
+    )
+
+
+def _native_business_verified(quality: dict[str, Any]) -> bool:
+    """Semantic inference may pass; missing original obligations or vetoes may not."""
+    decomposition = quality.get("decomposition_quality") or {}
+    return bool(
+        quality.get("status") == "PASS"
+        and quality.get("metrics", {}).get("verified_business_receipts", 0) > 0
+        and all(
+            decomposition.get("dimensions", {}).get(key, {}).get("status") == "PASS"
+            for key in ("goal_coverage", "business_correctness")
+        )
+        and decomposition.get("frozen_obligation_coverage", {}).get("status") == "PASS"
+        and all(
+            decomposition.get("vetoes", {}).get(key) == "PASS"
+            for key in (
+                "permission_violation",
+                "false_completion",
+                "duplicate_business_side_effect",
+                "critical_goal_omission",
+            )
+        )
+    )
+
+
+def pin_routing_release(
+    *, identity: dict[str, Any], release: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Freeze one cohort and release for the authoritative SQL task root.
+
+    A pin preserves an in-flight decision; it never grants release authority.
+    The router must still recheck current artifact permissions on every use.
+    """
+    from app.application.agent_orchestrator.run_record_mapping import _record_to_run
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+
+    if not identity.get("run_id") or not identity.get("user_id"):
+        return None
+    scope = scope_for(identity)
+    store = get_learning_store()
+    with store.transaction() as db:
+        record = db.scalar(
+            select(AgentRunRecord).where(
+                AgentRunRecord.run_id == identity["run_id"],
+                AgentRunRecord.user_id == identity["user_id"],
+            )
+        )
+        run = _record_to_run(record) if record is not None else None
+        if (
+            run is None
+            or run.status not in {"queued", "running"}
+            or (tenant_id_of_run(run), mod_id_of_run(run))
+            != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))
+        ):
+            return None
+        try:
+            root = _source_task_context(run)["root_run_id"]
+        except _SourceTaskIdentityError:
+            return None
+        key = (ASSIGNMENT_MODULE, scope, root)
+        pinned = db.get(TaskLifecycleRecord, key)
+        if pinned is not None:
+            return json.loads(pinned.body_json)
+        policy = release.get("pinned_policy")
+        if (
+            not isinstance(policy, dict)
+            or not isinstance(policy.get("policy_version"), str)
+            or not policy["policy_version"]
+            or not isinstance(policy.get("weights_sha256"), str)
+            or len(policy["weights_sha256"]) != 64
+            or any(char not in "0123456789abcdef" for char in policy["weights_sha256"])
+        ):
+            return None
+        ratio = release.get("canary_ratio", 0.0)
+        if (
+            isinstance(ratio, bool)
+            or not isinstance(ratio, (int, float))
+            or not math.isfinite(ratio)
+            or not 0 <= ratio <= 1
+        ):
+            return None
+        assignment_id = digest([scope, root])
+        cohort = int(assignment_id[:13], 16) / 16**13
+        frozen = {
+            key: release.get(key)
+            for key in (
+                "mode",
+                "canary_ratio",
+                "release_epoch",
+                "active_policy",
+                "previous_policy",
+                "pinned_policy",
+            )
+        }
+        body = {
+            "root_run_id": root,
+            "assignment_id": assignment_id,
+            "cohort_value": cohort,
+            "release": frozen,
+            "assignment_probability": float(ratio),
+            "assigned_to_policy": release.get("mode") != "shadow" and cohort < ratio,
+        }
+        insert_once(
+            db,
+            TaskLifecycleRecord,
+            {
+                "module": ASSIGNMENT_MODULE,
+                "tenant_id": scope,
+                "task_id": root,
+                "body_json": canonical(body),
+            },
+        )
+        pinned = db.get(TaskLifecycleRecord, key)
+        return json.loads(pinned.body_json) if pinned is not None else None
+
+
+def revoke_learning_evidence(
+    *, identity: dict[str, Any], event_id: str, reason: str
+) -> dict[str, Any]:
+    """Withdraw an owner's exact learning receipt and its derived use, with audit lineage."""
+    if not identity.get("user_id") or not event_id or not reason.strip():
+        return {"ok": False, "reason": "revocation_identity_or_reason_missing"}
+    store = get_learning_store()
+    scope = scope_for(identity)
+    receipts = store.refresh_samples(scope, [{"event_id": event_id}])
+    if not receipts or receipts[0].get("extra", {}).get("user_id") != str(identity["user_id"]):
+        return {"ok": False, "reason": "source_not_found"}
+    inserted = store.revoke(scope, event_id, reason=reason)
+    return {"ok": True, "event_id": event_id, "revoked": True, "inserted": inserted}
+
+
+def revalidate_learning_sample(row: dict[str, Any], *, store: LearningStore) -> bool:
+    """Re-read native rewards before using a persisted training/evaluation window.
+
+    A consumer checkpoint is not an attestation. Retain the original SQL event
+    and payload identity, then rebuild the inventory from its original model
+    ledger and recompute independent result verification without any execution.
+    """
+    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+    from app.domain.task_lifecycle.results import execution_result_error
+
+    def verify_source(record: AgentRunRecord) -> bool:
+        extra = row["extra"]
+        run = _validated_source(record)
+        if (
+            run is None
+            or run.user_id != extra.get("user_id")
+            or (tenant_id_of_run(run), mod_id_of_run(run))
+            != (extra.get("tenant_id"), extra.get("mod_id"))
+            or scope_for(extra) != row.get("scope")
+        ):
+            return False
+        try:
+            task = _source_task_context(run)
+        except _SourceTaskIdentityError:
+            return False
+        if any(task[key] != extra.get(key) for key in ("task_id", "root_run_id")):
+            return False
+        if run.intent != "xiaox.runtime":
+            return "trace_quality_status" not in extra
+        try:
+            require_goal_inventory(run)
+        except AgentRuntimeContractError:
+            return False
+        # Do not catch programming errors in the grader as invalid source data.
+        quality = grade_trace(run)
+        return bool(
+            run.status in SUCCEEDED_STATES
+            and not execution_result_error(run.final_output)
+            and row.get("success") is True
+            and row.get("reward") == 1.0
+            and _native_business_verified(quality)
+            and quality["sha256"] == extra.get("trace_quality_sha256")
+        )
+
+    return store.validate_sample_source(row, verify_source=verify_source)
 
 
 def record_routing_decision_for_run(
@@ -58,6 +294,7 @@ def record_routing_decision_for_run(
         not identity.get("run_id")
         or not identity.get("user_id")
         or not policy.get("policy_version")
+        or logged_propensity({"action": processor, "extra": policy}) is None
     ):
         return None
     store = get_learning_store()
@@ -79,6 +316,10 @@ def record_routing_decision_for_run(
             != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))
         ):
             return None
+        try:
+            task = _source_task_context(run)
+        except _SourceTaskIdentityError:
+            return None
         return store.append(
             {
                 "trace_id": run.run_id,
@@ -88,6 +329,7 @@ def record_routing_decision_for_run(
                 "extra": {
                     "source": "cognitive_router_decision",
                     "run_id": run.run_id,
+                    "root_run_id": task["root_run_id"],
                     "user_id": run.user_id,
                     "tenant_id": tenant_id_of_run(run),
                     "mod_id": mod_id_of_run(run),
@@ -96,6 +338,8 @@ def record_routing_decision_for_run(
                     "weights_sha256": policy.get("weights_sha256"),
                     "behavior_probabilities": policy.get("behavior_probabilities"),
                     "assignment_probability": policy.get("assignment_probability", 1.0),
+                    "assignment_id": policy.get("assignment_id"),
+                    "cohort_value": policy.get("cohort_value"),
                     "release_epoch": policy.get("release_epoch", ""),
                 },
             },
@@ -104,7 +348,7 @@ def record_routing_decision_for_run(
         )
 
 
-def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> dict[str, Any]:
+def _independent_run_outcome(run) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
     from app.application.agent_orchestrator.run_record_mapping import _record_to_run
     from app.application.agent_orchestrator.task_context import task_context_of
@@ -113,9 +357,80 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         task_from_run,
         tenant_id_of_run,
     )
+    from app.application.agent_orchestrator.trace_observation import (
+        grade_decomposition,
+        grade_trace,
+    )
     from app.domain.task_lifecycle.results import (
         execution_result_error,
         verification_supports_business_completion,
+    )
+    from app.infrastructure.xiaox.receipts import _failed_execution_receipt
+
+    for call in run.tool_calls:
+        _object(call.metadata.get("verification_contract"))
+        _object(call.metadata.get("verification"))
+    report = summarize_verification(run)
+    quality = grade_trace(run) if run.intent == "xiaox.runtime" else None
+    independent = (
+        quality.get("status") == "PASS"
+        and quality.get("metrics", {}).get("verified_business_receipts", 0) > 0
+        if quality is not None
+        else report.get("accepted") is True
+        and report.get("independently_verified_steps", 0) > 0
+        and verification_supports_business_completion(report)
+    )
+    verified = (
+        run.status in SUCCEEDED_STATES
+        and independent
+        and not execution_result_error(run.final_output)
+    )
+    failed = bool(
+        run.status == "failed"
+        and len(run.steps) == len(run.tool_calls) == 1
+        and _failed_execution_receipt(run, run.steps[0], run.tool_calls[0]) is not None
+    )
+    decomposition = (
+        quality["decomposition_quality"] if quality is not None else grade_decomposition(run)
+    )
+    evidence = {
+        "status": run.status,
+        "verification": report,
+        "output_sha256": digest(run.final_output),
+        "calls": [
+            {
+                "call_id": call.call_id,
+                "status": call.status,
+                "error": call.error,
+                "output_sha256": digest(call.output),
+                "contract_sha256": (call.metadata.get("verification_contract") or {}).get(
+                    "contract_sha256"
+                ),
+                "report_sha256": (call.metadata.get("verification") or {}).get("report_sha256"),
+            }
+            for call in run.tool_calls
+        ],
+        "decomposition_quality": decomposition,
+    }
+    if quality is not None:
+        evidence["trace_quality"] = quality
+    return {
+        "report": report,
+        "quality": quality,
+        "decomposition": decomposition,
+        "verified": verified,
+        "failed": failed,
+        "evidence_sha256": digest(evidence),
+    }
+
+
+def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> dict[str, Any]:
+    from app.application.agent_orchestrator.run_record_mapping import _record_to_run
+    from app.application.agent_orchestrator.task_context import task_context_of
+    from app.application.agent_orchestrator.task_models import (
+        mod_id_of_run,
+        task_from_run,
+        tenant_id_of_run,
     )
     from app.neuro_bus.routing.features import build_routing_features
 
@@ -128,38 +443,17 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         raise ValueError("learning source does not match committed run identity")
     if run.status not in AGENT_TERMINAL_STATES:
         return {"ok": False, "reason": "source_not_terminal"}
+    task = _source_task_context(run)
     runtime = _object(run.metadata.get("runtime_context"))
     routing = _object(run.metadata.get("routing_decision"))
-    for call in run.tool_calls:
-        _object(call.metadata.get("verification_contract"))
-        _object(call.metadata.get("verification"))
-    report = summarize_verification(run)
-    completed = run.status in SUCCEEDED_STATES
-    quality = None
-    if run.intent == "xiaox.runtime":
-        from app.application.agent_orchestrator.trace_observation import grade_trace
-
-        # Recompute 009's frozen goal/trace contract on this same original SQL
-        # snapshot. A cached PASS, producer reward or inferred action is no proof.
-        quality = grade_trace(run)
-    independent = (
-        quality.get("status") == "PASS"
-        and quality.get("metrics", {}).get("verified_business_receipts", 0) > 0
-        if quality is not None
-        else report.get("accepted") is True
-        and report.get("independently_verified_steps", 0) > 0
-        and verification_supports_business_completion(report)
-    )
-    verified = completed and independent and not execution_result_error(run.final_output)
-    # A confirmed tool failure is a negative outcome. Unknown execution, model
-    # assertions, and an unverified completion cannot become training labels.
-    failed = False
-    if run.status == "failed" and len(run.steps) == len(run.tool_calls) == 1:
-        from app.infrastructure.xiaox.receipts import _failed_execution_receipt
-
-        failed = _failed_execution_receipt(run, run.steps[0], run.tool_calls[0]) is not None
     task = task_context_of(run)
     identity = task_from_run(run)
+    _replanning_decisions(run)
+    outcome = _independent_run_outcome(run)
+    report, quality, decomposition = (
+        outcome[key] for key in ("report", "quality", "decomposition")
+    )
+    verified, failed = outcome["verified"], outcome["failed"]
     processor = str(routing.get("processor") or "")
     decision_id = str(routing.get("event_id") or "")
     decision = (
@@ -192,26 +486,7 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         and original.get("input_sha256") == digest(run.message)
         and original.get("policy_version") == routing.get("policy_version")
     )
-    evidence = {
-        "status": run.status,
-        "verification": report,
-        "output_sha256": digest(run.final_output),
-        "calls": [
-            {
-                "call_id": c.call_id,
-                "status": c.status,
-                "error": c.error,
-                "output_sha256": digest(c.output),
-                "contract_sha256": (c.metadata.get("verification_contract") or {}).get(
-                    "contract_sha256"
-                ),
-                "report_sha256": (c.metadata.get("verification") or {}).get("report_sha256"),
-            }
-            for c in run.tool_calls
-        ],
-    }
-    if quality is not None:
-        evidence["trace_quality"] = quality
+    pattern_kind = _decomposition_kind(decomposition, verified=verified, failed=failed)
     extra = {
         "source": "agent_run_sql_readback",
         "run_id": run.run_id,
@@ -221,7 +496,8 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         "user_id": run.user_id,
         "tenant_id": tenant_id_of_run(run),
         "mod_id": mod_id_of_run(run),
-        "evidence_sha256": digest(evidence),
+        "evidence_sha256": outcome["evidence_sha256"],
+        "source_payload_sha256": digest(json.loads(record.payload_json)),
         "verification_status": report["status"],
         "model_versions": [{"model": c.model, "provider": c.provider} for c in run.llm_calls],
         "tool_versions": [
@@ -229,15 +505,28 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
             for c in run.tool_calls
         ],
         "policy_version": str(original.get("policy_version") or "") if attributable else "",
+        "weights_sha256": original.get("weights_sha256") if attributable else None,
+        "assignment_id": original.get("assignment_id") if attributable else None,
+        "assignment_probability": original.get("assignment_probability") if attributable else None,
+        "cohort_value": original.get("cohort_value") if attributable else None,
         "decision_event_id": decision_id if attributable else "",
         "release_epoch": original.get("release_epoch", "") if attributable else "",
         "behavior_probabilities": original.get("behavior_probabilities") if attributable else None,
         "routing_attribution": "verified" if attributable else "missing_routing_decision",
         "independent": bool(verified or failed),
+        "decomposition_experience": _decomposition_experience(
+            run,
+            decomposition,
+            kind=pattern_kind,
+        ),
     }
     if quality is not None:
         extra.update(
-            trace_quality_status=quality.get("status"), trace_quality_sha256=quality.get("sha256")
+            trace_quality_status=quality.get("status"),
+            trace_quality_sha256=quality.get("sha256"),
+            original_goal_coverage_status=decomposition.get("dimensions", {})
+            .get("goal_coverage", {})
+            .get("status"),
         )
     result = store.append(
         {
@@ -255,11 +544,15 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
         },
         session=db,
         attested=bool((verified or failed) and attributable),
+        decomposition_attested=pattern_kind != "diagnostic",
         blocked_reason="missing_routing_decision"
         if (verified or failed) and not attributable
         else "independent_result_unavailable"
         if not (verified or failed)
         else "",
+    )
+    replanning = _record_replanning_outcomes(
+        store, db, run, extra, verified=verified, failed=failed
     )
     insert_once(
         db,
@@ -284,12 +577,176 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
     )
     return {
         **result,
+        "replanning_experiences": len(replanning),
+        "replanning_inserted": sum(row["inserted"] for row in replanning),
         "reason": "sample_recorded"
         if result["eligible"]
         else "missing_routing_decision"
         if not attributable
         else "independent_result_unavailable",
     }
+
+
+def _decomposition_experience(
+    run, report: dict[str, Any], *, kind: str = "diagnostic"
+) -> dict[str, Any]:
+    """Keep structural facts only; descriptions, parameters and outputs stay in SQL."""
+    body = {
+        key: report.get(key)
+        for key in (
+            "protocol",
+            "status",
+            "rules_sha256",
+            "rule_set_sha256",
+            "plan_sha256",
+            "plan_revision",
+            "goal_digest",
+            "scope_ref",
+            "trace_ref",
+            "sha256",
+        )
+    }
+    graph = report.get("plan_history_status") == "PASS"
+    body.update(
+        kind=kind,
+        training_eligible=False,
+        interpretation="verified_execution_pattern_not_proof_of_optimal_decomposition"
+        if kind != "diagnostic"
+        else "diagnostic_observation_not_verified_task_success",
+        intent_sha256=digest(run.intent),
+        source_scope="validated_plan_graph"
+        if graph
+        else "sdk_public_plan_observations_not_executable_plan_graphs",
+        node_count=len(run.steps) if graph else None,
+        dependency_count=sum(len(step.depends_on) for step in run.steps) if graph else None,
+        # These are the actual PlanGraph execution nodes, not a model's suggested
+        # structure. A new plan still has to validate every tool and permission.
+        nodes=[
+            {
+                "node_ref": digest(step.node_id),
+                "tool_id": step.tool_id,
+                "action": step.action,
+                "depends_on": [digest(value) for value in step.depends_on],
+                "status": step.status,
+            }
+            for step in run.steps
+            if graph
+        ],
+        dimension_status={
+            name: {key: value.get(key) for key in ("status", "evidence_level", "points")}
+            for name, value in (report.get("dimensions") or {}).items()
+            if isinstance(value, dict)
+        },
+        vetoes=dict(report.get("vetoes") or {}),
+        goal_contributions=list(report.get("goal_contributions") or []),
+        frozen_obligation_coverage=dict(report.get("frozen_obligation_coverage") or {}),
+        listed_goal_verification=dict(report.get("listed_goal_verification") or {}),
+        failure_attribution=list(report.get("failure_attribution") or []),
+        observed_at=run.updated_at,
+        applicability="requires_current_tools_permissions_data_and_budget_validation",
+        applicability_verified=False,
+    )
+    if not graph and report.get("sdk_plan_observations", {}).get("status") == "PASS":
+        from app.domain.task_lifecycle.agent_runtime_results import receipt_verified
+
+        history = run.metadata.get("decomposition_sdk_plan_history") or []
+        last = history[-1] if history else {}
+        body.update(plan_sha256=last.get("plan_digest"), plan_revision=last.get("plan_version"))
+        calls = (run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+        body["observed_actions"] = [
+            {
+                "tool_id": call.get("tool_id"),
+                "action": call.get("action"),
+                "receipt_ref": digest(call.get("child_run_id")),
+            }
+            for call in calls.values()
+            if isinstance(call, dict) and receipt_verified(call)
+        ]
+    return {**body, "projection_sha256": digest(body)}
+
+
+def _validated_source(record: AgentRunRecord):
+    """Isolate persisted data-shape failures, leaving grader defects visible."""
+    return validate_run_source(
+        record, decode=lambda payload: _run_source_adapter().validate_json(payload, strict=True)
+    )
+
+
+def recall_decomposition_experiences(
+    *,
+    identity: dict[str, Any],
+    intent: str,
+    available_actions: set[tuple[str, str]],
+    rule_set_sha256: str,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Recall scoped verified patterns as planning context, never as authorization."""
+    if not identity.get("user_id") or not rule_set_sha256:
+        return []
+
+    def verify_source(record: AgentRunRecord, projection: dict[str, Any]) -> bool:
+        from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+
+        # Rebuild scope and facts from the original run. An internally consistent
+        # projection hash is not proof that it belongs to this tenant or source.
+        run = _validated_source(record)
+        if (
+            run is None
+            or run.user_id != str(identity["user_id"])
+            or (tenant_id_of_run(run), mod_id_of_run(run))
+            != (str(identity.get("tenant_id") or ""), str(identity.get("mod_id") or ""))
+        ):
+            return False
+        outcome = _independent_run_outcome(run)
+        decomposition = outcome["decomposition"]
+        kind = _decomposition_kind(
+            decomposition, verified=outcome["verified"], failed=outcome["failed"]
+        )
+        return kind != "diagnostic" and projection == _decomposition_experience(
+            run, decomposition, kind=kind
+        )
+
+    return get_learning_store().decomposition_experiences(
+        scope_for(identity),
+        intent_sha256=digest(intent),
+        available_actions=available_actions,
+        rule_set_sha256=rule_set_sha256,
+        limit=limit,
+        verify_source=verify_source,
+    )
+
+
+def verify_replanning_sources(
+    *,
+    scope: str,
+    event_ids: list[str],
+    store: LearningStore | None = None,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    from app.application.replanning_experience import verify_replanning_sources as verify
+
+    return verify(scope=scope, event_ids=event_ids, store=store, deadline=deadline)
+
+
+def recall_replanning_experiences(
+    *,
+    user_id: str,
+    tenant_id: str,
+    mod_id: str,
+    allowed_actions: set[str] | set[tuple[str, str]] | list[str] | None,
+    limit: int = 3,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    from app.application.replanning_experience import recall_replanning_experiences as recall
+
+    return recall(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        mod_id=mod_id,
+        allowed_actions=allowed_actions,
+        limit=limit,
+        deadline=deadline,
+    )
 
 
 def record_verified_run_feedback(*, run_id: str, user_id: str) -> dict[str, Any]:
@@ -304,7 +761,15 @@ def record_verified_run_feedback(*, run_id: str, user_id: str) -> dict[str, Any]
         )
         if record is None:
             return {"ok": False, "reason": "source_not_found"}
-        return _record_committed_run(store, db, record)
+        try:
+            return _record_committed_run(store, db, record)
+        except _SourceTaskIdentityError:
+            return {
+                "ok": False,
+                "inserted": False,
+                "eligible": False,
+                "reason": "source_task_identity_unavailable",
+            }
 
 
 def reconcile_verified_run_feedback(*, limit: int = 50) -> dict[str, Any]:
@@ -497,6 +962,7 @@ def run_learning_tick(
     lr: float = 0.001,
     log_path: Path | None = None,
 ) -> dict[str, Any]:
+    from app.application.replanning_evolution import run_replanning_candidate_tick
     from app.neuro_bus.routing.learning_consumer import consume_learning_feedback
     from app.neuro_bus.routing.policy_paths import resolve_policy_file
 
@@ -507,6 +973,9 @@ def run_learning_tick(
         legacy = {"status": "blocked", "error": type(exc).__name__}
     result = consume_learning_feedback(
         window_size=window_size, update_threshold=update_threshold, epsilon=epsilon, lr=lr
+    )
+    optimization = run_replanning_candidate_tick(
+        store=get_learning_store(), max_seconds=5, max_candidates=1
     )
     statistics = get_learning_store().statistics()
     if legacy.get("status") == "blocked":
@@ -519,7 +988,13 @@ def run_learning_tick(
         statistics["verified_samples"] == 0 and statistics["blocked_independent_result_unavailable"]
     ):
         result.update(status="blocked", reason="independent_result_unavailable")
-    return {**result, **statistics, "source_recovery": recovery, "legacy_import": legacy}
+    return {
+        **result,
+        **statistics,
+        "source_recovery": recovery,
+        "legacy_import": legacy,
+        "replanning_optimization": optimization,
+    }
 
 
 def maybe_trigger_online_learner() -> dict[str, Any]:

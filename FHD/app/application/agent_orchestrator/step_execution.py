@@ -405,6 +405,9 @@ class StepExecution:
         verify_step_result(run=run, step=step, call=tool_call, context=ctx)
         restore_verified_artifacts(run, step, tool_call, self.attach_artifacts)
         self._record_verification(run, step, tool_call)
+        # Optional observation must not strand an already checked receipt if its
+        # process exits. Persist the existing verdict before entering that boundary.
+        self.repository.save(run)
         observation = self._observe_receipt(run, step, tool_call)
         self.repository.save(run)
         if step_verification_blocked(run, step):

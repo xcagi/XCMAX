@@ -204,6 +204,30 @@ def record_sdk_event(
     recorded = run.add_event(
         "runtime.xiaox." + method.replace("/", "."), data=data, event_id=event_id
     )
+    if method == "turn/plan/updated":
+        # Keep the public SDK plan only in the original tenant-owned SQL run.
+        # Explanations/reasoning never enter this snapshot or exported events.
+        # Its claimed statuses remain model observations, not business receipts.
+        run.metadata.setdefault("decomposition_sdk_plan_history", []).append(
+            {
+                "event_id": event_id,
+                **{
+                    key: data[key]
+                    for key in (
+                        "plan_version",
+                        "plan_digest",
+                        "payload_digest",
+                        "goal_digest",
+                        "constraints_digest",
+                        "thread_id",
+                        "turn_id",
+                        "generation",
+                        "host_attempt",
+                    )
+                },
+                "plan": copy.deepcopy((event.get("payload") or {}).get("plan") or []),
+            }
+        )
     return dict(recorded.data)
 
 

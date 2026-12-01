@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -90,7 +91,9 @@ def run_comparison(
     return result
 
 
-def execute_check(check, project, log, container_image=None, input_data=None):
+def execute_check(
+    check, project, log, container_image=None, input_data=None, *, deadline=None
+):
     """Docker isolates evaluated code from the verifier, credentials and evidence."""
     import signal
 
@@ -145,6 +148,19 @@ def execute_check(check, project, log, container_image=None, input_data=None):
                 container_image,
                 *argv[1:],
             ]
+        # Cleanup shares a caller's deadline; it cannot silently add 30 seconds.
+        cleanup_budget = (
+            min(1.0, max(0.0, deadline - time.monotonic()) / 4)
+            if deadline is not None and container_image
+            else 0.0
+        )
+        remaining = (
+            deadline - time.monotonic() - cleanup_budget
+            if deadline is not None
+            else check["timeout_seconds"]
+        )
+        if remaining <= 0:
+            raise TimeoutError("Retort check deadline expired before process start")
         process = subprocess.Popen(
             argv,
             cwd=project,
@@ -155,7 +171,15 @@ def execute_check(check, project, log, container_image=None, input_data=None):
             start_new_session=True,
         )
         try:
-            process.communicate(input=input_data, timeout=check["timeout_seconds"])
+            remaining = (
+                deadline - time.monotonic() - cleanup_budget
+                if deadline is not None
+                else check["timeout_seconds"]
+            )
+            process.communicate(
+                input=input_data,
+                timeout=max(0, min(check["timeout_seconds"], remaining)),
+            )
             code = process.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -165,21 +189,31 @@ def execute_check(check, project, log, container_image=None, input_data=None):
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            process.wait()
-            if container_image:
-                subprocess.run(
-                    ["docker", "rm", "-f", name],
-                    check=False,
-                    env=env,
-                    capture_output=True,
-                    timeout=30,
+            try:
+                process.wait(
+                    timeout=None
+                    if deadline is None
+                    else max(0.001, deadline - time.monotonic())
                 )
+            finally:
+                if container_image:
+                    subprocess.run(
+                        ["docker", "rm", "-f", name],
+                        check=False,
+                        env=env,
+                        capture_output=True,
+                        timeout=30
+                        if deadline is None
+                        else max(0.001, deadline - time.monotonic()),
+                    )
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("Retort check exhausted its process and cleanup budget")
     if log.stat().st_size > 8 * 1024 * 1024:
         raise ValueError("execution log exceeds evidence limit")
     return code, timed_out
 
 
-def _check_test_files(project: Path, files: dict[str, str]) -> None:
+def _check_test_files(project: Path, files: dict[str, str], *, deadline=None) -> None:
     root = project.resolve()
     for relative, expected in files.items():
         path = root / safe_relative(relative)
@@ -187,8 +221,18 @@ def _check_test_files(project: Path, files: dict[str, str]) -> None:
             not path.is_file()
             or not path.resolve().is_relative_to(root)
             or path.is_symlink()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != expected
         ):
+            raise ValueError(f"independent test/data changed: {relative}")
+        hashed = hashlib.sha256()
+        with path.open("rb") as stream:
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("Retort check hashing exhausted its deadline")
+                chunk = stream.read(512 * 1024)
+                if not chunk:
+                    break
+                hashed.update(chunk)
+        if hashed.hexdigest() != expected:
             raise ValueError(f"independent test/data changed: {relative}")
 
 

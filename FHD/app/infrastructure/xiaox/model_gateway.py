@@ -565,6 +565,8 @@ def _claim(
     observation: dict[str, Any] | None = None,
     verification_job: str = "",
     request_digest: str = "",
+    inventory_job: str = "",
+    inventory_body: dict[str, Any] | None = None,
 ) -> tuple[Any, int]:
     from app.application.agent_orchestrator.task_context import ensure_run_trace
     from app.domain.task_lifecycle.budget import budget_exceeded_payload
@@ -599,6 +601,21 @@ def _claim(
                 not verification_job or verification_job != expected_job
             ):
                 raise HTTPException(403, "Model request is not bound to the host verification task")
+            inventory_context: dict[str, Any] = {}
+            if inventory_job or metadata.get("active_phase") == "goal_inventory":
+                from app.application.agent_runtime.goal_admission import inventory_request_context
+                from app.domain.task_lifecycle.agent_runtime_contract import (
+                    AgentRuntimeContractError,
+                    canonical_digest,
+                )
+
+                try:
+                    inventory_context = inventory_request_context(
+                        run, metadata, inventory_body or {}, inventory_job
+                    )
+                except AgentRuntimeContractError as exc:
+                    raise HTTPException(403, str(exc)) from exc
+                inventory_context["inventory_wire_digest"] = canonical_digest(inventory_body)
             if metadata.get("model_reconciliation_required"):
                 raise HTTPException(409, "Previous model usage requires reconciliation")
             calls = metadata.setdefault("model_requests", {})
@@ -669,6 +686,7 @@ def _claim(
                 **({"observation": observation} if observation else {}),
                 "purpose": "verification" if verification_job else "execution",
                 **({"request_digest": request_digest} if request_digest else {}),
+                **inventory_context,
                 **(
                     {
                         "verification_job_id": verification_job,
@@ -728,6 +746,7 @@ def _finish(
     reconciled_response: dict[str, Any] | None = None,
     reconciled_rejection: dict[str, Any] | None = None,
     expected_request: dict[str, Any] | None = None,
+    inventory_response: dict[str, Any] | None = None,
 ) -> None:
     from app.application.agent_orchestrator.run_models import LLMCall
     from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
@@ -854,26 +873,38 @@ def _finish(
                     "已核对原模型终态与计量，未重放调用",
                     {"model_request_id": request_id},
                 )
-        if (
-            verification_response is not None
-            and call.get("purpose") == "verification"
-            and call.get("state") == state == "completed"
+        for prefix, response, authorized in (
+            ("verification", verification_response, call.get("purpose") == "verification"),
+            (
+                "inventory",
+                inventory_response,
+                call.get("purpose") == "execution"
+                and bool(call.get("inventory_job_id"))
+                and call.get("model_identity_verified") is True,
+            ),
         ):
+            if (
+                response is None
+                or not authorized
+                or call.get("state") != state
+                or state != "completed"
+            ):
+                continue
             from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
             # Keep a settled read-only response before publishing to the caller.
             # Losing that connection never requires a second metered request.
-            digest = canonical_digest(verification_response)
-            if "verification_response" in call and (
-                call.get("verification_response_digest") != digest
-                or canonical_digest(call["verification_response"]) != digest
+            response_key, digest_key = f"{prefix}_response", f"{prefix}_response_digest"
+            digest = canonical_digest(response)
+            if response_key in call and (
+                call.get(digest_key) != digest or canonical_digest(call[response_key]) != digest
             ):
                 raise ModelGatewayContractError(
-                    "verification_response_conflict",
-                    "A settled verification response cannot change",
+                    f"{prefix}_response_conflict",
+                    "A settled independent review response cannot change",
                 )
-            call.setdefault("verification_response", verification_response)
-            call.setdefault("verification_response_digest", digest)
+            call.setdefault(response_key, response)
+            call.setdefault(digest_key, digest)
         if terminal:
             return
         call.update(usage=usage, cost_units=settled["cost_units"])
@@ -1055,6 +1086,18 @@ async def forward_responses(request: Request):
 
     require_capabilities(route, body)
     verification_job = request.headers.get(JOB_HEADER, "")
+    from app.application.agent_runtime.goal_admission import (
+        INVENTORY_HEADER,
+        inventory_request_context,
+    )
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+
+    inventory_job = request.headers.get(INVENTORY_HEADER, "")
+    if inventory_job or binding.metadata.get("active_phase") == "goal_inventory":
+        try:
+            inventory_request_context(binding.run, binding.metadata, body, inventory_job)
+        except AgentRuntimeContractError as exc:
+            raise HTTPException(403, str(exc)) from exc
     if verification_job or binding.metadata.get("active_phase") == "verification":
         if not verification_job or verification_job != active_verification_job_id(
             binding.run, binding.metadata
@@ -1458,6 +1501,8 @@ async def forward_responses(request: Request):
                     observation=observe("snapshot"),
                     verification_job=verification_job,
                     request_digest=request_digest,
+                    inventory_job=inventory_job,
+                    inventory_body=body if inventory_job else None,
                 )
             )
             claimed = True
@@ -1690,6 +1735,7 @@ async def forward_responses(request: Request):
                     usage_key=usage_key,
                     state="completed" if status == "completed" else "failed",
                     verification_response=response if verification_job else None,
+                    inventory_response=response if inventory_job else None,
                 )
             )
             finished = True

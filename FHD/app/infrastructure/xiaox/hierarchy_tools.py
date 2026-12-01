@@ -5,6 +5,9 @@ No model call, dispatch loop or alternate task state is owned here.
 
 from __future__ import annotations
 
+import logging
+import math
+import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +32,7 @@ CHILD_DATA_FIELDS = frozenset(
         "attachment_upload_ids",
     }
 )
+logger = logging.getLogger(__name__)
 
 
 def invoke_plan_tool(
@@ -49,6 +53,13 @@ def invoke_plan_tool(
             binding.run_id, generation=binding.metadata["generation"]
         )
         if name == "task_plan_revise":
+            from app.domain.task_lifecycle.replanning import CRITIC_KEY
+
+            if CRITIC_KEY not in binding.run.metadata:
+                _replanning_advice(bridge, binding)
+                binding = bridge.store.check_current(
+                    binding.run_id, generation=binding.metadata["generation"]
+                )
             binding = bridge.store.revise_hierarchy(
                 binding.run_id,
                 arguments,
@@ -71,11 +82,17 @@ def invoke_plan_tool(
         )
     except HierarchyError as exc:
         raise XiaoxBindingError(exc.code, str(exc)) from exc
+    history, history_status = _hierarchy_strategy_history(bridge, binding)
+    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
+
+    obligations = original_obligations(binding.run)
     return {
         "success": True,
         "verified": False,
         "planning_only": True,
         "original_goal": binding.run.metadata["runtime_goal_contract"]["request"]["text"],
+        "original_obligations": obligations,
+        "original_obligations_status": "frozen" if obligations else "unavailable",
         "hierarchy": view,
         "migrations": migration_view(binding.run),
         "resources": {
@@ -84,7 +101,9 @@ def invoke_plan_tool(
             "reserved_units": binding.run.metadata.get("reserved_cost_units", 0),
             "max_active_children": 1,
         },
-        "strategy_history": _hierarchy_strategy_history(bridge, binding),
+        "strategy_history": history,
+        "strategy_history_recall": history_status,
+        "strategy_advice": _replanning_advice(bridge, binding),
         "selectable_context_keys": sorted(CHILD_DATA_FIELDS & binding.context.keys()),
     }
 
@@ -128,61 +147,121 @@ def _validate_hierarchy_capabilities(
 
 def _hierarchy_strategy_history(
     bridge: XiaoxToolBridge, binding: XiaoxBinding
-) -> list[dict[str, Any]]:
-    """Recall bounded, scoped SQL outcomes as advice, never as execution authority."""
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Use the same revocable SQL learning view that the background consumer owns."""
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
-    from app.domain.task_lifecycle.agent_runtime_contract import (
-        goal_answers,
-        goal_report_coverage,
-    )
-    from app.domain.task_lifecycle.hierarchy import HierarchyError, hierarchy_snapshot
+    from app.application.neuro_learning import recall_replanning_experiences
+    from app.infrastructure.experience_readback import ReadbackUnavailable, blocked, readback
 
-    history = []
-    # Bound the physical query before in-process filtering. Do not scan an
-    # account's entire task history or copy prior business goals into prompts.
-    for prior in bridge.store.repository.list_recent(user_id=binding.run.user_id, limit=24):
-        if (
-            prior.run_id == binding.run_id
-            or tenant_id_of_run(prior) != tenant_id_of_run(binding.run)
-            or mod_id_of_run(prior) != mod_id_of_run(binding.run)
-            or prior.status not in {"completed", "failed", "blocked", "cancelled"}
-            or not prior.metadata.get("runtime_hierarchy")
-        ):
-            continue
-        calls = (prior.metadata.get("xiaox_runtime") or {}).get("calls", {})
-        try:
-            snapshot = hierarchy_snapshot(prior.metadata["runtime_hierarchy"], calls)
-        except (HierarchyError, KeyError, TypeError):
-            # Corrupt historical advice cannot change or block today's plan.
-            continue
-        report = prior.metadata.get("runtime_goal_verification") or {}
-        result = prior.final_output.get("xiaox_result") or {}
-        verified = (
-            prior.status == "completed"
-            and snapshot["completed"]
-            and report.get("hierarchy_digest") == snapshot["digest"]
-            and goal_report_coverage(
-                prior.metadata.get("runtime_goal_contract"),
-                [{"call_id": key, **call} for key, call in calls.items()],
-                str(result.get("goal_response", result.get("output")) or ""),
-                goal_answers(prior),
-                report,
-            )["completed"]
+    binding = bridge.store.check_current(binding.run_id, generation=binding.metadata["generation"])
+    deadline_at = binding.metadata.get("deadline_at")
+    if type(deadline_at) not in (int, float) or not math.isfinite(deadline_at):
+        return blocked("original_runtime_deadline_unavailable")
+
+    def read(deadline: float) -> list[dict[str, Any]]:
+        actions = set()
+        for spec in bridge.visible_actions(binding, []):
+            if time.monotonic() >= deadline:
+                raise ReadbackUnavailable("recall_timeout")
+            actions.add((spec.tool_id, spec.action))
+        if time.monotonic() >= deadline:
+            raise ReadbackUnavailable("recall_timeout")
+        history = recall_replanning_experiences(
+            user_id=binding.run.user_id,
+            tenant_id=tenant_id_of_run(binding.run),
+            mod_id=mod_id_of_run(binding.run),
+            allowed_actions=actions,
+            limit=3,
+            deadline=deadline,
         )
-        history.append(
-            {
-                "plan_digest": snapshot["digest"],
-                "strategy": prior.metadata["runtime_hierarchy"].get("strategy"),
-                "quality": snapshot.get("quality", {}),
-                "cost_units": prior.metadata.get("ai_cost_units_total", 0),
-                "outcome": "verified" if verified else "unverified",
-                "status": prior.status,
-                "source": "original_sql_goal_review",
-            }
+        if time.monotonic() >= deadline:
+            raise ReadbackUnavailable("recall_timeout")
+        current = bridge.store.check_current(
+            binding.run_id, generation=binding.metadata["generation"]
         )
-        if len(history) == 5:
-            break
-    return history
+        current_actions = {
+            (spec.tool_id, spec.action) for spec in bridge.visible_actions(current, [])
+        }
+        if current_actions != actions:
+            raise ReadbackUnavailable("current_action_scope_changed")
+        return history
+
+    return readback(
+        read,
+        remaining_seconds=deadline_at - time.time(),
+        logger=logger,
+        label="replanning",
+    )
+
+
+def _replanning_advice(bridge: XiaoxToolBridge, binding: XiaoxBinding) -> dict[str, Any]:
+    """An approved critic advises the native planner without choosing or granting actions."""
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.domain.task_lifecycle.replanning import (
+        CRITIC_KEY,
+        POLICY_KEY,
+        current_replanning_features,
+        pin_replanning_critic,
+        validate_replanning_critic_pin,
+    )
+    from app.infrastructure.neuro_learning import scope_for
+    from app.neuro_bus.routing.policy_nn import predict_replanning_outcomes
+
+    scope = scope_for(
+        {
+            "user_id": binding.run.user_id,
+            "tenant_id": tenant_id_of_run(binding.run),
+            "mod_id": mod_id_of_run(binding.run),
+        }
+    )
+    if CRITIC_KEY not in binding.run.metadata:
+        advice = (
+            None
+            if binding.thread_id and POLICY_KEY not in binding.run.metadata
+            else predict_replanning_outcomes(current_replanning_features(binding.run), scope=scope)
+        )
+        binding = bridge.store.update(
+            binding.run_id,
+            lambda run, _: pin_replanning_critic(run, advice),
+            generation=binding.metadata["generation"],
+        )
+    pin = binding.run.metadata[CRITIC_KEY]
+    validate_replanning_critic_pin(pin)
+    identity = pin.get("identity")
+    if identity is None:
+        return {
+            "status": "UNAVAILABLE",
+            "reason": "no_approved_critic_at_task_pin",
+            "permission_granted": False,
+        }
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+    state_identity = canonical_digest(binding.run.to_dict())
+    advice = predict_replanning_outcomes(
+        current_replanning_features(binding.run),
+        scope=scope,
+        policy_version=identity["policy_version"],
+    )
+    current = bridge.store.check_current(binding.run_id, generation=binding.metadata["generation"])
+    if canonical_digest(current.run.to_dict()) != state_identity:
+        return {
+            "status": "BLOCKED",
+            "reason": "original_planning_state_changed",
+            "permission_granted": False,
+        }
+    if advice is None or any(advice.get(key) != value for key, value in identity.items()):
+        return {
+            "status": "BLOCKED",
+            "reason": "pinned_critic_revoked_or_changed",
+            "permission_granted": False,
+        }
+    return {
+        **advice,
+        "status": "ADVISORY",
+        "permission_granted": False,
+        "pin_sha256": pin["sha256"],
+        "state_sha256": state_identity,
+    }
 
 
 def _task_workspace_parent_context(

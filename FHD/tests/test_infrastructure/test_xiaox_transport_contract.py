@@ -250,6 +250,8 @@ def test_pinned_sdk_stream_resume_and_denied_approval(config, fake_runtime, monk
 
     asyncio.run(scenario())
     messages = [json.loads(line) for line in log.read_text().splitlines()]
+    resumes = [message for message in messages if message.get("method") == "thread/resume"]
+    assert resumes and all("developerInstructions" not in row["params"] for row in resumes)
     assert all(
         "XCMAX_TEST_HOST_SECRET" not in m["runtime_env"] for m in messages if "runtime_env" in m
     )

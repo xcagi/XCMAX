@@ -11,6 +11,10 @@ on:
     paths:
       - "FHD/app/application/agent_runtime/**"
       - "FHD/app/application/agent_orchestrator/**"
+      - "FHD/app/application/workflow/**"
+      - "FHD/app/application/neuro_learning.py"
+      - "FHD/app/infrastructure/neuro_learning.py"
+      - "FHD/app/neuro_bus/**"
       - "FHD/app/infrastructure/xiaox/**"
       - "FHD/app/infrastructure/llm/**"
       - "FHD/config/**"

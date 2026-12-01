@@ -41,6 +41,19 @@ def _ready_discovery(monkeypatch, paths=()):
             {"rag_context_prompt"},
         ),
         ("FHD/mods/employee/mod.json", {"employee_prompt"}),
+        ("FHD/app/application/workflow/workflow_types.py", {"workflow_nl_prompt"}),
+        (
+            "FHD/app/neuro_bus/routing/learning_consumer.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
+        (
+            "FHD/app/application/neuro_learning.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
+        (
+            "FHD/app/infrastructure/neuro_learning.py",
+            {"employee_prompt", "workflow_nl_prompt", "rag_context_prompt"},
+        ),
         ("README.md", set()),
     ],
 )

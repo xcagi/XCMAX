@@ -56,6 +56,7 @@ def test_registered_intake_uses_dynamic_xiaox_and_truthful_original_receipt(
     from app.legacy.routes.conversation.compat_routes import router
 
     state = dynamic_chat_runtime
+    state.inventory_kind = "write"
     actor = trusted_actor(user_id=2055, tenant_id=7, role="user", permissions=[])
     state.client.headers.update(actor.headers)
     calls = []

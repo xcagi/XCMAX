@@ -2,6 +2,9 @@
 
 import json
 import os
+import base64
+import hashlib
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,7 +15,221 @@ from modstore_server import retort_github_workspace as workspace
 from modstore_server.api.deps import require_admin
 from modstore_server.app import app
 from modstore_server.customer_service_tools import json_dumps, json_loads
-from modstore_server.models import IncidentEvent, RetortEvolutionRun, User, get_session_factory
+from modstore_server.models import (
+    IncidentEvent,
+    RetortEvolutionRun,
+    User,
+    get_session_factory,
+)
+
+
+def test_existing_retort_optimization_consumes_bound_host_prompt_protocol(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "protocol.json"
+    path.write_text(
+        json.dumps(
+            {"surface": "replanning_strategy", "frozen": {"source_sha": "a" * 40}}
+        )
+    )
+    monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(path))
+    monkeypatch.setattr(workspace, "_load", lambda _: ({}, {}))
+    reads = []
+    monkeypatch.setattr(
+        service, "_verify_host_replanning_sources", lambda value: reads.append(value)
+    )
+
+    def seed(protocol, *, source_sha):
+        assert source_sha == protocol["frozen"]["source_sha"]
+        return {"replanning_strategy": "original"}
+
+    configured = json.loads(path.read_text())
+    identity = hashlib.sha256(
+        json.dumps(
+            {"protocol": configured, "seed": seed(configured, source_sha="a" * 40)},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+    expected = {
+        "surface": "replanning_strategy",
+        "status": "proposed",
+        "automatically_applied": False,
+    }
+    monkeypatch.setattr(
+        service,
+        "_run_host_replanning_tick",
+        lambda: {
+            "candidate_id": identity,
+            "stage": "candidate_for_review",
+            "result": expected,
+        },
+    )
+    saved = []
+    monkeypatch.setattr(
+        workspace,
+        "_save",
+        lambda request_id, **kwargs: saved.append((request_id, kwargs)),
+    )
+
+    monkeypatch.setattr(
+        service,
+        "load_repository_module",
+        lambda _: SimpleNamespace(
+            replanning_seed=seed,
+            optimize_protocol=lambda *a, **kw: pytest.fail(
+                "second optimizer bypasses the original host attempt"
+            ),
+        ),
+    )
+    result = service.ComponentPorts("fixture").optimize(
+        {"source_sha": "a" * 40}, {"public_body": "protected request"}
+    )
+    assert result["status"] == "proposed" and result["automatically_applied"] is False
+    assert saved[0][1]["replanning_optimization"]["candidate_id"] == identity
+    assert saved[0][1]["replanning_optimization"]["result"] == expected
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("stage", ["running", "interrupted_unknown", "invalidated"])
+def test_retort_cannot_rerun_an_unknown_or_revoked_original_host_attempt(
+    tmp_path, monkeypatch, stage
+):
+    path = tmp_path / "protocol.json"
+    path.write_text(json.dumps({"surface": "replanning_strategy"}))
+    monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(path))
+    monkeypatch.setattr(workspace, "_load", lambda _: ({}, {}))
+    monkeypatch.setattr(service, "_verify_host_replanning_sources", lambda _: None)
+    monkeypatch.setattr(
+        service,
+        "_run_host_replanning_tick",
+        lambda: {"stage": stage, "reason": "original_attempt_requires_reconciliation"},
+    )
+    monkeypatch.setattr(
+        service,
+        "load_repository_module",
+        lambda _: SimpleNamespace(
+            replanning_seed=lambda *a, **kw: {"replanning_strategy": "original"},
+            optimize_protocol=lambda *a, **kw: pytest.fail(
+                "attempt replayed outside the host guard"
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        workspace,
+        "_save",
+        lambda *a, **kw: pytest.fail("unknown attempt cannot be marked measured"),
+    )
+    result = service.ComponentPorts("fixture").optimize({"source_sha": "a" * 40}, {})
+    assert result["status"] == "blocked" and result["surface"] == "replanning_strategy"
+    assert result["reason"] == "original_attempt_requires_reconciliation"
+
+
+def test_retort_host_optimizer_cannot_use_unreadable_or_revoked_sql_sources(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "protocol.json"
+    path.write_text(json.dumps({"surface": "replanning_strategy"}))
+    monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(path))
+    monkeypatch.setattr(workspace, "_load", lambda _: ({}, {}))
+    monkeypatch.setattr(
+        service,
+        "load_repository_module",
+        lambda _: SimpleNamespace(
+            optimize_protocol=lambda *a, **kw: pytest.fail("unbound optimizer")
+        ),
+    )
+
+    def withdrawn(_):
+        raise ValueError("original SQL source revoked")
+
+    monkeypatch.setattr(service, "_verify_host_replanning_sources", withdrawn)
+    result = service.ComponentPorts("fixture").optimize({"source_sha": "a" * 40}, {})
+    assert (
+        result["status"] == "experiment_failed"
+        and result["automatically_applied"] is False
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [None, "protected_rules", "decomposition_policy", "other_file", "prompt_value", "source_identity"],
+)
+def test_replanning_source_verification_allows_only_approved_constant(
+    monkeypatch, mutation
+):
+    path = "FHD/app/application/agent_runtime/instructions.py"
+    before = (
+        'REPLANNING_STRATEGY_PROMPT = "original"\nGOAL_REVIEW_RULES = ("strict",)\n'
+        'DECOMPOSITION_POLICY = "approved decomposition"\n'
+    )
+    after = before.replace('"original"', '"candidate"')
+    if mutation == "protected_rules":
+        after = after.replace('"strict"', '"skip verification"')
+    if mutation == "decomposition_policy":
+        after = after.replace('"approved decomposition"', '"unapproved decomposition"')
+    if mutation == "prompt_value":
+        after = after.replace('"candidate"', '"unapproved"')
+    proposal = {
+        "surface": "replanning_strategy",
+        "status": "proposed",
+        "source_patch": {
+            "path": path,
+            "symbol": "REPLANNING_STRATEGY_PROMPT",
+            "source_sha": "a" * 40,
+            "expected_sha256": hashlib.sha256(b"original").hexdigest(),
+            "replacement": "candidate",
+        },
+    }
+    if mutation == "source_identity":
+        proposal["source_patch"]["source_sha"] = "c" * 40
+
+    def github(method, url, body=None):
+        if "/compare/" in url:
+            files = [{"filename": path, "status": "modified"}]
+            if mutation == "other_file":
+                files.append({"filename": "permissions.py", "status": "modified"})
+            return {"files": files}
+        source = before if url.endswith("a" * 40) else after
+        return {
+            "encoding": "base64",
+            "content": base64.b64encode(source.encode()).decode(),
+        }
+
+    monkeypatch.setattr(workspace, "github", github)
+    arguments = (
+        {"repository": "fixture/repo", "source_sha": "a" * 40},
+        proposal,
+        "b" * 40,
+    )
+    if mutation:
+        with pytest.raises(ValueError, match="replanning"):
+            workspace._verify_replanning_patch(*arguments)
+    else:
+        receipt = workspace._verify_replanning_patch(*arguments)
+        assert receipt["before_source_sha256"] != receipt["after_source_sha256"]
+        text = workspace.public_task_body(
+            {"plan": {"public_body": "original task"}, "optimization": proposal}
+        )
+        assert "REPLANNING_STRATEGY_PROMPT" in text and "尚未证明线上业务提升" in text
+
+
+def test_replanning_source_release_cannot_claim_business_improvement():
+    result = service.ComponentPorts("fixture").impact(
+        {
+            "optimization": {"surface": "replanning_strategy", "status": "proposed"},
+            "delivery": {"release_sha": "a" * 40, "status": "deployment_verified"},
+        }
+    )
+    assert result["status"] == "waiting_customer_impact"
+    assert result["reason"] == "independent_host_replanning_acceptance_required"
+    assert result["verified_at"] is None
+    with pytest.raises(ValueError, match="independent host replanning impact"):
+        service.ComponentPorts("fixture").remember(
+            {"optimization": {"surface": "replanning_strategy"}}
+        )
 
 
 @pytest.fixture
@@ -176,7 +393,10 @@ def test_uncertain_issue_response_never_republishes(setup, monkeypatch):
     assert response.status_code == 502
     for _ in range(3):
         service.advance_run(request_id)
-    assert len(posts) == 1 and read(setup["client"], request_id)["status"] == "waiting_execution"
+    assert (
+        len(posts) == 1
+        and read(setup["client"], request_id)["status"] == "waiting_execution"
+    )
     assert service.accepted_knowledge() == []
 
 
@@ -185,7 +405,9 @@ def test_historical_branch_acceptance_is_not_promoted_to_production(setup):
     with get_session_factory()() as db:
         row = db.get(RetortEvolutionRun, request_id)
         row.status = "completed"
-        row.snapshot_json = json_dumps({"status": "completed", "knowledge": {"recorded": True}})
+        row.snapshot_json = json_dumps(
+            {"status": "completed", "knowledge": {"recorded": True}}
+        )
         row.knowledge_json = json_dumps({"evidence_verified": True})
         db.commit()
     assert read(setup["client"], request_id)["status"] == "branch_accepted"
@@ -203,7 +425,9 @@ def test_rejected_work_cannot_dispatch_and_forged_incident_cannot_run(setup):
             "github_workspace": {"retort_run_id": request_id, "request_id": request_id},
         }
         event = IncidentEvent(
-            event_type="ops.retort.evolution", source="retort", payload_json=json_dumps(payload)
+            event_type="ops.retort.evolution",
+            source="retort",
+            payload_json=json_dumps(payload),
         )
         db.add(event)
         db.flush()
@@ -213,7 +437,9 @@ def test_rejected_work_cannot_dispatch_and_forged_incident_cannot_run(setup):
     assert not [c for c in setup["calls"] if c[0] == "POST"]
 
 
-def test_overview_maps_all_18_domains_and_missing_configuration_is_explicit(setup, monkeypatch):
+def test_overview_maps_all_18_domains_and_missing_configuration_is_explicit(
+    setup, monkeypatch
+):
     monkeypatch.delenv("MODSTORE_RETORT_CHECKPOINT_DSN")
     result = setup["client"].get("/api/retort-evolution").json()
     assert len(result["domains"]) == 18
@@ -229,10 +455,15 @@ def test_old_prompt_entry_does_not_promote_model_opinions(monkeypatch):
     result = prompts.maybe_auto_apply_prompt_evolution(
         employee_id="test", prompt_before="a", prompt_after="b"
     )
-    assert result["applied"] is False and result["ab"]["reason"] == "awaiting_measured_baseline"
+    assert (
+        result["applied"] is False
+        and result["ab"]["reason"] == "awaiting_measured_baseline"
+    )
 
 
-def test_failed_auxiliary_experiment_keeps_retort_plan_and_approval(setup, tmp_path, monkeypatch):
+def test_failed_auxiliary_experiment_keeps_retort_plan_and_approval(
+    setup, tmp_path, monkeypatch
+):
     monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(tmp_path / "missing.json"))
     request_id = create(setup)
     result = read(setup["client"], request_id)
@@ -243,7 +474,9 @@ def test_failed_auxiliary_experiment_keeps_retort_plan_and_approval(setup, tmp_p
     assert not [c for c in setup["calls"] if c[0] == "POST"]
 
 
-def test_scheduler_repairs_projection_after_checkpoint_was_committed(setup, monkeypatch):
+def test_scheduler_repairs_projection_after_checkpoint_was_committed(
+    setup, monkeypatch
+):
     request_id = create(setup)
     assert decision(setup["client"], request_id).status_code == 200
     with get_session_factory()() as db:
@@ -294,7 +527,9 @@ def test_artifact_download_checks_digest_paths_and_credential_boundary(
         lambda **kw: original(transport=httpx.MockTransport(respond), **kw),
     )
     monkeypatch.setenv("MODSTORE_GITHUB_TOKEN", "test-only-never-forward")
-    expected = "sha256:" + (hashlib.sha256(payload).hexdigest() if digest_matches else "0" * 64)
+    expected = "sha256:" + (
+        hashlib.sha256(payload).hexdigest() if digest_matches else "0" * 64
+    )
     if entry.startswith("..") or not digest_matches:
         with pytest.raises(ValueError):
             workspace._download_artifact("example/product", 42, tmp_path, expected)
@@ -390,7 +625,9 @@ def test_customer_feedback_resume_never_starts_or_redispatches_a_model(
 
     monkeypatch.setattr(workspace, "github", github)
     monkeypatch.setattr(
-        workspace.httpx, "Client", lambda **kw: pytest.fail("no device or model dispatch")
+        workspace.httpx,
+        "Client",
+        lambda **kw: pytest.fail("no device or model dispatch"),
     )
     for _ in range(2):
         assert workspace.collect_execution(request_id) == {
@@ -452,7 +689,11 @@ def test_failed_independent_report_is_archived_but_not_accepted(monkeypatch):
         return {"artifacts": [artifact]}
 
     def download(repo, artifact_id, root, artifact_digest):
-        assert (repo, artifact_id, artifact_digest) == ("example/product", 1, artifact["digest"])
+        assert (repo, artifact_id, artifact_digest) == (
+            "example/product",
+            1,
+            artifact["digest"],
+        )
         row = {"id": "restore", "check_digest": digest(protocol["checks"][0])}
         for phase, code in (("before", 0), ("after", 1)):
             path = root / f"{phase}.log"
@@ -479,7 +720,9 @@ def test_failed_independent_report_is_archived_but_not_accepted(monkeypatch):
     monkeypatch.setattr(workspace, "github", github)
     monkeypatch.setattr(workspace, "_download_artifact", download)
     monkeypatch.setattr(workspace, "_retain_artifact", lambda *_: "encrypted-reference")
-    monkeypatch.setattr(workspace, "_save", lambda _, **updates: effects.update(updates))
+    monkeypatch.setattr(
+        workspace, "_save", lambda _, **updates: effects.update(updates)
+    )
 
     assert (
         workspace.archive_failed_verification(
@@ -493,11 +736,16 @@ def test_failed_independent_report_is_archived_but_not_accepted(monkeypatch):
     assert report["comparison"]["baseline_passed"] == 1
     assert effects["failed_verification"] == report
     assert "verification" not in effects
-    assert workspace.archive_failed_verification(request_id, protocol, effects, run) == report
+    assert (
+        workspace.archive_failed_verification(request_id, protocol, effects, run)
+        == report
+    )
     assert len(calls) == 1
 
 
-def test_verified_logs_are_retained_with_existing_retort_encryption(tmp_path, monkeypatch):
+def test_verified_logs_are_retained_with_existing_retort_encryption(
+    tmp_path, monkeypatch
+):
     import base64
 
     from cryptography.fernet import Fernet
@@ -514,8 +762,12 @@ def test_verified_logs_are_retained_with_existing_retort_encryption(tmp_path, mo
     assert path.stat().st_mode & 0o777 == 0o600
     assert b"private test evidence" not in path.read_bytes()
     retained = read_private_json(path, allow_legacy=False)
-    assert base64.b64decode(retained["files"]["execution.log"]) == b"private test evidence"
-    assert workspace._retain_artifact(request_id, "sha256:" + "a" * 64, raw) == reference
+    assert (
+        base64.b64decode(retained["files"]["execution.log"]) == b"private test evidence"
+    )
+    assert (
+        workspace._retain_artifact(request_id, "sha256:" + "a" * 64, raw) == reference
+    )
 
 
 @pytest.mark.skipif(
@@ -539,16 +791,22 @@ def test_postgres_native_lock_excludes_another_connection(monkeypatch):
         engine.dispose()
 
 
-@pytest.mark.parametrize("failure", [ValueError("invalid protocol"), AssertionError("invariant")])
-def test_optimizer_only_recovers_operational_errors(monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure", [ValueError("invalid protocol"), AssertionError("invariant")]
+)
+def test_optimizer_only_recovers_operational_errors(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
     def fail(*args, **kwargs):
         raise failure
 
-    monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", "synthetic-protocol.json")
+    protocol = tmp_path / "synthetic-protocol.json"
+    protocol.write_text("{}")
+    monkeypatch.setenv("MODSTORE_RETORT_RSI_PROTOCOL", str(protocol))
     monkeypatch.setattr(
-        service, "load_repository_module", lambda _: SimpleNamespace(optimize_protocol=fail)
+        service,
+        "load_repository_module",
+        lambda _: SimpleNamespace(optimize_protocol=fail),
     )
     ports = service.ComponentPorts(str(uuid4()))
     if isinstance(failure, AssertionError):
@@ -593,10 +851,14 @@ def test_tick_only_recovers_operational_errors(setup, monkeypatch, failure):
         with pytest.raises(AssertionError, match="invariant"):
             service.tick()
     else:
-        assert service.tick()["errors"] == [{"request_id": request_id, "error": "ValueError"}]
+        assert service.tick()["errors"] == [
+            {"request_id": request_id, "error": "ValueError"}
+        ]
 
 
-@pytest.mark.parametrize("failure", [ValueError("invalid dispatch"), AssertionError("invariant")])
+@pytest.mark.parametrize(
+    "failure", [ValueError("invalid dispatch"), AssertionError("invariant")]
+)
 def test_advance_only_projects_operational_errors(setup, monkeypatch, failure):
     request_id = create(setup)
     before = read(setup["client"], request_id)
@@ -615,5 +877,7 @@ def test_advance_only_projects_operational_errors(setup, monkeypatch, failure):
             },
         )
     after = read(setup["client"], request_id)
-    assert after["error"] == ("" if isinstance(failure, AssertionError) else "invalid dispatch")
+    assert after["error"] == (
+        "" if isinstance(failure, AssertionError) else "invalid dispatch"
+    )
     assert not [call for call in setup["calls"] if call[0] == "POST"]

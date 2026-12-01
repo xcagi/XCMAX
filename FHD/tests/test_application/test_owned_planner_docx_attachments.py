@@ -10,6 +10,7 @@ from app.db.models.elt import EltUpload
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.owned_attachments import owned as owned
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 
 
 def _docx_bytes(document):
@@ -123,6 +124,7 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
     )
     contract = build_goal_contract(parent, attachments=[artifact])
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(parent, [{"source": "读取附件", "kind": "read"}])
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)
@@ -173,6 +175,7 @@ def test_chat_word_upload_binds_the_original_table_to_the_authenticated_turn(
             current.metadata.update(
                 runtime_goal_contract=frozen, runtime_goal_digest=frozen["digest"]
             )
+            freeze_inventory(current, [{"source": "查询另一个表格单元", "kind": "read"}])
             repository.save(current)
             return current, store.create(current.run_id).mcp_token, frozen["request"]
 

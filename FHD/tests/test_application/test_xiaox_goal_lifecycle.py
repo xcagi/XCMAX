@@ -113,6 +113,7 @@ def test_pure_reply_needs_no_business_tool_or_upfront_plan(goal_runtime):
     state = goal_runtime
     state.actions = []
     state.reply = "库存表示当前持有的货物数量。"
+    state.inventory_kind = "reply"
     state.review = lambda prompt: fixture_goal_review(prompt, kind="reply")
     result = asyncio.run(state.invoke(task="库存是什么意思？", completion_mode="business"))
     assert result["reply_completed"] is True and result["business_completed"] is False
@@ -291,6 +292,7 @@ def test_recovered_write_uses_bound_sql_receipts_and_independent_goal_review(
         return "原客户已创建并通过独立读回核验。"
 
     state.script = script
+    state.inventory_kind = "write"
     state.review = lambda prompt: fixture_goal_review(
         prompt, kind="write", status="unmet" if failure == "goal_unmet" else "satisfied"
     )

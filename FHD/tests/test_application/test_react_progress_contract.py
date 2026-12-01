@@ -93,8 +93,7 @@ def test_memory_envelope_can_recover_through_native_tools_and_original_review(se
 )
 def test_requested_json_reply_is_reviewed_without_becoming_an_action(setup_runtime, mode, body):
     invoke, _ = setup_runtime
-    store, bridge = Store(), Bridge()
-    store.review_kind = "reply"
+    store, bridge = Store(goal_kind="reply"), Bridge()
     transport = Transport(store, completed(body))
     result = asyncio.run(invoke(store, transport, completion_mode=mode, tool_bridge=bridge))
     assert result["ok"] and result["output"] == body
@@ -200,7 +199,7 @@ def test_revised_reply_candidates_remain_eligible_beyond_three_turns_within_orig
     from tests.fixtures.xiaox_goal_review import goal, review
 
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     store.reviews = [
         review(goal(store.run.message, kind="reply", status="unmet", evidence_ids=["response"]))
     ] * 3
@@ -258,7 +257,7 @@ def test_repair_exhaustion_creates_no_extra_dispatch_intent(setup_runtime):
     from tests.fixtures.xiaox_goal_review import goal, review
 
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     store.reviews = [
         review(goal(store.run.message, kind="reply", status="unmet", evidence_ids=["response"]))
     ] * 10

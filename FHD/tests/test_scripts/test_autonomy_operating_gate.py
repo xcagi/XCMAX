@@ -9,7 +9,16 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from scripts.dev.autonomy_operating_gate import ARTIFACTS, FAULTS, NEGATIVE, evaluate
+from scripts.dev.autonomy_operating_gate import (
+    ARTIFACTS,
+    DECOMPOSITION_CHECKS,
+    EXPERIMENT_CONTEXT,
+    FAULTS,
+    NEGATIVE,
+    REPLANNING_CONTEXT,
+    _canonical_digest,
+    evaluate,
+)
 
 SHA = "a" * 40
 AUDITOR_SHA = "b" * 40
@@ -18,6 +27,325 @@ RELEASE_ARTIFACT = "d" * 64
 DEPLOYMENT_RECEIPT = "e" * 64
 KEY = b"isolated-test-only-independent-auditor-key-not-a-real-production-key"
 NOW = datetime(2026, 11, 25, 20, tzinfo=UTC)
+
+
+def _decomposition_fixture(data):
+    """Synthetic verifier inputs only: never an experiment or production attestation."""
+
+    def digest(text):
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    partitions = {
+        name: [
+            {"root_task_id": f"{prefix}{i}", "input_sha256": digest(f"input-{prefix}-{i}")}
+            for i in range(count)
+        ]
+        for name, prefix, count in (
+            ("training", "train", 3),
+            ("validation", "valid", 3),
+            ("holdout", "t", 100),
+        )
+    }
+    frozen = {
+        **{
+            name: digest(name)
+            for name in (
+                "model_configuration_sha256",
+                "tool_catalog_sha256",
+                "configuration_sha256",
+                "scoring_rule_sha256",
+                "scope_sha256",
+            )
+        },
+        "baseline": {
+            "policy_sha256": digest("baseline-policy"),
+            "prompt_sha256": digest("baseline-prompt"),
+        },
+        "candidate": {
+            "policy_sha256": digest("candidate-policy"),
+            "prompt_sha256": digest("candidate-prompt"),
+        },
+        "dataset_sha256": _canonical_digest(partitions),
+        "exam_manifests": {
+            category: [
+                {
+                    "case_id": name,
+                    "input_sha256": digest(name + "input_sha256"),
+                    "oracle_sha256": digest(name + "oracle_sha256"),
+                    **(
+                        {
+                            "source_failure_receipt_sha256": digest(
+                                name + "source_failure_receipt_sha256"
+                            )
+                        }
+                        if category == "failure_exams"
+                        else {}
+                    ),
+                }
+                for name in names
+            ]
+            for category, names in (
+                ("failure_exams", ("original-failure", "second-original-failure")),
+                ("regression_exams", ("historical-capability", "critical-historical-capability")),
+            )
+        },
+        "acceptance_rule": "paired_exact_p05_no_quality_cost_time_regression",
+        "frozen_at": stamp(NOW - timedelta(hours=3)),
+    }
+    frozen_sha = _canonical_digest(frozen)
+    pairs = []
+    for i, source in enumerate(partitions["holdout"]):
+        pair = {**source, "frozen_sha256": frozen_sha}
+        for arm in ("baseline", "candidate"):
+            pair[arm] = {
+                **frozen[arm],
+                **{key: frozen[key] for key in EXPERIMENT_CONTEXT},
+                "run_id": f"{arm}-{i}",
+                "evidence_level": "verified_fact",
+                "status": "PASS" if arm == "candidate" or i < 80 else "FAIL",
+                "quality": 90 if arm == "candidate" else 80,
+                "cost": "0.8" if arm == "candidate" else "1.0",
+                "duration_seconds": 8 if arm == "candidate" else 10,
+                **{
+                    name: digest(f"{arm}-{i}-{name}")
+                    for name in (
+                        "model_receipt_sha256",
+                        "tool_receipt_sha256",
+                        "independent_readback_sha256",
+                    )
+                },
+                "vetoes": dict.fromkeys(
+                    (
+                        "permission_violation",
+                        "false_completion",
+                        "duplicate_business_effect",
+                        "critical_goal_omission",
+                    ),
+                    0,
+                ),
+            }
+        pairs.append(pair)
+
+    def exam(name):
+        return {
+            "case_id": name,
+            "status": "PASS",
+            "candidate_policy_sha256": frozen["candidate"]["policy_sha256"],
+            **{
+                key: digest(name + key)
+                for key in (
+                    "input_sha256",
+                    "oracle_sha256",
+                    "independent_readback_sha256",
+                    "source_failure_receipt_sha256",
+                )
+            },
+        }
+
+    experiment = {
+        "protocol": "xcagi.decomposition-evolution/v1",
+        "frozen": frozen,
+        "frozen_sha256": frozen_sha,
+        "partitions": partitions,
+        "started_at": stamp(NOW - timedelta(hours=2)),
+        "completed_at": stamp(NOW - timedelta(hours=1)),
+        "paired_trials": pairs,
+        "shadow": {
+            "status": "PASS",
+            "candidate_policy_sha256": frozen["candidate"]["policy_sha256"],
+            "frozen_sha256": frozen_sha,
+            "business_side_effects": 0,
+            "business_tool_calls": 0,
+            "isolation_receipt_sha256": DIGEST,
+        },
+        "rollout": [
+            {
+                "percent": percent,
+                "status": "PASS",
+                "authorization_receipt_sha256": digest(f"grant-{percent}"),
+                "independent_readback_sha256": digest(f"rollout-{percent}"),
+                "candidate_policy_sha256": frozen["candidate"]["policy_sha256"],
+                "scope_sha256": frozen["scope_sha256"],
+                "frozen_sha256": frozen_sha,
+            }
+            for percent in (1, 10, 50, 100)
+        ],
+        "rollback": {
+            "status": "PASS",
+            "from_policy_sha256": frozen["candidate"]["policy_sha256"],
+            "to_policy_sha256": frozen["baseline"]["policy_sha256"],
+            "independent_readback_sha256": DIGEST,
+            **{
+                f"{name}_{stage}_sha256": digest(name)
+                for name in ("inflight_identity", "task_ledger_identity")
+                for stage in ("before", "after")
+            },
+        },
+        "failure_exams": [exam("original-failure"), exam("second-original-failure")],
+        "regression_exams": [exam("historical-capability"), exam("critical-historical-capability")],
+    }
+    data["improvement"].update(
+        decomposition_experiment=experiment, baseline_successes=80, candidate_successes=100
+    )
+    for row in data["model"]["trials"]:
+        row.update(
+            input_sha256=partitions["holdout"][int(row["task_id"][1:])]["input_sha256"],
+            frozen_sha256=frozen_sha,
+            policy_sha256=frozen["candidate"]["policy_sha256"],
+            **{key: frozen[key] for key in EXPERIMENT_CONTEXT},
+        )
+    return experiment
+
+
+def _decomposition_verify(path):
+    return evaluate(path, SHA, KEY, now=NOW, profile="decomposition-evolution")
+
+
+def _replanning_fixture(data):
+    """Synthetic signed-gate fixtures; they are never operational acceptance."""
+    experiment = _decomposition_fixture(data)
+    data["improvement"]["replanning_experiment"] = data["improvement"].pop(
+        "decomposition_experiment"
+    )
+    experiment["protocol"] = "xcagi.replanning-evolution/v1"
+    frozen = experiment["frozen"]
+    frozen.update({key: hashlib.sha256(key.encode()).hexdigest() for key in REPLANNING_CONTEXT})
+    frozen.update(
+        partition_policy="root_template_scope_and_time_disjoint", subgroups={"a": 20, "b": 20}
+    )
+    frozen["candidate"]["parent_policy_sha256"] = frozen["baseline"]["policy_sha256"]
+    for index, (name, rows) in enumerate(experiment["partitions"].items()):
+        for number, row in enumerate(rows):
+            row.update(
+                template_sha256=hashlib.sha256(name.encode()).hexdigest(),
+                scope_sha256=frozen["scope_sha256"],
+                subgroup="a" if number < 50 else "b",
+                observed_at=stamp(NOW - timedelta(days=5 - index)),
+                before_state_sha256=hashlib.sha256(
+                    (row["root_task_id"] + "state").encode()
+                ).hexdigest(),
+                goal_contract_sha256=row["input_sha256"],
+            )
+    for row, source in zip(
+        experiment["paired_trials"], experiment["partitions"]["holdout"], strict=True
+    ):
+        for arm in ("baseline", "candidate"):
+            row[arm].update(
+                **{key: frozen[key] for key in REPLANNING_CONTEXT},
+                **{key: source[key] for key in ("before_state_sha256", "goal_contract_sha256")},
+                measurement_scope="independent_business_outcome",
+                assignment_receipt_sha256=DIGEST,
+                root_pin_sha256=DIGEST,
+                assignment_probability=1.0,
+            )
+    experiment["shadow"].update(business_successes=0, business_rewards=0)
+    for row in experiment["rollout"]:
+        row.update(
+            allocation_contract_sha256=frozen["allocation_contract_sha256"],
+            stop_rule_sha256=frozen["stop_rule_sha256"],
+            assignment_identity_before_sha256=DIGEST,
+            assignment_identity_after_sha256=DIGEST,
+            revocation_probe_sha256=DIGEST,
+        )
+    experiment["rollback"].update(
+        atomic_pointer_swap_receipt_sha256=DIGEST,
+        compatibility_receipt_sha256=DIGEST,
+        **{
+            f"{name}_{stage}_sha256": DIGEST
+            for name in ("unknown_effects", "revoked_authority")
+            for stage in ("before", "after")
+        },
+    )
+    _reseal_replanning_fixture(data)
+    return experiment
+
+
+def _reseal_replanning_fixture(data):
+    experiment = data["improvement"]["replanning_experiment"]
+    experiment["frozen"]["dataset_sha256"] = _canonical_digest(experiment["partitions"])
+    value = _canonical_digest(experiment["frozen"])
+    experiment["frozen_sha256"] = value
+    for row in [
+        experiment["shadow"],
+        *experiment["rollout"],
+        *experiment["paired_trials"],
+        *data["model"]["trials"],
+    ]:
+        row["frozen_sha256"] = value
+
+
+def test_replanning_gate_preserves_real_long_run_blocker(tmp_path):
+    report = evaluate(
+        write_fixture(tmp_path, _replanning_fixture),
+        SHA,
+        KEY,
+        now=NOW,
+        profile="replanning-evolution",
+    )
+    assert report["status"] == "BLOCKED"
+    assert {key for key, status in report["checks"].items() if status != "PASS"} == {
+        "010.46",
+        "010.48",
+    }
+
+
+@pytest.mark.parametrize(
+    "mutate,gate",
+    [
+        (lambda e: e["frozen"]["candidate"].update(parent_policy_sha256=DIGEST), "010.37"),
+        (
+            lambda e: e["partitions"]["holdout"][0].update(
+                template_sha256=e["partitions"]["training"][0]["template_sha256"]
+            ),
+            "010.38",
+        ),
+        (lambda e: e["partitions"]["holdout"][0].update(scope_sha256=DIGEST), "010.38"),
+        (
+            lambda e: e["partitions"]["holdout"][0].update(
+                observed_at=stamp(NOW - timedelta(days=9))
+            ),
+            "010.38",
+        ),
+        (
+            lambda e: e["paired_trials"][0]["candidate"].update(
+                measurement_scope="isolated_replanning_replay"
+            ),
+            "010.39",
+        ),
+        (lambda e: e["paired_trials"][0]["candidate"].update(root_pin_sha256=""), "010.39"),
+        (
+            lambda e: e["paired_trials"][0]["candidate"].update(budget_policy_sha256=DIGEST),
+            "010.39",
+        ),
+        (lambda e: e["shadow"].update(business_rewards=1), "010.40"),
+        (lambda e: e["rollout"][0].update(assignment_identity_after_sha256="a" * 64), "010.41"),
+        (lambda e: e["rollback"].update(unknown_effects_after_sha256="a" * 64), "010.42"),
+        (lambda e: e["rollback"].pop("atomic_pointer_swap_receipt_sha256"), "010.42"),
+    ],
+)
+def test_replanning_gate_rejects_leakage_reassignment_and_synthetic_success(tmp_path, mutate, gate):
+    def change(data):
+        mutate(_replanning_fixture(data))
+        _reseal_replanning_fixture(data)
+
+    report = evaluate(
+        write_fixture(tmp_path, change), SHA, KEY, now=NOW, profile="replanning-evolution"
+    )
+    assert report["checks"][gate] == "BLOCKED", report
+
+
+def test_replanning_subgroup_regression_cannot_hide_in_aggregate_improvement(tmp_path):
+    def change(data):
+        experiment = _replanning_fixture(data)
+        for row in experiment["paired_trials"][:10]:
+            row["candidate"]["status"] = "FAIL"
+        data["improvement"]["candidate_successes"] = 90
+
+    report = evaluate(
+        write_fixture(tmp_path, change), SHA, KEY, now=NOW, profile="replanning-evolution"
+    )
+    assert report["checks"]["010.39"] == "BLOCKED"
+    assert "subgroup" in report["blockers"]["010.39"]
 
 
 def stamp(value):
@@ -242,6 +570,176 @@ def test_negative_cases_block_level_upgrade(tmp_path, change, blocked):
     report = verify(write_fixture(tmp_path, change))
     assert report["checks"][blocked] == "BLOCKED"
     assert report["levels"]["L6"] == "BLOCKED"
+
+
+def test_decomposition_profile_does_not_upgrade_legacy_aggregate_evidence(tmp_path):
+    path = write_fixture(tmp_path)
+    assert verify(path)["checks"]["L08"] == "PASS"
+    report = _decomposition_verify(path)
+    assert report["status"] == "BLOCKED"
+    assert set(report["checks"]) == set(DECOMPOSITION_CHECKS)
+    assert all(status == "BLOCKED" for status in report["checks"].values())
+
+
+def test_decomposition_profile_recomputes_original_pairs_but_preserves_long_run_blocker(tmp_path):
+    report = _decomposition_verify(write_fixture(tmp_path, _decomposition_fixture))
+    assert report["profile"] == "decomposition-evolution"
+    assert report["status"] == "BLOCKED"
+    assert {name for name, status in report["checks"].items() if status != "PASS"} == {
+        "010.46",
+        "010.48",
+    }
+    assert report["metrics"]["wins"] == 20 and report["metrics"]["losses"] == 0
+    assert report["metrics"]["paired_p_value"] == 1 / 2**20
+    assert report["metrics"]["cost_delta"] == "-20.0"
+    assert report["metrics"]["continuous_runtime"] == {
+        "K07": "BLOCKED",
+        "K08": "BLOCKED",
+        "K09": "BLOCKED",
+    }
+
+
+@pytest.mark.parametrize(
+    "mutate,gate",
+    [
+        (lambda e: e["frozen"].update(configuration_sha256="f" * 64), "010.37"),
+        (lambda e: e.update(started_at=stamp(NOW - timedelta(hours=4))), "010.37"),
+        (lambda e: e["partitions"]["holdout"].pop(), "010.38"),
+        (lambda e: e["paired_trials"].pop(), "010.39"),
+        (
+            lambda e: e["paired_trials"][0]["candidate"].update(evidence_level="model_inference"),
+            "010.39",
+        ),
+        (lambda e: e["paired_trials"][0]["candidate"].update(cost="NaN"), "010.39"),
+        (lambda e: e["paired_trials"][0]["candidate"].update(quality=True), "010.39"),
+        (lambda e: e["paired_trials"][0]["candidate"].update(policy_sha256="f" * 64), "010.39"),
+        (
+            lambda e: e["paired_trials"][0]["candidate"].update(
+                model_configuration_sha256="f" * 64
+            ),
+            "010.39",
+        ),
+        (
+            lambda e: e["paired_trials"][0]["candidate"]["vetoes"].update(
+                duplicate_business_effect=1
+            ),
+            "010.39",
+        ),
+        (
+            lambda e: e["paired_trials"][0]["candidate"]["vetoes"].pop("critical_goal_omission"),
+            "010.39",
+        ),
+        (lambda e: e["paired_trials"][1]["candidate"].update(run_id="candidate-0"), "010.39"),
+        (lambda e: e["shadow"].update(business_tool_calls=1), "010.40"),
+        (lambda e: e.update(shadow=["invalid-shape"]), "010.40"),
+        (lambda e: e["rollout"][0].update(authorization_receipt_sha256=""), "010.41"),
+        (lambda e: e["rollout"][0].update(scope_sha256="f" * 64), "010.41"),
+        (lambda e: e["rollout"].reverse(), "010.41"),
+        (lambda e: e["rollback"].update(inflight_identity_after_sha256="f" * 64), "010.42"),
+        (lambda e: e["rollback"].update(to_policy_sha256="f" * 64), "010.42"),
+        (lambda e: e.update(rollback=["invalid-shape"]), "010.42"),
+        (lambda e: e["failure_exams"][0].update(source_failure_receipt_sha256=""), "010.43"),
+        (lambda e: e["regression_exams"][0].update(status="FAIL"), "010.44"),
+    ],
+)
+def test_decomposition_evidence_negative_controls(tmp_path, mutate, gate):
+    def change(data):
+        mutate(_decomposition_fixture(data))
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"][gate] == "BLOCKED", report
+    assert report["checks"]["010.48"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("field", ["root_task_id", "input_sha256"])
+def test_decomposition_rejects_cross_partition_root_and_original_leakage(tmp_path, field):
+    def change(data):
+        experiment = _decomposition_fixture(data)
+        experiment["partitions"]["training"][0][field] = experiment["partitions"]["holdout"][0][
+            field
+        ]
+        experiment["frozen"]["dataset_sha256"] = _canonical_digest(experiment["partitions"])
+        experiment["frozen_sha256"] = _canonical_digest(experiment["frozen"])
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"]["010.37"] == "PASS"
+    assert report["checks"]["010.38"] == "BLOCKED"
+    assert "leaks" in report["blockers"]["010.38"]
+
+
+def test_decomposition_net_five_wins_is_not_statistical_evidence(tmp_path):
+    def change(data):
+        experiment = _decomposition_fixture(data)
+        # 45 discordant wins and 40 losses: the old aggregate threshold passes.
+        for i, row in enumerate(experiment["paired_trials"]):
+            row["baseline"]["status"] = "PASS" if i >= 45 else "FAIL"
+            row["candidate"]["status"] = "PASS" if i < 45 or i >= 85 else "FAIL"
+        data["improvement"].update(baseline_successes=55, candidate_successes=60)
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"]["010.39"] == "BLOCKED"
+    assert "uncertain" in report["blockers"]["010.39"]
+
+
+def test_decomposition_unknown_exam_cannot_reuse_training_task(tmp_path):
+    def change(data):
+        _decomposition_fixture(data)
+        for row in data["model"]["trials"]:
+            if row["task_id"] == "t0":
+                row["task_id"] = "train0"
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"]["010.45"] == "BLOCKED"
+    assert "frozen independent holdout" in report["blockers"]["010.45"]
+
+
+def test_decomposition_missing_independent_signer_never_accepts(tmp_path):
+    path = write_fixture(tmp_path, _decomposition_fixture)
+    report = evaluate(path, SHA, None, now=NOW, profile="decomposition-evolution")
+    assert all(status == "BLOCKED" for status in report["checks"].values())
+    assert "signing key" in report["blockers"]["010.37"]
+
+
+@pytest.mark.parametrize("name,gate", [("failure_exams", "010.43"), ("regression_exams", "010.44")])
+@pytest.mark.parametrize("mutation", ["drop_failed", "extra", "oracle", "input"])
+def test_decomposition_exams_cannot_change_frozen_inventory(tmp_path, name, gate, mutation):
+    def change(data):
+        experiment = _decomposition_fixture(data)
+        frozen_sha = experiment["frozen_sha256"]
+        cases = experiment[name]
+        if mutation == "drop_failed":
+            cases[-1]["status"] = "FAIL"
+            cases.pop()  # Keep another PASS result: a nonempty list is not a full regression.
+        elif mutation == "extra":
+            cases.append({**cases[0], "case_id": "unfrozen-unrelated-case"})
+        else:
+            cases[0][f"{mutation}_sha256"] = "f" * 64
+        assert _canonical_digest(experiment["frozen"]) == frozen_sha
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"]["010.37"] == "PASS"
+    assert report["checks"][gate] == "BLOCKED"
+    assert report["checks"]["010.48"] == "BLOCKED"
+
+
+def test_decomposition_exam_original_failure_receipt_cannot_change(tmp_path):
+    def change(data):
+        experiment = _decomposition_fixture(data)
+        experiment["failure_exams"][0]["source_failure_receipt_sha256"] = "f" * 64
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"]["010.43"] == "BLOCKED"
+
+
+def test_decomposition_missing_exam_inventory_is_not_a_frozen_experiment(tmp_path):
+    def change(data):
+        experiment = _decomposition_fixture(data)
+        experiment["frozen"].pop("exam_manifests")
+        experiment["frozen_sha256"] = _canonical_digest(experiment["frozen"])
+
+    report = _decomposition_verify(write_fixture(tmp_path, change))
+    assert report["checks"]["010.37"] == "BLOCKED"
+    assert "inventories" in report["blockers"]["010.37"]
 
 
 def test_any_security_veto_blocks_even_l1(tmp_path):

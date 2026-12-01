@@ -432,7 +432,7 @@ class XiaoxTransport:
                 code, "Xiaox runtime request failed", outcome_unknown=outcome_unknown
             ) from None
 
-    def _thread_params(self, instructions: str) -> dict:
+    def _thread_params(self, instructions: str | None) -> dict:
         if self._client is None or self.thread_id:
             raise XiaoxTransportError(
                 "xiaox_session_invalid", "Open one thread per runtime session"
@@ -443,7 +443,7 @@ class XiaoxTransport:
             "modelProvider": _PROVIDER,
             "approvalPolicy": "never",
             "sandbox": "read-only",
-            "developerInstructions": instructions,
+            **({"developerInstructions": instructions} if instructions is not None else {}),
         }
 
     def _binding(self, thread_id: str) -> dict:
@@ -523,7 +523,9 @@ class XiaoxTransport:
         _write_private(self.runtime_dir / "binding.json", json.dumps(self._binding(self.thread_id)))
         return self.thread_id
 
-    async def resume_thread(self, thread_id: str, *, developer_instructions: str = "") -> str:
+    async def resume_thread(
+        self, thread_id: str, *, developer_instructions: str | None = None
+    ) -> str:
         params = self._thread_params(developer_instructions)
         try:
             binding = json.loads((self.runtime_dir / "binding.json").read_text(encoding="utf-8"))

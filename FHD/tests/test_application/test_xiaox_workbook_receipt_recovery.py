@@ -64,7 +64,12 @@ def test_writer_receipt_waits_for_independent_qc_without_latching_unknown(
 def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
     workbook_runtime, replaced_attempt, interrupted_parent
 ):
+    from app.application.agent_orchestrator.trace_observation import ENVELOPE_KEY
     from app.db.models.agent import AgentTaskRecord
+    from app.infrastructure.xiaox.receipt_projection import (
+        project_receipt_state,
+        valid_receipt_projection_update,
+    )
 
     state = workbook_runtime
     child = state.approve(state.invoke("qc-recovery", state.params))
@@ -99,6 +104,17 @@ def test_verified_original_writer_can_reconcile_a_provisional_parent_lock(
             task.run_count = 2
 
     current = state.repository.get(parent.run_id)
+    if not replaced_attempt:
+        projected = project_receipt_state(current, rows, verified_child_recovery=True)
+        assert projected is not None
+        original_projection = copy.deepcopy(projected.to_dict())
+        assert valid_receipt_projection_update(projected, current, verified_child_recovery=True)
+        assert projected.to_dict() == original_projection
+        forged = copy.deepcopy(projected)
+        # Skipping the first new event must not become valid when its ID is
+        # normalized; the second event must reference its immediate predecessor.
+        forged.events[-1].data[ENVELOPE_KEY]["previous_event_id"] = current.events[-1].event_id
+        assert not valid_receipt_projection_update(forged, current, verified_child_recovery=True)
     reconciled = state.queue.reconcile_xiaox_receipts(state.repository, current)
     if replaced_attempt:
         assert reconciled is None

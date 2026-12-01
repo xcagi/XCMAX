@@ -201,8 +201,19 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
     receipt_task, monkeypatch, revised_reply
 ):
     from app.application.agent_runtime import goal_verifier
+    from app.application.agent_runtime.goal_admission import require_goal_inventory
 
     state = receipt_task
+    original_parent = state.repository.get(state.parent_id)
+    original_inventory = require_goal_inventory(original_parent)
+    assert [(item["source"], item["kind"]) for item in original_inventory["goals"]] == [
+        ("创建客户", "write"),
+        ("说明原客户的独立核验依据", "reply"),
+    ]
+    original_requests = copy.deepcopy(original_parent.metadata["xiaox_runtime"]["model_requests"])
+    assert set(original_requests) == {
+        source["request_id"] for source in original_inventory["sources"].values()
+    }
     state.complete_child()
     review = goal_verifier.verify_runtime_goal
     original_answer = "原客户已创建并核验"
@@ -259,7 +270,11 @@ def test_exhausted_candidate_keeps_diagnostics_and_compensation_reviews_new_answ
     assert not runtime.get("goal_format_retry_used")
     assert rejected["status"] == "needs_work" and "条件待核对" in rejected["feedback"]
     assert runtime["verification_budget"] == first_runtime["verification_budget"]
-    assert runtime.get("model_requests", {}) == first_runtime.get("model_requests", {}) == {}
+    assert (
+        runtime.get("model_requests", {})
+        == first_runtime.get("model_requests", {})
+        == original_requests
+    )
     assert control["limits"] == first_runtime["react_progress"]["limits"]
     assert runtime["generation"] == first_runtime["generation"]
     assert runtime["active_seconds"] >= first_runtime.get("active_seconds", 0)

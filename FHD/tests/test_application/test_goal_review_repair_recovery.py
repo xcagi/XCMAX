@@ -261,6 +261,16 @@ def test_persisted_source_batches_reject_changed_input_or_revoked_authority(
     assert len(verifier.requests) == 1
 
 
+REPAIR_TASK = {
+    "message": "解释库存的含义，并注明统计口径",
+    "requirements": [
+        {"source": "解释库存的含义", "kind": "reply"},
+        {"source": "注明统计口径", "kind": "constraint"},
+    ],
+}
+
+
+@pytest.mark.parametrize("review_task", [REPAIR_TASK], indirect=True)
 @pytest.mark.parametrize("changed_verdict", [False, True])
 @pytest.mark.parametrize("replay_origin", ["progress", "gateway"])
 def test_settled_repair_replays_original_verdict_after_sql_reopen(
@@ -268,16 +278,16 @@ def test_settled_repair_replays_original_verdict_after_sql_reopen(
 ):
     state = review_task
     original = review(
-        goal(state.store.get(state.run_id).run.message, kind="reply", evidence_ids=["response"]),
+        goal("解释库存的含义", kind="reply", evidence_ids=["response"]),
         goal(
-            state.store.get(state.run_id).run.message,
+            "注明统计口径",
             kind="constraint",
             status="unmet",
             evidence_ids=["response"],
         ),
     )
     corrected = copy.deepcopy(original)
-    corrected["goals"][1]["goal_id"] = "second"
+    original["goals"][1]["goal_id"] = original["goals"][0]["goal_id"]
     if changed_verdict:
         corrected["goals"][1]["status"] = "satisfied"
     verifier.replies = [response(original), response(corrected)]
@@ -406,12 +416,13 @@ def _repair_context(verifier):
         "response_digest": canonical_digest(verifier.output),
     }
     original = review(goal(), goal("再查询second", evidence_ids=["child-second"]))
+    original["goals"][1]["goal_id"] = original["goals"][0]["goal_id"]
     context = checkpoint.review_repair_checkpoint(
         identity,
         GoalReview.model_validate(original).model_dump(),
         {
             "review": original,
-            "errors": ["goal_id_duplicate:first"],
+            "errors": ["goal_id_duplicate:" + original["goals"][0]["goal_id"]],
             "allowed_fields": ["goal_id", "source_id", "source"],
         },
     )
@@ -507,7 +518,7 @@ def test_restored_repair_without_a_settled_response_cannot_request_another_call(
 def test_replayed_correction_refuses_changed_persisted_repair_context(verifier, mutation):
     identity, context = _repair_context(verifier)
     corrected = copy.deepcopy(context["wire"]["review"])
-    corrected["goals"][1]["goal_id"] = "second"
+    corrected["goals"][1]["goal_id"] = goal("再查询second")["goal_id"]
     raw = response(corrected)
     if mutation == "input":
         context["input"]["response_digest"] = "different-candidate"
@@ -595,6 +606,7 @@ def test_replayed_second_correction_cannot_reserve_a_third_request(verifier, cor
     assert verifier.requests == reservations == []
 
 
+@pytest.mark.parametrize("review_task", [REPAIR_TASK], indirect=True)
 @pytest.mark.parametrize("mutation", ["answer", "receipt"])
 def test_sql_input_drift_blocks_a_second_request_from_a_detached_binding(
     review_task, verifier, mutation
@@ -602,11 +614,11 @@ def test_sql_input_drift_blocks_a_second_request_from_a_detached_binding(
     state = review_task
     binding = state.store.get(state.run_id)
     original = review(
-        goal(binding.run.message, kind="reply", evidence_ids=["response"]),
-        goal(binding.run.message, kind="reply", evidence_ids=["response"]),
+        goal("解释库存的含义", kind="reply", evidence_ids=["response"]),
+        goal("注明统计口径", kind="constraint", evidence_ids=["response"]),
     )
     corrected = copy.deepcopy(original)
-    corrected["goals"][1]["goal_id"] = "second"
+    original["goals"][1]["goal_id"] = original["goals"][0]["goal_id"]
     verifier.replies = [response(original), response(corrected)]
 
     def reserve_retry():

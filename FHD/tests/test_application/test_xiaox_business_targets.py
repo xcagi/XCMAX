@@ -30,6 +30,7 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import freeze_inventory
 from tests.test_application.test_etl_preview_task_boundaries import preview_store as preview_store
 
 
@@ -48,6 +49,12 @@ def _runtime(actor, monkeypatch, tmp_path):
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     grant = store.create(parent.run_id)
+    store.update(
+        parent.run_id,
+        lambda current, _metadata: freeze_inventory(
+            current, [{"source": current.message, "kind": "write"}]
+        ),
+    )
 
     def orchestrator(runs):
         return AgentOrchestrator(

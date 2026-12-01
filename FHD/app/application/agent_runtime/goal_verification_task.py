@@ -148,6 +148,51 @@ def resolve_file_citations(
                 )
 
 
+def goal_review_client(config: Any, timeout: float) -> Any:
+    from openai import DefaultHttpxClient, OpenAI
+
+    return OpenAI(
+        api_key=config.provider_token,
+        base_url=config.provider_url,
+        max_retries=0,
+        timeout=timeout,
+        http_client=DefaultHttpxClient(trust_env=False, follow_redirects=False),
+    )
+
+
+def invoke_goal_inventory(binding: Any, config: Any) -> None:
+    """Use the same read-only reviewer and original execution envelope before the SDK."""
+    from app.application.agent_runtime.goal_admission import (
+        INVENTORY_HEADER,
+        INVENTORY_KEY,
+        inventory_request_context,
+    )
+    from app.application.agent_runtime.verification_budget import phase_deadline
+    from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
+
+    job = binding.run.metadata[INVENTORY_KEY]
+    inventory_request_context(binding.run, binding.metadata, job["request"], job["job_id"])
+    seconds = min(
+        float(config.turn_timeout_seconds),
+        phase_deadline(binding.run, binding.metadata) - time.time(),
+        90.0,
+    )
+    capacity = int(config.context_window) - int(config.auto_compact_token_limit or 0)
+    if not math.isfinite(seconds) or seconds <= 0 or capacity < 512:
+        raise AgentRuntimeContractError(
+            "goal_inventory_unavailable", "原任务剩余预算不足以完整冻结义务清单"
+        )
+    with goal_review_client(config, seconds) as client:
+        client.responses.create(
+            model=config.model,
+            **copy.deepcopy(job["request"]),
+            max_output_tokens=min(capacity, 8192),
+            timeout=seconds,
+            extra_headers={INVENTORY_HEADER: job["job_id"]},
+        )
+    # Only advance_goal_inventory may accept the gateway's settled SQL original.
+
+
 def current_review_inputs(
     binding: Any,
     contract: dict[str, Any],
@@ -659,6 +704,10 @@ def finish_verification(
                 "report_digest": review.get("report_digest"),
             },
         )
+        if run.metadata.get("replanning_decisions"):
+            from app.domain.task_lifecycle.replanning_outcomes import seal_local_outcomes
+
+            seal_local_outcomes(run, rows=rows, report=review, job=job)
 
     persisted: dict[str, Any] = store.update(run_id, finish).run.metadata[JOB_KEY]
     return persisted
@@ -704,6 +753,7 @@ def enqueue_pending_goal_verifications(
 
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.application.agent_runtime.goal_admission import INVENTORY_KEY, inventory_recovery_ready
     from app.db.models.agent import AgentRunRecord
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from app.infrastructure.xiaox.queued_runtime import enqueue_resume, stage_queued_request
@@ -720,11 +770,15 @@ def enqueue_pending_goal_verifications(
             payload = case((func.json_valid(column) == 1, column), else_="{}")
             state = func.json_extract(payload, f"$.metadata.{JOB_KEY}.state")
             due = func.json_extract(payload, f"$.metadata.{JOB_KEY}.next_attempt_at")
+            inventory_state = func.json_extract(payload, f"$.metadata.{INVENTORY_KEY}.state")
         elif db.get_bind().dialect.name == "postgresql":
             payload = cast(
                 case((func.pg_input_is_valid(column, "jsonb"), column), else_="{}"), JSON
             )
             state = func.json_extract_path_text(payload, "metadata", JOB_KEY, "state")
+            inventory_state = func.json_extract_path_text(
+                payload, "metadata", INVENTORY_KEY, "state"
+            )
             from sqlalchemy import Float
 
             due = cast(
@@ -735,8 +789,10 @@ def enqueue_pending_goal_verifications(
         query = db.query(AgentRunRecord).filter(
             AgentRunRecord.intent == "xiaox.runtime",
             AgentRunRecord.status == "blocked",
-            state.in_(("pending", "running", "needs_work")),
-            func.coalesce(due, 0) <= now,
+            or_(
+                and_(state.in_(("pending", "running", "needs_work")), func.coalesce(due, 0) <= now),
+                inventory_state.in_(("running", "frozen")),
+            ),
         )
         if cursor:
             query = query.filter(
@@ -771,8 +827,15 @@ def enqueue_pending_goal_verifications(
         try:
             rows = store.receipt_snapshot(candidate.run_id)
             binding = store.get(candidate.run_id)
+            inventory = inventory_recovery_ready(binding.run)
             compensating = (binding.run.metadata.get(JOB_KEY) or {}).get("state") == "needs_work"
-            eligible = compensable_verification if compensating else resumable_verification
+            eligible = (
+                (lambda run, _rows: inventory_recovery_ready(run))
+                if inventory
+                else compensable_verification
+                if compensating
+                else resumable_verification
+            )
             if (
                 binding.metadata.get("coordinator_active")
                 or not eligible(binding.run, rows)
@@ -780,19 +843,27 @@ def enqueue_pending_goal_verifications(
             ):
                 continue
             verify_artifact_bytes(rows)
-            job = binding.run.metadata[JOB_KEY]
-            key = f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            job = binding.run.metadata[INVENTORY_KEY if inventory else JOB_KEY]
+            key = (
+                f"{job['job_id']}_{job['generation']}_{job['recovery_count']}"
+                if inventory
+                else f"{'compensate_' if compensating else ''}{job['job_id']}_{job['attempts']}"
+            )
             if key in (binding.run.metadata.get("runtime_requests") or {}):
                 continue
 
             def enqueue(parent: Any, metadata: dict[str, Any]) -> None:
                 if not eligible(parent, _current_rows(metadata)):
                     raise XiaoxBindingError("goal_verification_changed", "核验检查点已变化")
+                if inventory:
+                    parent.metadata[INVENTORY_KEY]["recovery_count"] += 1
                 parent.metadata.setdefault("runtime_requests", {})[key] = {
                     "digest": job["job_id"],
                     "state": "admitted",
                     "created_at": utc_now_iso(),
-                    "source": "independent_goal_compensation"
+                    "source": "independent_goal_inventory"
+                    if inventory
+                    else "independent_goal_compensation"
                     if compensating
                     else "independent_goal_verification",
                 }

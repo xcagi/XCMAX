@@ -8,8 +8,9 @@ import json
 import re
 from typing import Any
 
-from pydantic import ValidationError
-
+from app.domain.task_lifecycle.goal_review_models import (
+    REPAIRABLE_GOAL_REVIEW_ERRORS as REPAIRABLE_GOAL_REVIEW_ERRORS,
+)
 from app.domain.task_lifecycle.goal_review_models import (
     GOAL_REVIEW_BATCH_SIZE,
     goal_review_spans,
@@ -36,10 +37,16 @@ from app.domain.task_lifecycle.goal_review_models import (
     goal_source_catalogue as goal_source_catalogue,
 )
 from app.domain.task_lifecycle.goal_review_models import (
+<<<<<<< HEAD
     plan_navigation_entries as plan_navigation_entries,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     review_schema as review_schema,
+=======
+    obligation_review_errors,
+    review_obligations,
+    validate_inventory_contract,
+>>>>>>> origin/codex/rp10-replanning-evolution-20261130
 )
 from app.domain.task_lifecycle.results import (
     execution_result_error,
@@ -64,11 +71,6 @@ def canonical_digest(value: Any) -> str:
 
 
 GOAL_PROTOCOL = "xcmax.agent-goal.v2"
-REPAIRABLE_GOAL_REVIEW_ERRORS = (
-    "goal_id_duplicate:",
-    "goal_source_unknown:",
-    "goal_source_mismatch:",
-)
 _SCOPE_FIELDS = (
     "user_id",
     "actor_id",
@@ -118,6 +120,7 @@ def build_goal_contract(
     history: list[dict[str, Any]] | None = None,
     attachments: list[dict[str, Any]] | None = None,
     context_evidence: list[dict[str, Any]] | None = None,
+    obligations: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist the user's request; this contract neither plans nor authorizes actions."""
     if not isinstance(run.message, str) or not run.message.strip():
@@ -137,7 +140,10 @@ def build_goal_contract(
         ],
     }
     contract = {"protocol": GOAL_PROTOCOL, "scope": goal_scope(run), "request": request}
+    if obligations is not None:
+        contract["obligations"] = copy.deepcopy(obligations)
     try:
+        validate_inventory_contract(contract)
         return {**contract, "digest": canonical_digest(contract)}
     except (TypeError, ValueError) as exc:
         raise AgentRuntimeContractError("invalid_goal", "原始任务数据不能持久化") from exc
@@ -146,7 +152,7 @@ def build_goal_contract(
 def validate_goal_contract(value: Any) -> dict[str, Any]:
     if (
         not isinstance(value, dict)
-        or set(value) != {"protocol", "scope", "request", "digest"}
+        or set(value) - {"obligations"} != {"protocol", "scope", "request", "digest"}
         or value.get("protocol") != GOAL_PROTOCOL
         or not isinstance(value.get("scope"), dict)
         or not isinstance(value.get("request"), dict)
@@ -156,6 +162,10 @@ def validate_goal_contract(value: Any) -> dict[str, Any]:
         != canonical_digest({key: item for key, item in value.items() if key != "digest"})
     ):
         raise AgentRuntimeContractError("goal_changed", "原始目标合同无效或已改变")
+    try:
+        validate_inventory_contract(value)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise AgentRuntimeContractError("goal_changed", "原始义务清单无效或已改变") from exc
     return copy.deepcopy(value)
 
 
@@ -174,6 +184,7 @@ def validate_runtime_goal(run: Any) -> str:
         history=history,
         attachments=contract["request"].get("attachments"),
         context_evidence=contract["request"].get("context_evidence"),
+        obligations=contract.get("obligations"),
     ):
         raise AgentRuntimeContractError("goal_changed", "原任务、历史或授权范围已改变")
     return str(contract["digest"])
@@ -541,7 +552,9 @@ def validate_goal_review(
     verified = _verified_evidence(snapshot)
     if file_evidence is None:
         file_evidence = runtime_file_evidence(contract, snapshot)
-    errors = list(snapshot["conflicts"])
+    errors = list(snapshot["conflicts"]) + obligation_review_errors(
+        contract, review.goals, snapshot["answers"], require_completion=require_completion
+    )
     spans = goal_review_spans(contract, snapshot["answers"])
     if source_batch is not None or len(spans) > GOAL_REVIEW_BATCH_SIZE:
         expected = {row["span_id"]: row for row in source_batch or spans}
@@ -661,7 +674,7 @@ def validate_goal_review(
             continue
         if goal.status == "unmet":
             if require_completion:
-                errors.append(f"目标 {goal.goal_id} 尚未完成")
+                errors.append(f"目标 {goal.goal_id} 尚未完成：{goal.source[:160]}")
             continue
         # 只引用正文的约束只能约束回复本身，按正文目标核对，不要求业务回执。
         if goal.kind in {"reply", "planned_action"} or (
@@ -791,6 +804,7 @@ def goal_report_coverage(
     result = {"completed": False, "required": 0, "verified": 0, "mode": "business", "errors": []}
     try:
         snapshot = goal_evidence_snapshot(contract, rows, output, answers)
+        result["required"] = len(review_obligations(contract, snapshot["answers"]))
         if (
             not isinstance(report, dict)
             or report.get("protocol") != GOAL_PROTOCOL
@@ -868,6 +882,6 @@ def goal_report_coverage(
             "mode": mode,
             "errors": errors + review["violations"] + review["uncovered_sources"],
         }
-    except (TypeError, ValueError, KeyError, ValidationError):
+    except (TypeError, ValueError, KeyError):
         result["errors"] = ["原始目标核验报告无效"]
         return result

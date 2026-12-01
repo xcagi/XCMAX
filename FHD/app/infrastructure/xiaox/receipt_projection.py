@@ -409,6 +409,31 @@ def valid_receipt_projection_update(
     The caller must also lock and re-read the original child and queue rows in
     its SQL transaction. Ordinary saves cannot enable this reconciliation seam.
     """
+    from app.application.agent_orchestrator.trace_observation import ENVELOPE_KEY, PROTOCOL
+
+    boundary = len(previous.events)
+    identities = [event.event_id for event in run.events]
+    if (
+        len(run.events) <= boundary
+        or any(not isinstance(identity, str) or not identity for identity in identities)
+        or len(set(identities)) != len(identities)
+        or any(
+            event.to_dict() != original.to_dict()
+            for event, original in zip(run.events[:boundary], previous.events)
+        )
+    ):
+        return False
+    for index in range(boundary, len(run.events)):
+        data = run.events[index].data
+        envelope = data.get(ENVELOPE_KEY) if isinstance(data, dict) else None
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("protocol") != PROTOCOL
+            or type(envelope.get("sequence")) is not int
+            or envelope["sequence"] != index + 1
+            or envelope.get("previous_event_id") != (identities[index - 1] if index else "")
+        ):
+            return False
     calls = (previous.metadata.get("xiaox_runtime") or {}).get("calls")
     if not isinstance(calls, dict) or any(not isinstance(call, dict) for call in calls.values()):
         return False
@@ -423,12 +448,18 @@ def valid_receipt_projection_update(
     def evidence(value: AgentRun) -> dict[str, Any]:
         snapshot = value.to_dict()
         snapshot.pop("updated_at")
-        snapshot["events"] = [
-            event
-            if index < len(previous.events)
-            else {key: item for key, item in event.items() if key not in {"event_id", "created_at"}}
-            for index, event in enumerate(snapshot["events"])
-        ]
+        tail = copy.deepcopy(snapshot["events"][boundary:])
+        # Only unpublished IDs vary between independent projection attempts.
+        # Keep historical references as strings and use integers for this suffix.
+        generated = {event["event_id"]: index for index, event in enumerate(tail)}
+        for event in tail:
+            event["event_id"] = generated[event["event_id"]]
+            event.pop("created_at")
+            envelope = event["data"][ENVELOPE_KEY]
+            predecessor = envelope["previous_event_id"]
+            if predecessor in generated:
+                envelope["previous_event_id"] = generated[predecessor]
+        snapshot["events"] = snapshot["events"][:boundary] + tail
         return snapshot
 
     return evidence(run) == evidence(expected)

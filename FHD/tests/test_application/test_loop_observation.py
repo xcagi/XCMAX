@@ -351,6 +351,41 @@ def test_structured_plan_keeps_versions_and_constraints_without_private_text():
     assert _observe(run, "item/reasoning/textDelta", {"delta": "PRIVATE_CHAIN"}) is None
 
 
+def test_original_sdk_plans_survive_sql_restart_and_late_save_without_exporting_text(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'decomposition-history.db'}")
+    factory = sessionmaker(bind=engine)
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    try:
+        run = _run()
+        _observe(run, "turn/started")
+        first = {"plan": [{"step": "PRIVATE first plan", "status": "pending"}]}
+        _observe(run, "turn/plan/updated", first)
+        saved = repository.save(run)
+        stale, current = repository.get(saved.run_id), repository.get(saved.run_id)
+        previous = copy.deepcopy(current)
+        revised = {"plan": [{"step": "PRIVATE revised plan", "status": "completed"}]}
+        _observe(current, "turn/plan/updated", revised)
+        assert repository.save_if_unchanged(current, previous)
+        stale.add_event("run.observed", data={"late_diagnostic": True})
+        repository.save(stale)
+        reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+        actual = reopened.get(saved.run_id)
+        history = actual.metadata["decomposition_sdk_plan_history"]
+        assert [item["plan"] for item in history] == [first["plan"], revised["plan"]]
+        assert [item["plan_version"] for item in history] == [1, 2]
+        assert _observe(actual, "turn/plan/updated", revised) is None
+        assert len(actual.metadata["decomposition_sdk_plan_history"]) == 2
+        assert "PRIVATE" not in json.dumps([row.to_dict() for row in actual.events])
+        assert not actual.tool_calls and actual.status != "completed"
+        corrupted = copy.deepcopy(actual)
+        corrupted.metadata["decomposition_sdk_plan_history"][0]["plan"][0]["status"] = "completed"
+        with pytest.raises(ValueError, match="decomposition evidence"):
+            repository.save(corrupted)
+        assert reopened.get(saved.run_id).metadata["decomposition_sdk_plan_history"] == history
+    finally:
+        engine.dispose()
+
+
 def test_progress_requires_new_verified_original_receipt():
     run = _run()
     actual = receipt()
@@ -368,7 +403,7 @@ def test_progress_requires_new_verified_original_receipt():
 
 def test_actual_runtime_automatically_records_round_and_independent_exit(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     events = completed("private final reply")
     events.insert(1, event("item/started", {"item": {"id": "message-one", "type": "agentMessage"}}))
     events.insert(
@@ -394,7 +429,7 @@ def test_actual_runtime_automatically_records_round_and_independent_exit(setup_r
 
 def test_actual_runtime_replayed_plan_does_not_duplicate_native_events_or_trajectory(setup_runtime):
     invoke, _ = setup_runtime
-    store = Store()
+    store = Store(goal_kind="reply")
     events = completed("private reply")
     plan = event("turn/plan/updated", {"plan": [{"step": "private", "status": "completed"}]})
     events[1:1] = [

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
 from app.application.agent_orchestrator import stale_run_reconciler, step_execution
-from app.db.models.agent import AgentTaskExecutionRecord
+from app.db.models.agent import AgentRunRecord, AgentTaskExecutionRecord
 from app.infrastructure.xiaox.receipt_projection import (
     refresh_xiaox_receipts,
     resume_ready_xiaox_runs,
@@ -243,15 +244,24 @@ def test_parked_queue_label_alone_cannot_exempt_an_interrupted_parent(
         state.repository.get(state.parent_id), repository=state.repository
     )
     assert parent.status == "running"
-    if tamper in {"goal", "coordinator"}:
+    if tamper == "goal":
 
-        def change(run, binding):
-            if tamper == "goal":
-                run.metadata["runtime_goal_contract"]["request"]["text"] = "different request"
-            else:
-                binding["coordinator_active"] = True
+        def change(run, _binding):
+            run.metadata["runtime_goal_contract"]["request"]["text"] = "different request"
 
-        state.store.update(parent.run_id, change)
+        with pytest.raises(ValueError, match="original goal contract cannot change"):
+            state.store.update(parent.run_id, change)
+        # Inject source corruption beneath the CAS immutability guard so the
+        # restart reconciler still exercises the original damaged-goal case.
+        with state.actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, parent.run_id)
+            payload = json.loads(record.payload_json)
+            payload["metadata"]["runtime_goal_contract"]["request"]["text"] = "different request"
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
+    elif tamper == "coordinator":
+        state.store.update(
+            parent.run_id, lambda _run, binding: binding.update(coordinator_active=True)
+        )
     else:
         with state.actor.factory.begin() as db:
             execution = db.get(AgentTaskExecutionRecord, parent.run_id)
