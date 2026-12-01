@@ -455,7 +455,7 @@
         "成都修茈科技有限公司/MODstore_deploy/tests/test_backup_pipeline.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_daily_digest_surface_audit.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_daily_digest_surface_audit_android.py",
-        "成都修茈科技有限公司/MODstore_deploy/tests/test_daily_digest_surface_audit_ppt.py",
+        "成都修茈科技有限公司/MODstore_deploy/tests/test_daily_digest_surface_ppt.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_digest_daily_line_chain.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_dr_guard_auto_rollback.py",
         "成都修茈科技有限公司/MODstore_deploy/tests/test_founder_scorecard_publisher.py",
@@ -558,7 +558,7 @@
         "FHD/tests/test_mods/test_office_reader_model_egress.py",
         "FHD/tests/test_routes/test_employee_application_boundary.py",
         "FHD/tests/test_routes/test_mobile_employee_authority.py",
-        "FHD/tests/test_routes/test_shipment_elt_route_boundaries.py",
+        "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
         "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
         "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py"
       ]
@@ -1311,7 +1311,7 @@
       "FHD/tests/test_routes/test_auth_component_boundaries.py",
       "FHD/tests/test_routes/test_excel_extract_shipment_security.py",
       "FHD/tests/test_routes/test_mobile_employee_authority.py",
-      "FHD/tests/test_routes/test_shipment_elt_route_boundaries.py",
+      "FHD/tests/test_routes/test_shipment_etl_route_boundaries.py",
       "FHD/tests/test_routes/test_trial_session_authorization.py",
       "FHD/tests/test_routes/test_windows_business_rbac_boundaries.py",
       "FHD/tests/test_ci/test_para_pr_integration.py",
