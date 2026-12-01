@@ -28,12 +28,12 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "095a3a0a8bdb654a8a8a26f99c7bf72e5785c73d",
-      "head_blob": "121f70eff0acd1bfb0455d4e5e44fe0b46a59d50",
+      "head_blob": "da7a94000e9fa6cdb8fe81045ea20f95587f21fb",
       "before_lines": 1593,
-      "after_lines": 1816,
+      "after_lines": 1818,
       "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
       "boundary": "复用原SQLAlchemy事务和queue到child到parent锁顺序；原budget仅投影同一任务账本，不新增计时服务、Runtime、任务表或第二事实源。",
-      "validation": "显式skip_unchanged分支通过原类型签名，默认调用继续兼容原override；未改变原完整CAS、锁序及租约fence。当前本地SQLite无写观察和父子竞态通过；088 PostgreSQL对应8实例通过仅属历史证据，最终head需重新取证。",
+      "validation": "终态业务结果先于父回执快照落定，父回执保留合同修订号；相关子任务合同、管理端回执与重启恢复回归在最终 head blob 上通过。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
@@ -472,9 +472,9 @@
     "FHD/app/application/super_employee_service.py": {
       "base_file": "FHD/app/application/super_employee_service.py",
       "base_blob": "5d75d4a2a762897e7880a67a6c94fc719e9eea92",
-      "head_blob": "b84d31eaf69ba2dec3f726d827ce1d95cefcef5f",
+      "head_blob": "23d9ad8610c722cbef61e53653dd95644fdf53ac",
       "before_lines": 900,
-      "after_lines": 928,
+      "after_lines": 922,
       "reason": "本记录仅是精确变更的架构评审请求，不是审批证据。按用户“修3460并合入main”及“修好pr3460一遍过”的修复授权，修复Para首次ACK丢失后的原请求回查：保留原payload/task/device/frozen plan和partial dispatch状态。",
       "boundary": "只读原outbox并查询已知原请求，不写outbox、不重新POST；恢复执行仍由原锁和原派发器负责。",
       "validation": "Para原请求/多设备部分派发恢复与finance回执等106项回归通过，读取无outbox写及无重复派发断言保留。",
@@ -1288,7 +1288,7 @@
     "FHD/app/application/agent_orchestrator/task_dispatcher.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_dispatcher.py",
       "base_blob": "5efec05645cee27ab3cc37a8adbff2bd947987b3",
-      "head_blob": "e48a909ca770287a6de9fd7a91a09563fd8a5865",
+      "head_blob": "a12eaa7b662deee1147d0fffeb4382f87517470b",
       "before_lines": 594,
       "after_lines": 942,
       "reason": "Converge runtime/SQL/receipts in #3809",
