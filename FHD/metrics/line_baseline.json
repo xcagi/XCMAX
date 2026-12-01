@@ -1,5 +1,5 @@
 {
   "lines": 2889152,
   "updated": "2026-12-01",
-  "note": "fix(ruff): import ortools via importlib in plan_selection.py on #3850"
+  "note": "fix(mypy): remove cp_model type annotations on dynamic import in plan_selection.py"
 }

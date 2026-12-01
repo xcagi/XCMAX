@@ -281,8 +281,8 @@ def _solve_schedule(
     solver.parameters.max_time_in_seconds = policy.solver_timeout_seconds
     solver.parameters.num_search_workers = 1
     solver.parameters.random_seed = 0
-    chosen: dict[str, cp_model.IntVar] = {}
-    variables: dict[str, dict[str, tuple[cp_model.IntVar, cp_model.IntVar]]] = {}
+    chosen = {}
+    variables = {}
     ordered = sorted(rows, key=lambda row: row.candidate_id)
     objectives = []
     for index, row in enumerate(ordered):
@@ -290,7 +290,7 @@ def _solve_schedule(
         if not row.schedule_nodes:
             if row.duration_ms > policy.deadline_ms:
                 model.add(selected == 0)
-        intervals: dict[str, cp_model.IntervalVar] = {}
+        intervals = {}
         variables[row.candidate_id] = {}
         for node in row.schedule_nodes:
             start = model.new_int_var(0, policy.deadline_ms, f"s_{index}_{node.node_id}")
