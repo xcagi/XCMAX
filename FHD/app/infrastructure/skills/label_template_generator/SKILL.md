@@ -62,15 +62,15 @@ result = skill.execute(
     class_name="MyLabelGenerator",
     output_file="my_label_generator.py",
     enable_ocr=True,
-    verbose=True
+    verbose=True,
 )
 
-if result['success']:
+if result["success"]:
     print(f"Generated code: {len(result['code'])} characters")
-    
+
     # View extracted fields
-    if result.get('ocr_result') and result['ocr_result'].get('fields'):
-        for field in result['ocr_result']['fields']:
+    if result.get("ocr_result") and result["ocr_result"].get("fields"):
+        for field in result["ocr_result"]["fields"]:
             print(f"  {field['label']}: {field['value']} (type: {field['type']})")
 ```
 
@@ -111,20 +111,15 @@ self.fields = {
         "label": "品名",
         "default_value": "XX 运动鞋",
         "type": "fixed_label",
-        "editable": True
+        "editable": True,
     },
-    "color": {
-        "label": "颜色",
-        "default_value": "白色",
-        "type": "fixed_label",
-        "editable": True
-    },
+    "color": {"label": "颜色", "default_value": "白色", "type": "fixed_label", "editable": True},
     "item_number": {
         "label": "货号",
         "default_value": "1635",
         "type": "fixed_label",
-        "editable": True
-    }
+        "editable": True,
+    },
 }
 ```
 
@@ -143,7 +138,7 @@ data = {
     "standard": "QB/T4331-2013",
     "price": "199",
     # Barcode options:
-    "auto_barcode": True  # Auto-generate from item_number + code_segment
+    "auto_barcode": True,  # Auto-generate from item_number + code_segment
     # OR use custom barcode data:
     # "barcode_data": "163500001"
 }
@@ -166,7 +161,7 @@ The generated code supports multiple ways to provide barcode data:
    data = {
        "item_number": "1635",
        "code_segment": "00001",
-       "auto_barcode": True  # Generates "163500001"
+       "auto_barcode": True,  # Generates "163500001"
    }
    ```
 
@@ -174,7 +169,7 @@ The generated code supports multiple ways to provide barcode data:
    ```python
    data = {
        "barcode_data": "163500001",  # Direct barcode value
-       "barcode_type": "code128"     # Optional: specify type
+       "barcode_type": "code128",  # Optional: specify type
    }
    ```
 
@@ -182,7 +177,7 @@ The generated code supports multiple ways to provide barcode data:
    ```python
    data = {
        "barcode_data": "123456789012",  # 12 digits for EAN-13
-       "auto_barcode": False
+       "auto_barcode": False,
    }
    ```
 

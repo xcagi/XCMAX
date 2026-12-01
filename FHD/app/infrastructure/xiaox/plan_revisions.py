@@ -8,7 +8,6 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.application.agent_runtime.verification_budget import budget_exceeded_payload
 from app.application.agent_orchestrator.plan_revision import PlanRevision, PlanRevisionError
 from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
 from app.application.agent_orchestrator.redecomposition import (
@@ -26,6 +25,7 @@ from app.application.agent_orchestrator.strategy_candidates import (
 )
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.tool_spec import validate_tool_call
+from app.application.agent_runtime.verification_budget import budget_exceeded_payload
 from app.application.workflow.workflow_types import plan_from_dict
 from app.infrastructure.xiaox.binding import XiaoxBindingError, canonical_digest
 

@@ -1075,7 +1075,6 @@ class SQLAlchemyAgentRunRepository:
         allow_plan_revision: bool = False,
     ) -> None:
         """Lock then persist in the caller's transaction, preserving concurrent receipts."""
-        from app.application.agent_runtime.verification_budget import fence_time_observations
         from app.application.agent_orchestrator.business_harness import (
             ensure_terminal_business_result,
         )
@@ -1084,6 +1083,7 @@ class SQLAlchemyAgentRunRepository:
             preserve_subtask_contract,
             publish_subtask_revision,
         )
+        from app.application.agent_runtime.verification_budget import fence_time_observations
         from app.db.models.agent import AgentRunRecord
 
         if db.get(AgentRunRecord, run.run_id) is None:

@@ -1,5 +1,5 @@
 {
-  "lines": 2932977,
+  "lines": 2932984,
   "updated": "2026-12-01",
-  "note": "refactor(runtime): split time budget to verification_budget, fix credential-guard in README"
+  "note": "fix(ci): restore verification_budget re-exports and format tests on #3809"
 }

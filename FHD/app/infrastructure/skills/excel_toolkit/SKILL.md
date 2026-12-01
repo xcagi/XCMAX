@@ -15,46 +15,48 @@ Excel文件综合查看工具，支持分析文件结构、内容、合并单元
 import openpyxl
 from openpyxl import load_workbook
 
-wb = load_workbook(r'文件路径.xlsx')
+wb = load_workbook(r"文件路径.xlsx")
 
 for sheet_name in wb.sheetnames:
     ws = wb[sheet_name]
-    print(f'=== Sheet: {sheet_name} ===')
-    print(f'Dimensions: {ws.dimensions}')
-    print(f'Max row: {ws.max_row}, Max col: {ws.max_column}')
+    print(f"=== Sheet: {sheet_name} ===")
+    print(f"Dimensions: {ws.dimensions}")
+    print(f"Max row: {ws.max_row}, Max col: {ws.max_column}")
     print()
 
     for row in ws.iter_rows(min_row=1, max_row=ws.max_row):
         for cell in row:
             if cell.value is not None:
-                print(f'{cell.coordinate}: {repr(cell.value)}')
+                print(f"{cell.coordinate}: {repr(cell.value)}")
     print()
 ```
 
 ### 获取合并单元格信息
 
 ```python
-wb = load_workbook(r'文件路径.xlsx')
+wb = load_workbook(r"文件路径.xlsx")
 ws = wb.active
 
-print('=== 合并单元格 ===')
+print("=== 合并单元格 ===")
 for merge in ws.merged_cells.ranges:
-    print(f'合并范围: {merge} - 起始单元格: {merge.min_row},{merge.min_col}')
+    print(f"合并范围: {merge} - 起始单元格: {merge.min_row},{merge.min_col}")
 ```
 
 ### 获取单元格样式信息
 
 ```python
-wb = load_workbook(r'文件路径.xlsx')
+wb = load_workbook(r"文件路径.xlsx")
 ws = wb.active
 
 for row in ws.iter_rows(min_row=1, max_row=min(10, ws.max_row)):
     for cell in row:
         if cell.value is not None:
-            print(f'{cell.coordinate}: value={repr(cell.value)}, '
-                  f'font={cell.font.name}, size={cell.font.size}, '
-                  f'bold={cell.font.bold}, '
-                  f'align={cell.alignment.horizontal}')
+            print(
+                f"{cell.coordinate}: value={repr(cell.value)}, "
+                f"font={cell.font.name}, size={cell.font.size}, "
+                f"bold={cell.font.bold}, "
+                f"align={cell.alignment.horizontal}"
+            )
 ```
 
 ## 功能列表

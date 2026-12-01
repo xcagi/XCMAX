@@ -790,11 +790,6 @@ def test_unchanged_time_checks_preserve_the_complete_sql_snapshot(
 def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request, changed_record
 ):
-    from app.application.agent_runtime.verification_budget import (
-        finish_child_time,
-        record_runtime_time,
-        time_budget_write,
-    )
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -802,6 +797,11 @@ def test_unchanged_time_fold_rechecks_concurrent_child_and_parent_facts(
         SQLAlchemyTaskExecutionRepository,
     )
     from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from app.application.agent_runtime.verification_budget import (
+        finish_child_time,
+        record_runtime_time,
+        time_budget_write,
+    )
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from tests.test_application.test_task_dispatcher import (
         _admit_deferred_timed_child,

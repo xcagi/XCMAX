@@ -371,13 +371,13 @@ def test_original_time_budget_survives_revisions_restart_and_new_child(
 ):
     from datetime import datetime
 
-    from app.application.agent_runtime.verification_budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-    )
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_runtime.verification_budget import (
+        record_runtime_time,
+        runtime_time_remaining,
     )
 
     clock = _controlled_runtime_clock(monkeypatch)

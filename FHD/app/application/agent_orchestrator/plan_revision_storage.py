@@ -465,8 +465,10 @@ def validate_revision_parent(
     import math
     import time
 
-    from app.application.agent_runtime.verification_budget import budget_exceeded_payload
-    from app.application.agent_runtime.verification_budget import verification_reserve
+    from app.application.agent_runtime.verification_budget import (
+        budget_exceeded_payload,
+        verification_reserve,
+    )
     from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
 
     if (parent is None) != (parent_previous is None):

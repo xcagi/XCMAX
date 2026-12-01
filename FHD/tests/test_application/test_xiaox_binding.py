@@ -843,8 +843,10 @@ def test_guarded_publication_rolls_back_after_sql_cas_write(trusted_actor, monke
 
 def _binding_with_observed_time(actor, *, legacy=False):
     """Use the original host callbacks; these records contain no business verdict."""
-    from app.application.agent_runtime.verification_budget import record_runtime_time
-    from app.application.agent_runtime.verification_budget import initialize_verification_budget
+    from app.application.agent_runtime.verification_budget import (
+        initialize_verification_budget,
+        record_runtime_time,
+    )
 
     store, run, grant = make_binding(
         actor, runtime_config={} if legacy else {"max_active_seconds": 40.0}

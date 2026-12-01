@@ -128,6 +128,22 @@ from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from app.domain.task_lifecycle.budget import (
+    AI_COST_BUDGET_KEYS as AI_COST_BUDGET_KEYS,
+)
+from app.domain.task_lifecycle.budget import (
+    apply_ai_budget_metadata as apply_ai_budget_metadata,
+)
+from app.domain.task_lifecycle.budget import (
+    budget_exceeded_payload as budget_exceeded_payload,
+)
+from app.domain.task_lifecycle.budget import (
+    extract_ai_cost_budget_units as extract_ai_cost_budget_units,
+)
+from app.domain.task_lifecycle.budget import (
+    refresh_ai_budget_metadata as refresh_ai_budget_metadata,
+)
+
 if TYPE_CHECKING:
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
 
