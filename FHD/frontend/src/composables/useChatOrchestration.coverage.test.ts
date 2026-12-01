@@ -1795,5 +1795,42 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
 
     reconcileTurnMock.mockRejectedValueOnce(new Error('network'))
     expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '核对失败，请稍后重试。' })
+
+    const recallMock = vi.mocked(chatApi.recallMessage)
+    api.messages.value = [{
+      role: 'user',
+      time: '',
+      content: '已保存消息',
+      id: 42,
+      persistence: { status: 'saved', messageId: 42 },
+    } as never]
+    recallMock.mockResolvedValueOnce({ success: false, message: '撤回失败' })
+    expect(await api.recallUserMessage(0)).toEqual({ ok: false, text: '已保存消息', message: '撤回失败' })
+
+    recallMock.mockResolvedValueOnce({ success: true, rolled_back: true })
+    expect(await api.recallUserMessage(0)).toEqual({
+      ok: true,
+      text: '已保存消息',
+      message: '已撤回相关业务操作。',
+    })
+
+    api.messages.value = [{
+      role: 'user',
+      time: '',
+      content: '已保存消息2',
+      id: 43,
+      persistence: { status: 'saved', messageId: 43 },
+    } as never]
+    recallMock.mockRejectedValueOnce(new Error('network'))
+    expect(await api.recallUserMessage(0)).toEqual({
+      ok: false,
+      text: '已保存消息2',
+      message: '撤回结果未确认，请先核对对话和业务记录。',
+    })
+
+    await api.syncSessionMessages({ required: true })
+    api.isLoading.value = true
+    await expect(api.syncSessionMessages({ required: true })).rejects.toThrow('当前会话正在处理，请稍后重试')
+    api.isLoading.value = false
   })
 })
