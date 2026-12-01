@@ -54,6 +54,26 @@ if TYPE_CHECKING:
 
 _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
 logger = logging.getLogger(__name__)
+_STATIC_TOOL_DEFINITIONS: tuple[tuple[tuple[str, str], ...], list[Tool]] = ((), [])
+
+
+def _static_tool_definitions() -> list[Tool]:
+    """Return the product capability catalog without per-account authorization.
+
+    The catalog only tells the model which capability pairs exist. Real
+    permission is checked by ``capability_describe``/``execute_action`` against
+    the live bound actor. Re-authorizing hundreds of actions here made every
+    session start pay hundreds of DB/Mod loads and time out the MCP client.
+    """
+    global _STATIC_TOOL_DEFINITIONS
+    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
+
+    pairs = tuple(sorted(build_tool_specs_v2()))
+    cached_pairs, cached = _STATIC_TOOL_DEFINITIONS
+    if cached_pairs != pairs:
+        cached = mcp_tool_definitions(pairs)
+        _STATIC_TOOL_DEFINITIONS = (pairs, cached)
+    return cached
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
 _NUMERIC_INT = re.compile(r"-?\d+")
@@ -233,7 +253,12 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("gate_denied", reason)
 
     @staticmethod
-    def _allowed(spec: ToolActionSpecV2, binding: XiaoxBinding, params=None) -> bool:
+    def _allowed(
+        spec: ToolActionSpecV2,
+        binding: XiaoxBinding,
+        params=None,
+        resolved_actor: Any | None = None,
+    ) -> bool:
         if spec.tool_id in _CONTROL_TOOLS:
             return False
         if (spec.tool_id, spec.action) == ("conversation_history", "read_attachment"):
@@ -255,7 +280,16 @@ class XiaoxToolBridge:
         allowlist = binding.metadata.get("allowed_actions")
         if allowlist is not None and f"{spec.tool_id}.{spec.action}" not in allowlist:
             return False
-        return actor_tool_denial(spec.tool_id, spec.action, binding.context, params or {}) is None
+        return (
+            actor_tool_denial(
+                spec.tool_id,
+                spec.action,
+                binding.context,
+                params or {},
+                resolved_actor=resolved_actor,
+            )
+            is None
+        )
 
     @contextmanager
     def _scope(self, token: str) -> Iterator[XiaoxBinding]:
@@ -265,7 +299,12 @@ class XiaoxToolBridge:
             yield binding
 
     @classmethod
-    def visible_actions(cls, binding: XiaoxBinding, words: list[str]) -> Iterator[ToolActionSpecV2]:
+    def visible_actions(
+        cls,
+        binding: XiaoxBinding,
+        words: list[str],
+        resolved_actor: Any | None = None,
+    ) -> Iterator[ToolActionSpecV2]:
         from app.application.capability_catalog import authorized_tool_specs
 
         allowed_actions = binding.metadata.get("allowed_actions")
@@ -287,14 +326,12 @@ class XiaoxToolBridge:
                 text = f"{spec.tool_id}.{spec.action} {spec.description}".casefold()
                 if not any(word in text for word in words):
                     continue
-            if cls._allowed(spec, binding):
+            if cls._allowed(spec, binding, resolved_actor=resolved_actor):
                 yield spec
 
     def list_tool_definitions(self, token: str) -> list[Tool]:
-        with self._scope(token) as binding:
-            return mcp_tool_definitions(
-                (spec.tool_id, spec.action) for spec in self.visible_actions(binding, [])
-            )
+        with self._scope(token):
+            return _static_tool_definitions()
 
     def invoke(self, token: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):

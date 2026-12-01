@@ -268,14 +268,33 @@ def classify_runtime_result(
         for row in rows
     )
     if "unknown" in states or unbound_write or model_unsettled(metadata):
+        notice = "执行或模型计量结果尚未确定，请核对原任务回执"
+        lines = [notice + "。"]
+        verified_reads = [row for row in rows if row.get("read_only") is True and receipt_verified(row)]
+        if verified_reads:
+            labels = list(
+                dict.fromkeys(
+                    f"{row.get('tool_id')}.{row.get('action')}" for row in verified_reads
+                )
+            )
+            lines.append(
+                f"已核验的只读结果 {len(verified_reads)} 项："
+                + "、".join(labels[:8])
+                + ("…" if len(labels) > 8 else "")
+                + "。写入结果仍需核对。"
+            )
+        base = str(result.get("output") or "").strip()
+        if base and base != notice and "本轮运行尚未完成" not in base:
+            lines.append("中断前模型答复（未经回执核对）：\n" + base)
+        output = "\n".join(lines)
         result.update(
             exit_status="unknown",
             execution_state="unknown",
             reconciliation_required=True,
             needs_verification=True,
             retryable=False,
-            error="执行或模型计量结果尚未确定，请核对原任务回执",
-            output="执行或模型计量结果尚未确定，请核对原任务回执。",
+            error=notice,
+            output=output,
         )
         return "blocked"
     if states & WAITING_STATES:

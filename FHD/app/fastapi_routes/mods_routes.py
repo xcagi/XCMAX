@@ -216,8 +216,12 @@ def _register_mods_endpoints(router) -> None:
             }
 
     @router.get("/routes")
-    async def list_routes(request: Request):
-        """Get mod routes for frontend registration"""
+    def list_routes(request: Request):
+        """Get mod routes for frontend registration.
+
+        同步路由：mod 目录扫描与后端 import 是阻塞 IO，交给 FastAPI 线程池，
+        否则一次路由查询就会卡住整个事件循环（连带 health 检查被判无响应）。
+        """
         try:
             from app.infrastructure.mods.mod_manager import get_mod_manager
 
