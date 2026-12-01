@@ -735,3 +735,63 @@ def read_action_artifact(file_path: str, context: dict[str, Any]) -> tuple[bytes
     if artifact is None or artifact.get("uri") != file_path:
         raise PermissionError("产物引用与原动作回执不一致")
     return read_verified_run_file(match[1], artifact), artifact_path(match[1], match[2]).suffix
+
+
+def _tenant_of(run: Any) -> str:
+    context = run.metadata.get("runtime_context")
+    context = context if isinstance(context, dict) else {}
+    return str(context.get("tenant_id") or "")
+
+
+def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
+    """Expose child business outputs on the parent run so task results can be opened."""
+    import copy
+
+    if not child_run_id:
+        return
+    parent = store.repository.get(run_id)
+    child = store.repository.get(child_run_id)
+    if parent is None or child is None:
+        return
+    if child.user_id != parent.user_id or _tenant_of(child) != _tenant_of(parent):
+        return
+    known = {(artifact.artifact_id, artifact.uri) for artifact in parent.artifacts}
+    pending = [
+        artifact
+        for artifact in child.artifacts
+        if (artifact.artifact_id, artifact.uri) not in known
+    ]
+    if not pending:
+        return
+
+    def attach(run: Any, metadata: dict[str, Any]) -> None:
+        current = {(artifact.artifact_id, artifact.uri) for artifact in run.artifacts}
+        for artifact in pending:
+            if (artifact.artifact_id, artifact.uri) in current:
+                continue
+            copied = copy.deepcopy(artifact)
+            copied.metadata = {**copied.metadata, "skip_dataset_ingest": True}
+            run.artifacts.append(copied)
+            current.add((copied.artifact_id, copied.uri))
+        run.metadata["artifact_count"] = len(run.artifacts)
+
+    store.update(run_id, attach)
+
+
+def tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if name != "execute_action":
+        return result
+    # Compare business facts, not fresh child/call IDs or accounting timestamps.
+    # Preserve the entire tool output: changing business data is real progress.
+    return {
+        **{
+            key: result.get(key)
+            for key in ("success", "verified", "status", "execution", "error_code", "artifacts")
+        },
+        "tool_calls": [
+            {key: row.get(key) for key in ("tool_id", "action", "params", "output", "status")}
+            for row in result.get("tool_calls") or []
+        ],
+    }
+
+

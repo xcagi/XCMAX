@@ -94,29 +94,6 @@ class XiaoxBindingError(ValueError):
         self.code = code
 
 
-def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
-    if name != "execute_action":
-        return result
-    # Compare business facts, not fresh child/call IDs or accounting timestamps.
-    # Preserve the entire tool output: changing business data is real progress.
-    return {
-        **{
-            key: result.get(key)
-            for key in ("success", "verified", "status", "execution", "error_code", "artifacts")
-        },
-        "tool_calls": [
-            {key: row.get(key) for key in ("tool_id", "action", "params", "output", "status")}
-            for row in result.get("tool_calls") or []
-        ],
-    }
-
-
-def _tenant_of(run: AgentRun) -> str:
-    context = run.metadata.get("runtime_context")
-    context = context if isinstance(context, dict) else {}
-    return str(context.get("tenant_id") or "")
-
-
 def _identity(run: AgentRun) -> str:
     context = run.metadata.get("runtime_context") or {}
     identity = {"owner": run.user_id, **{k: context.get(k) for k in _IDENTITY_FIELDS}}
@@ -498,7 +475,9 @@ class XiaoxBindingStore:
             or result.get("needs_user_input")
             or result.get("status") in {"claimed", "running", "waiting_user", "waiting_approval"}
         )
-        observation = _tool_observation(name, result)
+        from app.infrastructure.xiaox.receipts import tool_observation
+
+        observation = tool_observation(name, result)
         outcome = canonical_digest([name, observation])
         record = build_observation_record(name, arguments, result, observation)
 
@@ -518,7 +497,7 @@ class XiaoxBindingStore:
                 call = (metadata.get("calls") or {}).get(arguments.get("call_id")) or {}
                 key = str(call.get("child_task_id") or result.get("task_id") or "")
                 observations = metadata.setdefault("tool_receipt_observations", {})
-                receipt_digest = canonical_digest(_tool_observation("execute_action", result))
+                receipt_digest = canonical_digest(tool_observation("execute_action", result))
                 if key and observations.get(key) != receipt_digest:
                     observations[key] = receipt_digest
                     history = []
@@ -826,40 +805,10 @@ class XiaoxBindingStore:
         binding = self.update(run_id, record)
         receipt_state = str((receipt or {}).get("status") or "")
         if receipt_state == "completed":
-            self._sync_child_artifacts(run_id, binding.metadata["calls"][call_id]["child_run_id"])
+            from app.infrastructure.xiaox.receipts import sync_child_artifacts
+
+            sync_child_artifacts(self, run_id, binding.metadata["calls"][call_id]["child_run_id"])
         return binding
-
-    def _sync_child_artifacts(self, run_id: str, child_run_id: str) -> None:
-        """Expose child business outputs on the parent run so task results can be opened."""
-        if not child_run_id:
-            return
-        parent = self.repository.get(run_id)
-        child = self.repository.get(child_run_id)
-        if parent is None or child is None:
-            return
-        if child.user_id != parent.user_id or _tenant_of(child) != _tenant_of(parent):
-            return
-        known = {(artifact.artifact_id, artifact.uri) for artifact in parent.artifacts}
-        pending = [
-            artifact
-            for artifact in child.artifacts
-            if (artifact.artifact_id, artifact.uri) not in known
-        ]
-        if not pending:
-            return
-
-        def attach(run: AgentRun, metadata: dict[str, Any]) -> None:
-            current = {(artifact.artifact_id, artifact.uri) for artifact in run.artifacts}
-            for artifact in pending:
-                if (artifact.artifact_id, artifact.uri) in current:
-                    continue
-                copied = copy.deepcopy(artifact)
-                copied.metadata = {**copied.metadata, "skip_dataset_ingest": True}
-                run.artifacts.append(copied)
-                current.add((copied.artifact_id, copied.uri))
-            run.metadata["artifact_count"] = len(run.artifacts)
-
-        self.update(run_id, attach)
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:
         from app.infrastructure.xiaox.receipts import read_call_receipt
