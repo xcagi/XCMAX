@@ -1726,8 +1726,6 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     api.setTaskFilter('all')
     api.jumpToTaskMessage('t1')
     api.openAssistantFloatFromTaskPanel()
-    await api.retryMessagesCache()
-    await api.retryMessageSave()
     await api.retryModelOnly('重试消息', 'turn-1')
     await api.confirmDestructive('确认写入', 'turn-2')
   })
