@@ -16,6 +16,7 @@ from app.neuro_bus.routing.policy_nn import (
     save_policy_state_dict,
 )
 from app.neuro_bus.routing.policy_paths import resolve_policy_file, writable_policies_dir
+from app.neuro_bus.routing.recovery_evaluation import evaluate_recovery_strategy
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,10 @@ class OnlineLearner:
         self._window: deque[tuple[list[float], int, float, bool, bool]] = deque(maxlen=window_size)
         self._explore_count = 0
         self._total_count = 0
+
+    # Recovery advice uses the same pure scorer without importing this optional
+    # Torch learner or changing its active routing policy on the execution path.
+    evaluate_recovery_strategy = staticmethod(evaluate_recovery_strategy)
 
     def should_explore(self) -> bool:
         """ε-greedy: 以 epsilon 概率探索。"""

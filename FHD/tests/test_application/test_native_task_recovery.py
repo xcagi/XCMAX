@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +34,16 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, plan_to_dict
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_recovery_strategy_evaluation import (
+    _inject_sql_snapshot,
+    _pending_adoption,
+)
+from tests.test_application.test_recovery_strategy_evaluation import (
+    recovery_facts as recovery_facts,
+)
+from tests.test_application.test_tool_execution_deadline import (
+    isolated_circuit_state as isolated_circuit_state,
+)
 
 
 class _ExitingCheckpointExecutor(AgentToolExecutor):
@@ -703,3 +714,257 @@ os._exit(23)
     )
     assert calls == [(step.step_id, task_execution_context(run, step)["idempotency_key"])]
     assert queue.get(run.run_id).execution_count == 2
+
+
+def _business_rows(facts, run):
+    with sqlite3.connect(facts.databases[run.run_id]) as db:
+        return db.execute("SELECT id, name FROM effects ORDER BY id").fetchall()
+
+
+def _business_snapshot(facts, runs):
+    snapshots = {}
+    for run in runs:
+        original = facts.repository.get(run.run_id).to_dict()
+        original.pop("updated_at", None)
+        for key in ("recovery_learning", "verification_recovery", "verification_queue_state"):
+            original["metadata"].pop(key, None)
+        original["events"] = [
+            event
+            for event in original["events"]
+            if event["event_type"]
+            not in {"recovery.strategy_promoted", "recovery.strategy_withdrawn"}
+        ]
+        rows = _business_rows(facts, run) if run.run_id in facts.databases else None
+        snapshots[run.run_id] = (original, rows)
+    return snapshots
+
+
+def _restart_outcomes(facts):
+    dispatcher = task_dispatcher.AgentTaskDispatcher(
+        run_repository=facts.reopen(),
+        execution_repository=SQLAlchemyTaskExecutionRepository(session_factory=facts.factory),
+        max_workers=1,
+    )
+    try:
+        dispatcher._recover_outcomes()
+        assert dispatcher._outcome_worker is not None
+        dispatcher._outcome_worker.join(timeout=10)
+        assert not dispatcher._outcome_worker.is_alive()
+    finally:
+        dispatcher.stop(timeout=5)
+
+
+def _adopted_outcome(facts, source, outcome, monkeypatch):
+    from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
+    from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+
+    repo = facts.repository
+    previous = facts.make(parent="adopted-after-restart", outcome="baseline")
+    run = _pending_adoption(facts, source, previous)
+    assert len([e for e in run.events if e.event_type == "recovery.strategy_adopted"]) == 1
+    run.status = "running"
+    _inject_sql_snapshot(facts, run)
+    runtime = facts.runtimes[run.run_id]
+    runner = runtime.runner
+    runner.repository = repo
+    runner.dependencies = facts.runtimes[source.run_id].runner.dependencies
+    inspect, write = run.steps[-2:]
+    pending = outcome in {"known_pending", "unbound_marker"}
+
+    class LostExecution(BaseException):
+        pass
+
+    def execute(step, *, runtime_context):
+        if step.action == "inspect":
+            return {"success": True, "count": len(_business_rows(facts, run))}
+        if outcome == "queue_unknown":
+            raise LostExecution
+        if pending:
+            return {"success": True, "status": "accepted", "operation_id": "original-pending-write"}
+        if outcome == "failed":
+            return copy.deepcopy(previous.tool_calls[0].output)
+        runtime.dispatch_write(step, runtime_context=runtime_context)
+        return {
+            "success": False,
+            "outcome": "unknown",
+            "execution": {"outcome": "unknown", "effect": "unknown"},
+        }
+
+    def readback(**kwargs):
+        if not pending or kwargs["step"].action == "inspect":
+            return runtime.readback(**kwargs)
+        count = len(_business_rows(facts, run))
+        assert count == 0
+        return {
+            "status": "inconclusive",
+            "code": "operation_pending",
+            "checks": [
+                {
+                    "check_id": "row",
+                    "status": "unavailable",
+                    "source": "separate_database_connection",
+                    "evidence": {"count": count},
+                }
+            ],
+        }
+
+    runner.executor = SimpleNamespace(execute=execute)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        readback,
+    )
+    queue, claim = None, None
+    if pending or outcome == "queue_unknown":
+        queue = SQLAlchemyTaskExecutionRepository(session_factory=facts.factory)
+        queue.enqueue(run, requested_by=run.user_id)
+        claim = queue.claim("original-adopted-worker", lease_seconds=60, run_id=run.run_id)
+        assert claim is not None
+        runner.repository = ClaimedRunRepository(repo, claim, claim.lease_owner)
+    outputs = {}
+
+    def invoke(step):
+        runner.execute_step(run, step, runtime_context=runtime.context, node_outputs=outputs)
+
+    with ExitStack() as scope:
+        if claim:
+            scope.enter_context(worker_claim_scope(repo, claim, claim.lease_owner))
+            token = task_dispatcher._open_effect.set(
+                (queue, run.run_id, claim.lease_owner, claim.execution_count)
+            )
+            scope.callback(task_dispatcher._open_effect.reset, token)
+        invoke(inspect)
+        if claim:
+            assert queue.mark_open_effect(
+                run.run_id,
+                write.step_id,
+                owner_id=claim.lease_owner,
+                execution_count=claim.execution_count,
+            )
+        if outcome == "queue_unknown":
+            with pytest.raises(LostExecution):
+                invoke(write)
+        else:
+            invoke(write)
+        if outcome == "unbound_marker":
+            assert queue.mark_open_effect(
+                run.run_id,
+                "unbound-original-effect",
+                owner_id=claim.lease_owner,
+                execution_count=claim.execution_count,
+            )
+    if queue:
+        unchanged = repo.get(run.run_id).to_dict()
+        if outcome == "queue_unknown":
+            assert unchanged["status"] == unchanged["tool_calls"][-1]["status"] == "running"
+            _restart_outcomes(facts)
+            assert (
+                repo.get(source.run_id).metadata["recovery_learning"]["evaluation"]["status"]
+                == "active"
+            )
+            assert repo.get(run.run_id).to_dict() == unchanged
+            expired = (
+                datetime.fromisoformat(claim.lease_expires_at) + timedelta(seconds=1)
+            ).isoformat()
+            assert (
+                queue.claim("replacement-worker", lease_seconds=60, now=expired, run_id=run.run_id)
+                is None
+            )
+        else:
+            queue.finish(
+                run.run_id,
+                claim.lease_owner,
+                "unknown",
+                execution_count=claim.execution_count,
+                error_code="needs_verification",
+            )
+        stopped = queue.get(run.run_id)
+        assert stopped.state == "unknown"
+        assert stopped.last_error_code == "needs_verification"
+        assert stopped.lease_owner == stopped.lease_expires_at == ""
+        assert repo.get(run.run_id).to_dict() == unchanged
+    else:
+        assert repo.get(run.run_id).tool_calls[-1].status == "failed"
+    assert _business_rows(facts, run) == ([(1, "A")] if outcome == "unknown" else [])
+    return run, queue
+
+
+@pytest.mark.parametrize(
+    "outcome", ["failed", "unknown", "queue_unknown", "known_pending", "unbound_marker"]
+)
+def test_dispatcher_restart_reconciles_original_recovery_advice(
+    recovery_facts, monkeypatch, isolated_circuit_state, outcome
+):
+    facts = recovery_facts
+    repo = facts.repository
+    sources = [facts.make(parent=f"finished-before-crash-{index}") for index in range(3)]
+    assert all("recovery_learning" not in repo.get(run.run_id).metadata for run in sources)
+    business_before = _business_snapshot(facts, sources)
+    _restart_outcomes(facts)
+    stored = [repo.get(run.run_id) for run in sources]
+    promoted = [
+        run
+        for run in stored
+        if any(event.event_type == "recovery.strategy_promoted" for event in run.events)
+    ]
+    assert len(promoted) == 1
+    source = promoted[0]
+    evaluation = source.metadata["recovery_learning"]["evaluation"]
+    assert evaluation["status"] == "active" and evaluation["advisory_only"] is True
+    assert _business_snapshot(facts, sources) == business_before
+    adopted, queue = _adopted_outcome(facts, source, outcome, monkeypatch)
+    watched = [*sources, adopted]
+    before_recovery = _business_snapshot(facts, watched)
+
+    def queue_snapshot():
+        if queue:
+            return queue.get(adopted.run_id).to_dict(), queue.lifecycle(adopted.run_id)["effects"]
+
+    queue_before = queue_snapshot()
+    expected = "active" if outcome == "known_pending" else "withdrawn"
+    for _ in range(2):
+        _restart_outcomes(facts)
+        restored = repo.get(source.run_id)
+        assert restored.metadata["recovery_learning"]["evaluation"]["status"] == expected
+        events = [event.event_type for event in restored.events]
+        assert events.count("recovery.strategy_promoted") == 1
+        assert events.count("recovery.strategy_withdrawn") == (expected == "withdrawn")
+        assert _business_snapshot(facts, watched) == before_recovery
+        assert queue_snapshot() == queue_before
+
+
+def test_learning_scan_stops_without_starving_old_sql_samples(
+    recovery_facts, isolated_circuit_state
+):
+    from app.application.agent_orchestrator.recovery_learning import reconcile_recovery_learning
+
+    facts = recovery_facts
+    unrelated = [
+        facts.repository.save(AgentRun(user_id="9", message=f"unrelated archived row {index}"))
+        for index in range(25)
+    ]
+    sources = [facts.make(parent=f"later-independent-{index}") for index in range(3)]
+    before = _business_snapshot(facts, [*unrelated, *sources])
+    cursor = {}
+
+    def scan(stopped=False):
+        return reconcile_recovery_learning(
+            repository=facts.reopen(), stopped=lambda: stopped, cursor=cursor, limit=10
+        )
+
+    assert scan(stopped=True) == 0 and cursor == {}
+    assert _business_snapshot(facts, [*unrelated, *sources]) == before
+    assert scan() == 0 and cursor
+    paused = dict(cursor)
+    assert scan(stopped=True) == 0 and cursor == paused
+    for _ in range(6):
+        scan()
+        promotions = [
+            event
+            for run in sources
+            for event in facts.repository.get(run.run_id).events
+            if event.event_type == "recovery.strategy_promoted"
+        ]
+        if promotions:
+            break
+    assert len(promotions) == 1
+    assert _business_snapshot(facts, [*unrelated, *sources]) == before

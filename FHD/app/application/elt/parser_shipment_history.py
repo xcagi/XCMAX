@@ -613,6 +613,11 @@ def parse_quote_rows(
         name = clean_cell_text(
             values[mapping["name"] - 1] if len(values) >= mapping["name"] else ""
         )
+        model_number = (
+            clean_cell_text(values[mapping["model_number"] - 1])
+            if "model_number" in mapping and len(values) >= mapping["model_number"]
+            else ""
+        )
         specification = _number(
             values[mapping["specification"] - 1] if len(values) >= mapping["specification"] else ""
         )
@@ -625,6 +630,7 @@ def parse_quote_rows(
                 row_number=row_number,
                 values={
                     "customer_name": customer_name,
+                    **({"model_number": model_number} if model_number else {}),
                     "name": name,
                     "specification": specification,
                     "price": price,

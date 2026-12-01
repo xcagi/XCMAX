@@ -48,7 +48,7 @@
 
 任务复用现有 `AgentTask → AgentRun → AgentStep`、LangGraph 检查点、SQLAlchemy 仓储、审批工作台和聊天轮次回执。`create_unified_task` 与注册能力共用 `publish_task_run`；旧 `start_run_from_plan` 也先原子登记原 run，再由唯一创建者执行。相同键和内容读取原回执，参数、动作或授权范围改变则拒绝复用。显式续接仍可生成下一 attempt，子任务不能抢占父任务的活动 run。具体开源版本、许可和参考协议见 [README](../../README.md#许可证与安全)。
 
-状态按语义投影，保留等待原因：`accepted/queued/running/retrying` 表示已受理或进行中；`waiting_approval/waiting_input/waiting_auth/paused/blocked` 表示尚未完成；`unknown` 表示结果待核对。只有权威完成回执才能展示成功，外层 `success=true` 不能覆盖内层未完成或未知结果。确认的 `completed/failed/cancelled` 不受迟到状态覆盖。失去租约、回执丢失或副作用未核对不能通过重新提交“恢复”。
+状态类型与迁移规则归 `domain/task_lifecycle/machine.py`，AgentRun 与执行队列的内存/SQL 仓储都在持久化前校验。兼容词 `planning/retrying` 映射为当前 running 阶段，`waiting_user/completed` 映射为 `waiting_approval/succeeded`；业务子步骤与核验状态保持各自含义。已规划但未执行的任务保持 queued，审批、澄清和暂停恢复以原快照 CAS 保存合法等待或 queued，再由原执行入口保存 running。`waiting_approval/waiting_input/waiting_auth/paused/blocked` 保留等待原因；`unknown` 无须附带额外 metadata 也禁止普通保存重开。`succeeded/completed/failed/timed_out/cancelled/rejected` 的迟到写入不能改写已确认状态；安全失败续跑、过期执行检查点恢复及独立业务回执结算分别使用原验证事务，不是普通保存的放行开关。
 
 本次以代码和可重复回归核对以下缺口；这是入口与状态的审计范围，不是全仓业务域成熟度评分。
 
@@ -64,6 +64,8 @@
 | 同一 task 的并发创建和旧 plan 先查后写导致重复执行 | 现有 SQL 事务原子登记 task/run；败选者只读；失败整体回滚 | `test_agent_task_admission.py`：独立 session、真实副作用计数、普通/续接/子任务 |
 | 迟到保存抢占 active_run 或复活终态 | task 投影检查 attempt/run/version；持久补答与原任务续接须通过原快照 CAS，普通迟到保存不能替换新代或终态 | 同上及 `test_codex_goal_lifecycle.py`，内存与独立 SQLite 仓储 |
 | 失效 worker 写入副作用账本、过期租约把未知写入重试 | 认领、状态及副作用登记使用同一 owner/版本条件；未知写结果保留 `unknown` | `test_task_execution_repository.py`、`test_native_task_recovery.py` |
+| AgentRun 绕过状态图、业务投影改写终态、CAS 更换原 run/task 身份 | 保存及业务结果投影后核对共享迁移，保留已绑定任务；CAS 拒绝不落候选事件、输出或 task 投影；重试、重启与回执投影须复核原证据 | `test_agent_run_state_machine.py`、`test_agent_resume_state_machine.py`、`test_stale_run_reconciler.py`、`test_xiaox_control.py` |
+| 重复状态清空执行租约、重复失败再次入队或审批期限被延长 | 规范化别名后同态幂等返回；原 owner、attempt 和期限仍须有效，状态历史及副作用不变 | `test_task_execution_repository.py`、`test_task_dispatcher.py` |
 | paused/blocked/input 被压成失败或审批，接受回执被当完成 | 共用 `domain/task_lifecycle` 归一化与嵌套回执判定，等待态没有 finished_at | `test_task_dispatcher.py`、`test_task_lifecycle_acceptance.py` |
 | 注册能力绕开统一登记，重复模型调用创建新 run | 复用统一发布和可信 turn/call 身份；只有原子赢家调用原执行器 | `test_registered_capabilities.py` |
 | 员工写审批只有提示文本，没有可恢复原 run | 从现有工具契约准备计划，登记原 run 并绑定审批；不同 call 使用不同审批身份，旧审批先只读核验；gate 回执进入同一结果管道 | `test_employee_runtime_write_approval.py`、`test_codex_employee_entry.py` |
@@ -192,6 +194,29 @@ HTTP 入口为 `POST /api/enterprise/cognition`，请求体为 `{"action": "…"
 - 客来来配套 [供应方 PR #2](https://github.com/42433422/kellai/pull/2) 已合入供应方主干，本集成保留后续修复版本的 gitlink `d680714fae8917f692e261c67856e5d266cafb05`。本地供应方部署及真实渠道发送/送达尚未验收；历史无账号绑定须重新配对，默认范围仍只读。
 - 通用 MCP 适配不等于所有浏览器或 Para 特性已验收。只有已安装、已授权且有实际实现的动作可发现；没有独立核验器的写入不会因执行器自报成功而完成。
 - 本地自动回归不能代替同提交 CI、受保护主干审查、正式部署和真实账号/设备/供应方联调。T12 的交付关闭仍须这些回执，不能仅凭删除清单宣布完成。
+
+### 2.5 WG05 替代策略自主生成
+
+本增量接在原局部失败与计划修订链上。原 Codex 线程读取 `task_recovery_context`，按当前授权目录生成多个实质不同的图，通过 `propose_task_strategies` 登记及预审，再携带候选身份、原 Schema 摘要与选择依据调用原 `revise_task_plan`。批次、失败、选择、版本与结果均保存在原 AgentRun SQL 快照；原 dispatcher、LangGraph、工具执行器和独立核验器继续执行与判定结果。
+
+| 清单范围 | 当前实现与证据入口 | 不能由工程实现推定的结果 |
+|---|---|---|
+| A01–A06 上下文 | `strategy_proposals._snapshot` 绑定原目标、失败、已核验进展、能力、身份、权限、期限及预算上限；正常模型计费不使候选失效，真实余额在预审与切换时复核 | 历史回执只证明其记录的观察，不能声称所有外部环境已实时同步 |
+| B01–B06 候选生成 | 原运行时指令与严格 `StrategyCandidate` 合同记录方法、假设、风险、收益、替代图及证据；通过现有能力发现换工具、方法或粒度 | 多个 DTO 通过不证明真实模型产生足够多样、可行或最优的方案 |
+| C01–C06 有限搜索 | 原 SQL CAS 先占用批次，再预审；宽度受实际失败图与余额约束，累计轮次/候选/深度/无进展上限不随重启重置；父候选细化、等价图去重和拒绝记录可回查 | 宿主预审按批次串行执行，不宣称已验证独立并行模型搜索的效果 |
+| D01–D06 约束 | 复用 `prepare_plan_revision`、工具 Schema、DAG/引用、原目标覆盖、输出、效果类别、实时授权、员工身份、审批、父子预算及期限门禁；读取原 dispatcher/tool gate 当前容量 | 当前进程 slot 观察不是全局资源排程或预留；无命名资源容量证据时仍未知 |
+| E01–E06 评价 | `strategy_assessment` 分开记录目录成本下界、模型估计、已观测耗时、超时上限、风险、目标覆盖、证据与不确定性；质量投影关联选中候选和原版本 | 超时上限不是预计耗时，模型概率不是校准成功率，效益声明不是实测收益 |
+| F01–F06 预演 | `strategy_evidence` 重读同父任务已结清的原只读调用；原生 ELT 验证来源/预演清单且拒绝已有执行事实；签名工作簿 writer 在原件副本上做计划审查，不保存业务输出；切换前重读证据摘要 | `contract_checked_observation`、`independent_readback`、`preview_only` 分别保留；通用业务沙箱、未覆盖高风险动作及外部因果效果未获得证明 |
+| G01–G06 失败闭环 | 原失败与回执不可改写；过期/撤权/版本变化拒绝激活；中断批次以 CAS 终结为 stale，不清空计数；重放返回原结果，同一尝试不能更换选择来源；未知副作用保持核对 | 达到上限安全退出不等于任务成功；不得通过新任务身份绕过旧效果或预算 |
+| H01–H06 反馈验收 | 原事件记录登记、拒绝、失效、选择与切换；原 RunKnowledge 从 SQL 已提交事实观察恢复效果，按原父任务隔离训练与时间后置留出，复用 OnlineLearner 纯评估形成方法建议；采用随原修订提交，未知效果、缺失证据或效果退化撤回建议 | 正常回执入账到独立 QC 之间及严格绑定的回读等待不计成功或退化；只读结果不能冒充业务改善；建议不授予执行权，不替代真实模型、独立效果及发布验收 |
+
+候选记录默认五分钟有效；失效保留原记录，重新生成仍消耗原搜索额度。只有新增加的、独立核验的业务成果才解除无进展限制；文字改名、重复观察与模型自评不补充额度。登记和比较不创建业务审批，实际写入仍走原权限、审批、幂等及副作用核对。
+
+原父任务活动时间沿现有 SQL 快照累计：父线程与子任务执行区间取并集，审批和排队等待不打开执行区间；重拆、重启和同父新子任务共用原总额及独立核验预留。原租约心跳提供已观测时间，崩溃后未确认的尾段单独占额，不冒充实测时长或停止证明。缺少历史执行区间时保留原累计值并等待原事实对账，普通保存不能清空记录、替换已绑定子任务、增加总额或释放未知占额。
+
+开发交付复用原员工文件与 pytest 工具、原 SQL 调用和审批，冻结 Git 身份、原源码、测试及配置；同路径保留全部已核验写入回执，以最后有效版本作为当前成果。原生 pytest 只在审批后运行一次，其完整收集身份与 JUnit 由独立读回核对。原父目标核验在接受结果前再次读当前源码、Git 和 JUnit；任何必要目标未满足或证据改变，父任务都不能成功。客户、库存与工作簿同样继续原父核验入口；子任务已完成不代替父目标完成。
+
+验证入口为 `test_strategy_candidates.py`、`test_strategy_assessment.py`、`test_strategy_evidence.py`、`test_xiaox_strategy_candidates.py`，并复验原 `test_plan_revision*`、`test_redecomposition_decisions.py`、`test_recovery_strategy_evaluation.py` 及开发/工作簿/客户/父子续跑专项。原基线见 [PR #3826](https://github.com/xcagi/XCMAX/pull/3826)；后续增量分别绑定各集成 PR 的精确源码、正式 CI 与主线/部署身份，不能继承旧 head 的测试资格。真实模型、客户原件、至少 300 项独立留出场景及策略提升数据尚不能由这些合成输入测试替代；本表不记作 48/48 生产验收完成。
 
 ## 3. 工作流程（企业内部业务）
 

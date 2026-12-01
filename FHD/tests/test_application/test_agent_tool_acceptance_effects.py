@@ -547,7 +547,7 @@ def test_approval_reject_cancel_timeout_and_param_fingerprint(business, local_to
     decision = orchestrator.reject_waiting_step(
         rejected.run_id, rejector="auditor", reason="金额不符"
     )
-    assert decision.status == "failed" and decision.tool_calls == []
+    assert decision.status == "rejected" and decision.tool_calls == []
     assert decision.metadata["approval_decision"]["rejector"] == "auditor"
     assert decision.metadata["approval_decision"]["reason"] == "金额不符"
     assert decision.metadata["approval_decision"]["rejected_at"]

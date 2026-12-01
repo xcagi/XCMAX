@@ -4,6 +4,8 @@ import json
 import time
 from typing import Any
 
+from sqlalchemy import or_
+
 from app.application.agent_orchestrator.approval_grant import (
     ApprovalGrantError,
     ApprovalGrantStorageError,
@@ -264,7 +266,7 @@ def reconcile_xiaox_receipts(
             db,
             projected,
             previous,
-            allow_verified_xiaox_recovery=verified_child_recovery,
+            allow_verified_xiaox_recovery=True,
         ):
             return None
         if projected.status != result["execution_state"] and not (
@@ -322,10 +324,23 @@ def retry_and_enqueue(
         if execution is not None:
             if not execution_requeue_allowed(str(execution.state), retryable=True):
                 raise ApprovalGrantError("执行器仍在运行或任务已经结束，不能重入队列")
+            states = {execution.state}
+            if not verification_lease_token:
+                # A competing explicit retry may have queued this same attempt.
+                # Lock its unchanged row, then return the authoritative run below.
+                states.add("queued")
             fence = db.query(AgentTaskExecutionRecord).filter(
                 AgentTaskExecutionRecord.run_id == run_id,
-                AgentTaskExecutionRecord.state == execution.state,
+                AgentTaskExecutionRecord.state.in_(states),
                 AgentTaskExecutionRecord.execution_count == execution.execution_count,
+                or_(
+                    AgentTaskExecutionRecord.lease_owner.is_(None),
+                    AgentTaskExecutionRecord.lease_owner == "",
+                ),
+                or_(
+                    AgentTaskExecutionRecord.lease_expires_at.is_(None),
+                    AgentTaskExecutionRecord.lease_expires_at == "",
+                ),
             )
             if verification_lease_token:
                 from app.application.agent_orchestrator.verification_recovery import (
@@ -335,7 +350,7 @@ def retry_and_enqueue(
                 fence = fence.filter(*_stopped_queue_conditions(expected_execution))
             if (
                 fence.update(
-                    {AgentTaskExecutionRecord.updated_at: execution.updated_at},
+                    {AgentTaskExecutionRecord.updated_at: AgentTaskExecutionRecord.updated_at},
                     synchronize_session=False,
                 )
                 != 1

@@ -31,6 +31,101 @@ def lifecycle_queue(request, tmp_path):
     engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "state,repeated",
+    [
+        ("running", "running"),
+        ("running", "claimed"),
+        ("waiting_approval", "waiting_approval"),
+        ("waiting_input", "waiting_input"),
+        ("waiting_auth", "waiting_auth"),
+        ("paused", "paused"),
+        ("blocked", "blocked"),
+        ("unknown", "outcome_unknown"),
+        ("succeeded", "completed"),
+        ("failed", "failed"),
+        ("timed_out", "timed_out"),
+        ("cancelled", "cancelled"),
+    ],
+)
+def test_repeated_queue_state_preserves_lease_receipts_and_history(
+    lifecycle_queue, state, repeated
+):
+    queue = lifecycle_queue
+    run = AgentRun(user_id="owner", message="repeat the original observation", status="queued")
+    queue.enqueue(run)
+    claimed = queue.claim("worker", lease_seconds=30)
+    assert claimed is not None
+    if state in {"running", "unknown"}:
+        assert queue.mark_open_effect(
+            run.run_id,
+            "original-effect",
+            owner_id="worker",
+            execution_count=claimed.execution_count,
+        )
+    if state != "running":
+        assert (
+            queue.finish(
+                run.run_id,
+                "worker",
+                state,
+                execution_count=claimed.execution_count,
+                error_code="permission_denied",
+            )
+            is not None
+        )
+    before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
+    repeated_row = queue.transition(run.run_id, repeated, error_code="timeout")
+    assert repeated_row is not None and repeated_row.to_dict() == before
+    assert queue.lifecycle(run.run_id) == history
+    if state == "running":
+        assert queue.heartbeat(
+            run.run_id, "worker", execution_count=claimed.execution_count, lease_seconds=30
+        )
+
+
+def test_same_state_finish_still_requires_current_unexpired_owner(lifecycle_queue, monkeypatch):
+    from app.application.agent_orchestrator import task_execution_repository as memory
+    from app.application.agent_orchestrator import task_execution_sql_repository as sql
+
+    queue = lifecycle_queue
+    run = AgentRun(user_id="owner", message="no-op cannot bypass worker authority", status="queued")
+    queue.enqueue(run)
+    claimed = queue.claim("worker", lease_seconds=30)
+    assert claimed is not None
+    before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
+    for owner, generation in [("stale-worker", claimed.execution_count), ("worker", 99)]:
+        assert queue.finish(run.run_id, owner, "claimed", execution_count=generation) is None
+    unchanged = queue.finish(
+        run.run_id,
+        "worker",
+        "claimed",
+        execution_count=claimed.execution_count,
+        error_code="timeout",
+    )
+    assert unchanged is not None and unchanged.to_dict() == before
+    expired = (datetime.fromisoformat(claimed.lease_expires_at) + timedelta(seconds=1)).isoformat()
+    monkeypatch.setattr(memory, "utc_now_iso", lambda: expired)
+    monkeypatch.setattr(sql, "utc_now_iso", lambda: expired)
+    assert (
+        queue.finish(run.run_id, "worker", "running", execution_count=claimed.execution_count)
+        is None
+    )
+    assert queue.get(run.run_id).to_dict() == before
+    assert queue.lifecycle(run.run_id) == history
+
+
+def test_repeated_approval_request_keeps_original_approver_and_deadline(lifecycle_queue):
+    queue = lifecycle_queue
+    run = AgentRun(user_id="owner", message="one approval request", status="queued")
+    queue.enqueue(run)
+    assert queue.request_approval(run.run_id, "original-approver") is not None
+    before, history = queue.get(run.run_id).to_dict(), queue.lifecycle(run.run_id)
+    repeated = queue.request_approval(run.run_id, "replacement-approver")
+    assert repeated is not None and repeated.to_dict() == before
+    assert queue.lifecycle(run.run_id) == history
+
+
 @pytest.mark.parametrize("state", ["paused", "blocked", "waiting_input", "waiting_auth"])
 def test_nonapproval_wait_keeps_identity_and_never_expires_as_rejection(lifecycle_queue, state):
     repo = lifecycle_queue
@@ -547,6 +642,74 @@ def test_failed_queue_insert_rolls_back_idempotency_claim(admission_sessions, mo
     assert reopened.get(run.run_id) is None
     accepted = reopened.enqueue(run, idempotency_key="request-1", fingerprint="body")
     assert accepted.run_id == run.run_id and accepted.state == "queued"
+
+
+def test_plan_revision_cas_has_one_winner_on_admission_backend(admission_sessions):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
+
+    factory = admission_sessions
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    original = _failed_run(repository, new_ids=("new_0", "new_1"))
+    queue._ensure_schema()
+    candidates = [
+        prepare_plan_revision(original, _proposal(original, new_id=f"new_{index}"))
+        for index in range(2)
+    ]
+    barrier = threading.Barrier(2)
+
+    def publish(candidate):
+        barrier.wait(timeout=15)
+        return repository.commit_plan_revision(candidate, original)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        outcomes = list(workers.map(publish, candidates))
+    assert sorted(outcomes) == [False, True]
+    reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+    current = reopened.get(original.run_id)
+    assert current.metadata["plan_revision"]["version"] == 1
+    assert len(current.metadata["plan_revision"]["history"]) == 1
+    assert current.metadata["ai_cost_units_total"] == original.metadata["ai_cost_units_total"]
+    assert queue.get(original.run_id).state == "queued"
+    assert queue.claim("revision-worker", run_id=original.run_id, lease_seconds=60) is not None
+    assert queue.claim("duplicate-worker", run_id=original.run_id, lease_seconds=60) is None
+
+
+def test_plan_revision_commit_failure_restores_admission_backend(admission_sessions, monkeypatch):
+    from app.application.agent_orchestrator.plan_revision_storage import prepare_plan_revision
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from tests.test_application.test_plan_revision_storage import _failed_run, _proposal
+
+    factory = admission_sessions
+    repository = SQLAlchemyAgentRunRepository(session_factory=factory)
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    original = _failed_run(repository)
+    queue.enqueue(original)
+    queue.transition(original.run_id, "failed", error_code="permanent_failure")
+    before_queue = queue.get(original.run_id).to_dict()
+    candidate = prepare_plan_revision(original, _proposal(original))
+
+    def fail_after_flush(session):
+        session.flush()
+        raise RuntimeError("revision commit interrupted")
+
+    with monkeypatch.context() as commit_patch:
+        commit_patch.setattr(factory.class_, "commit", fail_after_flush)
+        with pytest.raises(RuntimeError, match="revision commit interrupted"):
+            repository.commit_plan_revision(candidate, original)
+    reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
+    assert reopened.get(original.run_id).to_dict() == original.to_dict()
+    assert queue.get(original.run_id).to_dict() == before_queue
+    # Restart reconstructs from the committed snapshot, never a mutated in-flight object.
+    recovered = reopened.get(original.run_id)
+    retry = prepare_plan_revision(recovered, _proposal(recovered))
+    assert reopened.commit_plan_revision(retry, recovered)
+    assert queue.get(original.run_id).state == "queued"
 
 
 def test_expired_owner_cannot_renew_or_finish_before_replacement(tmp_path, monkeypatch):

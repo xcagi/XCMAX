@@ -1225,3 +1225,14 @@ def test_tool_specs_register_elt_import():
     # 批量执行接受 run_id 或 run_ids（required_any 由 clarification 覆盖），因此不再固定必填 run_id。
     assert execute.required_params == []
     assert preview.required_params == []
+
+
+def test_directory_expansion_skips_excel_lock_files(tmp_path, monkeypatch):
+    from app.domain.shared_services import tools_workflow_elt as elt
+
+    (tmp_path / "a.xlsx").write_bytes(b"x")
+    (tmp_path / "~$a.xlsx").write_bytes(b"lock")
+    monkeypatch.setattr(elt, "_owned_upload", lambda name, _ctx: {"id": name})
+    expanded, unresolved = elt._expand_directory_paths([str(tmp_path)], _context())
+    assert expanded == ["a.xlsx"]
+    assert unresolved == []

@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
-STATES = frozenset(
-    {
-        "created",
-        "queued",
-        "running",
-        "waiting_approval",
-        "waiting_input",
-        "waiting_auth",
-        "paused",
-        "blocked",
-        "unknown",
-        "succeeded",
-        "failed",
-        "timed_out",
-        "cancelled",
-        "rejected",
-    }
-)
+from typing import Literal, get_args
+
+TaskState = Literal[
+    "created",
+    "queued",
+    "running",
+    "waiting_approval",
+    "waiting_input",
+    "waiting_auth",
+    "paused",
+    "blocked",
+    "unknown",
+    "succeeded",
+    "failed",
+    "timed_out",
+    "cancelled",
+    "rejected",
+]
+
+STATES: frozenset[str] = frozenset(get_args(TaskState))
 
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled", "rejected"})
 
@@ -36,6 +38,9 @@ _ALLOWED: dict[str, frozenset[str]] = {
             "waiting_auth",
             "paused",
             "blocked",
+            # Admission failure or expiry can precede worker execution.
+            "failed",
+            "timed_out",
             "cancelled",
             "rejected",
         }
@@ -54,9 +59,9 @@ _ALLOWED: dict[str, frozenset[str]] = {
             "cancelled",
         }
     ),
-    "waiting_approval": frozenset({"queued", "paused", "rejected", "cancelled"}),
-    "waiting_input": frozenset({"queued", "paused", "cancelled"}),
-    "waiting_auth": frozenset({"queued", "paused", "cancelled"}),
+    "waiting_approval": frozenset({"queued", "paused", "blocked", "rejected", "cancelled"}),
+    "waiting_input": frozenset({"queued", "paused", "blocked", "cancelled"}),
+    "waiting_auth": frozenset({"queued", "paused", "blocked", "cancelled"}),
     "paused": frozenset(
         {"queued", "waiting_approval", "waiting_input", "waiting_auth", "blocked", "cancelled"}
     ),

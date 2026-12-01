@@ -108,7 +108,7 @@ jobs:
           PY
 
       # N04（2026-09-12）：与 acceptance job 同理，main 受分支保护直推必拒；
-      # 改走 automation 分支 + PR + auto-merge（slo-metrics 同轨）。
+      # 改走 automation 分支 + 候选 PR，交统一有序集成入口。
       - name: Commit intent benchmark report
         if: always()
         env:
@@ -144,12 +144,18 @@ jobs:
           git commit -m "$title"
           git pull --rebase origin "$GITHUB_REF_NAME"
           git push --set-upstream origin "$branch"
+          head=$(git rev-parse HEAD)
+          printf '%s\n\nCandidate commit: `%s`. Awaiting reviewed XCMAX_MAIN_MERGE_QUEUE authorization; main verification and branch retirement remain pending.\n' \
+            "规则引擎口径意图/任务基准报告回写（run ${GH_RUN_ID}，monitoring=UNVERIFIED）。合并后 metrics/ 即为唯一事实来源。" \
+            "$head" > "$RUNNER_TEMP/metrics-pr.md"
           pr_url="$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
             --base "$GITHUB_REF_NAME" \
             --head "$branch" \
             --title "$title" \
-            --body "规则引擎口径意图/任务基准报告回写（run ${GH_RUN_ID}，monitoring=UNVERIFIED）。合并后 metrics/ 即为唯一事实来源。")"
-          gh pr merge "$pr_url" --auto --squash --delete-branch
+            --label hold-merge \
+            --body-file "$RUNNER_TEMP/metrics-pr.md")"
+          printf 'Candidate %s at %s awaits reviewed XCMAX_MAIN_MERGE_QUEUE authorization.\n' "$pr_url" "$head" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark report
         if: always()
@@ -280,7 +286,7 @@ jobs:
 
       # N04（2026-09-12）：main 受分支保护（11 项 required checks），直推必被 GH006
       # 拒绝（实证：run 34636879093，报告 commit 41e2688 从未落 main）。与
-      # slo-metrics 同轨：automation 分支 + PR + auto-merge，证据经门禁回流主线。
+      # slo-metrics 同轨：automation 分支 + 候选 PR，证据经统一门禁回流主线。
       - name: Commit acceptance benchmark report
         if: steps.acceptance_evidence.outcome == 'success'
         env:
@@ -308,12 +314,18 @@ jobs:
           git commit -m "$title"
           git pull --rebase origin "$GITHUB_REF_NAME"
           git push --set-upstream origin "$branch"
+          head=$(git rev-parse HEAD)
+          printf '%s\n\nCandidate commit: `%s`. Awaiting reviewed XCMAX_MAIN_MERGE_QUEUE authorization; main verification and branch retirement remain pending.\n' \
+            "LLM 验收基准证据回写（run ${GH_RUN_ID}）。报告与预检证据同时随 run artifacts 存档；合并后 metrics/ 即为唯一事实来源。" \
+            "$head" > "$RUNNER_TEMP/metrics-pr.md"
           pr_url="$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
             --base "$GITHUB_REF_NAME" \
             --head "$branch" \
             --title "$title" \
-            --body "LLM 验收基准证据回写（run ${GH_RUN_ID}）。报告与预检证据同时随 run artifacts 存档；合并后 metrics/ 即为唯一事实来源。")"
-          gh pr merge "$pr_url" --auto --squash --delete-branch
+            --label hold-merge \
+            --body-file "$RUNNER_TEMP/metrics-pr.md")"
+          printf 'Candidate %s at %s awaits reviewed XCMAX_MAIN_MERGE_QUEUE authorization.\n' "$pr_url" "$head" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload acceptance benchmark evidence
         if: always()
@@ -480,12 +492,18 @@ jobs:
           git commit -m "$title"
           git pull --rebase origin "$GITHUB_REF_NAME"
           git push --set-upstream origin "$branch"
+          head=$(git rev-parse HEAD)
+          printf '%s\n\nCandidate commit: `%s`. Awaiting reviewed XCMAX_MAIN_MERGE_QUEUE authorization; main verification and branch retirement remain pending.\n' \
+            "任务级留出集真实模型基线（run ${GH_RUN_ID}，τ-bench pass^k）。合并后 metrics/ 为唯一事实来源。" \
+            "$head" > "$RUNNER_TEMP/metrics-pr.md"
           pr_url="$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
             --base "$GITHUB_REF_NAME" \
             --head "$branch" \
             --title "$title" \
-            --body "任务级留出集真实模型基线（run ${GH_RUN_ID}，τ-bench pass^k）。合并后 metrics/ 为唯一事实来源。")"
-          gh pr merge "$pr_url" --auto --squash --delete-branch
+            --label hold-merge \
+            --body-file "$RUNNER_TEMP/metrics-pr.md")"
+          printf 'Candidate %s at %s awaits reviewed XCMAX_MAIN_MERGE_QUEUE authorization.\n' "$pr_url" "$head" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload task holdout report
         if: steps.creds.outputs.available == 'true' && always()

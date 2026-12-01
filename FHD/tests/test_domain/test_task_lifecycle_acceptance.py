@@ -479,3 +479,4 @@ def test_dispatcher_timeout_requeues_the_same_execution() -> None:
     assert stored is not None
     assert stored.state == "queued" and stored.run_id == run.run_id
     assert stored.last_error_code == "timeout"
+    assert stored.execution_count == claimed.execution_count

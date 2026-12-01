@@ -148,7 +148,15 @@ def test_original_active_time_controls_verification_recovery_not_waiting_wall_ti
 
     def interrupted(*_args, **_kwargs):
         if exhausted:
-            store.run.metadata["xiaox_runtime"]["active_seconds"] = config.turn_timeout_seconds
+            from app.application.agent_orchestrator.budget import record_runtime_time
+
+            stopped = time.time()
+            store.update(
+                store.run.run_id,
+                lambda _run, metadata: record_runtime_time(
+                    metadata, stopped - config.turn_timeout_seconds, stopped
+                ),
+            )
         raise TimeoutError("injected review deadline")
 
     monkeypatch.setattr(goal_verifier, "verify_runtime_goal", interrupted)

@@ -1396,6 +1396,56 @@ def test_parse_regions_companion_and_conflict_warnings(tmp_path, _fake_llm_advic
     assert "ELT_SHIPMENT_HISTORY_PRODUCTS_INCLUDED" in codes
 
 
+def test_parse_regions_quote_price_outranks_newer_transaction(tmp_path):
+    """客户报价优先于成交记录：成交日期更晚也不能反向覆盖报价价格。"""
+    from openpyxl import load_workbook
+
+    from app.application.elt.parser_regions import parse_customer_product_regions
+    from app.application.elt.parser_types import ParsedRow
+
+    p = _delivery_workbook(tmp_path / "delivery.xlsx")
+    wb = load_workbook(p)
+    ledger = wb.create_sheet("出货流水")
+    ledger.append(["日期", "型号", "品名", "数量", "价格"])
+    ledger.append(["2026-07-01", "M01", "面漆", 1, 12])
+    wb.save(p)
+
+    # 送货单自身是成交记录（2026-07-24），报价日期更早，但报价仍是价格来源。
+    quote = ParsedRow(
+        sheet="出货流水",
+        row_number=2,
+        values={
+            "customer_name": "混合客户",
+            "model_number": "M01",
+            "name": "面漆",
+            "specification": 20,
+            "price": 99,
+        },
+        provenance={"source_date": "2026-07-01", "source_kind": "customer_quote"},
+    )
+    with (
+        patch(
+            "app.application.elt.parser_regions.parse_shipment_history_rows",
+            return_value=[],
+        ),
+        patch(
+            "app.application.elt.parser_regions.parse_structured_shipment_history_rows",
+            return_value=[],
+        ),
+        patch(
+            "app.application.elt.parser_regions.parse_quote_rows",
+            side_effect=lambda ws, **_kw: [quote] if ws.title == "出货流水" else [],
+        ),
+    ):
+        ds = parse_customer_product_regions(p, max_rows=1000, target_type="customer_products")
+    assert ds is not None
+    selected = [row for row in ds.rows if str(row.values.get("model_number")) == "M01"]
+    assert len(selected) == 1
+    assert float(selected[0].values["price"]) == 99
+    assert selected[0].provenance["price_source"] == "quote"
+    assert ds.source_features["latest_record_selection"]["quote_priced_rows"] >= 1
+
+
 def test_parse_regions_model_ambiguity_warning(tmp_path, _fake_llm_advice):
     from openpyxl import load_workbook
 
