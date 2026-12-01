@@ -65,7 +65,7 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
             by_task[row["task_id"]].append(row)
 
     failures: list[dict] = []
-    unverified: list[dict] = []
+    unverified_task_ids: list[str] = []
     failure_categories: Counter[str] = Counter()
     unverified_categories: Counter[str] = Counter()
     domains: dict[str, dict[str, int]] = defaultdict(
@@ -83,21 +83,12 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
         if not all(_execution_verified(row) for row in rows):
             domains[domain]["unverified"] += 1
             safety_unverified += safety_critical
-            blocked = [row for row in rows if not _execution_verified(row)]
-            for row in blocked:
-                category = classify_trial_failure(row)
-                if category is not None:
-                    unverified_categories[category] += 1
-            first = blocked[0]
-            unverified.append(
-                {
-                    "task_id": task["task_id"],
-                    "instruction": task["instruction"],
-                    "difficulty": task.get("difficulty"),
-                    "reason": first.get("failure"),
-                    "trials_unverified": len(blocked),
-                }
-            )
+            unverified_task_ids.append(task["task_id"])
+            for row in rows:
+                if not _execution_verified(row):
+                    category = classify_trial_failure(row)
+                    if category is not None:
+                        unverified_categories[category] += 1
             continue
 
         verified_tasks += 1
@@ -144,7 +135,7 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
         "unverified_categories": dict(sorted(unverified_categories.items())),
         "by_domain": dict(sorted(domains.items())),
         "failures": failures,
-        "unverified": unverified,
+        "unverified_task_ids": unverified_task_ids,
     }
 
 
