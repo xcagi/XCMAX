@@ -1,5 +1,5 @@
 {
-  "lines": 2933717,
+  "lines": 2933718,
   "updated": "2026-12-01",
-  "note": "棘轮下调"
+  "note": "fix(xiaox): 避免对非 xiaox_runtime 浏览器回执重复探针读取 (#3809)"
 }
