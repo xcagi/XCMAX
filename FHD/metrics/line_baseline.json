@@ -1,5 +1,5 @@
 {
-  "lines": 2886551,
+  "lines": 2886556,
   "updated": "2026-12-01",
-  "note": "feat(agent): 001 复杂任务识别与原任务策略选择同步 origin/main (#3829)"
+  "note": "chore: sync origin/main (#3906) into #3829"
 }
