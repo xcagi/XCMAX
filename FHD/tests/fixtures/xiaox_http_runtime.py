@@ -405,6 +405,22 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                 assert state.actions is not None, (
                     "fixture must explicitly specify its Xiaox actions"
                 )
+                current_complexity = bridge.invoke(self.config.mcp_token, "assess_task", {})[
+                    "complexity"
+                ]
+                if current_complexity.get("status") in {
+                    "unknown",
+                    "blocked",
+                } or current_complexity.get("reassessment_required"):
+                    assess(
+                        fixture_task_complexity(
+                            source=binding.run.message,
+                            tools=[
+                                f"{operation['tool_id']}.{operation['action']}"
+                                for operation in state.actions
+                            ],
+                        )
+                    )
                 for operation in state.actions:
                     observed = execute(**operation)
                     if observed.get("status") in {

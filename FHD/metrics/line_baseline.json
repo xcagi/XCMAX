@@ -1,5 +1,5 @@
 {
-  "lines": 2886587,
+  "lines": 2886610,
   "updated": "2026-12-01",
-  "note": "同步 origin/main 后并账净增 1 行（2886587 对 2886586），仅纳入已合入主干内容和换行差异"
+  "note": "在 test_task_benchmark_execution.py 中为原生目标写入审批测试补充 state.assess 复杂度评估调用（净增 7 行）"
 }
