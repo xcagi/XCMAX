@@ -21,9 +21,9 @@ jobs:
     timeout-minutes: 55
     env:
       EXPECTED_PRODUCT_HEAD: 8169dd91c4ec36bae1d16a3057baca8f7a4f71ef
-      EXPECTED_BRANCH_PARENT: 1b0f1888e0a965b6d63ac396efdb58e69267f02a
+      EXPECTED_BRANCH_PARENT: d747cfeb16d855ad18950d194afdb73f3de8f7ff
       RESOLVER_SOURCE_COMMIT: 56076a52b4d392ae65882bd5d2d76d3ff582edcf
-      PATCHED_RESOLVER_SHA256: c57cc0ca16031c2fab1a44304acbbd2026c74a07f05606eb5edd79ea82b9729d
+      PATCHED_RESOLVER_SHA256: e3dc485a35c79fb312a6a88011339db9a3676c884294915866555b460200e832
       EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
       WORKFLOW_PATH: .github/workflows/zz-probe-pr3874-main-merge.yml
       BRANCH_NAME: fix/import-33-elt-hardening
@@ -87,7 +87,7 @@ jobs:
               ),
               (
                   b"python -m pip install --disable-pip-version-check -r FHD/requirements-server-api.txt",
-                  b"(cd FHD && python -m pip install --disable-pip-version-check -r requirements-server-api.txt)",
+                  b"(\n  cd FHD\n  pytest_pin=\"$(python scripts/dev/check_requirements_lock.py --pytest-pin)\"\n  [[ \"$pytest_pin\" =~ ^pytest==[0-9]+(\\.[0-9]+){2}$ ]]\n  python -m pip install --disable-pip-version-check \\\n    -r requirements-server-api.txt \\\n    -r ops/deploy/requirements-dev.txt \\\n    \"$pytest_pin\"\n)",
               ),
           )
           for old, new in patches:
