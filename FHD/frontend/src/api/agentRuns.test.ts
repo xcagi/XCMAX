@@ -118,4 +118,20 @@ describe('agentRunsApi', () => {
       timeoutMs: 30_000, quiet: true, headers: { 'X-XCAGI-Active-Mod-Id': 'business-mod' },
     })
   })
+
+  it('covers artifact url download, task creation, read marking, and clarification submission', async () => {
+    await agentRunsApi.downloadArtifactUrl('/api/agent/runs/r1/artifacts/a1')
+    await agentRunsApi.createTask({ title: 't', tool_id: 'orders', action: 'create', params: {} })
+    await agentRunsApi.markTaskRead('task/1')
+    await agentRunsApi.answerClarification('run/1', { step_id: 's1', parameters: { ok: true } })
+
+    expect(apiMock.download).toHaveBeenCalledWith('/api/agent/runs/r1/artifacts/a1')
+    expect(apiMock.post).toHaveBeenCalledWith('/api/agent/tasks', {
+      title: 't', tool_id: 'orders', action: 'create', params: {},
+    })
+    expect(apiMock.post).toHaveBeenCalledWith('/api/agent/tasks/task%2F1/read', {})
+    expect(apiMock.post).toHaveBeenCalledWith('/api/agent/runs/run%2F1/clarification', {
+      step_id: 's1', parameters: { ok: true },
+    })
+  })
 })

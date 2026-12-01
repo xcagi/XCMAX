@@ -1752,4 +1752,46 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     approval.setEnabled(false)
     approval.setMode('manual')
   })
+
+  it('covers reconcileTurnMessage and recallUserMessage edge branches', async () => {
+    const api = createApi('reconcile-recall-session')
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '缺少本轮编号，无法核对。' })
+    expect(await api.recallUserMessage(0)).toEqual({ ok: false, message: '只能撤回自己发送的消息。', text: '' })
+
+    api.messages.value.push({
+      role: 'user',
+      time: '',
+      content: '本地未同步消息',
+    })
+    expect(await api.recallUserMessage(0)).toEqual({ ok: true, text: '本地未同步消息' })
+
+    api.messages.value.push({
+      role: 'ai',
+      time: '',
+      content: '失败卡片',
+      turnId: 'turn-reconcile-1',
+      workflowAction: 'unknown',
+      execution: { idempotencyKey: 'turn-reconcile-1', intent: 'chat_turn', committed: false, effect: 'unknown' },
+    })
+    mockReconcileTurn.mockResolvedValueOnce({ success: false, message: '服务暂不可用' })
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '服务暂不可用' })
+
+    mockReconcileTurn.mockResolvedValueOnce({
+      success: true,
+      execution: { idempotency_key: 'turn-reconcile-1', intent: 'chat_turn', committed: false, effect: 'none', records: 0 },
+    })
+    expect(await api.reconcileTurnMessage(0)).toEqual({
+      ok: false,
+      message: '本轮幂等记录不足以确认业务结果，请在原任务中核对。',
+    })
+
+    mockReconcileTurn.mockResolvedValueOnce({
+      success: true,
+      execution: { idempotency_key: 'turn-reconcile-1', intent: 'chat_turn', committed: true, effect: 'created', records: 1 },
+    })
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: true })
+
+    mockReconcileTurn.mockRejectedValueOnce(new Error('network'))
+    expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '核对失败，请稍后重试。' })
+  })
 })
