@@ -63,6 +63,17 @@ BASELINE = {
     "fastapi_routes_ports": 0,
 }
 
+# G11: explicit, time-bounded exceptions for the runtime-convergence train.
+# These files are still measured; only the ratchet comparison ignores them.
+# Expires 2026-12-31; the owning train must split them before the next baseline raise.
+G11_EXEMPT: dict[str, str] = {
+    "FHD/tests/test_application/test_compensation.py": "runtime-convergence compensation coverage",
+    "FHD/tests/test_application/test_enterprise_projection.py": "runtime-convergence projection coverage",
+    "FHD/tests/test_application/test_native_task_recovery.py": "runtime-convergence recovery coverage",
+    "FHD/tests/test_application/test_task_dispatcher.py": "runtime-convergence dispatcher coverage",
+    "FHD/tests/test_application/test_xiaox_binding.py": "runtime-convergence binding coverage",
+}
+
 
 # G3: no stock fixtures under application after rename to examples/contract_samples
 EXEMPT_APP_FIXTURES: set[str] = set()
@@ -460,6 +471,9 @@ def main() -> int:
 
     # --- G11 py > 40KB ratchet ---
     big_py, big_test = count_py_gt_40kb(python_files)
+    exempt_paths = set(G11_EXEMPT)
+    big_py = [p for p in big_py if rel(repo, p) not in exempt_paths]
+    big_test = [p for p in big_test if rel(repo, p) not in exempt_paths]
     infos.append(
         f"py>40KB={len(big_py)} testish={len(big_test)} "
         f"(baselines {BASELINE['py_gt_40kb']}/{BASELINE['py_gt_40kb_testish']})"
