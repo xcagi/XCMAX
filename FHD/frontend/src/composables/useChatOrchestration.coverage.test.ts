@@ -1801,8 +1801,8 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
       role: 'user',
       time: '',
       content: '已保存消息',
-      id: 42,
-      persistence: { status: 'saved', messageId: 42 },
+      serverMessageId: 42,
+      persistence: { status: 'saved', id: 'server:42' },
     } as never]
     recallMock.mockResolvedValueOnce({ success: false, message: '撤回失败' })
     expect(await api.recallUserMessage(0)).toEqual({ ok: false, text: '已保存消息', message: '撤回失败' })
@@ -1818,8 +1818,8 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
       role: 'user',
       time: '',
       content: '已保存消息2',
-      id: 43,
-      persistence: { status: 'saved', messageId: 43 },
+      serverMessageId: 43,
+      persistence: { status: 'saved', id: 'server:43' },
     } as never]
     recallMock.mockRejectedValueOnce(new Error('network'))
     expect(await api.recallUserMessage(0)).toEqual({
