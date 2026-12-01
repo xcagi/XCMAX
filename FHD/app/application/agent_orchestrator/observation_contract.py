@@ -19,13 +19,16 @@ from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant
 from app.domain.task_lifecycle.observation import PROTOCOL as PROTOCOL
 from app.domain.task_lifecycle.observation import Classification as Classification
 from app.domain.task_lifecycle.observation import Observation as Observation
+from app.domain.task_lifecycle.observation_policy import (
+    valid_observation_classification,
+    valid_observation_source,
+    validate_observation_ttl,
+)
 from app.domain.task_lifecycle.results import (
     execution_result_outcome_unknown,
     execution_result_pending_state,
     verification_supports_business_completion,
 )
-
-_SOURCES = frozenset({"model", "tool", "environment", "user"})
 
 
 def _instant(value: str | None = None) -> datetime:
@@ -106,17 +109,12 @@ def record_observation(
     the business assertion it contains is true. Model text remains inference.
     """
     if (
-        source not in _SOURCES
+        not valid_observation_source(source)
         or not source_id
-        or classification
-        not in {
-            "fact",
-            "inference",
-            "unknown",
-        }
+        or not valid_observation_classification(classification)
     ):
         raise ValueError("invalid_observation_source_or_classification")
-    if type(ttl_seconds) is not int or not 0 <= ttl_seconds <= 86400:
+    if not validate_observation_ttl(ttl_seconds):
         raise ValueError("invalid_observation_ttl")
     if step is not None and not any(item.step_id == step.step_id for item in run.steps):
         raise ValueError("observation_step_scope_mismatch")
