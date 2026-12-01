@@ -287,8 +287,10 @@ def test_history_import_is_once_and_cannot_become_instructions(setup_runtime):
         runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
     )
     # A staged task may begin after a process restart with no caller history.
-    asyncio.run(invoke(store, transport, completion_mode="reply"))
-    assert transport.started == ["可信员工说明"]
+    _result = asyncio.run(invoke(store, transport, completion_mode="reply"))
+    # 复杂任务识别会在可信员工说明后追加受信的复杂度指引；历史注入仍不得进入指令。
+    assert transport.started and transport.started[0].startswith("可信员工说明")
+    assert "SECRET_" not in transport.started[0]
     assert "原用户内容" in transport.inputs[0]
     assert "原查询范围" in transport.inputs[0]
     assert "SECRET_" not in transport.inputs[0]

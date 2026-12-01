@@ -151,8 +151,16 @@ def validate_goal_contract(value: Any) -> dict[str, Any]:
 def validate_runtime_goal(run: Any) -> str:
     """Recheck immutable request and scope for each grant, tool and final decision."""
     contract = validate_goal_contract(run.metadata.get("runtime_goal_contract"))
+    # 冻结合同已保存原始历史；重启后的暂存任务可能尚无运行期历史副本，
+    # 此时以合同内的同一份历史重建，避免把“未重建”误判为原目标改变。
+    history = (
+        None
+        if run.metadata.get("_xiaox_history") is not None
+        else contract["request"].get("history")
+    )
     if contract != build_goal_contract(
         run,
+        history=history,
         attachments=contract["request"].get("attachments"),
         context_evidence=contract["request"].get("context_evidence"),
     ):
