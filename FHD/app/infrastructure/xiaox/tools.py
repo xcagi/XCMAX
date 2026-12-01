@@ -74,6 +74,8 @@ def _static_tool_definitions() -> list[Tool]:
         cached = mcp_tool_definitions(pairs)
         _STATIC_TOOL_DEFINITIONS = (pairs, cached)
     return cached
+
+
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
 _NUMERIC_INT = re.compile(r"-?\d+")

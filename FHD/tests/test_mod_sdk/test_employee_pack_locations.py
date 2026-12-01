@@ -39,18 +39,14 @@ class TestAdminEmployeePackRoot:
         monkeypatch.delenv("XCAGI_ADMIN_MODS_ROOT", raising=False)
         monkeypatch.delenv("XCAGI_ADMIN_MODS_DIR", raising=False)
         primary = _make_mods_tree(tmp_path)
-        with patch(
-            "app.mod_sdk.product_plane.is_enterprise_client_plane", return_value=True
-        ):
+        with patch("app.mod_sdk.product_plane.is_enterprise_client_plane", return_value=True):
             assert loc.admin_employee_pack_root(primary) is None
 
     def test_non_enterprise_plane_sees_admin_packs(self, tmp_path, monkeypatch):
         monkeypatch.delenv("XCAGI_ADMIN_MODS_ROOT", raising=False)
         monkeypatch.delenv("XCAGI_ADMIN_MODS_DIR", raising=False)
         primary = _make_mods_tree(tmp_path)
-        with patch(
-            "app.mod_sdk.product_plane.is_enterprise_client_plane", return_value=False
-        ):
+        with patch("app.mod_sdk.product_plane.is_enterprise_client_plane", return_value=False):
             root = loc.admin_employee_pack_root(primary)
         assert root == tmp_path / "mods_admin" / "_employees"
         assert root.is_dir()

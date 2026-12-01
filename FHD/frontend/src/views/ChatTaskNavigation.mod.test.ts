@@ -245,14 +245,50 @@ describe('shipped chat Mod task navigation', () => {
     },
   )
 
-  it('selects and expands the desktop card after conversation hydration without technical controls', async () => {
-    await mountView()
+  it('shows a confirmation link on the collapsed card and navigates by durable task and conversation without submitting', async () => {
+    const { router } = await mountView()
+    expect(wrapper!.find('.task-list-detail').exists()).toBe(false)
+    const link = wrapper!.get('.task-workspace-action a')
+    expect(link.text()).toBe('前往确认')
+    expect(link.attributes('href')).toBe('/workspaces/task-durable-order?conversation=conversation-order')
+    await link.trigger('click'); await flushPromises()
+    expect(router.currentRoute.value.name).toBe('task-workspace')
+    expect(router.currentRoute.value.params.taskId).toBe('task-durable-order')
+    expect(router.currentRoute.value.query.conversation).toBe('conversation-order')
+    controls().forEach(control => expect(control).not.toHaveBeenCalled())
+    expect(api.getRun).not.toHaveBeenCalled()
+  })
+
+  it('actually selects and expands the desktop card after conversation hydration, then opens its workspace', async () => {
+    const { router } = await mountView()
     await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
     expect(loadConversation).toHaveBeenCalledExactlyOnceWith('conversation-order')
     expect(api.markTaskRead).toHaveBeenCalledExactlyOnceWith('task-durable-order')
     expect(wrapper!.get('.task-list-main').attributes('aria-expanded')).toBe('true')
     expect(wrapper!.get('.task-list-item').classes()).toContain('task-list-item-active')
-    expect(wrapper!.get('.task-list-detail').text()).not.toContain('审批并执行')
+    expect(wrapper!.get('.task-list-detail').text()).toContain('审批并执行')
+    controls().forEach(control => expect(control).not.toHaveBeenCalled())
+    await wrapper!.get('.agent-task-runtime .task-actions button').trigger('click'); await flushPromises()
+    expect(router.currentRoute.value.params.taskId).toBe('task-durable-order')
+    controls().forEach(control => expect(control).not.toHaveBeenCalled())
+  })
+
+  it('keeps approval a separate explicit action and submits once with a fresh bound grant', async () => {
+    await mountView()
+    await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
+    await button('审批并执行').trigger('click'); await flushPromises()
+    expect(api.getRun).toHaveBeenCalledExactlyOnceWith('run-current-attempt')
+    expect(api.continueRun).toHaveBeenCalledExactlyOnceWith('run-current-attempt', { approval_grant: 'fresh-action-bound-grant' })
+    controls().slice(1).forEach(control => expect(control).not.toHaveBeenCalled())
+  })
+
+  it('preserves denied approval capabilities while keeping workspace access available', async () => {
+    const task = summary()
+    task.capabilities = { approve: false, pause: false, resume: false, retry: false, cancel: false }
+    await mountView(task)
+    await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
+    expect(button('审批并执行')).toBeUndefined()
+    expect(wrapper!.get('.task-workspace-action a').text()).toBe('前往确认')
     controls().forEach(control => expect(control).not.toHaveBeenCalled())
   })
 
@@ -262,6 +298,7 @@ describe('shipped chat Mod task navigation', () => {
     await mountView(task)
     await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
     expect(wrapper!.get('.task-error').text()).toContain('当前账号无权执行此任务')
+    expect(wrapper!.get('.task-workspace-action a').text()).toBe('查看任务')
     controls().forEach(control => expect(control).not.toHaveBeenCalled())
   })
 
@@ -297,6 +334,18 @@ describe('shipped chat Mod task navigation', () => {
     await flushPromises()
     expect(bridge.taskSyncState.value.stale).toBe(false)
     controls().forEach(control => expect(control).not.toHaveBeenCalled())
+  })
+
+  it.each([
+    ['running', '暂停', 'pauseRun'], ['paused', '继续', 'resumeRun'],
+    ['failed', '重试', 'retryRun'], ['running', '取消', 'cancelRun'],
+  ] as const)('wires the existing %s task control to its exact active run (%s)', async (status, label, method) => {
+    await mountView(summary(status))
+    await wrapper!.get('.task-list-main').trigger('click'); await flushPromises()
+    expect(wrapper!.get('.task-workspace-action a').text()).toBe('查看任务')
+    await button(label).trigger('click'); await flushPromises()
+    expect(api[method]).toHaveBeenCalledExactlyOnceWith('run-current-attempt')
+    expect(api.continueRun).not.toHaveBeenCalled()
   })
 
   it('preserves local-task expansion without inventing a workspace or approving anything', async () => {

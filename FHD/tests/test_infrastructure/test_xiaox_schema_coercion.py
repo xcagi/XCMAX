@@ -29,16 +29,12 @@ def test_numeric_strings_coerced_for_integer_and_number_fields():
 
 
 def test_string_fields_and_non_numeric_are_untouched():
-    result = coerce_schema_scalars(
-        _SCHEMA, {"keyword": "20", "limit": "20abc"}
-    )
+    result = coerce_schema_scalars(_SCHEMA, {"keyword": "20", "limit": "20abc"})
     assert result == {"keyword": "20", "limit": "20abc"}
 
 
 def test_nested_object_and_array_items_are_coerced():
-    result = coerce_schema_scalars(
-        _SCHEMA, {"filters": {"page_size": "10"}, "ids": ["1", 2, "x"]}
-    )
+    result = coerce_schema_scalars(_SCHEMA, {"filters": {"page_size": "10"}, "ids": ["1", 2, "x"]})
     assert result == {"filters": {"page_size": 10}, "ids": [1, 2, "x"]}
 
 

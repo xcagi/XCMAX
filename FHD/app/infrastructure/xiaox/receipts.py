@@ -793,5 +793,3 @@ def tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
             for row in result.get("tool_calls") or []
         ],
     }
-
-

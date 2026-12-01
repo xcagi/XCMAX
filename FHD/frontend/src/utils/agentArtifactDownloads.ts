@@ -17,23 +17,19 @@ export function readAgentArtifactDownloads(value: unknown, expectedRunId?: strin
   const files = new Map<string, AgentArtifactDownload>()
   for (const raw of asArray(value)) {
     const row = asRecord(raw)
-    const integrity = asRecord(row.metadata)
-    // Child tool artifacts carry their producing run in metadata; downloads must
-    // use that run, not the parent task run.
-    const runId = expectedRunId ?? (asString(row.run_id).trim() || asString(integrity.run_id).trim())
+    const runId = expectedRunId ?? asString(row.run_id)
     const artifactId = asString(row.artifact_id)
     if (row.run_id !== undefined && row.run_id !== runId) continue
     if (!artifactIdPattern.test(runId) || !artifactIdPattern.test(artifactId)) continue
     if (row.artifact_type !== 'file' && row.artifact_type !== 'office_document') continue
-    // Prefer the artifact's own download address so a tool-provided custom URL
-    // is used as-is; fall back to the durable artifact route.
-    const uri = asString(row.uri).trim() || `/api/agent/runs/${runId}/artifacts/${artifactId}`
-    if (!/^(?:\/(?!\/)|https?:\/\/)/i.test(uri)) continue
+    const uri = `/api/agent/runs/${runId}/artifacts/${artifactId}`
+    if (row.uri !== uri) continue
+    const integrity = asRecord(row.metadata)
     if (integrity.run_id !== undefined && integrity.run_id !== runId) continue
     const digest = asString(integrity.sha256), size = integrity.size_bytes
     if (integrity.sha256 !== undefined && !sha256Pattern.test(digest)) continue
     if (size !== undefined && (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0)) continue
-    files.set(`${runId}:${artifactId}`, { run_id: runId, artifact_id: artifactId, uri,
+    files.set(uri, { run_id: runId, artifact_id: artifactId, uri,
       artifact_type: row.artifact_type, name: asString(row.name).trim() || '报表.xlsx',
       ...(digest ? { metadata: { sha256: digest, ...(typeof size === 'number' ? { size_bytes: size } : {}) } } : {}) })
   }
