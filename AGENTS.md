@@ -14,6 +14,10 @@ Customer customization belongs in versioned Mods with account-scoped entitlement
 
 Read-only reviews, design proposals, and requests explicitly limited to a draft do not require merging or releasing.
 
+## Shared engineering state
+
+All agents must read the [product charter](specs/product-lines-3-plus-2.md) and follow the single [shared engineering state and PR lifecycle contract](docs/CI_SSOT.md#共享工程状态与-pr-生命周期) when starting or resuming work, editing, committing, publishing, integrating or closing work.
+
 ## AI-first recognition (2026-11-15)
 
 Excel/table ingestion and file-type or field-semantics judgement are AI-first: the model infers structure, column meaning and destination, and the data lands in a schema-flexible store. Do not propose a new hardcoded target table, keyword whitelist or per-file adapter as the primary path; that answer was explicitly rejected. Deterministic code is limited to guardrails (tenant isolation, dedupe fingerprints, transactions/rollback, value parsing) and to fallback when no model is available. Existing rule lanes stay as fallback only. A template-library record that holds no business data is not a completed import.

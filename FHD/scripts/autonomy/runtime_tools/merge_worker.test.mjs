@@ -10,6 +10,11 @@ import {
   AUTO_PR_LABELS,
   BOT_MERGE_WATCHDOG_STALE_MS,
   CI_TIMEOUT_POLICY,
+  checkExistingPR,
+  mergedPullReceipt,
+  queueMergeReport,
+  reconcileMergeReports,
+  verifyMergeReport,
   CI_WAIT_MODE,
   CI_WAIT_TIMEOUT_MS,
   INDETERMINATE_REVIEW_RECOVERY_MAX_AGE_MS,
@@ -792,4 +797,259 @@ test('Para 401 只在首次和每 10 分钟记一条带恢复手册的日志，�
   clearParaAuthFailClosedMarker();
   assert.equal(existsSync(AUTH_FAIL_STATE_FILE), false);
   assert.equal(paraAuthFailureLogLine(new Error('merge-queue 500'), state, 0), '轮询异常：Error: merge-queue 500'.replace('Error: ', ''));
+});
+
+function mergeLookupRow(patch = {}) {
+  return { number: 7, state: 'OPEN', mergeCommit: null,
+    url: 'https://github.com/xcagi/XCMAX/pull/7', isCrossRepository: false,
+    mergeable: 'MERGEABLE', headRefName: 'work', headRefOid: 'a'.repeat(40),
+    baseRefName: 'main', ...patch };
+}
+
+test('an empty or malformed PR lookup blocks publication instead of inventing absence', async () => {
+  const malformed = ['', ' ', '{}', 'null', '[null]', JSON.stringify([{}]),
+    JSON.stringify([mergeLookupRow({ number: '7' })]),
+    JSON.stringify([mergeLookupRow({ state: 'UNKNOWN' })]),
+    JSON.stringify([mergeLookupRow({ headRefOid: '' })]),
+    JSON.stringify([mergeLookupRow({ isCrossRepository: null })]),
+    JSON.stringify([mergeLookupRow({ baseRefName: 'other' })]),
+    JSON.stringify([mergeLookupRow({ headRefName: 'other' })]),
+    JSON.stringify([mergeLookupRow(), mergeLookupRow()]),
+  ];
+  for (const repository of ['xcagi/XCMAX', 'elsewhere/project']) {
+    for (const stdout of malformed) {
+      await assert.rejects(checkExistingPR('/unused', 'work', 'main', repository,
+        { run: async () => ({ stdout }) }));
+    }
+    await assert.rejects(checkExistingPR('/unused', 'work', 'main', repository,
+      { run: async () => { throw new Error('lookup unavailable'); } }), /lookup unavailable/);
+  }
+});
+
+test('only explicit empty PR inventory allows creation and an exact open candidate is reused', async () => {
+  for (const rows of [[], [mergeLookupRow()]]) {
+    let calls = 0;
+    const actual = await checkExistingPR('/unused', 'work', 'main', 'xcagi/XCMAX', {
+      run: async (program, args) => {
+        calls += 1;
+        assert.equal(program, 'gh');
+        assert.deepEqual(args.slice(0, 2), ['pr', 'list']);
+        assert.ok(args.includes('number,state,mergeCommit,url,isCrossRepository,mergeable,headRefName,headRefOid,baseRefName'));
+        return { stdout: JSON.stringify(rows) };
+      },
+    });
+    assert.deepEqual(actual, rows[0] || null);
+    assert.equal(calls, 1);
+  }
+  const rows = Array.from({ length: 100 }, (_, i) => mergeLookupRow({ number: i + 1 }));
+  await assert.rejects(checkExistingPR('/unused', 'work', 'main', 'xcagi/XCMAX',
+    { run: async () => ({ stdout: JSON.stringify(rows) }) }), /incomplete/);
+});
+
+test('a merged PR for a reused branch cannot acknowledge its new head', async () => {
+  const row = mergeLookupRow({ state: 'MERGED', mergeCommit: { oid: 'b'.repeat(40) } });
+  for (const current of ['a'.repeat(40), 'c'.repeat(40)]) {
+    const calls = [];
+    const run = async (_, args) => {
+      calls.push(args);
+      return { stdout: JSON.stringify(args[0] === 'pr' ? [row] : {
+        ref: 'refs/heads/work', object: { type: 'commit', sha: current },
+      }) };
+    };
+    const result = checkExistingPR('/unused', 'work', 'main', 'xcagi/XCMAX', { run });
+    if (current === row.headRefOid) assert.deepEqual(await result, row);
+    else await assert.rejects(result, /merged-pr-head-mismatch/);
+    assert.deepEqual(calls[1], ['api', 'repos/xcagi/XCMAX/git/ref/heads/work']);
+  }
+});
+
+test('deleted branch reconciliation requires this tasks frozen PR and head, never an API error', async () => {
+  const row = mergeLookupRow({ state: 'MERGED', mergeCommit: { oid: 'b'.repeat(40) } });
+  const receipt = { number: 7, headSha: row.headRefOid };
+  for (const [status, prior, valid] of [
+    [404, receipt, true], [404, null, false], [404, { ...receipt, number: 8 }, false],
+    [404, { ...receipt, headSha: 'c'.repeat(40) }, false], [403, receipt, false], [500, receipt, false],
+  ]) {
+    const result = checkExistingPR('/unused', 'work', 'main', 'xcagi/XCMAX', {
+      receipt: prior,
+      run: async (_, args) => {
+        if (args[0] === 'pr') return { stdout: JSON.stringify([row]) };
+        const error = new Error('GitHub branch unavailable'); error.status = status; throw error;
+      },
+    });
+    if (valid) assert.deepEqual(await result, row);
+    else await assert.rejects(result, /GitHub branch unavailable/);
+  }
+});
+
+test('merged receipts require both exact merge and source commits without substituting HEAD', () => {
+  const row = { state: 'MERGED', mergeCommit: { oid: 'b'.repeat(40) }, headRefOid: 'a'.repeat(40) };
+  assert.deepEqual(mergedPullReceipt(row), { sha: row.mergeCommit.oid, headSha: row.headRefOid });
+  for (const broken of [
+    { ...row, mergeCommit: null }, { ...row, mergeCommit: { oid: '0'.repeat(40) } },
+    { ...row, headRefOid: '' }, { ...row, state: 'OPEN' },
+  ]) assert.throws(() => mergedPullReceipt(broken), /missing-exact-merged-pr-receipt/);
+});
+
+function reportTask() {
+  return { id: 'task-1', repo_url: 'https://github.com/xcagi/XCMAX.git', branch: 'main',
+    status: 'completed', subTasks: [{ id: 'sub-1', branch_name: 'work',
+      status: 'completed', attempt_count: 1 }] };
+}
+
+function reportReceipts() {
+  return [{ branch: 'work', number: 7, merged: true,
+    sha: 'b'.repeat(40), headSha: 'a'.repeat(40) }];
+}
+
+function acknowledgedTask(task, sha) {
+  return { ...task, status: 'merged', merge_commit_sha: sha };
+}
+
+test('completion is durable before POST and resumes after a lost ACK without repeating the write', async () => {
+  const task = reportTask(), sha = 'c'.repeat(40), state = {};
+  let durable, serverTask = structuredClone(task), posts = 0;
+  const save = value => { durable = JSON.stringify(value); };
+  queueMergeReport(task, state, sha, reportReceipts(), 'main', save);
+  assert.equal(JSON.parse(durable)[task.id].status, 'merge_report_pending');
+  const options = { save, verify: async () => {}, readTask: async () => serverTask,
+    send: async (_, sentTask, sentSha) => {
+      posts += 1;
+      assert.equal(JSON.parse(durable)[task.id].sha, sha);
+      assert.equal(sentTask.id, task.id); assert.equal(sentSha, sha);
+      serverTask = acknowledgedTask(task, sha);
+      throw new Error('connection lost after commit');
+    } };
+  await reconcileMergeReports('token', state, options);
+  assert.equal(state[task.id].status, 'merge_report_pending');
+  // No merge-queue row is needed. Reloading only the persisted record recovers.
+  const restarted = JSON.parse(durable);
+  await reconcileMergeReports('token', restarted, options);
+  assert.equal(posts, 1);
+  assert.equal(restarted[task.id].status, 'ai_reviewed_merged');
+  assert.equal(restarted[task.id].sha, sha);
+  assert.equal(restarted[task.id].report_error, undefined);
+});
+
+test('HTTP failure and invalid acknowledgement retain the original completion receipt', async () => {
+  for (const reply of [
+    { ok: false, status: 503, body: null },
+    { ok: true, status: 200, body: {} },
+    { ok: true, status: 200, body: { success: true, mergeCommitSha: 'd'.repeat(40) } },
+  ]) {
+    const task = reportTask(), sha = 'c'.repeat(40), state = {};
+    queueMergeReport(task, state, sha, reportReceipts(), 'main', () => {});
+    let posts = 0;
+    const options = { save: () => {}, verify: async () => {}, readTask: async () => task,
+      send: async (_, sentTask, sentSha) => {
+        posts += 1; assert.equal(sentTask.id, task.id); assert.equal(sentSha, sha);
+        return posts === 1 ? reply : { ok: true, status: 200,
+          body: { success: true, mergeCommitSha: sha, task: acknowledgedTask(task, sha) } };
+      } };
+    await reconcileMergeReports('token', state, options);
+    assert.equal(state[task.id].status, 'merge_report_pending');
+    assert.deepEqual(state[task.id].prs, reportReceipts());
+    await reconcileMergeReports('token', state, options);
+    assert.equal(posts, 2); assert.equal(state[task.id].status, 'ai_reviewed_merged');
+  }
+});
+
+test('a pending completion never overwrites another result, task identity, cancellation or changed attempt', async () => {
+  const task = reportTask(), sha = 'c'.repeat(40);
+  const altered = [
+    { ...task, id: 'other-task' }, { ...task, repo_url: 'https://github.com/elsewhere/project' },
+    { ...task, branch: 'other' }, { ...task, status: 'cancelled' },
+    acknowledgedTask(task, 'd'.repeat(40)),
+    { ...task, subTasks: [{ ...task.subTasks[0], id: 'other-sub' }] },
+    { ...task, subTasks: [{ ...task.subTasks[0], branch_name: 'other-work' }] },
+    { ...task, subTasks: [{ ...task.subTasks[0], attempt_count: 2 }] },
+    { ...task, subTasks: [{ ...task.subTasks[0], status: 'running' }] },
+  ];
+  for (const current of altered) {
+    const state = {}; let posts = 0;
+    queueMergeReport(task, state, sha, reportReceipts(), 'main', () => {});
+    await reconcileMergeReports('token', state, { save: () => {}, verify: async () => {},
+      readTask: async () => current, send: async () => { posts += 1; throw new Error('must not write'); } });
+    assert.equal(posts, 0); assert.equal(state[task.id].status, 'merge_report_pending');
+    assert.equal(state[task.id].sha, sha);
+  }
+});
+
+test('partial sibling completion and missing exact source evidence cannot queue task success', () => {
+  const task = reportTask(), sha = 'c'.repeat(40);
+  const two = { ...task, subTasks: [...task.subTasks,
+    { id: 'sub-2', branch_name: 'work-2', status: 'completed', attempt_count: 1 }] };
+  for (const [source, receipts] of [
+    [two, reportReceipts()], [task, []],
+    [task, [{ ...reportReceipts()[0], merged: false }]],
+    [task, [{ ...reportReceipts()[0], headSha: '' }]],
+    [task, [{ ...reportReceipts()[0], sha: '0'.repeat(40) }]],
+    [task, [{ ...reportReceipts()[0], branch: 'other' }]],
+  ]) {
+    let saves = 0;
+    assert.throws(() => queueMergeReport(source, {}, sha, receipts, 'main', () => { saves += 1; }),
+      /incomplete-task-merge-receipt/);
+    assert.equal(saves, 0);
+  }
+});
+
+function mergeEvidenceRead(record, change = () => {}) {
+  const owner = { id: 1262665373, full_name: 'xcagi/XCMAX' };
+  const pull = { number: 7, state: 'closed', merged: true, merge_commit_sha: 'b'.repeat(40),
+    head: { ref: 'work', sha: 'a'.repeat(40), repo: { ...owner } },
+    base: { ref: 'main', repo: { ...owner } } };
+  return async (repository, path) => {
+    assert.equal(repository, record.source.repository);
+    let value = path === '' ? owner : path === 'pulls/7' ? pull
+      : path === 'git/ref/heads/main' ? { object: { sha: 'd'.repeat(40) } }
+      : { status: 'ahead' };
+    value = structuredClone(value); change(path, value); return value;
+  };
+}
+
+test('completion readback binds original PR, source head, repository identity and target ancestry', async () => {
+  const state = {}, task = reportTask();
+  queueMergeReport(task, state, 'c'.repeat(40), reportReceipts(), 'main', () => {});
+  const record = state[task.id];
+  await verifyMergeReport(record, mergeEvidenceRead(record));
+  for (const corrupt of [
+    (path, row) => { if (path === '') row.id = 99; },
+    (path, row) => { if (path === 'pulls/7') row.head.sha = 'e'.repeat(40); },
+    (path, row) => { if (path === 'pulls/7') row.head.repo.id = 99; },
+    (path, row) => { if (path === 'pulls/7') row.base.ref = 'other'; },
+    (path, row) => { if (path === 'pulls/7') row.merged = false; },
+    (path, row) => { if (path === 'pulls/7') row.merge_commit_sha = 'e'.repeat(40); },
+    (path, row) => { if (path.startsWith('compare/')) row.status = 'diverged'; },
+  ]) await assert.rejects(verifyMergeReport(record, mergeEvidenceRead(record, corrupt)));
+  const damaged = { ...record, prs: [] };
+  await assert.rejects(verifyMergeReport(damaged, mergeEvidenceRead(damaged)),
+    /incomplete-task-merge-receipt/);
+});
+
+test('legacy canonical repository name uses the verified stable repository identity', async () => {
+  const state = {}, task = { ...reportTask(), repo_url: 'https://github.com/42433422/XCMAX' };
+  queueMergeReport(task, state, 'c'.repeat(40), reportReceipts(), 'main', () => {});
+  await verifyMergeReport(state[task.id], mergeEvidenceRead(state[task.id]));
+});
+
+test('unavailable GitHub receipt evidence cannot acknowledge even a claimed successful server task', async () => {
+  const state = {}, task = reportTask(), sha = 'c'.repeat(40);
+  queueMergeReport(task, state, sha, reportReceipts(), 'main', () => {});
+  await reconcileMergeReports('token', state, { save: () => {},
+    readTask: async () => acknowledgedTask(task, sha),
+    verify: async () => { throw new Error('original GitHub evidence unavailable'); },
+    send: async () => { throw new Error('must not write'); } });
+  assert.equal(state[task.id].status, 'merge_report_pending');
+  assert.match(state[task.id].report_error, /original GitHub evidence unavailable/);
+});
+
+test('a pending report is not sent while its local checkpoint cannot be persisted', async () => {
+  const state = {}, task = reportTask(); let posts = 0;
+  queueMergeReport(task, state, 'c'.repeat(40), reportReceipts(), 'main', () => {});
+  await assert.rejects(reconcileMergeReports('token', state, {
+    readTask: async () => task, verify: async () => {},
+    save: () => { throw new Error('checkpoint unavailable'); },
+    send: async () => { posts += 1; throw new Error('must not write'); },
+  }), /checkpoint unavailable/);
+  assert.equal(posts, 0); assert.equal(state[task.id].status, 'merge_report_pending');
 });
