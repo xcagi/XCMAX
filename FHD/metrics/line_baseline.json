@@ -1,5 +1,5 @@
 {
-  "lines": 2887273,
+  "lines": 2887274,
   "updated": "2026-12-01",
-  "note": "chore: sync origin/main (#3906) into #3854"
+  "note": "同步 origin/main 后并账净增 1 行（2887274 对 2887273），仅纳入已合入主干内容和换行差异，不新增本 PR 业务代码"
 }
