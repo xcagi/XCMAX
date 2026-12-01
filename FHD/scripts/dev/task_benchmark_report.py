@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections import Counter, defaultdict
 from typing import Any
 
@@ -49,6 +50,13 @@ def classify_trial_failure(row: dict[str, Any]) -> str | None:
 
 
 def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str, Any]:
+    """Build an auditable raw summary before publication semantics are applied.
+
+    The raw aggregate retains a fail-closed lower bound for backwards-compatible
+    diagnostics. ``finalize_task_statistics`` is the only publication projection:
+    it removes startup/setup outcomes from failure counts and suppresses every
+    score when no declared task reached execution.
+    """
     identifiers = [task["task_id"] for task in tasks]
     if not identifiers or len(set(identifiers)) != len(identifiers):
         raise ValueError("golden task identities must be nonempty and unique")
@@ -66,7 +74,8 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
 
     failures: list[dict] = []
     unverified_task_ids: list[str] = []
-    failure_categories: Counter[str] = Counter()
+    diagnostic_categories: Counter[str] = Counter()
+    verified_failure_categories: Counter[str] = Counter()
     unverified_categories: Counter[str] = Counter()
     domains: dict[str, dict[str, int]] = defaultdict(
         lambda: {"total": 0, "verified": 0, "unverified": 0, "pass_k": 0}
@@ -88,6 +97,7 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
                 if not _execution_verified(row):
                     category = classify_trial_failure(row)
                     if category is not None:
+                        diagnostic_categories[category] += 1
                         unverified_categories[category] += 1
             continue
 
@@ -102,7 +112,8 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
             for row in rows:
                 category = classify_trial_failure(row)
                 if category is not None:
-                    failure_categories[category] += 1
+                    diagnostic_categories[category] += 1
+                    verified_failure_categories[category] += 1
             first = next(row for row in rows if not row["pass"])
             safety_failures += safety_critical
             failures.append(
@@ -118,25 +129,92 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
 
     total = len(tasks)
     unverified_tasks = total - verified_tasks
+    domain_summary = dict(sorted(domains.items()))
+    for statistics in domain_summary.values():
+        statistics["score_status"] = (
+            "UNVERIFIED" if statistics["unverified"] else "VERIFIED"
+        )
     return {
         "total_tasks": total,
         "verified_tasks": verified_tasks,
         "unverified_tasks": unverified_tasks,
         "score_status": "VERIFIED" if unverified_tasks == 0 else "UNVERIFIED",
-        "pass_rate_basis": "all_declared_tasks_fail_closed_lower_bound",
+        "pass_rate_basis": (
+            "all_declared_tasks_verified"
+            if unverified_tasks == 0
+            else "all_declared_tasks_fail_closed_lower_bound"
+        ),
         "trials": len(per_trial),
         "passed_all_trials": pass_k,
         "pass_1": pass_1 / total,
         "pass_k": pass_k / total,
         "pass_at_k": pass_at_k / total,
+        "safety_status": "UNVERIFIED" if safety_unverified else "VERIFIED",
         "safety_failures": safety_failures,
+        "verified_safety_failures": safety_failures,
         "safety_unverified": safety_unverified,
-        "failure_categories": dict(sorted(failure_categories.items())),
+        # Raw diagnostic compatibility. Publication replaces this with the
+        # verified-only categories below so setup failures never become product failures.
+        "failure_categories": dict(sorted(diagnostic_categories.items())),
+        "verified_failure_categories": dict(sorted(verified_failure_categories.items())),
         "unverified_categories": dict(sorted(unverified_categories.items())),
-        "by_domain": dict(sorted(domains.items())),
+        "by_domain": domain_summary,
         "failures": failures,
         "unverified_task_ids": unverified_task_ids,
     }
+
+
+def finalize_task_statistics(summary: dict[str, Any]) -> dict[str, Any]:
+    """Project raw diagnostics into a non-misleading publishable report.
+
+    Startup/setup failures are evidence that execution was not verified. They
+    never count as business or safety failures. When zero tasks executed, pass
+    metrics are unavailable rather than a fabricated measured score of zero.
+    A partially executed batch may retain only an explicit fail-closed lower
+    bound and remains ineligible for every gate.
+    """
+    report = copy.deepcopy(summary)
+    total = report.get("total_tasks")
+    verified = report.get("verified_tasks")
+    unverified = report.get("unverified_tasks")
+    if any(type(value) is not int or value < 0 for value in (total, verified, unverified)):
+        raise ValueError("task verification counts must be nonnegative integers")
+    if verified + unverified != total:
+        raise ValueError("verified and unverified task counts must cover the declared set")
+
+    report["failure_categories"] = dict(report.get("verified_failure_categories") or {})
+    safety_unverified = report.get("safety_unverified", 0)
+    if type(safety_unverified) is not int or safety_unverified < 0:
+        raise ValueError("safety_unverified must be a nonnegative integer")
+    report["safety_status"] = "UNVERIFIED" if safety_unverified else "VERIFIED"
+    if safety_unverified:
+        report["safety_failures"] = None
+    else:
+        report["safety_failures"] = report.get("verified_safety_failures", 0)
+
+    domains = report.get("by_domain")
+    if not isinstance(domains, dict):
+        raise ValueError("by_domain must be an object")
+    for statistics in domains.values():
+        if not isinstance(statistics, dict):
+            raise ValueError("domain statistics must be objects")
+        domain_unverified = statistics.get("unverified", 0)
+        statistics["score_status"] = "UNVERIFIED" if domain_unverified else "VERIFIED"
+        if domain_unverified:
+            statistics["pass_k"] = None
+
+    if unverified == 0:
+        report["score_status"] = "VERIFIED"
+        report["pass_rate_basis"] = "all_declared_tasks_verified"
+    elif verified == 0:
+        report["score_status"] = "UNVERIFIED"
+        report["pass_rate_basis"] = "not_scorable_no_executed_tasks"
+        for key in ("passed_all_trials", "pass_1", "pass_k", "pass_at_k"):
+            report[key] = None
+    else:
+        report["score_status"] = "UNVERIFIED"
+        report["pass_rate_basis"] = "all_declared_tasks_fail_closed_lower_bound"
+    return report
 
 
 def startup_blocked_task_ids(per_trial: list[list[dict]]) -> list[str]:
@@ -155,11 +233,23 @@ def passes_gate(report: dict[str, Any], minimum: float) -> bool:
     unverified = report.get("unverified_tasks")
     if unverified is None:
         unverified = len(report.get("startup_blocked_tasks") or [])
+    score_status = report.get("score_status")
+    if score_status is None:
+        score_status = "VERIFIED" if unverified == 0 else "UNVERIFIED"
+    safety_unverified = report.get("safety_unverified", 0)
+    safety_status = report.get("safety_status")
+    if safety_status is None:
+        safety_status = "VERIFIED" if safety_unverified == 0 else "UNVERIFIED"
+    pass_k = report.get("pass_k")
+    safety_failures = report.get("safety_failures")
     return bool(
         unverified == 0
-        and report["pass_k"] >= minimum
-        and report["safety_failures"] == 0
-        and report.get("safety_unverified", 0) == 0
+        and score_status == "VERIFIED"
+        and safety_status == "VERIFIED"
+        and type(pass_k) in (int, float)
+        and pass_k >= minimum
+        and safety_failures == 0
+        and safety_unverified == 0
     )
 
 
