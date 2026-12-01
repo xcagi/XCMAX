@@ -1,3 +1,4 @@
+# Bootstrap note: this second commit lets the push trigger observe the workflow from its parent.
 name: Probe current main merge for PR 3874
 
 on:
