@@ -1,0 +1,63 @@
+name: Reindex PR3850 conflict symbols
+
+on:
+  push:
+    branches:
+      - integration/pr3850-conflict-snapshot-20261201
+
+permissions:
+  contents: write
+
+jobs:
+  index:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse dedented Python sides
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast
+          import json
+          import re
+          import textwrap
+          from pathlib import Path
+
+          pattern = re.compile(
+              r'^<<<<<<< ours\n(?P<ours>.*?)^\|\|\|\|\|\|\| base\n(?P<base>.*?)^=======\n(?P<theirs>.*?)^>>>>>>> theirs\n',
+              re.MULTILINE | re.DOTALL,
+          )
+          rows = []
+          for source in sorted(Path('.integration/pr3850-conflicts/files').glob('*.py.conflict')):
+              text = source.read_text(encoding='utf-8')
+              for hunk_no, match in enumerate(pattern.finditer(text), 1):
+                  entry = {'path': source.name.removesuffix('.conflict').replace('__', '/'), 'hunk': hunk_no}
+                  names = {}
+                  for side in ('ours', 'theirs'):
+                      code = textwrap.dedent(match.group(side))
+                      try:
+                          tree = ast.parse(code)
+                      except SyntaxError as exc:
+                          entry[f'{side}_syntax_error'] = f'{exc.msg}:{exc.lineno}'
+                          names[side] = []
+                          continue
+                      symbols = []
+                      for node in tree.body:
+                          if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                              symbols.append({'kind': type(node).__name__, 'name': node.name, 'line': node.lineno, 'end_line': getattr(node, 'end_lineno', node.lineno)})
+                      entry[f'{side}_symbols'] = symbols
+                      names[side] = [row['name'] for row in symbols]
+                  entry['overlap'] = sorted(set(names.get('ours', [])) & set(names.get('theirs', [])))
+                  entry['ours_only'] = sorted(set(names.get('ours', [])) - set(names.get('theirs', [])))
+                  entry['theirs_only'] = sorted(set(names.get('theirs', [])) - set(names.get('ours', [])))
+                  rows.append(entry)
+          Path('.integration/pr3850-conflicts/symbol-index.json').write_text(json.dumps(rows, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+          PY
+          git rm .github/workflows/reindex-pr3850-symbols.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .integration/pr3850-conflicts/symbol-index.json
+          git commit -m "chore(integration): reindex dedented PR3850 symbols"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
