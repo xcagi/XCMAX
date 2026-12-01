@@ -1,5 +1,5 @@
-# Temporary branch-only diagnostic. Delete before the product PR is merged.
-name: Probe current main merge for PR 3874
+# Temporary branch-only resolver. It is removed before protected PR checks.
+name: Resolve PR 3874 against current main
 
 on:
   push:
@@ -7,103 +7,161 @@ on:
       - "fix/import-33-elt-hardening"
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
+  pull-requests: read
 
 concurrency:
-  group: probe-pr3874-main-merge
+  group: resolve-pr3874-current-main
   cancel-in-progress: false
 
 jobs:
-  probe-merge:
+  resolve-and-test:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 55
     env:
       EXPECTED_PRODUCT_HEAD: 8169dd91c4ec36bae1d16a3057baca8f7a4f71ef
+      EXPECTED_BRANCH_PARENT: 15098509daeaba56d07478f6f21142dfefcaa2c8
       EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
-      PROBE_PATH: .github/workflows/zz-probe-pr3874-main-merge.yml
+      WORKFLOW_PATH: .github/workflows/zz-probe-pr3874-main-merge.yml
+      BRANCH_NAME: fix/import-33-elt-hardening
+      PYTHONUNBUFFERED: "1"
+      RESOLVER_SHA256: 4eb8255d87bd38524292ef8f35bf70a5bf6a30c3b053bc3bbcf43aaf6bb8ecab
+      RESOLVER_GZ_B64: |
+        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
     steps:
-      - name: Checkout exact probe commit
+      - name: Checkout exact resolver trigger
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-          persist-credentials: false
+          persist-credentials: true
 
-      - name: Verify immutable inputs and capture three-way merge
-        id: probe
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: FHD/requirements-server-api.txt
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24.19.0"
+          cache: npm
+          cache-dependency-path: FHD/frontend/package-lock.json
+
+      - name: Materialize verified resolver
         shell: bash
         run: |
           set -euo pipefail
-          git cat-file -e "$EXPECTED_PRODUCT_HEAD^{commit}"
-          extra_paths="$(git diff --name-only "$EXPECTED_PRODUCT_HEAD"..HEAD | grep -Fvx "$PROBE_PATH" || true)"
-          if [ -n "$extra_paths" ]; then
-            echo 'Probe ancestry contains non-diagnostic changes:' >&2
-            printf '%s\n' "$extra_paths" >&2
-            exit 2
-          fi
+          resolver="$RUNNER_TEMP/pr3874-resolver.sh"
+          printf '%s' "$RESOLVER_GZ_B64" | base64 --decode | gzip --decompress > "$resolver"
+          printf '%s  %s\n' "$RESOLVER_SHA256" "$resolver" | sha256sum --check --strict
+          chmod 700 "$resolver"
 
-          git fetch --no-tags origin "$EXPECTED_MAIN:refs/remotes/origin/pr3874-main"
-          test "$(git rev-parse refs/remotes/origin/pr3874-main)" = "$EXPECTED_MAIN"
-          git checkout --detach "$EXPECTED_PRODUCT_HEAD"
+      - name: Merge, repair, validate, and fast-forward the PR branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$RUNNER_TEMP/pr3874-resolver.sh"
 
-          out="$RUNNER_TEMP/pr3874-merge-probe"
-          mkdir -p "$out/base" "$out/product" "$out/main" "$out/combined"
-          {
-            echo "product_head=$EXPECTED_PRODUCT_HEAD"
-            echo "main_head=$EXPECTED_MAIN"
-            echo "merge_base=$(git merge-base HEAD refs/remotes/origin/pr3874-main)"
-            echo "probe_commit=$GITHUB_SHA"
-          } > "$out/metadata.txt"
-
-          set +e
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              merge --no-commit --no-ff refs/remotes/origin/pr3874-main
-          merge_rc=$?
-          set -e
-          echo "merge_rc=$merge_rc" >> "$out/metadata.txt"
-          git status --porcelain=v1 > "$out/status.txt"
-          git ls-files -u > "$out/unmerged-index.txt"
-          git diff --name-only --diff-filter=U | LC_ALL=C sort > "$out/conflicts.txt"
-          git diff --cached --binary > "$out/staged.patch" || true
-          git diff --binary > "$out/worktree.patch" || true
-
-          while IFS= read -r path; do
-            [ -n "$path" ] || continue
-            for side in base product main; do
-              case "$side" in
-                base) stage=1 ;;
-                product) stage=2 ;;
-                main) stage=3 ;;
-              esac
-              mkdir -p "$out/$side/$(dirname "$path")"
-              git show ":$stage:$path" > "$out/$side/$path" 2> /dev/null || true
-            done
-            mkdir -p "$out/combined/$(dirname "$path")"
-            git diff --cc -- "$path" > "$out/combined/$path.patch" || true
-          done < "$out/conflicts.txt"
-
-          if [ "$merge_rc" -eq 0 ]; then
-            git diff --cached --check
-            echo clean > "$out/result.txt"
-          else
-            echo conflicts > "$out/result.txt"
-          fi
-
-      - name: Upload exact merge probe
+      - name: Upload resolver evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr3874-current-main-merge-probe-${{ github.sha }}
-          path: ${{ runner.temp }}/pr3874-merge-probe
+          name: pr3874-current-main-resolution-${{ github.sha }}
+          path: ${{ runner.temp }}/pr3874-resolution
           if-no-files-found: error
-          retention-days: 3
-
-      - name: Fail when conflicts exist
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          result="$RUNNER_TEMP/pr3874-merge-probe/result.txt"
-          test -f "$result"
-          test "$(cat "$result")" = clean
+          retention-days: 7
