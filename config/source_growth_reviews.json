@@ -183,10 +183,10 @@
     },
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
-      "base_blob": "c6b7021cc2924916c064e9adcea9fdd8313b6e8b",
-      "head_blob": "0d90b9e00174530e9f08631602a6a65054b7faa9",
-      "before_lines": 1527,
-      "after_lines": 1548,
+      "base_blob": "0d90b9e00174530e9f08631602a6a65054b7faa9",
+      "head_blob": "f2380ed7da0eeb4341aaf987372d19175c7ae208",
+      "before_lines": 1548,
+      "after_lines": 1550,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
       "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留，当前精确组合源码待正式范围CI与Smoke。",
@@ -651,10 +651,10 @@
     },
     "FHD/app/infrastructure/xiaox/model_gateway.py": {
       "base_file": "FHD/app/infrastructure/xiaox/model_gateway.py",
-      "base_blob": "53898f8fb5bba15e6bbf6ee3a644b7ac0d07da7a",
-      "head_blob": "beff622ae4b51e4efc970fedc6138cc4f451e2e3",
-      "before_lines": 1513,
-      "after_lines": 1536,
+      "base_blob": "beff622ae4b51e4efc970fedc6138cc4f451e2e3",
+      "head_blob": "ad61247f822cb19af8efd4f7036b01f111758344",
+      "before_lines": 1536,
+      "after_lines": 1543,
       "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；WG02的单一截止时间、授权备用路由及结算归属与WG09观测合并，按每次实际路由记录模型身份。 本登记不是人工架构批准。 本次在原模型请求账本增加开始和结算事件，让后台对话能追踪真实模型活动，不新增模型路由。 本登记仍为架构评审请求。",
       "boundary": "同一Responses HTTP请求的授权、发送、流式消费、结算及清理必须共享deadline和资源所有权，继续复用现有网关/准入/账本。没有新执行器、状态机或隐藏代理换模。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
       "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。 本次在最新集成基线复验后台相关211项和前端相关242项通过；真实桌面端仍待安装版本验收。",
@@ -1203,10 +1203,10 @@
     },
     "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
       "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
-      "base_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
-      "head_blob": "299f9cb7eb2a8c4853d9e07037330eac5e19ca91",
-      "before_lines": 900,
-      "after_lines": 907,
+      "base_blob": "299f9cb7eb2a8c4853d9e07037330eac5e19ca91",
+      "head_blob": "43e9f724dd5fa5aaf173c4632adb1a727a7991f4",
+      "before_lines": 907,
+      "after_lines": 913,
       "reason": "允许多步修订计划中的唯一当前reader提供原目标文件证据，修复真实工作簿辅助读取导致正确来源丢失；仅请求本次增长评审。",
       "boundary": "只扩展原runtime_file_evidence的来源选择，仍绑定active operation、原请求文件路径、独立核验与产物摘要；辅助模板和歧义来源不能替代目标文件，不增加第二证据账本。",
       "validation": "真实多步工作簿回归已用旧函数消费相同结果复现失败；修复后动态闭环、旧reader正负控及goal_source_evidence共49 passed。篡改实际调用文件路径仍拒绝；未宣称Calc重算通过。 原文件投影函数的提取采用并行修复19126中的既有revised_reader_calls，保留所有筛选条件；合并后再次执行原消费范围回归，最终HEAD CI继续核验。",
@@ -1260,6 +1260,18 @@
       "reason": "G02在原预算模块继承父总额、父子活动并集、未知租约尾段与旧账占额；补齐完整旧命名空间存档，阻止删账、换标记或重新派工重置预算，完成态损坏子任务交原对账保留证据。",
       "boundary": "仅复用原SQL账本的预算元数据、原队列租约与完整读集fence；时间观察继续经原store.update，不建立新时钟线程、服务、调度器、恢复引擎或事实源。权限、旧worker和原父修订CAS不放宽。",
       "validation": "088正式PostgreSQL600通过/3原条件跳过，含8个G02 PostgreSQL参数全部通过；本轮合并源本地4个损坏子任务与8个SQLite竞态通过。旧账候选126唯一实例通过，未改动主干3个原控制通过；后续最终源码仍须取得原Python3.11与PostgreSQL CI资格。 原SQL开放归属损坏红测两例均复现整批领取失败；最终Python 3.11原11项加新增5项共16/16通过，证明单条隔离后无关任务可继续、关闭及其他租约历史不误拦、正常完成路径仍回滚拒绝，原始child payload_json及effects保持不变。新head完整CI仍需独立执行。"
+    },
+    "FHD/app/infrastructure/xiaox/plan_selection.py": {
+      "base_file": null,
+      "base_blob": null,
+      "head_blob": "f2b88af4cba75b3bd0fe6a8ae74c4aa081f32a1f",
+      "before_lines": 0,
+      "after_lines": 869,
+      "reason": "Candidate plan selection & host routing in #3850",
+      "follow_up": "Split or extract helpers after #3850 lands",
+      "boundary": "Preserves tenant, SQL CAS, and original goal verification boundaries",
+      "validation": "Covered by plan selection, xiaox runtime, and backend shard suites",
+      "review_owner": "@xcagi/runtime-owners"
     }
   }
 }
