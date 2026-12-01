@@ -1,0 +1,92 @@
+name: Summarize PR3850 conflict hunks
+
+on:
+  push:
+    branches:
+      - integration/pr3850-conflict-snapshot-20261201
+
+permissions:
+  contents: write
+
+jobs:
+  summarize:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build structured diff3 hunk index
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import difflib
+          import json
+          import re
+          from pathlib import Path
+
+          root = Path('.integration/pr3850-conflicts/files')
+          out = Path('.integration/pr3850-conflicts/hunks')
+          out.mkdir(parents=True, exist_ok=True)
+          index = []
+          pattern = re.compile(
+              r'^<<<<<<< ours\n(?P<ours>.*?)^\|\|\|\|\|\|\| base\n(?P<base>.*?)^=======\n(?P<theirs>.*?)^>>>>>>> theirs\n',
+              re.MULTILINE | re.DOTALL,
+          )
+          for source in sorted(root.glob('*.conflict')):
+              text = source.read_text(encoding='utf-8')
+              for number, match in enumerate(pattern.finditer(text), 1):
+                  start_line = text.count('\n', 0, match.start()) + 1
+                  prefix = text[:match.start()].splitlines()
+                  symbol = ''
+                  for line in reversed(prefix[-80:]):
+                      stripped = line.strip()
+                      if re.match(r'^(async\s+def|def|class)\s+', stripped) or stripped.startswith('##'):
+                          symbol = stripped
+                          break
+                  sections = {name: match.group(name).splitlines() for name in ('ours', 'base', 'theirs')}
+                  safe = source.name.removesuffix('.conflict')
+                  target = out / f'{safe}.hunk-{number}.md'
+                  body = [
+                      f'# {safe} hunk {number}',
+                      '',
+                      f'- start_line: {start_line}',
+                      f'- symbol: `{symbol}`',
+                      f'- ours/base/theirs lines: {len(sections["ours"])}/{len(sections["base"])}/{len(sections["theirs"])}',
+                      '',
+                  ]
+                  for left, right, label in (
+                      ('base', 'ours', 'base_to_ours'),
+                      ('base', 'theirs', 'base_to_theirs'),
+                  ):
+                      body.extend([f'## {label}', '', '```diff'])
+                      body.extend(
+                          difflib.unified_diff(
+                              sections[left], sections[right],
+                              fromfile=left, tofile=right, lineterm='', n=4,
+                          )
+                      )
+                      body.extend(['```', ''])
+                  target.write_text('\n'.join(body) + '\n', encoding='utf-8')
+                  index.append({
+                      'path': safe.replace('__', '/'),
+                      'source': source.as_posix(),
+                      'hunk': number,
+                      'start_line': start_line,
+                      'symbol': symbol,
+                      'ours_lines': len(sections['ours']),
+                      'base_lines': len(sections['base']),
+                      'theirs_lines': len(sections['theirs']),
+                      'detail': target.as_posix(),
+                  })
+          Path('.integration/pr3850-conflicts/hunks-index.json').write_text(
+              json.dumps(index, ensure_ascii=False, indent=2) + '\n', encoding='utf-8'
+          )
+          if not index:
+              raise SystemExit('no diff3 hunks found')
+          PY
+          git rm .github/workflows/summarize-pr3850-conflicts.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .integration/pr3850-conflicts
+          git commit -m "chore(integration): index PR3850 conflict hunks"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
