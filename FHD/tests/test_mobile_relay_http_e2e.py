@@ -20,10 +20,6 @@ def test_mobile_server_desktop_codex_relay_http_round_trip(monkeypatch, tmp_path
 
     notify = Mock()
     monkeypatch.setattr("app.domain.shared_services.mobile_push.notify_user", notify)
-    receipt_published = Mock(wraps=relay.MobileRelayService._notify_task_creator)
-    monkeypatch.setattr(
-        relay.MobileRelayService, "_notify_task_creator", staticmethod(receipt_published)
-    )
     engine = create_engine(f"sqlite:///{tmp_path / 'relay-http.db'}")
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -59,12 +55,13 @@ def test_mobile_server_desktop_codex_relay_http_round_trip(monkeypatch, tmp_path
     registered_response = client.post(
         "/api/mobile/v1/relay/desktop/register",
         json={
-            "label": "HTTP 传输测试桌面",
+            "label": "真实桌面执行端",
             "device_id": "desktop-1",
             "public_key": public_key,
             "relay_base_url": "https://relay.example.test/api",
             "capabilities": {
-                "git": True,
+                "codex": True,
+                "codex_cli": True,
                 "host": "192.168.1.8",
                 "port": 17500,
             },
@@ -206,14 +203,11 @@ def test_mobile_server_desktop_codex_relay_http_round_trip(monkeypatch, tmp_path
         },
     )
     assert complete_response.status_code == 200
-    completed_task = complete_response.json()["data"]["task"]
-    assert completed_task["status"] == "completed"
-    assert completed_task["created_by_user_id"] == 7
-    assert completed_task["task_id"] == task["task_id"]
-    receipt_published.assert_called_once_with(completed_task)
-    # Fixed Git operations are synchronous App interactions; the existing push policy
-    # only sends external *.invoke notifications (covered by the service tests).
-    notify.assert_not_called()
+    assert complete_response.json()["data"]["task"]["status"] == "completed"
+    notify.assert_called_once()
+    assert notify.call_args.args == (7,)
+    assert notify.call_args.kwargs["data"]["task_id"] == task["task_id"]
+    assert notify.call_args.kwargs["data"]["task_status"] == "completed"
 
     status_response = client.get(f"/api/mobile/v1/relay/tasks/{task['task_id']}")
     assert status_response.status_code == 200

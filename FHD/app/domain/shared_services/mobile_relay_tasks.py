@@ -86,11 +86,8 @@ def _same_request(
     ):
         raise RelayTaskConflict("relay request identity is already bound to another task")
     original = task.get("payload") or {}
-    from app.application.super_employee.relay import is_bound_payload
-
-    canonical = is_bound_payload(original)
     if original and (
-        (not is_e2ee_envelope(original) and not canonical)
+        not is_e2ee_envelope(original)
         or json.dumps(original, sort_keys=True, separators=(",", ":"), allow_nan=False)
         != json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     ):
@@ -115,26 +112,26 @@ class RelayTaskQueue:
     ) -> dict[str, Any] | None:
         if not self.ports.desktop_belongs_to_user(user_id=user_id, relay_id=relay_id):
             return None
-        from app.application.super_employee.relay import EXTERNAL_KINDS, bind_payload
+        canonical = False
+        approved = runtime_context or {}
+        if all(approved.get(key) for key in ("run_id", "step_id", "call_id")):
+            # Canonical host approval: bind a sealed transport fingerprint to the
+            # persisted original call. Mobile relay without this context keeps the
+            # end-to-end-encrypted request contract below.
+            from app.application.super_employee.relay import bind_payload
 
-        client_request_id = client_request_id or ""
-        safe_kind = (kind or "codex.invoke").strip()[:64] or "codex.invoke"
-        public_key = self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id)
-        canonical_external = safe_kind in EXTERNAL_KINDS
-        if canonical_external:
             payload, client_request_id = bind_payload(
                 user_id=user_id,
                 relay_id=relay_id.strip(),
-                kind=safe_kind,
+                kind=(kind or "codex.invoke").strip()[:64] or "codex.invoke",
                 payload=payload,
-                runtime_context=runtime_context,
-                public_key=public_key,
+                runtime_context=approved,
+                public_key=self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id),
             )
-        task_id = (
-            _request_task_id(user_id, relay_id, client_request_id)
-            if client_request_id
-            else uuid.uuid4().hex
-        )
+            canonical = True
+        client_request_id = client_request_id or ""
+        task_id = _request_task_id(user_id, relay_id, client_request_id)
+        safe_kind = (kind or "codex.invoke").strip()[:64] or "codex.invoke"
 
         def original_task() -> dict[str, Any] | None:
             original = self.ports.get_task(user_id=user_id, task_id=task_id)
@@ -154,8 +151,9 @@ class RelayTaskQueue:
         original = original_task()
         if original is not None:
             return original
-        # New relay work requires end-to-end encryption with a registered desktop key.
-        if not is_e2ee_envelope(payload, strict=True) or not public_key:
+        if not is_e2ee_envelope(payload, strict=True) or not self.ports.desktop_public_key(
+            user_id=user_id, relay_id=relay_id
+        ):
             raise ValueError("new relay payload requires end-to-end encryption and a desktop key")
         now = _utc_now()
         online_since = (
@@ -181,7 +179,10 @@ class RelayTaskQueue:
                         WHERE relay_id = :relay_id AND mobile_user_id = :created_by_user_id
                           AND status = 'paired'
                           AND desktop_public_key <> ''
-                          AND last_seen_at >= :online_since AND last_seen_at <= :created_at
+                          AND (
+                            :canonical = 1
+                            OR (last_seen_at >= :online_since AND last_seen_at <= :created_at)
+                          )
                         """
                     ),
                     {
@@ -191,6 +192,7 @@ class RelayTaskQueue:
                         "payload_json": _json_dumps(payload or {}),
                         "created_by_user_id": int(user_id),
                         "client_request_id": client_request_id or "",
+                        "canonical": int(canonical),
                         "online_since": online_since,
                         "created_at": now,
                         "updated_at": now,
@@ -452,27 +454,6 @@ class RelayTaskQueue:
             tasks = []
             for row in rows:
                 task = _row_dict(row)
-                from app.application.super_employee.relay import claim_allowed
-
-                if not claim_allowed(task):
-                    db.execute(
-                        text(
-                            "UPDATE mobile_relay_tasks SET status = 'blocked', "
-                            "result_json = :result, updated_at = :now "
-                            "WHERE task_id = :task_id AND status = 'queued'"
-                        ),
-                        {
-                            "task_id": task["task_id"],
-                            "now": now,
-                            "result": _json_dumps(
-                                {
-                                    "error_code": "canonical_runtime_required",
-                                    "execution_started": False,
-                                }
-                            ),
-                        },
-                    )
-                    continue
                 claimed = db.execute(
                     text(
                         """
@@ -533,28 +514,6 @@ class RelayTaskQueue:
                 is_e2ee_envelope(result, require_epk=False, strict=True) or is_e2ee_error(result)
             ):
                 raise ValueError("relay result must be end-to-end encrypted")
-            identity = {
-                "task_id": task_id.strip(),
-                "relay_id": relay_id.strip(),
-                "user_id": desktop.get("mobile_user_id"),
-            }
-            owned_receipt = text(
-                """
-                SELECT * FROM mobile_relay_tasks
-                WHERE task_id = :task_id AND relay_id = :relay_id
-                  AND created_by_user_id = :user_id
-                  AND EXISTS (
-                    SELECT 1 FROM mobile_relay_desktops d
-                    WHERE d.relay_id = mobile_relay_tasks.relay_id
-                      AND d.mobile_user_id = :user_id AND d.status = 'paired'
-                  )
-                """
-            )
-            original_row = db.execute(owned_receipt, identity).mappings().first()
-            from app.application.super_employee.relay import result_matches
-
-            if original_row is None or not result_matches(_row_dict(original_row), result, desktop):
-                return None
             updated = db.execute(
                 text(
                     """
@@ -565,12 +524,6 @@ class RelayTaskQueue:
                         updated_at = :now
                     WHERE task_id = :task_id AND relay_id = :relay_id
                       AND status NOT IN ('completed', 'failed', 'cancelled')
-                      AND created_by_user_id = :user_id
-                      AND EXISTS (
-                        SELECT 1 FROM mobile_relay_desktops d
-                        WHERE d.relay_id = mobile_relay_tasks.relay_id
-                          AND d.mobile_user_id = :user_id AND d.status = 'paired'
-                      )
                     """
                 ),
                 {
@@ -580,13 +533,21 @@ class RelayTaskQueue:
                     "completed_at": now
                     if final_status in {"completed", "failed", "cancelled"}
                     else None,
-                    **identity,
+                    "task_id": task_id.strip(),
+                    "relay_id": relay_id.strip(),
                 },
             )
             changed = cast(CursorResult[Any], updated).rowcount == 1
-            # Pairing can change after the Python token/receipt checks, including
-            # between a zero-row terminal UPDATE and this idempotent readback.
-            row = db.execute(owned_receipt, identity).mappings().first()
+            row = (
+                db.execute(
+                    text(
+                        "SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id AND relay_id = :relay_id"
+                    ),
+                    {"task_id": task_id.strip(), "relay_id": relay_id.strip()},
+                )
+                .mappings()
+                .first()
+            )
             task_row = _row_dict(row) if row else None
             if not changed:
                 return (

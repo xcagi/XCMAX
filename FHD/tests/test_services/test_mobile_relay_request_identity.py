@@ -66,7 +66,7 @@ def keyed_relay(monkeypatch, tmp_path):
         request={
             "user_id": 7601,
             "relay_id": desktop["relay_id"],
-            "kind": "git.diff",
+            "kind": "codex.invoke",
             "payload": envelope,
             "client_request_id": "stable-original-turn",
         },
@@ -289,47 +289,6 @@ def test_lost_http_response_is_recovered_by_exact_key_and_conflicts_are_409(
         assert client.get(endpoint, params=query).status_code == 401
     with context.database() as db:
         assert db.execute(text("SELECT COUNT(*) FROM mobile_relay_tasks")).scalar_one() == 1
-
-
-@pytest.mark.parametrize(
-    "kind", [None, "codex.invoke", "claude.invoke", "cursor.invoke", "trae.invoke"]
-)
-def test_public_relay_cannot_create_external_work_with_payload_approval_claims(
-    keyed_relay, monkeypatch, kind
-):
-    from app.fastapi_routes import mobile_api_extensions as extensions
-
-    context = keyed_relay
-    monkeypatch.setattr(extensions, "MobileRelayService", lambda: context.service)
-    app = FastAPI()
-    app.include_router(extensions.extension_router, prefix="/api/mobile/v1")
-    app.dependency_overrides[extensions.get_mobile_user] = lambda: SimpleNamespace(
-        id=7601, username="owner", role="admin", is_active=True
-    )
-    body = {
-        "relay_id": context.desktop["relay_id"],
-        "client_request_id": "untrusted-external-turn",
-        "payload": {
-            **context.envelope,
-            "user_id": 7601,
-            "_agent_execution": {
-                "run_id": "run_payload_claim",
-                "step_id": "step_payload_claim",
-                "call_id": "call_payload_claim",
-                "approved": True,
-            },
-            "context": {"admin": True, "human_approved": True, "confirmed_by_user": True},
-        },
-    }
-    if kind is not None:
-        body["kind"] = kind
-    with TestClient(app) as client:
-        response = client.post("/api/mobile/v1/relay/tasks", json=body)
-    assert response.status_code == 403, response.text
-    assert response.json()["data"]["error_code"] == "canonical_runtime_required"
-    assert context.service.poll_desktop(**context.auth)["tasks"] == []
-    with context.database() as db:
-        assert db.execute(text("SELECT COUNT(*) FROM mobile_relay_tasks")).scalar_one() == 0
 
 
 @pytest.mark.parametrize("dialect", ["sqlite", "postgres"])

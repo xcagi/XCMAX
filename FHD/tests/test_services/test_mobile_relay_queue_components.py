@@ -14,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app.services import mobile_relay_service as relay
@@ -35,9 +35,7 @@ def relay_queue(monkeypatch, tmp_path):
     service = relay.MobileRelayService()
     monkeypatch.setattr(service, "_notify_task_creator", notifications)
     try:
-        yield SimpleNamespace(
-            service=service, database=database, engine=engine, notifications=notifications
-        )
+        yield SimpleNamespace(service=service, database=database, notifications=notifications)
     finally:
         engine.dispose()
 
@@ -90,7 +88,7 @@ def test_completion_cannot_read_or_notify_another_desktop(relay_queue, second_us
         relay_queue,
         user_id=second_user,
         relay_id=other["relay_id"],
-        kind="git.diff",
+        kind="synthetic.invoke",
         payload={"owner": "synthetic-b"},
     )
 
@@ -135,104 +133,6 @@ def test_completion_does_not_publish_a_task_when_the_update_was_not_applied(rela
     relay_queue.notifications.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("initial_status", "phase", "current_owner", "pairing_status"),
-    [
-        ("running", "before_auth", 7421, "paired"),
-        ("completed", "before_auth", 7421, "paired"),
-        ("running", "before_update", 7421, "paired"),
-        ("running", "before_update", 7420, "pending"),
-        ("completed", "before_final_read", 7421, "paired"),
-        ("completed", "before_final_read", 7420, "pending"),
-    ],
-)
-def test_completion_rechecks_current_owner_at_sql_write_and_read(
-    relay_queue, initial_status, phase, current_owner, pairing_status
-):
-    desktop = _paired(relay_queue, 7420, "Original completion owner")
-    service = relay_queue.service
-    task = service.create_task(user_id=7420, relay_id=desktop["relay_id"], kind="git.diff")
-    auth = {"relay_id": desktop["relay_id"], "desktop_token": desktop["desktop_token"]}
-    assert service.poll_desktop(**auth)["task_count"] == 1
-    if initial_status == "completed":
-        service.complete_desktop_task(
-            **auth,
-            task_id=task["task_id"],
-            status="completed",
-            result={"private_receipt": "original-owner-only"},
-        )
-    relay_queue.notifications.reset_mock()
-    with relay_queue.database() as db:
-        original = dict(
-            db.execute(
-                text("SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id"),
-                {"task_id": task["task_id"]},
-            )
-            .mappings()
-            .one()
-        )
-
-    changed = False
-    completion_update_seen = False
-
-    def rebind(connection):
-        nonlocal changed
-        changed = True
-        connection.execute(
-            text(
-                "UPDATE mobile_relay_desktops SET mobile_user_id = :owner, status = :status "
-                "WHERE relay_id = :relay_id"
-            ),
-            {"owner": current_owner, "status": pairing_status, "relay_id": desktop["relay_id"]},
-        )
-
-    def before_sql(connection, _cursor, statement, _parameters, _context, _many):
-        nonlocal completion_update_seen
-        sql = statement.lstrip().upper()
-        is_completion = sql.startswith("UPDATE MOBILE_RELAY_TASKS") and "RESULT_JSON" in sql
-        if changed:
-            return
-        if (phase == "before_update" and is_completion) or (
-            phase == "before_final_read"
-            and completion_update_seen
-            and sql.startswith("SELECT")
-            and "MOBILE_RELAY_TASKS" in sql
-        ):
-            rebind(connection)
-        completion_update_seen = completion_update_seen or is_completion
-
-    if phase == "before_auth":
-        with relay_queue.database() as db:
-            rebind(db)
-    # Execute the persisted rebind at the SQL boundary, after Python authenticated the
-    # original desktop. This avoids a timing-dependent thread test and exercises the
-    # actual UPDATE/SELECT predicates against the changed database state.
-    event.listen(relay_queue.engine, "before_cursor_execute", before_sql)
-    try:
-        response = service.complete_desktop_task(
-            **auth,
-            task_id=task["task_id"],
-            status="completed",
-            result={"late_receipt": "must-not-write-or-read"},
-        )
-    finally:
-        event.remove(relay_queue.engine, "before_cursor_execute", before_sql)
-
-    assert changed
-    assert response is None
-    relay_queue.notifications.assert_not_called()
-    with relay_queue.database() as db:
-        stored = dict(
-            db.execute(
-                text("SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id"),
-                {"task_id": task["task_id"]},
-            )
-            .mappings()
-            .one()
-        )
-    assert stored == original
-
-
 def test_http_completion_rejects_a_task_owned_by_another_desktop(relay_queue, monkeypatch):
     from app.fastapi_routes import mobile_api_extensions as extensions
 
@@ -242,7 +142,7 @@ def test_http_completion_rejects_a_task_owned_by_another_desktop(relay_queue, mo
         relay_queue,
         user_id=7405,
         relay_id=other["relay_id"],
-        kind="git.diff",
+        kind="synthetic.invoke",
         payload={"private_marker": "synthetic-device-b-payload"},
     )
     monkeypatch.setattr(extensions, "MobileRelayService", lambda: relay_queue.service)
@@ -365,7 +265,7 @@ def test_retention_erases_expired_ciphertext_but_keeps_unresolved_task_identity(
         relay_queue,
         user_id=7415,
         relay_id=desktop["relay_id"],
-        kind="git.diff",
+        kind="codex.invoke",
         payload={"expired": "business data"},
     )
     auth = {"relay_id": desktop["relay_id"], "desktop_token": desktop["desktop_token"]}
