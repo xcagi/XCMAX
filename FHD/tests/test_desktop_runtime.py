@@ -31,6 +31,15 @@ from app.desktop_runtime.sunbird_delivery_seed import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _restore_database_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("DATABASE_URL", "VECTOR_DB_URL", "DATABASE_PATH"):
+        if key in os.environ:
+            monkeypatch.setenv(key, os.environ[key])
+        else:
+            monkeypatch.delenv(key, raising=False)
+
+
 def test_configure_desktop_environment_sets_local_defaults(tmp_path, monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("CACHE_REDIS_URL", raising=False)

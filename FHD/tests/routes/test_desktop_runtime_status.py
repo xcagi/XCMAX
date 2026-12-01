@@ -638,6 +638,8 @@ class TestDesktopDeploymentModes:
     ) -> None:
         monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
         monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("XCAGI_DESKTOP_DATABASE_URL", raising=False)
         pg_url = "postgresql+psycopg://user:secret@127.0.0.1:5432/xcagi"
 
         r = client.put(

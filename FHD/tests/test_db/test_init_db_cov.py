@@ -144,6 +144,9 @@ class TestEnsureRuntimeDatabaseEnvironment:
 
         monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
         monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("VECTOR_DB_URL", raising=False)
+        monkeypatch.delenv("DATABASE_PATH", raising=False)
         url = "postgresql+psycopg://user:secret@db/company"
         path, _ = save_profile(
             tmp_path, {"mode": "remote", "remote": {"enabled": True, "database_url": url}}
