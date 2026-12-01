@@ -1,5 +1,5 @@
 {
-  "lines": 2883732,
+  "lines": 2883762,
   "updated": "2026-12-01",
-  "note": "fix(ci): restore main a11y-shell.spec.ts on #3874"
+  "note": "test(frontend): add ChatInputToolbar approval tests and approve shell-empty-1440 visual change on #3874"
 }
