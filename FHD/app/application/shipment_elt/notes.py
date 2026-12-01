@@ -145,7 +145,11 @@ def _parse_items(
 
 
 def note_fingerprint(note: dict[str, Any]) -> str:
-    """内容指纹：同客户+单号+明细再导入可幂等跳过。"""
+    """业务自然键指纹：同客户+单号+日期+明细再导入可幂等跳过。
+
+    单价不参与身份判定。改价重导仍是同一张发货单，不能因为价格变化生成
+    重复单据；价格由产品同步按最新值更新。
+    """
     payload = {
         "unit": str(note.get("unit_name") or "").strip(),
         "order": str(note.get("order_number") or "").strip(),
@@ -157,12 +161,11 @@ def note_fingerprint(note: dict[str, Any]) -> str:
                     "n": str(i.get("product_name") or "").strip(),
                     "q": float(i.get("quantity_tins") or i.get("quantity") or 0),
                     "k": float(i.get("quantity_kg") or 0),
-                    "p": float(i.get("unit_price") or 0),
                     **({"u": str(i["unit_name"])} if i.get("unit_name") else {}),
                 }
                 for i in note.get("items") or []
             ],
-            key=lambda x: (x["m"], x["n"], x["q"], x["k"], x["p"], x.get("u", "")),
+            key=lambda x: (x["m"], x["n"], x["q"], x["k"], x.get("u", "")),
         ),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

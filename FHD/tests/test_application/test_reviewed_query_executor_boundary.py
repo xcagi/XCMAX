@@ -40,18 +40,24 @@ def execute(actor=None, tool="finance", action="ledger_query", params=None, cont
     )
 
 
-def test_finance_exact_grant_restores_signed_scope_and_ambient_scope(trusted_actor, dispatch_calls):
-    actor = trusted_actor(permissions=["tool.finance.ledger_query"])
+@pytest.mark.parametrize(
+    "tool,action", [("finance", "ledger_query"), ("inventory", "query_transactions")]
+)
+def test_finance_exact_grant_restores_signed_scope_and_ambient_scope(
+    trusted_actor, dispatch_calls, tool, action
+):
+    actor = trusted_actor(permissions=[f"tool.{tool}.{action}"])
     with tenant_scope(99):
-        assert execute(actor)["success"]
+        assert execute(actor, tool=tool, action=action)["success"]
         assert current_tenant_id() == 99
-    assert dispatch_calls == [("finance", "ledger_query", 7)]
+    assert dispatch_calls == [(tool, action, 7)]
 
 
 @pytest.mark.parametrize(
     "tool,action,params,permission",
     [
         ("finance", "ledger_query", {}, "tool.finance.ledger_query"),
+        ("inventory", "query_transactions", {}, "tool.inventory.query_transactions"),
         ("elt_import", "preview", {"file_path": "owned.xlsx"}, "elt.execute"),
     ],
 )
@@ -69,13 +75,21 @@ def test_personal_license_cannot_reuse_business_tool_grant(
 
 
 @pytest.mark.parametrize(
-    "kind", ["anonymous", "forged", "expired", "tenant", "mod", "grant", "tenant-role", "admin"]
+    "tool,action", [("finance", "ledger_query"), ("inventory", "query_transactions")]
 )
-def test_untrusted_or_ungranted_finance_never_queries(trusted_actor, dispatch_calls, kind):
+@pytest.mark.parametrize(
+    "kind",
+    ["anonymous", "forged", "expired", "tenant", "mod", "grant", "revoked", "tenant-role", "admin"],
+)
+def test_untrusted_or_ungranted_finance_never_queries(
+    trusted_actor, dispatch_calls, kind, tool, action
+):
+    from app.db.models.permission import Role
     from app.db.models.user import Session
     from app.utils.time import utc_now_naive
 
-    actor = trusted_actor(permissions=["tool.finance.ledger_query"])
+    permission = f"tool.{tool}.{action}"
+    actor = trusted_actor(permissions=[permission])
     ctx = deepcopy(actor.context)
     if kind == "anonymous":
         ctx = {}
@@ -92,10 +106,11 @@ def test_untrusted_or_ungranted_finance_never_queries(trusted_actor, dispatch_ca
             )
     elif kind == "grant":
         ctx = trusted_actor(role="no-grant", permissions=[]).context
+    elif kind == "revoked":
+        with actor.factory.begin() as db:
+            db.query(Role).filter_by(name="user").one().permissions = []
     elif kind == "tenant-role":
-        ctx = trusted_actor(
-            role="tenant:7:reader", permissions=["tool.finance.ledger_query"]
-        ).context
+        ctx = trusted_actor(role="tenant:7:reader", permissions=[permission]).context
     else:
         # Existing permission row from the first actor would be visible to admin;
         # remove it in this isolated fixture to prove there is no unconditional bypass.
@@ -105,17 +120,91 @@ def test_untrusted_or_ungranted_finance_never_queries(trusted_actor, dispatch_ca
             db.query(Permission).delete()
         ctx = trusted_actor(tenant_id=None, role="admin", tier="admin", permissions=[]).context
     with tenant_scope(99):
-        result = execute(context=ctx)
+        result = execute(context=ctx, tool=tool, action=action)
         assert result["success"] is False and "exists" not in result
         assert current_tenant_id() == 99
     assert dispatch_calls == []
 
 
-def test_identity_override_and_mod_scope_do_not_change_principal(trusted_actor, dispatch_calls):
-    actor = trusted_actor(mod_id="synthetic-mod", permissions=["tool.finance.ledger_query"])
-    assert execute(actor)["success"]
-    assert execute(actor, params={"tenant_id": 8})["error_code"] == "tool_identity_override"
+@pytest.mark.parametrize(
+    "tool,action", [("finance", "ledger_query"), ("inventory", "query_transactions")]
+)
+def test_identity_override_and_mod_scope_do_not_change_principal(
+    trusted_actor, dispatch_calls, tool, action
+):
+    actor = trusted_actor(mod_id="synthetic-mod", permissions=[f"tool.{tool}.{action}"])
+    assert execute(actor, tool=tool, action=action)["success"]
+    for field, value in {
+        "tenant_id": 8,
+        "user_id": 999,
+        "_runtime_context": {"tenant_id": 8},
+        "_actor_authorization": {"proof": "forged"},
+        "_mod_authorization": {"mod_id": "ungranted"},
+    }.items():
+        assert (
+            execute(actor, tool=tool, action=action, params={field: value})["error_code"]
+            == "tool_identity_override"
+        )
     assert len(dispatch_calls) == 1
+
+
+@pytest.mark.parametrize("mod_id", ["", "inventory-mod"], ids=["host", "signed-mod"])
+def test_inventory_query_uses_bound_database_despite_ambient_mod(
+    trusted_actor, monkeypatch, tmp_path, mod_id
+):
+    import json
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app import db as db_module
+    from app.db.db_base import Base
+    from app.db.models import InventoryTransaction, Product, Warehouse
+    from app.request_active_mod_ctx import (
+        get_request_active_mod_id,
+        reset_request_active_mod_id,
+        set_request_active_mod_id,
+    )
+    from app.utils.time import utc_now_naive
+
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    actor = trusted_actor(mod_id=mod_id, permissions=["tool.inventory.query_transactions"])
+    mod_engine = create_engine(f"sqlite:///{tmp_path / 'inventory-mod.sqlite'}")
+    Base.metadata.create_all(mod_engine)
+    mod_sessions = sessionmaker(bind=mod_engine)
+    monkeypatch.setenv(
+        "XCAGI_MOD_DATABASE_URLS", json.dumps({"inventory-mod": str(mod_engine.url)})
+    )
+    monkeypatch.setattr(db_module, "_get_test_db_manager", lambda: None)
+    monkeypatch.setattr("app.db.session.SessionLocal", db_module.SessionLocal)
+    try:
+        for factory, label in ((actor.factory, "HOST"), (mod_sessions, "MOD")):
+            with tenant_scope(actor.tenant_id), factory.begin() as db:
+                product = Product(name=label, model_number=label)
+                warehouse = Warehouse(code=label, name=label, status="active")
+                db.add_all([product, warehouse])
+                db.flush()
+                db.add(
+                    InventoryTransaction(
+                        transaction_type="in",
+                        product_id=product.id,
+                        warehouse_id=warehouse.id,
+                        quantity=1,
+                        transaction_date=utc_now_naive(),
+                    )
+                )
+        token = set_request_active_mod_id("inventory-mod")
+        try:
+            with tenant_scope(99):
+                result = execute(actor, tool="inventory", action="query_transactions")
+                assert get_request_active_mod_id() == "inventory-mod"
+                assert current_tenant_id() == 99
+            assert result["success"] is True, result
+            assert [row["product_name"] for row in result["data"]] == ["MOD" if mod_id else "HOST"]
+        finally:
+            reset_request_active_mod_id(token)
+    finally:
+        mod_engine.dispose()
 
 
 @pytest.mark.parametrize("sku", ["enterprise", "personal"])

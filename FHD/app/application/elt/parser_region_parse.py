@@ -16,9 +16,27 @@ from app.application.elt.parser_shipment_history import (
 if TYPE_CHECKING:
     from app.application.elt.parser_regions import ParsedDataset, ParsedRow
 
+_QUOTE_SOURCE_KIND = "customer_quote"
+
 
 def _facade():
     return importlib.import_module("app.application.elt.parser_regions")
+
+
+def _price_source_rank(row: ParsedRow) -> int:
+    """Rank a row's price evidence: an explicit customer quote outranks a transaction.
+
+    A quote is the price the customer agreed to sell at.  Transaction history is
+    only a fallback when no priced quote exists, so date ordering must never let
+    an older-signed shipment overwrite a newer quote (or vice versa).
+    """
+
+    source_kind = str((row.provenance or {}).get("source_kind") or "")
+    return 0 if source_kind == _QUOTE_SOURCE_KIND else 1
+
+
+def _price_source_name(row: ParsedRow) -> str:
+    return "quote" if _price_source_rank(row) == 0 else "transaction"
 
 
 def parse_customer_product_regions(
@@ -382,6 +400,12 @@ def parse_customer_product_regions(
                     existing = customer_product_latest.get(key)
                     if existing is None:
                         customer_product_latest[key] = row
+                    elif _price_source_rank(row) < _price_source_rank(existing):
+                        # 报价是客户确认的销售价，成交记录只能兜底，不按日期反向覆盖。
+                        customer_product_latest[key] = row
+                        companion_stale_records_skipped += 1
+                    elif _price_source_rank(row) > _price_source_rank(existing):
+                        companion_stale_records_skipped += 1
                     elif _facade()._same_date_conflict(row, existing):
                         _facade()._mark_same_date_conflict(row, existing)
                         same_date_conflict_rows.extend((existing, row))
@@ -427,6 +451,8 @@ def parse_customer_product_regions(
                 seen_rows.add(row_key)
                 selected_rows.append(row)
             parsed_rows = selected_rows
+            for row in parsed_rows:
+                row.provenance.setdefault("price_source", _price_source_name(row))
             history_rows = [
                 row
                 for row in parsed_rows
@@ -528,7 +554,7 @@ def parse_customer_product_regions(
         warnings.append(
             {
                 "code": "ELT_LATEST_PRODUCT_DATA_SELECTED",
-                "message": f"同一客户同一产品存在 {companion_stale_records_skipped} 条较早或同日旧记录，已按来源日期优先保留最新有效数据。",
+                "message": f"同一客户同一产品存在 {companion_stale_records_skipped} 条较低优先级记录，已按报价优先、来源日期次之保留最新有效数据。",
                 "count": companion_stale_records_skipped,
             }
         )
@@ -580,7 +606,10 @@ def parse_customer_product_regions(
                     else {}
                 ),
                 "latest_record_selection": {
-                    "basis": "source_date_then_same_sheet_row",
+                    "basis": "price_source_then_source_date_then_same_sheet_row",
+                    "quote_priced_rows": sum(
+                        row.provenance.get("price_source") == "quote" for row in parsed_rows
+                    ),
                     "unique_candidates": companion_candidate_count,
                     "stale_records_skipped": companion_stale_records_skipped,
                     "future_dated_records_skipped": len(future_dated_source_rows),

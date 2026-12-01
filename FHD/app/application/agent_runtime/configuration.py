@@ -110,7 +110,9 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
         or not re.fullmatch(r"[a-f0-9]{32}", key)
     ):
         return previous
-    url = httpx.URL(route.base_url).copy_with(path=f"/api/llm/chat/requests/{key}")
+    url = httpx.URL(route.base_url)
+    prefix = url.raw_path.rstrip(b"/").removesuffix(b"/v1")
+    url = url.copy_with(raw_path=prefix + f"/api/llm/chat/requests/{key}".encode())
     pending = (
         {**previous, "error_code": "runtime_qualification_receipt_unknown"}
         if time.time() >= previous.get("pending_receipt_until", float("inf"))
@@ -125,22 +127,43 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
         return pending
     if not isinstance(payload, dict) or payload.get("client_request_id") != key:
         return pending
-    # Legacy gateways can derive "failed" from the age of a processing row.
-    # Only an authoritative terminal or missing-receipt verdict clears the guard.
-    if payload.get("state") not in {"completed", "receipt_missing"}:
+    # A status label alone (including a legacy age-derived failure) is not a receipt.
+    if payload.get("state") != "completed":
         return pending
     rejection = payload.get("rejection")
-    quota = (
-        isinstance(rejection, dict)
-        and rejection.get("code") == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
-        and rejection.get("provider") == route.provider_id
-        and rejection.get("model") == route.model.removeprefix(route.provider_id + "/")
-        and rejection.get("response_model") == route.response_model
-        and rejection.get("config_revision") == route.config_revision
-        and rejection.get("key_source") == route.key_source
-        and rejection.get("billing_status")
-        == ("byok" if route.key_source == "user_override" else "released")
-    )
+    if isinstance(rejection, dict):
+        if rejection.get("code") not in (
+            "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
+            "CODEX_UPSTREAM_CONTEXT_LIMIT",
+        ) or any(
+            rejection.get(field) != value
+            for field, value in {
+                "provider": route.provider_id,
+                "model": route.model.removeprefix(route.provider_id + "/"),
+                "response_model": route.response_model,
+                "config_revision": route.config_revision,
+                "key_source": route.key_source,
+                "billing_status": "byok" if route.key_source == "user_override" else "released",
+            }.items()
+        ):
+            return pending
+    else:
+        from app.infrastructure.xiaox.model_gateway import response_usage
+        from app.infrastructure.xiaox.qualification import _market_receipt, _QualificationError
+
+        terminal = payload.get("response")
+        if (
+            not isinstance(terminal, dict)
+            or terminal.get("status") not in ("completed", "failed", "incomplete")
+            or terminal.get("model") != route.response_model
+            or response_usage(terminal) is None
+        ):
+            return pending
+        try:
+            _market_receipt(terminal, route, key)
+        except _QualificationError:
+            return pending
+    quota = isinstance(rejection, dict) and rejection["code"] == "CODEX_UPSTREAM_QUOTA_EXHAUSTED"
     return {
         **previous,
         "pending_request_id": None,

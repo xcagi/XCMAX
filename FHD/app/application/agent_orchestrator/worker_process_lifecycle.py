@@ -247,7 +247,7 @@ class OwnedWorker:
         self._poll_lifecycle()
         return self.worker_exited
 
-    def close(self, *, observed=()) -> bool:
+    def close(self, *, observed=(), receipt_timeout: float = 3.0) -> bool:
         if self.clean is not None:
             return self.clean
         clean = self.process.pid is None
@@ -257,7 +257,7 @@ class OwnedWorker:
                     # At most one byte is sent; the other direction has three small
                     # frames. Neither pipe can fill while the consumer is stopped.
                     self._lifecycle.send_bytes(b"x")
-                    deadline = time.monotonic() + 3
+                    deadline = time.monotonic() + max(0.0, min(float(receipt_timeout), 30.0))
                     while not self._closed and time.monotonic() < deadline:
                         if not wait(
                             (self._lifecycle, self.process.sentinel),

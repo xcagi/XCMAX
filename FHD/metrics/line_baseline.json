@@ -1,5 +1,5 @@
 {
-  "lines": 2836989,
-  "updated": "2026-11-30",
-  "note": "Retire unused legacy chat, super-employee and planner execution responsibilities; preserve current runtime boundaries and scoped regressions."
+  "lines": 2882099,
+  "updated": "2026-12-01",
+  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
 }

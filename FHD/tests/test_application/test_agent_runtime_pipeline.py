@@ -21,6 +21,7 @@ from app.application.agent_runtime.pipeline import (
     recall_knowledge_context,
     remember_run_outcome,
 )
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 @pytest.fixture(autouse=True)
@@ -310,7 +311,7 @@ class TestOrchestratorMainLinkWiring:
         assert len(events) == 1
         assert events[0].data["remembered"] is False
 
-    def test_full_run_records_writeback_event(self, monkeypatch):
+    def test_full_run_records_writeback_event(self, monkeypatch, trusted_actor):
         """端到端：start_run_from_plan 全流程 → completed + runtime.memory_writeback。"""
         monkeypatch.setenv("XCAGI_AGENT_RUNTIME_HOOKS", "1")
         from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
@@ -329,6 +330,7 @@ class TestOrchestratorMainLinkWiring:
                 )
             ],
         )
+        actor = trusted_actor(role="admin")
         orch = self._build_orchestrator()
         with (
             patch(
@@ -340,7 +342,12 @@ class TestOrchestratorMainLinkWiring:
                 return_value=True,
             ) as mock_remember,
         ):
-            run = orch.start_run_from_plan(user_id="u1", message="查数据库产品 XG-5003", plan=plan)
+            run = orch.start_run_from_plan(
+                user_id=str(actor.user_id),
+                message="查数据库产品 XG-5003",
+                plan=plan,
+                runtime_context=actor.context,
+            )
 
         assert run.status == "completed"
         mock_remember.assert_called_once()

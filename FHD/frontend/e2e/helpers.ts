@@ -3,6 +3,8 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import { expect, type APIRequestContext, type Page } from '@playwright/test'
 
+export { readChatComposerText } from '../visual-regression/capture'
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export const E2E_USER = process.env.E2E_USER || ''
