@@ -1296,6 +1296,20 @@
         "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
         "FHD/tests/test_application/test_xiaox_workbook_write.py"
       ]
+    },
+    {
+      "name": "task-benchmark-reporting",
+      "reason": "Task benchmark scoring, immutable run-mode evidence and generated report receipts share the existing report semantics, raw-evidence and real-execution consumers; startup-blocked work remains unverified rather than being relabeled as a business or safety failure.",
+      "paths": [
+        "FHD/scripts/dev/task_benchmark_report.py",
+        "FHD/metrics/benchmark_run_mode.json",
+        "FHD/metrics/task_benchmark_report.json"
+      ],
+      "backend": [
+        "FHD/tests/test_scripts/test_task_benchmark_report.py",
+        "FHD/tests/test_scripts/test_task_benchmark_evidence.py",
+        "FHD/tests/test_scripts/test_task_benchmark_execution.py"
+      ]
     }
   ],
   "mandatory_controls": {
