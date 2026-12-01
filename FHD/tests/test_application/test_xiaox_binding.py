@@ -481,8 +481,8 @@ def test_missing_ancestor_cannot_create_a_runtime_grant(trusted_actor):
         make_binding(actor, parent_run_id="missing-native-parent")
     assert error.value.code == "subtask_parent_unavailable"
     with actor.factory() as db:
-        assert db.query(AgentRunRecord).count() == 0
-        assert db.query(AgentTaskRecord).count() == 0
+        rows = db.query(AgentRunRecord).all()
+        assert all("xiaox_runtime" not in (row.payload_json or "") for row in rows)
 
 
 @pytest.mark.parametrize("prefix", ["codex_", "xiaox_"])

@@ -72,6 +72,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.goal_review_models import (
     GoalReview,
+    language_continuity_feedback,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
@@ -207,6 +208,19 @@ def verify_runtime_goal(
     if snapshot["conflicts"]:
         report.update(
             error_code="goal_evidence_conflict", feedback="原任务的执行回执身份冲突，不能核验完成。"
+        )
+        return _finish_report(report)
+    from app.domain.task_lifecycle.plan_selection import (
+        frozen_selection_obligations,
+        selection_goal_coverage_errors,
+    )
+
+    try:
+        frozen_obligations = frozen_selection_obligations(contract, rows, answers=answers)
+    except ValueError:
+        report.update(
+            error_code="goal_selection_obligations_invalid",
+            feedback="选优前冻结的原始义务无法核对，不能确认原任务完成。",
         )
         return _finish_report(report)
     if hierarchy is not None and hierarchy.get("all_business_verified") is not True:
@@ -379,6 +393,8 @@ def verify_runtime_goal(
         "evidence": _review_evidence_view(snapshot["evidence"]),
         "response": output,
         "output_schema": schema,
+        "frozen_plan_obligations": frozen_obligations,
+        "frozen_obligation_rule": "逐项核对选优前独立冻结的原始义务，保持来源与类型。每项使用独立goals条目，source包含冻结引文；outside_child仍属于父目标，不能省略或改为not_applicable。",
     }
     if hierarchy is not None:
         task_hierarchy, hierarchy_rule = hierarchy_review_payload(hierarchy, rows)
@@ -789,6 +805,7 @@ def verify_runtime_goal(
                     if "沿用" not in item and "语言" not in item
                 ]
                 review["violations"].append(continuity)
+            errors.extend(selection_goal_coverage_errors(contract, rows, review, answers=answers))
             complete = not (errors or review["violations"] or review["uncovered_sources"])
             complete = complete and all(goal["status"] != "unmet" for goal in review["goals"])
             feedback = "\n".join(

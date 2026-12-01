@@ -395,6 +395,20 @@ def receipt(
             "verified": verified,
             "success": success,
             "tool_calls": [call.to_dict()] if status == "completed" else [],
+            # 只读查询的原始核验回执：宿主编译检查冻结输出契约，不代表业务写效果。
+            "verification": {
+                "accepted": True,
+                "status": "not_required",
+                "code": "read_only_output_contract_checked",
+                "checks": [
+                    {
+                        "check_id": "output_schema",
+                        "status": "passed",
+                        "source": "host_tool_contract",
+                        "evidence": {"schema_sha256": "0" * 64},
+                    }
+                ],
+            },
         },
     }
 

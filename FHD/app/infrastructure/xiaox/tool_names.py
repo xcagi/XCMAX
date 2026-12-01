@@ -11,6 +11,7 @@ XIAOX_TOOL_NAMES = (
     "task_plan_read",
     "task_plan_revise",
     "task_recovery_context",
+    "evaluate_task_plans",
     "propose_task_strategies",
     "revise_task_plan",
     "request_input",

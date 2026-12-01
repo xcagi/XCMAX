@@ -665,6 +665,9 @@ def read_call_receipt(
         from app.application.agent_orchestrator.redecomposition import build_redecomposition_context
 
         recovery = {"recovery": _safe_output(build_redecomposition_context(child))}
+    from app.infrastructure.xiaox.plan_selection import selection_receipt
+
+    selection = selection_receipt(binding, child)
     return {
         "state_dimensions": run_state_dimensions(child),
         "success": action_verified,
@@ -676,6 +679,7 @@ def read_call_receipt(
         ),
         **({"verification_scope": "visible_page_assertion"} if surface_verified else {}),
         **recovery,
+        **({"candidate_selection": selection} if selection is not None else {}),
         **(
             {
                 "plan_revision": {

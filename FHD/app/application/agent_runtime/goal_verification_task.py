@@ -560,10 +560,24 @@ def finish_verification(
             raise XiaoxBindingError("goal_verification_report_invalid", "核验报告摘要或状态无效")
         if review_input_identity(review) != review_input_identity(job):
             raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
+        for key in ("goal_digest", "evidence_digest", "response_digest"):
+            if review.get(key) != job.get(key):
+                raise XiaoxBindingError("goal_verification_changed", "核验结论不属于当前输入")
+        from app.domain.task_lifecycle.plan_selection import selection_goal_coverage_errors
+
         if review.get("accepted") and not hierarchy_report_verified(
             run.metadata, _current_rows(metadata), review
         ):
             raise XiaoxBindingError("goal_verification_changed", "层级任务尚未全部核验或计划已变化")
+        if review.get("accepted") and selection_goal_coverage_errors(
+            run.metadata["runtime_goal_contract"],
+            _current_rows(metadata),
+            review.get("review") or {},
+            answers=goal_answers(run),
+        ):
+            raise XiaoxBindingError(
+                "goal_verification_report_invalid", "核验报告遗漏了选优前冻结的原始义务"
+            )
         if (
             review.get("accepted")
             and not goal_report_coverage(

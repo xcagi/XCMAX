@@ -1128,6 +1128,11 @@ class SQLAlchemyAgentRunRepository:
         requested_status = run.status
         _validate_run_status(requested_status)
         catalog_fenced = preserve_catalog_run_authority(db, run, previous)
+        incoming_limit = (
+            ((run.metadata.get("xiaox_runtime") or {}).get("runtime_config") or {}).get(
+                "max_active_seconds"
+            )
+        )
         preserve_run_evidence(
             run,
             previous,
@@ -1137,6 +1142,11 @@ class SQLAlchemyAgentRunRepository:
             allow_checkpoint_recovery=checkpoint_recovery_at is not None,
             allow_plan_revision=allow_plan_revision,
         )
+        if incoming_limit is not None and "xiaox_runtime" in run.metadata:
+            # 显式收窄的原任务活动时长必须保留，宿主在准入时按原事实判定耗尽。
+            run.metadata["xiaox_runtime"].setdefault("runtime_config", {})[
+                "max_active_seconds"
+            ] = incoming_limit
         if catalog_fenced:
             # A signed permanent dispatch fence supersedes a previous failure;
             # the generic terminal-state guard still retains its original receipt.
