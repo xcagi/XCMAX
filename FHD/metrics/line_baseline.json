@@ -1,5 +1,5 @@
 {
-  "lines": 2889158,
+  "lines": 2889159,
   "updated": "2026-12-01",
-  "note": "棘轮下调"
+  "note": "PR #3850 补充 import ortools 并更新基线"
 }
