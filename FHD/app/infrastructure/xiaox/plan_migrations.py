@@ -90,6 +90,8 @@ def _derive_plan(run, metadata, proposal):
     contract = run.metadata.get("runtime_goal_contract")
     if not isinstance(contract, dict):
         raise XiaoxBindingError("goal_required", "原任务缺少持久目标合同")
+    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
+
     try:
         plan = revise_hierarchy(
             run.metadata.get("runtime_hierarchy"),
@@ -98,6 +100,7 @@ def _derive_plan(run, metadata, proposal):
             calls=metadata.get("calls") or {},
             allowed_actions=metadata.get("allowed_actions"),
             budget_units=run.metadata.get("ai_cost_budget_units"),
+            original_obligations=original_obligations(run),
         )
     except HierarchyError as exc:
         raise XiaoxBindingError(exc.code, str(exc)) from exc
@@ -212,7 +215,7 @@ def commit_plan_revision(store, run_id, proposal, *, generation, validator=None)
             raise XiaoxBindingError("migration_source_changed", "原事实、预算或执行范围已变化")
         previous = run.metadata.get("runtime_hierarchy")
         run.metadata["runtime_hierarchy"] = plan
-        run.add_event(
+        event = run.add_event(
             "runtime.hierarchy.revised",
             "原任务层级计划已持久化",
             {
@@ -222,6 +225,9 @@ def commit_plan_revision(store, run_id, proposal, *, generation, validator=None)
                 "plan_digest": canonical_digest(plan),
             },
         )
+        from app.domain.task_lifecycle.replanning import record_replanning_decision
+
+        record_replanning_decision(run, previous, plan, proposal, event)
         entry.update(state="committed", committed_generation=generation, updated_at=utc_now_iso())
         _event(run, entry)
 
