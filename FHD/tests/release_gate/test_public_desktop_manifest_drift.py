@@ -14,7 +14,8 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts/dev/verify_desktop_manif
 BASE = "https://xiu-ci.com"
 VERSION = "1.0.0.7"
 SHA = "a" * 40
-MANIFEST = f"{BASE}/xcagi-v{VERSION}/manifest.json"
+MANIFEST = f"{BASE}/releases/builds/{VERSION}/{SHA}/manifest.json"
+ALIAS = f"{BASE}/xcagi-v{VERSION}/manifest.json"
 FILES = {
     f"{BASE}/xcagi-v{VERSION}/enterprise/win.exe": b"win",
     f"{BASE}/xcagi-v{VERSION}/enterprise/mac.dmg": b"mac",
@@ -75,7 +76,7 @@ def run(monkeypatch, tmp_path, m=None, p=None, full=False):
     def fetch(url, timeout=30):
         if url.endswith("/download-release.json"):
             return json.dumps(release).encode()
-        if url == MANIFEST:
+        if url in {MANIFEST, ALIAS}:
             return json.dumps(page).encode()
         return FILES[url]
 
@@ -90,9 +91,12 @@ def run(monkeypatch, tmp_path, m=None, p=None, full=False):
     return status, json.loads(out.read_text())
 
 
+@pytest.mark.parametrize("manifest_url", [MANIFEST, ALIAS])
 @pytest.mark.parametrize("full", [False, True])
-def test_all_platforms_are_verified(monkeypatch, tmp_path, full):
-    status, result = run(monkeypatch, tmp_path, full=full)
+def test_all_platforms_are_verified(monkeypatch, tmp_path, full, manifest_url):
+    status, result = run(
+        monkeypatch, tmp_path, p={**pointer(), "manifest_url": manifest_url}, full=full
+    )
     assert status == 0 and result["passed"] is True
     assert result["entries_checked"] == 2
 
@@ -102,6 +106,10 @@ def test_all_platforms_are_verified(monkeypatch, tmp_path, full):
     [
         {"release_ready": False},
         {"git_sha": "b" * 40},
+        {"release_id": ""},
+        {"manifest_url": f"{BASE}/releases/builds/1.0.0.6/{SHA}/manifest.json"},
+        {"manifest_url": f"{MANIFEST}?cache=1"},
+        {"manifest_url": f"{BASE}/releases/builds/{VERSION}/{'b' * 40}/manifest.json"},
         {"manifest_url": "https://evil.invalid/manifest.json"},
     ],
 )
