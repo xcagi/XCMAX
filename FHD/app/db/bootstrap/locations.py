@@ -81,6 +81,7 @@ def select_environment(
     from app.fastapi_app.sqlite_paths import is_sqlite_url
 
     data_root = root() / "data"
+    data_root.mkdir(parents=True, exist_ok=True)
     url = configure_sqlite_defaults(data_root.parent)
     environment["DATABASE_URL"] = url
     environment["DATABASE_PATH"] = str(data_root)

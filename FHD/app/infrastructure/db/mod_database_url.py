@@ -40,15 +40,16 @@ def require_reconciled_mod_databases(base_url: str, data_root: Path | None = Non
     from app.db.xcmax_sync import _DB_FILENAME as sync_database_filename
 
     directories: set[Path] = set()
-    if data_root is None and os.environ.get("XCAGI_DATA_DIR"):
-        data_root = Path(os.environ["XCAGI_DATA_DIR"]).expanduser().resolve()
+    urls_to_scan = [base_url]
+    if data_root is None:
+        if os.environ.get("XCAGI_DATA_DIR"):
+            data_root = Path(os.environ["XCAGI_DATA_DIR"]).expanduser().resolve()
+        urls_to_scan.extend(
+            [os.environ.get("DATABASE_URL", ""), os.environ.get("XCAGI_DESKTOP_DATABASE_URL", "")]
+        )
     if data_root is not None:
         directories.update((data_root, data_root / "data"))
-    for raw_url in (
-        base_url,
-        os.environ.get("DATABASE_URL", ""),
-        os.environ.get("XCAGI_DESKTOP_DATABASE_URL", ""),
-    ):
+    for raw_url in urls_to_scan:
         if raw_url and raw_url.lower().startswith("sqlite"):
             database = make_url(raw_url).database
             if database and database != ":memory:":

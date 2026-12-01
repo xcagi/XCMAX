@@ -1,5 +1,5 @@
 {
-  "lines": 2886546,
+  "lines": 2886555,
   "updated": "2026-12-01",
-  "note": "test(frontend): add SettingsView scroll spy and basic card coverage tests for #3854"
+  "note": "fix(charter): ensure data_root dir exists, scope mod_database_url scan, update host storage test on #3854"
 }
