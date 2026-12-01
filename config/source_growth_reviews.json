@@ -652,9 +652,9 @@
     "FHD/app/infrastructure/xiaox/model_gateway.py": {
       "base_file": "FHD/app/infrastructure/xiaox/model_gateway.py",
       "base_blob": "beff622ae4b51e4efc970fedc6138cc4f451e2e3",
-      "head_blob": "e45ef530e34919fd306774e8a6fe9a2e0c7b1d51",
+      "head_blob": "734ffd8f7398f589f5b8d985e5251e9de69a56f8",
       "before_lines": 1536,
-      "after_lines": 1947,
+      "after_lines": 1950,
       "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；WG02的单一截止时间、授权备用路由及结算归属与WG09观测合并，按每次实际路由记录模型身份。 本登记不是人工架构批准。 本次在原模型请求账本增加开始和结算事件，让后台对话能追踪真实模型活动，不新增模型路由。 本登记仍为架构评审请求。",
       "boundary": "同一Responses HTTP请求的授权、发送、流式消费、结算及清理必须共享deadline和资源所有权，继续复用现有网关/准入/账本。没有新执行器、状态机或隐藏代理换模。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
       "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。 本次在最新集成基线复验后台相关211项和前端相关242项通过；真实桌面端仍待安装版本验收。",
@@ -1348,9 +1348,9 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "677ee1971f19b002ed0a532904df47d87d736d4a",
-      "head_blob": "98613edc2df8f3b58fc13b92854d1e3151333d9d",
+      "head_blob": "d956ad5e5348c11879f01106fc71e16f37d94896",
       "before_lines": 737,
-      "after_lines": 892,
+      "after_lines": 876,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",

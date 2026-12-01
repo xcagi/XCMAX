@@ -447,25 +447,9 @@ def read_call_receipt(
         from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
 
         try:
-            validate_subtask_binding(child, binding.run)
+            validate_subtask_binding(child, binding.run, current_goal=False)
         except ValueError as exc:
             raise XiaoxBindingError("evidence_mismatch", "原子任务合同与回执不一致") from exc
-    # Unknown outcomes still belong to one frozen operation. Validate before
-    # reading costs or projecting any payload, including interrupted receipts.
-    nodes = (child.metadata.get("plan") or {}).get("nodes") or []
-    if len(nodes) != 1 or len(child.steps) != 1:
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
-    node, step = nodes[0], child.steps[0]
-    if (
-        canonical_digest({key: node.get(key) for key in ("tool_id", "action", "params")})
-        != call.get("fingerprint")
-        or node.get("node_id") != step.node_id
-        or node.get("tool_id") != step.tool_id
-        or node.get("action") != step.action
-        or node.get("params") != step.params
-        or list(node.get("depends_on") or []) != step.depends_on
-    ):
-        raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
     outputs = [step.output for step in child.steps] + [record.output for record in child.tool_calls]
     total_cost = max(
         int(child.metadata.get("ai_cost_units_total") or 0),
