@@ -993,7 +993,7 @@ def test_compensation_success_requires_original_independent_readback(
 
     def verify(**kwargs):
         with sqlite3.connect(path) as independent:
-            assert independent.execute("SELECT id FROM original_effects").fetchall() == []
+            assert independent.execute("SELECT id FROM original_effects LIMIT 1").fetchall() == []
         observed.append(kwargs["call"].call_id)
         status = current_status[0]
         return {

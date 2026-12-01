@@ -354,10 +354,7 @@ def block_unmigrated_candidate(
     original = _record_to_run(saved) if saved is not None else None
     adopted = bool(
         original is not None
-        and any(
-            event.event_type.startswith("recovery.strategy_")
-            for event in original.events
-        )
+        and any(event.event_type.startswith("recovery.strategy_") for event in original.events)
     )
     if (
         original is not None
