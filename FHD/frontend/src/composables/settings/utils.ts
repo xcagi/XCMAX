@@ -19,6 +19,12 @@ export type DesktopDeploymentResponse = {
   desktopMode?: boolean
   modes?: DeploymentMode[]
   currentMode?: string
+  effective?: {
+    networkScope?: string
+    aiMode?: string
+    performanceProfile?: string
+    databaseMode?: string
+  }
   database?: {
     storageMode?: string
     sqlitePath?: string

@@ -58,6 +58,10 @@ public class Order {
     
     @Column(name = "plan_id", length = 64)
     private String planId;
+
+    /** Server-owned purchase terms; a later catalog edit cannot rewrite this order. */
+    @Column(name = "membership_contract_json", columnDefinition = "TEXT", updatable = false)
+    private String membershipContractJson = "";
     
     @Column(name = "status", nullable = false, length = 32, columnDefinition = "VARCHAR(32) DEFAULT 'pending'")
     private String status;

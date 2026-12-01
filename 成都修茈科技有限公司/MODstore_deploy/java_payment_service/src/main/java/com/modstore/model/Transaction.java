@@ -47,6 +47,18 @@ public class Transaction {
 
     @Column(name = "idempotency_key", unique = true, length = 128)
     private String idempotencyKey;
+
+    @Column(name = "credit_source", nullable = false, length = 16)
+    private String creditSource = "cash";
+
+    @Column(name = "expires_at")
+    private LocalDateTime expiresAt;
+
+    @Column(name = "remaining_amount", precision = 12, scale = 2)
+    private BigDecimal remainingAmount;
+
+    @Column(name = "allocation_json", columnDefinition = "TEXT")
+    private String allocationJson = "{}";
     
     @Column(name = "created_at", nullable = false, columnDefinition = "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
     private LocalDateTime createdAt;

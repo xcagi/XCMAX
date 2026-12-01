@@ -1,5 +1,5 @@
 {
-  "lines": 2886610,
+"lines": 2886610,
   "updated": "2026-12-01",
   "note": "在 test_task_benchmark_execution.py 中为原生目标写入审批测试补充 state.assess 复杂度评估调用（净增 7 行）"
 }

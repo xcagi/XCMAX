@@ -35,6 +35,9 @@ public class PlanTemplate {
     @Column(name = "quotas_json", columnDefinition = "TEXT")
     private String quotasJson = "{}";
 
+    @Column(name = "membership_contract_json", columnDefinition = "TEXT")
+    private String membershipContractJson = "";
+
     @Column(name = "is_active", nullable = false)
     private boolean active = true;
 

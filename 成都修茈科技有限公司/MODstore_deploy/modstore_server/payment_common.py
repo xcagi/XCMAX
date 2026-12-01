@@ -399,6 +399,14 @@ def _resolve_checkout_fields(
                 raise HTTPException(400, "已拥有更高等级会员，不能购买此低档套餐")
         plan = _plan_as_dict(plan_row)
         total_amount = float(plan["price"])
+        from modstore_server.membership_contract import quote_membership
+
+        try:
+            contract = quote_membership(session, int(user_id or 0), plan_row)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if contract is not None:
+            total_amount = contract["charged_cents"] / 100
         subject = str(plan["name"])
         plan_id = body.plan_id.strip()
         order_kind = "plan"

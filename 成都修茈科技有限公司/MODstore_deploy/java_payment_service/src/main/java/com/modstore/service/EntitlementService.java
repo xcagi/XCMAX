@@ -25,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -116,6 +117,9 @@ public class EntitlementService {
                 // Optional.map already discards null duration values.
                 .filter(days -> days > 0)
                 .ifPresent(days -> userPlan.setExpiresAt(LocalDateTime.now().plusDays(days)));
+        // Unversioned ordinary orders retain Java's historical result. A missing
+        // expiry is not evidence of a newly agreed 30-day contract; only the
+        // immutable approved order snapshot takes activateContractedPlan below.
         userPlanRepository.save(userPlan);
 
         Entitlement entitlement = new Entitlement();
@@ -132,6 +136,115 @@ public class EntitlementService {
         }
 
         applyPlanQuotas(user, plan);
+    }
+
+    public Map<String, Object> quoteMembership(User user, PlanTemplate plan) {
+        return MembershipContract.quote(user, plan, userPlanRepository.findByUserAndActiveTrue(user),
+                LocalDateTime.now(ZoneOffset.UTC));
+    }
+
+    @Transactional
+    public void lockMembershipOwner(User user) {
+        userRepository.lockById(user.getId()).orElseThrow(() -> new IllegalStateException("membership owner missing"));
+    }
+
+    @Transactional
+    public void activateContractedPlan(User user, PlanTemplate plan, String orderNo,
+                                      BigDecimal amount, String snapshot) {
+        Map<String, Object> contract = MembershipContract.parse(snapshot);
+        if (contract == null || orderNo == null || orderNo.isBlank() || orderNo.length() > 64
+                || MembershipContract.integer(contract, "user_id") != user.getId()
+                || !plan.getId().equals(contract.get("plan_id"))
+                || MembershipContract.integer(contract, "charged_cents") != MembershipContract.cents(amount)) {
+            throw new IllegalArgumentException("membership order contract mismatch");
+        }
+        lockMembershipOwner(user);
+        String encoded = MembershipContract.encode(contract);
+        Optional<UserPlan> previous = userPlanRepository.findByUserAndSourceOrderId(user, orderNo);
+        if (previous.isPresent()) {
+            if (!encoded.equals(previous.get().getMembershipContractJson())) {
+                throw new IllegalStateException("membership order identity conflict");
+            }
+            return;
+        }
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC), start = now;
+        List<UserPlan> current = MembershipContract.currentPeriods(userPlanRepository.findByUserAndActiveTrue(user), now);
+        String action = String.valueOf(contract.get("action"));
+        long fullPrice = MembershipContract.integer(contract, "monthly_price_cents");
+        long charged = MembershipContract.integer(contract, "charged_cents");
+        if ("purchase".equals(action)) {
+            if (!current.isEmpty() || charged != fullPrice) throw new IllegalStateException("membership purchase changed; reconciliation required");
+        } else if ("renew".equals(action)) {
+            if (charged != fullPrice) throw new IllegalStateException("membership renewal amount mismatch");
+            for (UserPlan row : current) {
+                Map<String, Object> old = MembershipContract.parse(row.getMembershipContractJson());
+                if (!plan.getId().equals(row.getPlan().getId()) || old == null || row.getExpiresAt() == null
+                        || MembershipContract.integer(old, "level") != MembershipContract.integer(contract, "level")) {
+                    throw new IllegalStateException("membership renewal changed; reconciliation required");
+                }
+                if (row.getExpiresAt().isAfter(start)) start = row.getExpiresAt();
+            }
+        } else if ("upgrade".equals(action)) {
+            if (current.size() != 1 || current.get(0).getSourceOrderId() == null
+                    || !current.get(0).getSourceOrderId().equals(contract.get("previous_order_id"))) {
+                throw new IllegalStateException("membership upgrade changed; reconciliation required");
+            }
+            UserPlan oldPeriod = current.get(0);
+            Map<String, Object> old = MembershipContract.parse(oldPeriod.getMembershipContractJson());
+            if (old == null || oldPeriod.getStartedAt() == null || oldPeriod.getStartedAt().isAfter(now)
+                    || MembershipContract.integer(old, "level") >= MembershipContract.integer(contract, "level")
+                    || charged != fullPrice - MembershipContract.integer(old, "monthly_price_cents")) {
+                throw new IllegalStateException("membership upgrade contract mismatch");
+            }
+            oldPeriod.setActive(false);
+            userPlanRepository.save(oldPeriod);
+            entitlementRepository.findBySourceOrderId(oldPeriod.getSourceOrderId()).ifPresent(entitlement -> {
+                if (!entitlement.getUser().getId().equals(user.getId())) throw new IllegalStateException("membership owner mismatch");
+                entitlement.setActive(false); entitlementRepository.save(entitlement);
+            });
+        } else throw new IllegalArgumentException("unsupported membership action");
+        UserPlan period = new UserPlan();
+        period.setUser(user); period.setPlan(plan); period.setSourceOrderId(orderNo);
+        period.setMembershipContractJson(encoded); period.setStartedAt(start);
+        period.setExpiresAt(start.plusDays(30)); period.setActive(true);
+        userPlanRepository.save(period);
+        Entitlement entitlement = new Entitlement();
+        entitlement.setUser(user); entitlement.setSourceOrderId(orderNo); entitlement.setEntitlementType("plan");
+        entitlement.setMetadataJson(MembershipContract.encode(Map.of("plan_id", plan.getId(), "membership_contract", contract)));
+        entitlement.setExpiresAt(period.getExpiresAt()); entitlement.setGrantedAt(now); entitlement.setActive(true);
+        entitlementRepository.save(entitlement);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> membershipRights(User user, UserPlan period) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("subscription_level", null); result.put("contract_version", null);
+        result.put("owner_user_id", user.getId()); result.put("source_order_id", null);
+        result.put("valid_from", null); result.put("valid_until", null);
+        result.put("authorization_status", period == null ? "none" : "legacy");
+        if (period == null || period.getMembershipContractJson() == null || period.getMembershipContractJson().isBlank()) return result;
+        result.put("authorization_status", "unverified");
+        try {
+            Map<String, Object> contract = MembershipContract.parse(period.getMembershipContractJson());
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            if (!period.isActive() || period.getUser() == null || !user.getId().equals(period.getUser().getId())
+                    || period.getPlan() == null || !period.getPlan().getId().equals(contract.get("plan_id"))
+                    || period.getSourceOrderId() == null || period.getSourceOrderId().isBlank()
+                    || MembershipContract.integer(contract, "user_id") != user.getId()
+                    || period.getStartedAt() == null || period.getExpiresAt() == null
+                    || period.getStartedAt().isAfter(now) || !period.getExpiresAt().isAfter(now)) return result;
+            Entitlement entitlement = entitlementRepository.findBySourceOrderId(period.getSourceOrderId()).orElse(null);
+            if (entitlement == null || !entitlement.isActive() || entitlement.getUser() == null
+                    || !user.getId().equals(entitlement.getUser().getId()) || !"plan".equals(entitlement.getEntitlementType())
+                    || entitlement.getExpiresAt() == null || !entitlement.getExpiresAt().isAfter(now)) return result;
+            Map<String, Object> saved = MembershipContract.object(entitlement.getMetadataJson());
+            if (!contract.equals(saved.get("membership_contract")) || !period.getPlan().getId().equals(saved.get("plan_id"))) return result;
+            result.put("subscription_level", MembershipContract.integer(contract, "level"));
+            result.put("contract_version", MembershipContract.VERSION); result.put("authorization_status", "active");
+            result.put("source_order_id", period.getSourceOrderId());
+            result.put("valid_from", period.getStartedAt().toString() + "Z"); result.put("valid_until", period.getExpiresAt().toString() + "Z");
+        } catch (IllegalArgumentException ex) { return result; }
+        return result;
     }
 
     @Transactional(readOnly = true)
@@ -173,6 +286,9 @@ public class EntitlementService {
         return userPlanRepository.findByUserAndActiveTrue(user).stream()
                 .filter(row -> row.getPlan() != null)
                 .filter(row -> !AccountLicensePlans.isAccountLicense(row.getPlan().getId()))
+                .filter(row -> row.getExpiresAt() == null || row.getExpiresAt().isAfter(LocalDateTime.now(ZoneOffset.UTC)))
+                .filter(row -> row.getMembershipContractJson() == null || row.getMembershipContractJson().isBlank()
+                        || (row.getStartedAt() != null && !row.getStartedAt().isAfter(LocalDateTime.now(ZoneOffset.UTC))))
                 .max(Comparator.comparing(
                         UserPlan::getStartedAt,
                         Comparator.nullsFirst(Comparator.naturalOrder())));
@@ -367,6 +483,7 @@ public class EntitlementService {
             userPlanRepository.save(userPlan);
 
             // The refunded plan should not keep granting quota after its entitlement is revoked.
+            if (userPlan.getMembershipContractJson() != null && !userPlan.getMembershipContractJson().isBlank()) return;
             quotaRepository.findByUser(user).forEach(quota -> {
                 quota.setTotal(Math.min(quota.getUsed(), quota.getTotal()));
                 quotaRepository.save(quota);

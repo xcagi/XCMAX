@@ -146,12 +146,11 @@ def build_mod_database_seed_plan() -> dict[str, Any]:
 
 
 def get_db_path(db_name: str = "products.db") -> str:
-    from app.db.sqlite_mod_paths import sqlite_filename_with_mod_suffix
-    from app.request_active_mod_ctx import get_request_active_mod_id
+    from app.infrastructure.db.mod_database_url import require_reconciled_mod_databases
 
-    mod_id = get_request_active_mod_id()
-    filename = sqlite_filename_with_mod_suffix(db_name, mod_id) if mod_id else db_name
-    return os.path.join(get_app_data_dir(), filename)
+    directory = Path(get_app_data_dir())
+    require_reconciled_mod_databases("", directory)
+    return str(directory / db_name)
 
 
 def get_distillation_db_path() -> str:

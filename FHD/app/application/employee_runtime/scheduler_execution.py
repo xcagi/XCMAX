@@ -36,6 +36,31 @@ def _execute_job_task(
     source: str,
 ) -> tuple[bool, dict[str, Any], str]:
     """执行单个 job 的任务，返回 (ok, result, error)。"""
+    if source != "manual":
+        from app.application.tenant_workspace_prefs import workspace_life_identity
+
+        try:
+            # A clock trigger is not an autonomy level. The legacy env/manifest
+            # jobs have no actor binding; never execute them as user 0 or borrow
+            # an identity from input_data. Account-scoped scheduled work retains
+            # the executor's existing RBAC/approval contract. Autonomous origins
+            # require separate evidence on the canonical original task.
+            identity = workspace_life_identity(user_id)
+            if identity is None or identity["tenant_id"] is None:
+                raise ValueError("scheduled_enterprise_actor_missing")
+        except RECOVERABLE_ERRORS as exc:
+            error = f"定时任务的原账号无法核验，任务尚未开始：{exc}"
+            return (
+                False,
+                {
+                    "success": False,
+                    "error_code": "scheduled_actor_unavailable",
+                    "error": error,
+                    "retryable": False,
+                    "execution": {"outcome": "not_executed", "committed": False},
+                },
+                error,
+            )
     try:
         from app.application.employee_runtime.executor import execute_employee_task_local
     except ImportError:
@@ -53,8 +78,9 @@ def _execute_job_task(
 
     try:
         payload = dict(input_data or {})
-        payload.setdefault("trigger", source)
-        payload.setdefault("cron_job_id", job.job_id)
+        # These are host provenance, not model/user overrides.
+        payload["trigger"] = source
+        payload["cron_job_id"] = job.job_id
         payload.setdefault("approved_write", False)
         payload.setdefault("allow_write", False)
         result = execute_employee_task_local(
@@ -138,7 +164,9 @@ def _apply_job_outcome(
         job.failure_count += 1
         job.last_error = error or "employee task failed"
         _facade()._last_error = job.last_error
-        if _facade()._is_non_retryable_configuration_error(job.last_error):
+        if (result or {}).get("error_code") == "scheduled_actor_unavailable" or (
+            _facade()._is_non_retryable_configuration_error(job.last_error)
+        ):
             job.last_status = "blocked_config"
             job.retry_count = 0
             job.next_retry_at = None

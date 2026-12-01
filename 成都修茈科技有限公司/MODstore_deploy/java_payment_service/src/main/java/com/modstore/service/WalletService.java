@@ -15,12 +15,15 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -35,11 +38,37 @@ public class WalletService {
     private final WalletHoldRepository walletHoldRepository;
     private final UserPlanRepository userPlanRepository;
     private final AccountLevelService accountLevelService;
+
+    private MembershipLedger membershipLedger() {
+        return new MembershipLedger(transactionRepository, userPlanRepository);
+    }
+
+    /** Take this before any wallet/hold/replay row, within the caller's transaction. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void lockOwner(User user) {
+        walletRepository.lockOwner(user.getId());
+    }
+
+    private Wallet lockedWallet(User user) {
+        lockOwner(user);
+        return walletRepository.findByUserIdForUpdate(user.getId()).orElseGet(() -> getOrCreateWallet(user));
+    }
+
+    @Transactional
+    public Map<String, BigDecimal> getAiCreditBalances(User user) {
+        Wallet wallet = lockedWallet(user);
+        BigDecimal cash = wallet.getBalance() == null ? BigDecimal.ZERO : wallet.getBalance();
+        BigDecimal allowance = membershipLedger().available(user, LocalDateTime.now(ZoneOffset.UTC));
+        return Map.of("cash", cash, "membership", allowance, "ai_available", cash.add(allowance));
+    }
     
     @Transactional
     public Wallet getOrCreateWallet(User user) {
         return walletRepository.findByUser(user)
                 .orElseGet(() -> {
+                    lockOwner(user);
+                    Optional<Wallet> concurrent = walletRepository.findByUser(user);
+                    if (concurrent.isPresent()) return concurrent.get();
                     Wallet wallet = new Wallet();
                     wallet.setUser(user);
                     wallet.setBalance(BigDecimal.ZERO);
@@ -77,6 +106,8 @@ public class WalletService {
             n = userPlanRepository.findByUserAndActiveTrue(user).stream()
                     .filter(up -> up.getPlan() != null)
                     .filter(up -> !AccountLicensePlans.isAccountLicense(up.getPlan().getId()))
+                    // Versioned periods are exposed as credit_balances, not a legacy price fallback.
+                    .filter(up -> up.getMembershipContractJson() == null || up.getMembershipContractJson().isBlank())
                     .findFirst()
                     .map(up -> MoneyUtils.toIntYuanHalfUp(up.getPlan().getPrice()))
                     .orElse(0);
@@ -109,6 +140,12 @@ public class WalletService {
         if (order == null || !"plan".equals(order.getOrderKind())) {
             return;
         }
+        if (order.getMembershipContractJson() != null && !order.getMembershipContractJson().isBlank()) {
+            MembershipContract.parse(order.getMembershipContractJson());
+            lockedWallet(order.getUser());
+            membershipLedger().refresh(order.getUser(), LocalDateTime.now(ZoneOffset.UTC));
+            return;
+        }
         int grantYuan = AccountLicensePlans.find(order.getPlanId())
                 .map(meta -> meta.quotaCents() / 100)
                 .orElseGet(() -> MoneyUtils.toIntYuanHalfUp(order.getTotalAmount()));
@@ -135,6 +172,12 @@ public class WalletService {
         if (order == null || !"plan".equals(order.getOrderKind())) {
             return;
         }
+        if (order.getMembershipContractJson() != null && !order.getMembershipContractJson().isBlank()) {
+            MembershipContract.parse(order.getMembershipContractJson());
+            lockedWallet(order.getUser());
+            membershipLedger().revoke(order.getUser(), order.getOutTradeNo(), LocalDateTime.now(ZoneOffset.UTC));
+            return;
+        }
         int grantYuan = AccountLicensePlans.find(order.getPlanId())
                 .map(meta -> meta.quotaCents() / 100)
                 .orElseGet(() -> MoneyUtils.toIntYuanHalfUp(order.getTotalAmount()));
@@ -143,6 +186,7 @@ public class WalletService {
         }
         BigDecimal toTake = BigDecimal.valueOf(grantYuan);
         User user = order.getUser();
+        lockOwner(user);
         getOrCreateWallet(user);
         BigDecimal available = getBalance(user);
         if (available.compareTo(BigDecimal.ZERO) <= 0) {
@@ -209,6 +253,7 @@ public class WalletService {
                                           String requestId, String idempotencyKey) {
         validatePositiveAmount(amount);
         String safeIdempotencyKey = requireIdempotencyKey(idempotencyKey);
+        lockOwner(user);
         Optional<WalletHold> existing = walletHoldRepository.findByIdempotencyKey(safeIdempotencyKey);
         if (existing.isPresent()) {
             WalletHold hold = existing.get();
@@ -391,12 +436,24 @@ public class WalletService {
         Optional<Transaction> existing = matchingTransaction(user, signedAmount, transactionType, idempotencyKey);
         if (existing.isPresent()) return existing.get();
 
-        Wallet wallet = walletRepository.findByUserIdForUpdate(user.getId()).orElseGet(() -> getOrCreateWallet(user));
+        Wallet wallet = lockedWallet(user);
         // Another request may have committed this key while we waited for the account lock.
         existing = matchingTransaction(user, signedAmount, transactionType, idempotencyKey);
         if (existing.isPresent()) return existing.get();
         BigDecimal before = wallet.getBalance() == null ? BigDecimal.ZERO : wallet.getBalance();
-        BigDecimal after = before.add(signedAmount);
+        BigDecimal cashDelta = signedAmount;
+        MembershipLedger.Allocation allocation = null;
+        MembershipLedger ledger = membershipLedger();
+        boolean aiDebit = signedAmount.signum() < 0 && ("ai_preauth".equals(transactionType) || "ai_settle_extra".equals(transactionType));
+        if ((aiDebit || "ai_release".equals(transactionType)) && ledger.hasContracts(user)) {
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            // Refresh invalidated/expired lots before either consumption or release.
+            ledger.refresh(user, now);
+            allocation = aiDebit ? ledger.consume(user, signedAmount.negate(), before, now)
+                    : ledger.release(user, orderNo, signedAmount, now);
+            cashDelta = allocation.cashDelta();
+        }
+        BigDecimal after = before.add(cashDelta);
         if (after.compareTo(BigDecimal.ZERO) < 0) {
             throw new IllegalArgumentException("余额不足");
         }
@@ -405,6 +462,11 @@ public class WalletService {
 
         Transaction transaction = recordTransaction(user, signedAmount, transactionType, description,
                 referenceNo, orderNo, refundNo, idempotencyKey, before, after);
+        if (allocation != null) {
+            transaction.setCreditSource("mixed"); transaction.setAllocationJson(allocation.json());
+            if (aiDebit) transaction.setRemainingAmount(signedAmount.negate());
+            transactionRepository.save(transaction);
+        }
 
         log.info("钱包余额变更: userId={}, amount={}, before={}, after={}, type={}, ref={}",
                 user.getId(), signedAmount, before, after, transactionType, referenceNo);
@@ -460,6 +522,7 @@ public class WalletService {
         if (safeHoldNo.isEmpty()) {
             throw new IllegalArgumentException("预授权单号不能为空");
         }
+        lockOwner(user);
         WalletHold hold = walletHoldRepository.findByHoldNoForUpdate(safeHoldNo)
                 .orElseThrow(() -> new IllegalArgumentException("预授权不存在"));
         if (!hold.getUser().getId().equals(user.getId())) {
