@@ -1,5 +1,5 @@
 {
-  "lines": 2883029,
+  "lines": 2882093,
   "updated": "2026-12-01",
-  "note": "fix(ci): restore main ChatTaskPanel and ChatTaskNavigation on #3874"
+  "note": "chore(deps): clear unused visual regression approvals on #3731"
 }
