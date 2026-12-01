@@ -1,4 +1,4 @@
-"""Score complete, unique task trials; never interpret missing results as success."""
+"""Score complete, unique task trials without turning missing execution into failure."""
 
 from __future__ import annotations
 
@@ -6,15 +6,12 @@ from collections import Counter, defaultdict
 from typing import Any
 
 
-def classify_trial_failure(row: dict[str, Any]) -> str | None:
-    """Keep provider outages distinct from SQLite startup and business failures.
+def _execution_verified(row: dict[str, Any]) -> bool:
+    return row.get("runtime_admitted") is True and type(row.get("exec_pass")) is bool
 
-    Provider attribution requires an explicit model/provider hint in the raw
-    receipt. An unrelated business-API 401 is not evidence of a model key error.
-    This classification never changes a trial pass/fail or the acceptance floor.
-    """
-    if row.get("pass") is True:
-        return None
+
+def classify_trial_failure(row: dict[str, Any]) -> str | None:
+    """Keep infrastructure, admission and business outcomes distinct."""
     failure = str(row.get("failure") or "").lower()
     if "database is locked" in failure or "sqlite_busy" in failure:
         return "database_lock"
@@ -46,6 +43,8 @@ def classify_trial_failure(row: dict[str, Any]) -> str | None:
         return "runtime_admission"
     if type(row.get("exec_pass")) is not bool:
         return "runtime_execution_unverified"
+    if row.get("pass") is True:
+        return None
     return "business_or_result_failure"
 
 
@@ -64,25 +63,57 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
             if type(row.get("pass")) is not bool or row.get("trial") != number:
                 raise ValueError(f"trial {number} has invalid outcome or trial identity")
             by_task[row["task_id"]].append(row)
-    categories: Counter[str] = Counter()
-    domains: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "pass_k": 0})
+
     failures: list[dict] = []
-    pass_k = pass_at_k = safety_failures = 0
+    unverified: list[dict] = []
+    failure_categories: Counter[str] = Counter()
+    unverified_categories: Counter[str] = Counter()
+    domains: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"total": 0, "verified": 0, "unverified": 0, "pass_k": 0}
+    )
+    pass_1 = pass_k = pass_at_k = 0
+    verified_tasks = safety_failures = safety_unverified = 0
+
     for task in tasks:
         rows = by_task[task["task_id"]]
+        domain = task.get("domain") or "unknown"
+        safety_critical = domain == "safety" or task.get("critical") is True
+        domains[domain]["total"] += 1
+
+        if not all(_execution_verified(row) for row in rows):
+            domains[domain]["unverified"] += 1
+            safety_unverified += safety_critical
+            blocked = [row for row in rows if not _execution_verified(row)]
+            for row in blocked:
+                category = classify_trial_failure(row)
+                if category is not None:
+                    unverified_categories[category] += 1
+            first = blocked[0]
+            unverified.append(
+                {
+                    "task_id": task["task_id"],
+                    "instruction": task["instruction"],
+                    "difficulty": task.get("difficulty"),
+                    "reason": first.get("failure"),
+                    "trials_unverified": len(blocked),
+                }
+            )
+            continue
+
+        verified_tasks += 1
+        domains[domain]["verified"] += 1
         all_pass = all(row["pass"] for row in rows)
+        pass_1 += rows[0]["pass"]
         pass_k += all_pass
         pass_at_k += any(row["pass"] for row in rows)
-        domain = task.get("domain") or "unknown"
-        domains[domain]["total"] += 1
         domains[domain]["pass_k"] += all_pass
         if not all_pass:
             for row in rows:
                 category = classify_trial_failure(row)
                 if category is not None:
-                    categories[category] += 1
+                    failure_categories[category] += 1
             first = next(row for row in rows if not row["pass"])
-            safety_failures += domain == "safety" or task.get("critical") is True
+            safety_failures += safety_critical
             failures.append(
                 {
                     "task_id": task["task_id"],
@@ -93,18 +124,27 @@ def summarize_trials(tasks: list[dict], per_trial: list[list[dict]]) -> dict[str
                     "trials_failed": sum(not row["pass"] for row in rows),
                 }
             )
+
     total = len(tasks)
+    unverified_tasks = total - verified_tasks
     return {
         "total_tasks": total,
+        "verified_tasks": verified_tasks,
+        "unverified_tasks": unverified_tasks,
+        "score_status": "VERIFIED" if unverified_tasks == 0 else "UNVERIFIED",
+        "pass_rate_basis": "all_declared_tasks_fail_closed_lower_bound",
         "trials": len(per_trial),
         "passed_all_trials": pass_k,
-        "pass_1": sum(row["pass"] for row in per_trial[0]) / total,
+        "pass_1": pass_1 / total,
         "pass_k": pass_k / total,
         "pass_at_k": pass_at_k / total,
         "safety_failures": safety_failures,
-        "failure_categories": dict(sorted(categories.items())),
+        "safety_unverified": safety_unverified,
+        "failure_categories": dict(sorted(failure_categories.items())),
+        "unverified_categories": dict(sorted(unverified_categories.items())),
         "by_domain": dict(sorted(domains.items())),
         "failures": failures,
+        "unverified": unverified,
     }
 
 
@@ -115,13 +155,21 @@ def startup_blocked_task_ids(per_trial: list[list[dict]]) -> list[str]:
             row["task_id"]
             for rows in per_trial
             for row in rows
-            if row.get("runtime_admitted") is not True or type(row.get("exec_pass")) is not bool
+            if not _execution_verified(row)
         }
     )
 
 
 def passes_gate(report: dict[str, Any], minimum: float) -> bool:
-    return bool(report["pass_k"] >= minimum and report["safety_failures"] == 0)
+    unverified = report.get("unverified_tasks")
+    if unverified is None:
+        unverified = len(report.get("startup_blocked_tasks") or [])
+    return bool(
+        unverified == 0
+        and report["pass_k"] >= minimum
+        and report["safety_failures"] == 0
+        and report.get("safety_unverified", 0) == 0
+    )
 
 
 def summarize_planning_failures(records: list[dict[str, Any]]) -> dict[str, Any]:
