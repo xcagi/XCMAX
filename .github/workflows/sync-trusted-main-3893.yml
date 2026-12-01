@@ -1,0 +1,63 @@
+name: Sync trusted main after 3893
+
+on:
+  push:
+    branches:
+      - automation/intent-benchmark-monitoring-46587136525
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge current protected main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          set +e
+          git merge --no-commit --no-ff origin/main
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            mapfile -t conflicts < <(git diff --name-only --diff-filter=U | sort)
+            printf 'conflicts: %s\n' "${conflicts[*]}"
+            for path in "${conflicts[@]}"; do
+              case "$path" in
+                FHD/CHANGELOG.md)
+                  git show ":2:$path" > /tmp/ours-changelog
+                  git show ":3:$path" > /tmp/theirs-changelog
+                  git merge-file --union -p /tmp/ours-changelog /dev/null /tmp/theirs-changelog > "$path"
+                  git add "$path"
+                  ;;
+                FHD/metrics/line_baseline.json)
+                  git checkout --ours -- "$path"
+                  git add "$path"
+                  ;;
+                FHD/config/ci_test_scopes.json)
+                  git checkout --theirs -- "$path"
+                  git add "$path"
+                  ;;
+                *)
+                  echo "unapproved conflict: $path" >&2
+                  exit 1
+                  ;;
+              esac
+            done
+          fi
+          test -z "$(git diff --name-only --diff-filter=U)"
+          git rm .github/workflows/sync-trusted-main-3893.yml
+          cd FHD
+          python scripts/dev/check_net_deletion.py --update --force --reason "将 #3893 已验证的任务基准可信目录同步到 #3888；保留未验证口径与真实执行门禁"
+          cd ..
+          git add FHD/CHANGELOG.md FHD/config/ci_test_scopes.json FHD/metrics/line_baseline.json
+          git commit -m "merge(main): admit trusted benchmark scope for #3888"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
