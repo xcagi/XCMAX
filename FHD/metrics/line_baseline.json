@@ -1,5 +1,5 @@
 {
-  "lines": 2933699,
+  "lines": 2933720,
   "updated": "2026-12-01",
-  "note": "chore: sync origin/main (#3906) into #3809"
+  "note": "test(frontend): 补齐 useChatOrchestration 辅助方法覆盖率至 92% 以上 (#3809)"
 }
