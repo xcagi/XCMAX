@@ -1,0 +1,45 @@
+name: Test PR3850 AST union
+
+on:
+  push:
+    branches:
+      - integration/pr3850-union-probe-20261201
+
+permissions:
+  contents: read
+
+jobs:
+  targeted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: true
+      - name: Install locked dependencies
+        working-directory: FHD
+        run: uv sync --frozen --extra server-api --extra dev
+      - name: Lint integrated modules
+        working-directory: FHD
+        run: |
+          uv run ruff check \
+            app/application/agent_orchestrator/plan_revision_storage.py \
+            app/application/agent_orchestrator/redecomposition.py \
+            app/application/agent_orchestrator/run_knowledge.py \
+            app/application/agent_orchestrator/run_sql_repository.py \
+            app/infrastructure/xiaox/plan_revisions.py \
+            app/infrastructure/xiaox/receipts.py \
+            app/infrastructure/xiaox/tool_names.py \
+            app/infrastructure/xiaox/tool_schemas.py \
+            app/infrastructure/xiaox/tools.py
+      - name: Run original plan-revision contracts
+        working-directory: FHD
+        run: |
+          uv run pytest -q -o addopts= \
+            tests/test_application/test_xiaox_plan_revision_customer.py \
+            tests/test_application/test_xiaox_plan_revision_workbook.py \
+            tests/test_application/test_xiaox_plan_revisions.py
