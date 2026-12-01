@@ -659,7 +659,13 @@
         "packages/retort_engine/retort_engine/evolution_workflow.py",
         "packages/retort_engine/tests/test_persistent_evolution.py",
         "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_evolution.py",
-        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_github_workspace.py"
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_github_workspace.py",
+        "FHD/app/application/replanning_experience.py",
+        "FHD/app/infrastructure/experience_readback.py",
+        "FHD/app/infrastructure/workflow/checkpoint_bridge.py",
+        "FHD/assets/contracts/openapi.json",
+        "FHD/tests/fixtures/xiaox_goal_review.py",
+        "成都修茈科技有限公司/MODstore_deploy/modstore_server/retort_experiment_surfaces.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_replanning_evolution.py",
