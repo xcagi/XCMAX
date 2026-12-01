@@ -1264,9 +1264,9 @@
     "FHD/app/infrastructure/xiaox/plan_selection.py": {
       "base_file": null,
       "base_blob": null,
-      "head_blob": "f2b88af4cba75b3bd0fe6a8ae74c4aa081f32a1f",
+      "head_blob": "571919c66e4f07aec4d16d386baec33e12aae3ce",
       "before_lines": 0,
-      "after_lines": 869,
+      "after_lines": 877,
       "reason": "Candidate plan selection & host routing in #3850",
       "follow_up": "Split or extract helpers after #3850 lands",
       "boundary": "Preserves tenant, SQL CAS, and original goal verification boundaries",
