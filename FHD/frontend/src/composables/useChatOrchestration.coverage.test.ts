@@ -331,7 +331,7 @@ vi.mock('@/stores/mods', () => ({
   }),
 }))
 vi.mock('@/api/chat', () => ({
-  default: { sendChatStream: mockSendChatStream, getConversation: mockGetConversation },
+  default: { sendChatStream: mockSendChatStream, getConversation: mockGetConversation, reconcileTurn: vi.fn(), recallMessage: vi.fn() },
   parseChatStreamErrorResponse: mockParseChatStreamErrorResponse,
 }))
 vi.mock('@/api/products', () => ({
@@ -1754,6 +1754,8 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
   })
 
   it('covers reconcileTurnMessage and recallUserMessage edge branches', async () => {
+    const { default: chatApi } = await import('@/api/chat')
+    const reconcileTurnMock = vi.mocked(chatApi.reconcileTurn)
     const api = createApi('reconcile-recall-session')
     expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '缺少本轮编号，无法核对。' })
     expect(await api.recallUserMessage(0)).toEqual({ ok: false, message: '只能撤回自己发送的消息。', text: '' })
@@ -1773,10 +1775,10 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
       workflowAction: 'unknown',
       execution: { idempotencyKey: 'turn-reconcile-1', intent: 'chat_turn', committed: false, effect: 'unknown' },
     })
-    mockReconcileTurn.mockResolvedValueOnce({ success: false, message: '服务暂不可用' })
+    reconcileTurnMock.mockResolvedValueOnce({ success: false, message: '服务暂不可用' })
     expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '服务暂不可用' })
 
-    mockReconcileTurn.mockResolvedValueOnce({
+    reconcileTurnMock.mockResolvedValueOnce({
       success: true,
       execution: { idempotency_key: 'turn-reconcile-1', intent: 'chat_turn', committed: false, effect: 'none', records: 0 },
     })
@@ -1785,13 +1787,13 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
       message: '本轮幂等记录不足以确认业务结果，请在原任务中核对。',
     })
 
-    mockReconcileTurn.mockResolvedValueOnce({
+    reconcileTurnMock.mockResolvedValueOnce({
       success: true,
       execution: { idempotency_key: 'turn-reconcile-1', intent: 'chat_turn', committed: true, effect: 'created', records: 1 },
     })
     expect(await api.reconcileTurnMessage(0)).toEqual({ ok: true })
 
-    mockReconcileTurn.mockRejectedValueOnce(new Error('network'))
+    reconcileTurnMock.mockRejectedValueOnce(new Error('network'))
     expect(await api.reconcileTurnMessage(0)).toEqual({ ok: false, message: '核对失败，请稍后重试。' })
   })
 })
