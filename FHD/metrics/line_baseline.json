@@ -1,5 +1,5 @@
 {
-  "lines": 2882110,
+  "lines": 2882158,
   "updated": "2026-12-01",
-  "note": "chore(deps): sync origin/main (#3899) into #3731"
+  "note": "chore(deps): update line baseline for visual_regression_approvals.json"
 }
