@@ -376,6 +376,12 @@ class AgentTaskDispatcher:
                 None,
             ),
             (
+                "recovery_learning",
+                "app.application.agent_orchestrator.recovery_learning",
+                "reconcile_recovery_learning",
+                self._recovery_learning_cursor,
+            ),
+            (
                 "outcome",
                 "app.application.enterprise_cognition.outcomes",
                 "reconcile_pending_outcomes",
