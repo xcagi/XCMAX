@@ -1,5 +1,5 @@
 {
-  "lines": 2882098,
+  "lines": 2882099,
   "updated": "2026-12-01",
-  "note": "补齐桌面壳与 MODstore 市场四个 package-lock.json 锁文件的可信测试范围映射（净增 5 行：ci_test_scopes.json +4、CHANGELOG.md +1），治理配置对齐，无产品代码变更。"
+  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
 }
