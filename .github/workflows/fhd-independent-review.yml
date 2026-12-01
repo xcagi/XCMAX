@@ -81,6 +81,13 @@ jobs:
       backend_count: ${{ steps.scope.outputs.backend_count }}
       frontend_count: ${{ steps.scope.outputs.frontend_count }}
     steps:
+      - name: Check out the trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.main_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Validate immutable identities
         run: |
           set -euo pipefail
@@ -93,13 +100,6 @@ jobs:
           test -n "${INPUT_REASON}"
           test -n "${INPUT_SEMANTIC_REVIEWER//[[:space:]]/}"
           test "${INPUT_SEMANTIC_SAFETY}" = PASS
-
-      - name: Check out the trusted controller
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.main_sha }}
-          fetch-depth: 1
-          persist-credentials: false
 
       - name: Confirm current main and live pull request facts
         env:
@@ -252,6 +252,9 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
     services:
       redis:
         image: redis:7-alpine
@@ -333,6 +336,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
     steps:
       - name: Check out the reviewed source
         uses: actions/checkout@v4
@@ -388,6 +394,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}
     steps:
       - name: Require an APPROVED review on the exact source HEAD
         env:
