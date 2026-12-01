@@ -87,7 +87,6 @@ def _execute_job_task(
             error,
         )
     try:
-<<<<<<< HEAD
         if workspace_root:
             if context.get("workspace_root") not in {None, "", workspace_root}:
                 raise UnifiedTaskConflictError("定时任务的工作区与可信绑定不一致")
