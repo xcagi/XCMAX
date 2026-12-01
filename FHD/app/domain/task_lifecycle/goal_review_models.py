@@ -638,6 +638,8 @@ def language_continuity_feedback(request: dict[str, Any], response: str) -> str:
         return ""
     name = "英文" if expected == "en" else "中文"
     return f"上一版成稿使用{name}，本轮未要求更换成稿语言；请沿用{name}重写完整成稿。"
+
+
 def plan_navigation_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
     if contract["scope"].get("requested_deliverable") != "action_plan":
         return []

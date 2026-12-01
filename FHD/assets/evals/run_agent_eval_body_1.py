@@ -872,25 +872,31 @@ def _run_llm_trace_task(task: dict[str, Any]) -> dict[str, Any]:
 
     # This fixture exercises the live runtime metering seam and its durable
     # readback. It never constructs the retired conversation model executor.
-    with tempfile.TemporaryDirectory() as root, patch.dict(
-        os.environ,
-        {
-            "MODEL_USAGE_LEDGER_PATH": str(Path(root) / "model-usage.json"),
-            "MODEL_USAGE_WALLET_BACKEND": "audit",
-            "MODEL_USAGE_WALLET_REQUIRED": "",
-        },
+    with (
+        tempfile.TemporaryDirectory() as root,
+        patch.dict(
+            os.environ,
+            {
+                "MODEL_USAGE_LEDGER_PATH": str(Path(root) / "model-usage.json"),
+                "MODEL_USAGE_WALLET_BACKEND": "audit",
+                "MODEL_USAGE_WALLET_REQUIRED": "",
+            },
+        ),
     ):
-        trace = meter_llm_call(
-            source="agent_eval",
-            run_id=str(task["id"]),
-            user_id="eval-user",
-            provider_id="openai_compatible",
-            provider="xcauto",
-            model="xcauto-account",
-            usage=completion_usage(
-                {"usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}}
-            ),
-        ) or {}
+        trace = (
+            meter_llm_call(
+                source="agent_eval",
+                run_id=str(task["id"]),
+                user_id="eval-user",
+                provider_id="openai_compatible",
+                provider="xcauto",
+                model="xcauto-account",
+                usage=completion_usage(
+                    {"usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}}
+                ),
+            )
+            or {}
+        )
         entries = list_model_usage_entries(run_id=str(task["id"]), limit=10)
     checks: list[dict[str, Any]] = []
     for key, expected_value in dict(task.get("expected") or {}).items():

@@ -228,6 +228,8 @@ def verification_supports_surface_completion(report: Any, contract: Any, output:
         )
     except (TypeError, ValueError):
         return False
+
+
 class ResultArtifactReference(BaseModel):
     """An authorized reference to original bytes, never a copied business file."""
 

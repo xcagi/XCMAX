@@ -112,9 +112,7 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
         if (
             elapsed < 0
             or received < request_started
-            or observed
-            + timedelta(seconds=received - request_started + 1)
-            < projected
+            or observed + timedelta(seconds=received - request_started + 1) < projected
         ):
             raise CoordinationBlocked("GitHub Date moved backwards")
         observed = max(observed, projected)

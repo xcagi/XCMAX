@@ -574,6 +574,7 @@ def inventory_recovery_ready(run: Any) -> bool:
     except (ValueError, TypeError, KeyError):
         return False
 
+
 RUNTIME_PRIVATE_KEYS = frozenset(
     {
         "runtime_context",
@@ -924,7 +925,6 @@ from app.application.agent_runtime.verification_budget import (
     VERIFIER_VERSION,
     verification_reserve,
 )
-from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.goal_review_models import GoalReview
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 

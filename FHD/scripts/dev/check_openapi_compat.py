@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-METHODS = frozenset('get put post delete options head patch trace'.split())
+METHODS = frozenset(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'])
 
 
 def resolve(doc, value):

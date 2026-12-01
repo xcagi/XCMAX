@@ -5,10 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-<<<<<<< HEAD
-=======
 import math
->>>>>>> origin/codex/rp10-replanning-evolution-20261130
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -33,10 +30,8 @@ from app.infrastructure.neuro_learning import (
     scope_for,
     validate_run_source,
 )
-<<<<<<< HEAD
-from app.utils.operational_errors import RECOVERABLE_ERRORS
-=======
 from app.infrastructure.neuro_learning import source_object as _object
+from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +43,6 @@ def _run_source_adapter():
     from app.application.agent_orchestrator.run_models import AgentRun
 
     return TypeAdapter(AgentRun)
->>>>>>> origin/codex/rp10-replanning-evolution-20261130
 
 
 def _source_key(record: AgentRunRecord) -> str:
@@ -350,13 +344,6 @@ def record_routing_decision_for_run(
 
 def _independent_run_outcome(run) -> dict[str, Any]:
     from app.application.agent_orchestrator.result_verification import summarize_verification
-    from app.application.agent_orchestrator.run_record_mapping import _record_to_run
-    from app.application.agent_orchestrator.task_context import task_context_of
-    from app.application.agent_orchestrator.task_models import (
-        mod_id_of_run,
-        task_from_run,
-        tenant_id_of_run,
-    )
     from app.application.agent_orchestrator.trace_observation import (
         grade_decomposition,
         grade_trace,

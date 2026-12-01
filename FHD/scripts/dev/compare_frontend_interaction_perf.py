@@ -12,7 +12,6 @@ import math
 import sys
 from pathlib import Path
 
-
 SCENARIOS = {
     "local synthetic API, cold and warm separated": "route",
     "timed synthetic SSE, actual parser and Vue DOM": "stream",

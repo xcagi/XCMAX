@@ -598,10 +598,7 @@ class XiaoxBindingStore:
         )
         observation = _tool_observation(name, result)
         outcome = canonical_digest([name, observation])
-<<<<<<< HEAD
         # Goal routing is checked by claim_call; changing it is not business progress.
-=======
->>>>>>> origin/codex/rp10-replanning-evolution-20261130
         record = build_observation_record(
             name,
             {key: value for key, value in arguments.items() if key != "goal_node_id"},
@@ -762,7 +759,6 @@ class XiaoxBindingStore:
             commit_plan_revision,
             prepare_plan_revision,
         )
-        from app.domain.task_lifecycle.replanning_outcomes import original_obligations
 
         prepare_plan_revision(self, run_id, proposal, generation=generation, validator=validator)
         return cast(

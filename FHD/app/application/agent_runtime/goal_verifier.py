@@ -30,12 +30,6 @@ from app.application.agent_runtime.goal_verification_batches import (
     verify_runtime_goal as verify_runtime_goal,
 )
 from app.application.agent_runtime.goal_verification_task import (
-    _verify_plan_capabilities,
-    language_continuity_feedback,
-    restore_review_repair,
-    review_repair_checkpoint,
-)
-from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
 from app.application.agent_runtime.goal_verification_task import (
@@ -48,12 +42,12 @@ from app.application.agent_runtime.goal_verification_task import (
     invoke_goal_inventory as invoke_goal_inventory,
 )
 from app.application.agent_runtime.goal_verification_task import (
-    resolve_file_citations as _resolve_file_citations,
+    language_continuity_feedback,
+    restore_review_repair,
+    review_repair_checkpoint,
 )
 from app.application.agent_runtime.goal_verification_task import (
-    restore_review_repair,
-    review_input_identity,
-    review_repair_checkpoint,
+    resolve_file_citations as _resolve_file_citations,
 )
 from app.application.agent_runtime.goal_verification_task import (
     verbatim_blocks as _verbatim_blocks,
@@ -87,6 +81,8 @@ from app.domain.task_lifecycle.agent_runtime_results import (
 )
 from app.domain.task_lifecycle.goal_review_models import (
     GoalReview,
+    readonly_goal_response_text,
+    review_obligations,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     _review_result_manifest as _review_result_manifest,
@@ -96,10 +92,6 @@ from app.domain.task_lifecycle.goal_review_models import (
 )
 from app.domain.task_lifecycle.goal_review_models import (
     preserves_source_bindings as _preserves_source_bindings,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    readonly_goal_response_text,
-    review_obligations,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     review_evidence_view as _review_evidence_view,
@@ -117,13 +109,6 @@ if TYPE_CHECKING:
 
 def _finish_report(report: dict[str, Any]) -> dict[str, Any]:
     return {**report, "report_digest": canonical_digest(report)}
-
-
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate key in goal review JSON")
-    return result
 
 
 def _review_json_text(value: str) -> str:

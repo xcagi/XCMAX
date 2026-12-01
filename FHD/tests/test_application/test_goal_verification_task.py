@@ -90,6 +90,8 @@ def test_canonical_terminal_run_cannot_reopen_review_or_business_repair(
     saved = copy.deepcopy(observed)
     assert not decision(observed)
     assert observed == saved
+
+
 @pytest.mark.parametrize("mutation", ["missing", "different"])
 def test_batch_checkpoint_cannot_drop_or_replace_original_hierarchy_identity(review_task, mutation):
     state = review_task

@@ -840,6 +840,8 @@ def test_factual_read_cannot_downgrade_its_host_frozen_verification(claim):
     assert report["code"] == "read_only_facts_unverified"
     assert step_verification_blocked(run, step)
     assert call.output == original
+
+
 def test_shipment_generate_verifies_generated_document_artifact(owner):
     case = invocation(
         owner,

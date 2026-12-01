@@ -9,11 +9,14 @@ import re
 from typing import Any
 
 from app.domain.task_lifecycle.goal_review_models import (
-    REPAIRABLE_GOAL_REVIEW_ERRORS as REPAIRABLE_GOAL_REVIEW_ERRORS,
-)
-from app.domain.task_lifecycle.goal_review_models import (
     GOAL_REVIEW_BATCH_SIZE,
     goal_review_spans,
+    obligation_review_errors,
+    review_obligations,
+    validate_inventory_contract,
+)
+from app.domain.task_lifecycle.goal_review_models import (
+    REPAIRABLE_GOAL_REVIEW_ERRORS as REPAIRABLE_GOAL_REVIEW_ERRORS,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     FileCitation as FileCitation,
@@ -37,16 +40,10 @@ from app.domain.task_lifecycle.goal_review_models import (
     goal_source_catalogue as goal_source_catalogue,
 )
 from app.domain.task_lifecycle.goal_review_models import (
-<<<<<<< HEAD
     plan_navigation_entries as plan_navigation_entries,
 )
 from app.domain.task_lifecycle.goal_review_models import (
     review_schema as review_schema,
-=======
-    obligation_review_errors,
-    review_obligations,
-    validate_inventory_contract,
->>>>>>> origin/codex/rp10-replanning-evolution-20261130
 )
 from app.domain.task_lifecycle.results import (
     execution_result_error,

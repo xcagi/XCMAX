@@ -501,6 +501,7 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
     if {row["number"]: pull_identity(row) for row in current} != expected:
         raise SnapshotBlocked("open PR inventory changed; recollect before acting")
     pulls = {row["number"]: row for row in snapshot["pulls"]}
+
     def verify_one(number):
         row = pulls[number]
         live_pull = read(f"pulls/{number}")
@@ -522,6 +523,7 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
             raise SnapshotBlocked(f"PR #{number} review evidence changed")
         if pull_identity(read(f"pulls/{number}")) != row["_identity"]:
             raise SnapshotBlocked(f"PR #{number} changed during CI or review validation")
+
     # Bound concurrent readback; all identity, CI and review vetoes remain intact.
     selected = tuple(numbers)
     if selected:

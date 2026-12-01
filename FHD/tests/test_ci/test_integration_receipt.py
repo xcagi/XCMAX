@@ -172,9 +172,7 @@ class GitHub:
         self.pull = _pull() if pull is None else pull
         self.branch = {"commit": {"sha": MAIN}} if branch is None else branch
         self.merge_ref = (
-            {"object": {"type": "commit", "sha": MERGE}}
-            if merge_ref is None
-            else merge_ref
+            {"object": {"type": "commit", "sha": MERGE}} if merge_ref is None else merge_ref
         )
         self.merge_commit = (
             {"sha": MERGE, "parents": [{"sha": MAIN}, {"sha": HEAD}]}
@@ -319,9 +317,7 @@ def test_resolver_rejects_untrusted_stale_or_incomplete_evidence(case, match):
     elif case == "approval_dismissed":
         source.reviews = [_review(), _review(state="DISMISSED")]
     elif case == "claims":
-        source.comments = [
-            _comment(_payload(required_tests={"status": "PASS", "sha": HEAD}))
-        ]
+        source.comments = [_comment(_payload(required_tests={"status": "PASS", "sha": HEAD}))]
     elif case == "ledger_digest":
         evidence["identity_digest"] = "d" * 64
     with pytest.raises(CoordinationBlocked, match=match):
