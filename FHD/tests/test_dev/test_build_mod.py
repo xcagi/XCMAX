@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "build_mod.py"
 SPEC = importlib.util.spec_from_file_location("build_mod", SCRIPT)
 assert SPEC and SPEC.loader
@@ -67,3 +69,14 @@ def test_package_is_reproducible_across_mtime_and_output_directory(tmp_path: Pat
     assert first_package.read_bytes() == second_package.read_bytes()
     assert first_meta["sha256"] == second_meta["sha256"]
     assert first_meta["files"] == ["manifest.json", "nested/worker.py"]
+
+
+@pytest.mark.parametrize("directory", ["mods", "mods_admin"])
+def test_resolves_employee_package_in_original_or_management_root(tmp_path, monkeypatch, directory):
+    pack = tmp_path / directory / "_employees" / "worker"
+    pack.mkdir(parents=True)
+    monkeypatch.setattr(builder, "REPO_ROOT", tmp_path)
+    assert builder._resolve_src("worker", None) == pack
+    explicit = tmp_path / "explicit"
+    explicit.mkdir()
+    assert builder._resolve_src("worker", explicit) == explicit

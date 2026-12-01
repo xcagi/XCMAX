@@ -455,6 +455,9 @@ def verify_independent_result(
         "update",
         "delete",
     }
+    # 发货单文档生成：结果为受控 shipment_outputs 下的 xlsx，生成时登记为 run 产物，
+    # 走 artifact 完整性核验，而不是落入「无核验器」被判 blocked。
+    shipment_generate = action == ("shipment_orders", "generate")
     stock_movement = step.tool_id == "inventory" and step.action in {"stock_in", "stock_out"}
     dataset_ingest = action in {
         ("dataset_rag", "ingest_document"),
@@ -504,6 +507,7 @@ def verify_independent_result(
         or business_write
         or business_read
         or shipment_mutation
+        or shipment_generate
         or stock_movement
         or dataset_ingest
         or dataset_rebuild

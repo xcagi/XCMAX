@@ -216,8 +216,12 @@ def _register_mods_endpoints(router) -> None:
             }
 
     @router.get("/routes")
-    async def list_routes(request: Request):
-        """Get mod routes for frontend registration"""
+    def list_routes(request: Request):
+        """Get mod routes for frontend registration.
+
+        同步路由：mod 目录扫描与后端 import 是阻塞 IO，交给 FastAPI 线程池，
+        否则一次路由查询就会卡住整个事件循环（连带 health 检查被判无响应）。
+        """
         try:
             from app.infrastructure.mods.mod_manager import get_mod_manager
 
@@ -275,8 +279,19 @@ def _register_mods_endpoints(router) -> None:
         safe_pack_id = secure_filename((pack_id or "").strip())
         if not safe_pack_id or safe_pack_id != (pack_id or "").strip():
             return {"success": False, "error": "员工包编号无效"}
-        root = os.path.join(_default_mods_root(), "_employees", safe_pack_id, "manifest.json")
-        if not os.path.isfile(root):
+        candidates = [
+            os.path.join(_default_mods_root(), "_employees", safe_pack_id, "manifest.json")
+        ]
+        try:
+            from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+            admin_root = admin_employee_pack_root(_default_mods_root())
+            if admin_root is not None:
+                candidates.append(os.path.join(str(admin_root), safe_pack_id, "manifest.json"))
+        except RECOVERABLE_ERRORS:
+            logger.debug("admin employee root unavailable", exc_info=True)
+        root = next((path for path in candidates if os.path.isfile(path)), "")
+        if not root:
             return {"success": False, "error": "员工包未安装或 manifest 不存在"}
         try:
             with open(root, encoding="utf-8") as f:

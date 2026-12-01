@@ -417,17 +417,22 @@ def _initialize_databases_sync(app: FastAPI):
     try:
         if is_sqlite_url(database_url):
             initialize_databases()
-            try:
-                from app.db.init_db import ensure_sqlite_per_mod_database_copies
-                from app.infrastructure.mods.mod_manager import get_mod_manager
+            # 只有显式开启按 Mod 分库时才复制专用库。关闭时这些副本不会被任何请求使用，
+            # 却会在下次启动被旧分库核对守卫判定为遗留文件并拒绝启动。
+            from app.db import _mod_isolated_databases_enabled
 
-                mm = get_mod_manager()
-                ids = [m.id for m in (mm.list_loaded_mods() or []) if getattr(m, "id", None)]
-                if not ids:
-                    ids = [m.id for m in mm.scan_mods() if getattr(m, "id", None)]
-                ensure_sqlite_per_mod_database_copies(ids)
-            except RECOVERABLE_ERRORS as mod_db_exc:
-                logger.warning("SQLite 按 Mod 拆分母库副本时跳过: %s", mod_db_exc)
+            if _mod_isolated_databases_enabled():
+                try:
+                    from app.db.init_db import ensure_sqlite_per_mod_database_copies
+                    from app.infrastructure.mods.mod_manager import get_mod_manager
+
+                    mm = get_mod_manager()
+                    ids = [m.id for m in (mm.list_loaded_mods() or []) if getattr(m, "id", None)]
+                    if not ids:
+                        ids = [m.id for m in mm.scan_mods() if getattr(m, "id", None)]
+                    ensure_sqlite_per_mod_database_copies(ids)
+                except RECOVERABLE_ERRORS as mod_db_exc:
+                    logger.warning("SQLite 按 Mod 拆分母库副本时跳过: %s", mod_db_exc)
             sqlite_file = sqlite_db_file_from_url(database_url)
             if sqlite_file:
                 init_template_tables(sqlite_file)

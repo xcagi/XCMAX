@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -100,12 +101,13 @@ def delivery_offline(*args, **kwargs):
 @pytest.mark.parametrize("control", ["retry", "deleted", "revised", "stopped"])
 @pytest.mark.parametrize("status", ["completed", "waiting_user", "paused"])
 def test_dispatcher_recovers_chat_delivery_after_restart_without_reexecuting(
-    runtime_entry, monkeypatch, control, status
+    runtime_entry, monkeypatch, caplog, control, status
 ):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.db.models import AIConversation, AIConversationSession
     from app.domain.shared_services.conversation_service import ConversationService
 
+    caplog.set_level(logging.INFO, logger="app.domain.shared_services.conversation_service")
     state = runtime_entry
     context, queued, ack = queue_chat(state, monkeypatch)
     if status != "completed":
@@ -171,6 +173,14 @@ def test_dispatcher_recovers_chat_delivery_after_restart_without_reexecuting(
     assert state.queue.get(run.run_id) == execution
     assert execution.execution_count == 1
     assert len(state.calls) == 1
+    if control == "deleted":
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "app.domain.shared_services.conversation_service"
+        ]
+        assert "skip queued reply settlement for deleted conversation" in messages
+        assert all(context["conversation_id"] not in message for message in messages)
 
 
 @pytest.mark.parametrize("status", ["waiting_user", "paused"])

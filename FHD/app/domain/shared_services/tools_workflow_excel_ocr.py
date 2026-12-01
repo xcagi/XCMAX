@@ -77,12 +77,108 @@ def _registered_router_excel_join_compare(
     return _read_workbook_tool("excel_join_compare", {**params, "action": action}, runtime_context)
 
 
+_EXCEL_READ_BATCH_MAX_FILES = 50
+_EXCEL_READ_BATCH_DEFAULT_ROWS = 20
+_EXCEL_READ_BATCH_MAX_ROWS = 200
+
+
+def _split_read_paths(value: object) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+def _read_workbook_batch(payload: dict, runtime_context: dict) -> dict:
+    """一次读取多个工作簿，返回逐文件预览与合并摘要。
+
+    逐个文件的固定开销（子任务、事件、回执核验）远大于 Excel 解析本身；
+    批量入口让一次调用覆盖整批文件，而不是让模型为每个文件各起一次执行。
+    """
+    paths = list(dict.fromkeys(_split_read_paths(payload.get("file_paths"))))
+    if not paths:
+        return {"success": False, "message": "file_paths 需要非空文件列表"}
+    if len(paths) > _EXCEL_READ_BATCH_MAX_FILES:
+        return {
+            "success": False,
+            "message": f"file_paths 最多 {_EXCEL_READ_BATCH_MAX_FILES} 个文件",
+        }
+    if payload.get("view", "table") != "table":
+        return {"success": False, "message": "批量读取仅支持 view=table；原生视图请单文件读取"}
+    try:
+        max_rows = int(payload.get("max_rows") or _EXCEL_READ_BATCH_DEFAULT_ROWS)
+    except (TypeError, ValueError):
+        max_rows = _EXCEL_READ_BATCH_DEFAULT_ROWS
+    max_rows = min(max(1, max_rows), _EXCEL_READ_BATCH_MAX_ROWS)
+    shared = {
+        key: value
+        for key, value in payload.items()
+        if key not in {"file_paths", "file_path", "offset", "max_rows"}
+    }
+    files: list[dict] = []
+    for path in paths:
+        result = _registered_router_excel_analysis(
+            "read",
+            {**shared, "file_path": path, "offset": 0, "max_rows": max_rows},
+            runtime_context,
+            "",
+            "",
+        )
+        if not isinstance(result, dict) or result.get("success") is not True:
+            failed = result if isinstance(result, dict) else {}
+            files.append(
+                {
+                    "file_path": path,
+                    "success": False,
+                    "error": failed.get("error") or "read_failed",
+                    "error_code": failed.get("error_code"),
+                    "message": failed.get("message") or "",
+                }
+            )
+            continue
+        files.append(
+            {
+                "file_path": result.get("file_path") or path,
+                "success": True,
+                "sheet_name": result.get("sheet_name"),
+                "header_row": result.get("header_row"),
+                "row_count": result.get("row_count"),
+                "returned_rows": result.get("returned_rows"),
+                "columns": result.get("columns") or [],
+                "records": result.get("records") or [],
+                "has_more": bool(result.get("has_more")),
+                **(
+                    {"customer_hint": result["customer_hint"]}
+                    if result.get("customer_hint")
+                    else {}
+                ),
+            }
+        )
+    failed_count = sum(1 for item in files if not item["success"])
+    summary = {
+        "file_count": len(files),
+        "succeeded_count": len(files) - failed_count,
+        "failed_count": failed_count,
+        "total_rows": sum(int(item.get("row_count") or 0) for item in files if item["success"]),
+        "preview_rows_per_file": max_rows,
+    }
+    return {
+        "success": failed_count == 0,
+        "action": "read",
+        "batch": True,
+        **summary,
+        "files": files,
+        "data": {**summary, "files": files},
+    }
+
+
 def _registered_router_excel_analysis(
     action: str, params: dict, runtime_context: dict, profile: str, user_message: str
 ) -> dict:
     """注册路由适配器；Excel 分析语义统一由 handle_excel_analysis 提供。"""
     payload = dict(params or {})
     payload["action"] = action
+    if action == "read" and _split_read_paths(payload.get("file_paths")):
+        return _read_workbook_batch(payload, runtime_context)
     if not str(payload.get("file_path") or "").strip():
         from app.domain.context.session_excel_context import excel_analysis_from_runtime
 

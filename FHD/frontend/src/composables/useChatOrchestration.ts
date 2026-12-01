@@ -726,16 +726,44 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   const taskTableItems = computed(() => (currentTask.value ? getTaskTableItems(currentTask.value) : []))
   const taskOrderNumber = computed(() => getTaskOrderNumber(currentTask.value))
 
-  // 审批模式：自动档时，出现待审批卡片即自动确认（审批工作台仍由后端留记录）。
+  // 审批模式：自动/全权限自动档时，出现待审批卡片即自动确认（审批工作台仍由后端留记录）。
   const { state: approvalModeState } = useApprovalMode()
+  const autoApprovalActive = computed(
+    () =>
+      approvalModeState.enabled &&
+      (approvalModeState.mode === 'auto' || approvalModeState.mode === 'full'),
+  )
   watch(
     [messages, isLoading],
     ([list, loading]) => {
-      if (loading || isRecalling.value || !approvalModeState.enabled || approvalModeState.mode !== 'auto') return
+      if (loading || isRecalling.value || !autoApprovalActive.value) return
       const card = list.find(msg => msg.role === 'ai' && !msg.runtimeContinuation?.runId && msg.approvalCard?.status === 'pending'
         && !msg.approvalCard.submitting && !msg.approvalCard.error
         && !msg.approvalCard.approval_path && !msg.approvalCard.approval_request_ids?.length)?.approvalCard
       if (card) void confirmWorkflowFromCard(approvalCardId(card))
+    },
+    { deep: true },
+  )
+
+  // 全权限自动：运行停在待确认步骤时，自动取审批凭证并继续，无需人工点「确认执行」。
+  const autoApprovedRuns = new Set<string>()
+  watch(
+    [messages, isLoading],
+    ([list, loading]) => {
+      if (loading || isRecalling.value) return
+      if (!(approvalModeState.enabled && approvalModeState.mode === 'full')) return
+      for (const msg of list) {
+        if (msg.role !== 'ai') continue
+        const trace = msg.agentRunTrace
+        if (!trace || trace.terminal || trace.status !== 'waiting') continue
+        if (msg.approvalCard?.status === 'pending') continue
+        const runId = String(trace.run_id || '')
+        if (!runId || autoApprovedRuns.has(runId)) continue
+        autoApprovedRuns.add(runId)
+        void approveRunWithFreshGrant(runId, {
+          runtimeContext: { source: 'chat_approval_full_auto' },
+        }).catch(() => autoApprovedRuns.delete(runId))
+      }
     },
     { deep: true },
   )
@@ -849,7 +877,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
    * 避免「自动」只自动点了确认卡、又把人拦在审批工作台。
    */
   async function approveChatRequestIfAutomatic(payload: Record<string, unknown>, isCurrent: () => boolean) {
-    if (!approvalModeState.enabled || approvalModeState.mode !== 'auto') return
+    if (!autoApprovalActive.value) return
     const envelope = asRecord(payload.data)
     if (asString(envelope.action).trim() !== 'approval_pending') return
     const targetNos = new Set(

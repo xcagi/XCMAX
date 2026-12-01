@@ -1413,6 +1413,7 @@ async def run_xiaox_agent(
                             admit=admit,
                         )
                         texts.clear()
+                        agent_message_keys: list[str] = []
                         result.pop("goal_response", None)
                         runtime_status = "running"
                         if goal_feedback is not None:
@@ -1515,6 +1516,13 @@ async def run_xiaox_agent(
                                         texts.pop(key, None)
                                     else:
                                         texts[key] = str(item.get("text") or "")
+                                        # Only the last agent message is the public
+                                        # answer; earlier progress narration inside
+                                        # the same turn must not leak into it.
+                                        for prior in agent_message_keys:
+                                            if prior != key:
+                                                texts.pop(prior, None)
+                                        agent_message_keys.append(key)
                                 if method == "turn/plan/updated":
                                     from app.infrastructure.xiaox.lifecycle import (
                                         RuntimeEventUnchanged,

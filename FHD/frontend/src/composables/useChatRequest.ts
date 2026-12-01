@@ -121,7 +121,8 @@ export function useChatRequest(deps: UseChatRequestDeps) {
       task_title: String(message || '')
         .trim()
         .slice(0, 80),
-      ...(approvalModeState.enabled && approvalModeState.mode === 'auto'
+      ...(approvalModeState.enabled &&
+      (approvalModeState.mode === 'auto' || approvalModeState.mode === 'full')
         ? { chat_approval_mode: 'auto' }
         : {}),
       ...(plannerOpts?.expectedWorkflowPlanId ? { expected_workflow_plan_id: plannerOpts.expectedWorkflowPlanId } : {}),

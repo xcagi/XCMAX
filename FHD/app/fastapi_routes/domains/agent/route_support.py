@@ -550,7 +550,7 @@ def control_xiaox_run(
             upload_ids = data["attachment_upload_ids"]
             if (
                 not isinstance(upload_ids, list)
-                or not 1 <= len(upload_ids) <= 4
+                or not 1 <= len(upload_ids) <= 16
                 or any(
                     not isinstance(item, str) or not item or len(item) > 80 for item in upload_ids
                 )

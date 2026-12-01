@@ -251,7 +251,7 @@ def resolve_attachment_inputs(
         return []  # Legacy evidence remains untrusted context, never an ingestible artifact.
     if (
         not isinstance(ids, list)
-        or not 1 <= len(ids) <= 4
+        or not 1 <= len(ids) <= 16
         or any(not isinstance(item, str) or not item or len(item) > 80 for item in ids)
         or len(set(ids)) != len(ids)
     ):
@@ -299,6 +299,16 @@ def resolve_attachment_inputs(
                 raise AttachmentInputError("附件解析失败，请重新上传可读取的文件") from exc
             if not text.strip():
                 raise AttachmentInputError("附件没有可读取的文字，请重新上传清晰文件")
+            if len(text) > 2000:
+                # Bound the per-file prompt preview so 16 bound workbooks do not
+                # overflow the model context; full content stays tool-readable.
+                text = text[:2000]
+                coverage = {
+                    **coverage,
+                    "truncated": True,
+                    "max_text_chars": 2000,
+                    "notice": "仅提取了部分附件内容，不得据此声称已读完整文件或作全量统计。",
+                }
             if budget is not None:
                 budget.file_bytes -= len(raw)
                 budget.text_bytes -= len(text.encode("utf-8"))

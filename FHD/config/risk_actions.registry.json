@@ -3124,8 +3124,12 @@
           "risk": "low",
           "idempotent": true,
           "read_only": true,
-          "required_params": [
-            "file_path"
+          "required_params": [],
+          "required_any": [
+            [
+              "file_path",
+              "file_paths"
+            ]
           ],
           "availability": "shared"
         },

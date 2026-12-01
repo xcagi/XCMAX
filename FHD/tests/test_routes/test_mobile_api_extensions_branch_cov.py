@@ -3497,3 +3497,18 @@ class TestMobileModItemsDictBranches:
         ):
             result = m._mobile_mod_items()
         assert len(result) == 100
+
+
+@pytest.mark.parametrize("enterprise", [False, True])
+def test_migrated_management_manifest_keeps_mobile_plane(m, monkeypatch, enterprise):
+    from app.mod_sdk import product_plane
+
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: enterprise)
+    monkeypatch.delenv("XCAGI_ADMIN_MODS_ROOT", raising=False)
+    monkeypatch.delenv("XCAGI_ADMIN_MODS_DIR", raising=False)
+    result = m._admin_employee_manifest("top-architect")
+    if enterprise:
+        assert result == {}
+    else:
+        assert result["id"] == "top-architect"
+        assert result["name"]

@@ -232,9 +232,13 @@ def _dept_key_to_employee_ids(depts: dict[str, Any]) -> dict[str, list[str]]:
 
 
 def _employee_manifest(employee_id: str) -> dict[str, Any]:
-    manifest = (
-        Path(__file__).resolve().parents[2] / "mods" / "_employees" / employee_id / "manifest.json"
-    )
+    from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
+
+    primary = Path(__file__).resolve().parents[3] / "mods"
+    manifest = primary / "_employees" / employee_id / "manifest.json"
+    admin_root = admin_employee_pack_root(primary)
+    if admin_root is not None and (admin_root / employee_id / "manifest.json").is_file():
+        manifest = admin_root / employee_id / "manifest.json"
     try:
         raw = json.loads(manifest.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}

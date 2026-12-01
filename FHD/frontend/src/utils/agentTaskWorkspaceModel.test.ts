@@ -366,5 +366,17 @@ describe('groupAgentRunsIntoTasks', () => {
     expect(tasks[0].payload?.stateDimensions).toEqual({
       execution_status: 'unknown', approval_status: 'unknown', verification_status: 'unknown', delivery_status: 'unknown',
     })
+  it('keeps task files from a lightweight snapshot that has no run payload', () => {
+    const artifact = {
+      artifact_id: 'xlsx_1', artifact_type: 'file', name: '发货单.xlsx',
+      uri: '/api/agent/runs/run-child/artifacts/xlsx_1',
+      metadata: { run_id: 'run-child', sha256: 'a'.repeat(64) },
+    }
+    const [task] = taskSummariesToTaskItems([{
+      task_id: 'task-files', user_id: '7', title: '生成发货单', source: 'agent', task_type: 'agent',
+      status: 'completed', attempt: 1, run_count: 1, active_run_id: 'run-parent',
+      metadata: { business_result: { summary: '发货单已生成' }, artifacts: [artifact] },
+    }])
+    expect(task.payload?.artifacts).toEqual([artifact])
   })
 })

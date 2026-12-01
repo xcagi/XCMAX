@@ -65,6 +65,7 @@ export interface AgentToolCall {
 
 export interface AgentArtifact {
   artifact_id: string
+  run_id?: string
   artifact_type?: string
   name?: string
   source?: string
@@ -325,6 +326,10 @@ export interface CreateAgentTaskPayload {
 export const agentRunsApi = {
   downloadArtifact(runId: string, artifactId: string): Promise<Response> {
     return api.download(`/api/agent/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}`)
+  },
+
+  downloadArtifactUrl(uri: string): Promise<Response> {
+    return api.download(uri)
   },
 
   createRun(payload: CreateAgentRunPayload): Promise<ApiResponse<AgentRun>> {

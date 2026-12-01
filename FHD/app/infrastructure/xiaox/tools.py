@@ -54,8 +54,97 @@ if TYPE_CHECKING:
 
 _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
 logger = logging.getLogger(__name__)
+_STATIC_TOOL_DEFINITIONS: tuple[tuple[tuple[str, str], ...], list[Tool]] = ((), [])
+
+
+def _static_tool_definitions() -> list[Tool]:
+    """Return the product capability catalog without per-account authorization.
+
+    The catalog only tells the model which capability pairs exist. Real
+    permission is checked by ``capability_describe``/``execute_action`` against
+    the live bound actor. Re-authorizing hundreds of actions here made every
+    session start pay hundreds of DB/Mod loads and time out the MCP client.
+    """
+    global _STATIC_TOOL_DEFINITIONS
+    from app.application.agent_orchestrator.tool_spec import build_tool_specs_v2
+
+    pairs = tuple(sorted(build_tool_specs_v2()))
+    cached_pairs, cached = _STATIC_TOOL_DEFINITIONS
+    if cached_pairs != pairs:
+        cached = mcp_tool_definitions(pairs)
+        _STATIC_TOOL_DEFINITIONS = (pairs, cached)
+    return cached
+
+
 _NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
 _NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
+_NUMERIC_INT = re.compile(r"-?\d+")
+_NUMERIC_FLOAT = re.compile(r"-?(?:\d+\.\d*|\d*\.\d+|\d+)")
+
+
+def _schema_scalar_type(schema: dict[str, Any]) -> str | None:
+    declared = schema.get("type")
+    if isinstance(declared, str):
+        return declared
+    if isinstance(declared, list):
+        for candidate in ("integer", "number", "object", "array", "string", "boolean"):
+            if candidate in declared:
+                return candidate
+    return None
+
+
+def _schema_object_properties(schema: dict[str, Any]) -> dict[str, Any]:
+    properties: dict[str, Any] = {}
+    declared = schema.get("properties")
+    if isinstance(declared, dict):
+        properties.update(declared)
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict):
+                    properties.update(_schema_object_properties(branch))
+    return properties
+
+
+def _schema_array_items(schema: dict[str, Any]) -> Any:
+    if "items" in schema:
+        return schema["items"]
+    for combinator in ("allOf", "anyOf", "oneOf"):
+        branches = schema.get(combinator)
+        if isinstance(branches, list):
+            for branch in branches:
+                if isinstance(branch, dict) and "items" in branch:
+                    return branch["items"]
+    return None
+
+
+def coerce_schema_scalars(schema: Any, value: Any) -> Any:
+    """按 schema 声明的 integer/number 规范化纯数字字符串。
+
+    模型偶尔把数字字段写成字符串（如 ``"limit": "20"``）。契约其余部分仍然从严，
+    只把绑定到 integer/number 的纯数字字符串转回数字，避免这种字面漂移让整次
+    调用以 ``schema_validation_failed`` 失败。
+    """
+    if not isinstance(schema, dict):
+        return value
+    declared = _schema_scalar_type(schema)
+    if isinstance(value, dict) and declared in (None, "object"):
+        properties = _schema_object_properties(schema)
+        return {
+            key: coerce_schema_scalars(properties[key], item) if key in properties else item
+            for key, item in value.items()
+        }
+    if isinstance(value, list) and declared in (None, "array"):
+        items = _schema_array_items(schema)
+        return [coerce_schema_scalars(items, item) for item in value] if items else value
+    if isinstance(value, str):
+        text = value.strip()
+        if declared == "integer" and _NUMERIC_INT.fullmatch(text):
+            return int(text)
+        if declared == "number" and _NUMERIC_FLOAT.fullmatch(text):
+            return float(text)
+    return value
 
 
 def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
@@ -177,7 +266,12 @@ class XiaoxToolBridge:
             raise XiaoxBindingError("gate_denied", reason)
 
     @staticmethod
-    def _allowed(spec: ToolActionSpecV2, binding: XiaoxBinding, params=None) -> bool:
+    def _allowed(
+        spec: ToolActionSpecV2,
+        binding: XiaoxBinding,
+        params=None,
+        resolved_actor: Any | None = None,
+    ) -> bool:
         if spec.tool_id in _CONTROL_TOOLS:
             return False
         if (spec.tool_id, spec.action) == ("conversation_history", "read_attachment"):
@@ -199,7 +293,16 @@ class XiaoxToolBridge:
         allowlist = binding.metadata.get("allowed_actions")
         if allowlist is not None and f"{spec.tool_id}.{spec.action}" not in allowlist:
             return False
-        return actor_tool_denial(spec.tool_id, spec.action, binding.context, params or {}) is None
+        return (
+            actor_tool_denial(
+                spec.tool_id,
+                spec.action,
+                binding.context,
+                params or {},
+                resolved_actor=resolved_actor,
+            )
+            is None
+        )
 
     @contextmanager
     def _scope(self, token: str) -> Iterator[XiaoxBinding]:
@@ -209,7 +312,12 @@ class XiaoxToolBridge:
             yield binding
 
     @classmethod
-    def visible_actions(cls, binding: XiaoxBinding, words: list[str]) -> Iterator[ToolActionSpecV2]:
+    def visible_actions(
+        cls,
+        binding: XiaoxBinding,
+        words: list[str],
+        resolved_actor: Any | None = None,
+    ) -> Iterator[ToolActionSpecV2]:
         from app.application.capability_catalog import authorized_tool_specs
 
         allowed_actions = binding.metadata.get("allowed_actions")
@@ -231,14 +339,12 @@ class XiaoxToolBridge:
                 text = f"{spec.tool_id}.{spec.action} {spec.description}".casefold()
                 if not any(word in text for word in words):
                     continue
-            if cls._allowed(spec, binding):
+            if cls._allowed(spec, binding, resolved_actor=resolved_actor):
                 yield spec
 
     def list_tool_definitions(self, token: str) -> list[Tool]:
-        with self._scope(token) as binding:
-            return mcp_tool_definitions(
-                (spec.tool_id, spec.action) for spec in self.visible_actions(binding, [])
-            )
+        with self._scope(token):
+            return _static_tool_definitions()
 
     def invoke(self, token: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(arguments, dict):
@@ -492,6 +598,8 @@ class XiaoxToolBridge:
     def _execute(self, binding: XiaoxBinding, args: dict[str, Any]) -> dict[str, Any]:
         params = self.action_parameters(args)
         spec = self.authorized_action_spec(binding, args)
+        params = coerce_schema_scalars(spec.input_schema, params)
+        args = {**args, "params": params}
         from app.application.agent_runtime.task_complexity import execution_advice
 
         if advice := execution_advice(binding, spec, params):

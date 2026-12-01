@@ -320,7 +320,9 @@ def _limit_from_env(name: str, default: int) -> int:
     return value
 
 
-def _apply_resource_limits(*, browser: bool = False) -> tuple[int, int] | None:
+def _apply_resource_limits(
+    *, browser: bool = False, cpu_seconds: int | None = None
+) -> tuple[int, int] | None:
     """设置子进程 POSIX 软限制并保留继承的硬上限；设置失败记录告警。"""
     if not _sandbox_enabled():
         return None
@@ -333,7 +335,12 @@ def _apply_resource_limits(*, browser: bool = False) -> tuple[int, int] | None:
         return None
     previous_as = None
     targets = (
-        ("RLIMIT_CPU", _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60)),
+        (
+            "RLIMIT_CPU",
+            min(cpu_seconds, _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60))
+            if cpu_seconds and cpu_seconds > 0
+            else _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60),
+        ),
         # V8 reserves a large virtual cage; browser RSS is separately bounded
         # across the whole process tree by browser_tool_process's parent watchdog.
         (
@@ -365,12 +372,23 @@ def _apply_resource_limits(*, browser: bool = False) -> tuple[int, int] | None:
 
 
 def _worker_start(
-    control, start, deadline, *, monitored_memory=False, initialize=True, browser=False
+    control,
+    start,
+    deadline,
+    *,
+    monitored_memory=False,
+    initialize=True,
+    browser=False,
+    cpu_seconds: int | None = None,
 ):
     # Startup still uses AS. Restore only the inherited AS limit after the
     # supervising parent has checked RSS and released this trusted handshake.
     previous_as = (
-        (_apply_resource_limits(browser=True) if browser else _apply_resource_limits())
+        (
+            _apply_resource_limits(browser=True, cpu_seconds=cpu_seconds)
+            if browser
+            else _apply_resource_limits(cpu_seconds=cpu_seconds)
+        )
         if initialize and multiprocessing.parent_process() is not None
         else None
     )
@@ -402,6 +420,7 @@ def _worker(
     monitored_memory=False,
     invocation_ceiling: float = math.inf,
     subtask_scope=None,
+    cpu_seconds: int | None = None,
     *,
     initialize=True,
     retain=False,
@@ -447,6 +466,7 @@ def _worker(
         monitored_memory=monitored_memory,
         initialize=initialize,
         browser=browser,
+        cpu_seconds=cpu_seconds,
     ):
         return
     route_metadata: dict[str, str | int] = {}
@@ -884,6 +904,17 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
     llm_scope = capture_worker_llm_scope(context)
     # Trusted in-process budget, never a serialized caller context deadline.
     invocation_ceiling = time.monotonic() + remaining_invocation_seconds(math.inf)
+    # Batch sizing remains subordinate to the configured process CPU ceiling;
+    # per-file watchdogs never grant extra process authority.
+    elt_batch = uses_elt_file_deadlines(step.tool_id, step.action, step.params or {})
+    cpu_seconds = (
+        min(
+            _limit_from_env("XCAGI_TOOL_CPU_SECONDS", 60),
+            250 + 30 * max(0, len((step.params or {}).get("file_paths") or []) - 1),
+        )
+        if elt_batch
+        else None
+    )
     process = _OwnedWorker(
         ctx,
         _worker,
@@ -903,6 +934,7 @@ def execute_isolated(executor, step, context, deadline: float) -> dict[str, Any]
             memory_limit is not None,
             invocation_ceiling,
             capture_subtask_write_scope(),
+            cpu_seconds,
         ),
         (control_out, sender),
     )

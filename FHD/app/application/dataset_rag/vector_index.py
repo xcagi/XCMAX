@@ -139,6 +139,7 @@ class VectorIndexService:
         try:
             count = self.backend.replace_dataset(state.dataset_id, state.chunks)
             state.index["vector_backend_sync_status"] = "synced"
+            state.index["vector_backend_error"] = ""
             state.index["vector_backend_synced_chunks"] = count
             state.index["vector_backend_synced_at"] = _utc_now_iso()
         except RECOVERABLE_ERRORS as exc:
@@ -198,6 +199,7 @@ class VectorIndexService:
             "vector_backend_synced_chunks": int(previous.get("vector_backend_synced_chunks") or 0),
             "vector_backend_synced_at": str(previous.get("vector_backend_synced_at") or ""),
             "vector_backend_error": str(previous.get("vector_backend_error") or ""),
+            "vector_backend_source_digest": str(previous.get("vector_backend_source_digest") or ""),
             "synonyms": previous.get("synonyms", {}),
             "qa_pairs": previous.get("qa_pairs", []),
             "updated_at": _utc_now_iso(),

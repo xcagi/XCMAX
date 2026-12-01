@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
 
-/** 审批方式：手动（每项确认）/ 自动（自动通过并留记录）。 */
-export type ApprovalMode = 'manual' | 'auto'
+/** 审批方式：手动（每项确认）/ 自动（自动通过并留记录）/ 全权限自动（高危写入也自动通过）。 */
+export type ApprovalMode = 'manual' | 'auto' | 'full'
 
 export interface ApprovalModeState {
   enabled: boolean
@@ -18,7 +18,7 @@ function readState(): ApprovalModeState {
       if (parsed && typeof parsed === 'object') {
         return {
           enabled: parsed.enabled === true,
-          mode: parsed.mode === 'auto' ? 'auto' : 'manual',
+          mode: parsed.mode === 'auto' ? 'auto' : parsed.mode === 'full' ? 'full' : 'manual',
         }
       }
     }

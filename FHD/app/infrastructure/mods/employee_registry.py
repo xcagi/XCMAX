@@ -39,43 +39,69 @@ class EmployeeRegistry:
     def _root(self) -> str:
         return employees_root(self.mods_root)
 
-    def list_packs(self) -> list[dict[str, Any]]:
-        root = self._root()
-        if not os.path.isdir(root):
-            return []
-        out: list[dict[str, Any]] = []
-        for name in sorted(os.listdir(root)):
-            p = os.path.join(root, name)
-            if not os.path.isdir(p):
-                continue
-            mf = os.path.join(p, "manifest.json")
-            if not os.path.isfile(mf):
-                continue
-            try:
-                with open(mf, encoding="utf-8") as f:
-                    data = json.load(f)
-            except (OSError, json.JSONDecodeError):
-                continue
-            if normalize_artifact(data) != ARTIFACT_EMPLOYEE_PACK:
-                continue
-            from app.mod_sdk.product_plane import employee_pack_allowed_in_runtime
+    def _pack_roots(self) -> list[str]:
+        """本机安装根 + 管理端专用员工根（仅非企业平面可见）。"""
+        roots = [self._root()]
+        try:
+            from app.mod_sdk.employee_pack_locations import admin_employee_pack_root
 
-            pack_id = str(data.get("id") or name).strip() or name
-            if not employee_pack_allowed_in_runtime(pack_id, data):
+            admin_root = admin_employee_pack_root(self.mods_root)
+            if admin_root is not None:
+                resolved = str(admin_root)
+                if os.path.abspath(resolved) not in {os.path.abspath(r) for r in roots}:
+                    roots.append(resolved)
+        except RECOVERABLE_ERRORS:
+            logger.debug("admin employee root unavailable", exc_info=True)
+        return roots
+
+    def _find_pack_dir(self, pack_id: str) -> str | None:
+        for root in self._pack_roots():
+            candidate = os.path.join(root, pack_id)
+            if os.path.isfile(os.path.join(candidate, "manifest.json")):
+                return candidate
+        return None
+
+    def list_packs(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for root in self._pack_roots():
+            if not os.path.isdir(root):
                 continue
-            emp = data.get("employee") if isinstance(data.get("employee"), dict) else {}
-            out.append(
-                {
-                    "pack_id": pack_id,
-                    "id": pack_id,
-                    "name": data.get("name", ""),
-                    "version": data.get("version", ""),
-                    "author": data.get("author", ""),
-                    "description": data.get("description", ""),
-                    "employee": emp,
-                    "xcagi_host_profile": data.get("xcagi_host_profile"),
-                }
-            )
+            for name in sorted(os.listdir(root)):
+                p = os.path.join(root, name)
+                if not os.path.isdir(p):
+                    continue
+                mf = os.path.join(p, "manifest.json")
+                if not os.path.isfile(mf):
+                    continue
+                try:
+                    with open(mf, encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if normalize_artifact(data) != ARTIFACT_EMPLOYEE_PACK:
+                    continue
+                from app.mod_sdk.product_plane import employee_pack_allowed_in_runtime
+
+                pack_id = str(data.get("id") or name).strip() or name
+                if pack_id in seen:
+                    continue
+                if not employee_pack_allowed_in_runtime(pack_id, data):
+                    continue
+                seen.add(pack_id)
+                emp = data.get("employee") if isinstance(data.get("employee"), dict) else {}
+                out.append(
+                    {
+                        "pack_id": pack_id,
+                        "id": pack_id,
+                        "name": data.get("name", ""),
+                        "version": data.get("version", ""),
+                        "author": data.get("author", ""),
+                        "description": data.get("description", ""),
+                        "employee": emp,
+                        "xcagi_host_profile": data.get("xcagi_host_profile"),
+                    }
+                )
         return out
 
     def list_for_mods_api(self) -> list[dict[str, Any]]:
@@ -88,8 +114,9 @@ class EmployeeRegistry:
         for p in self.list_packs():
             pack_id = str(p.get("id") or p.get("pack_id") or "")
             wf: list[dict[str, Any]] = []
-            mf = os.path.join(self._root(), pack_id, "manifest.json")
-            if os.path.isfile(mf):
+            pack_dir = self._find_pack_dir(pack_id)
+            mf = os.path.join(pack_dir, "manifest.json") if pack_dir else ""
+            if mf and os.path.isfile(mf):
                 try:
                     with open(mf, encoding="utf-8") as f:
                         raw = json.load(f)

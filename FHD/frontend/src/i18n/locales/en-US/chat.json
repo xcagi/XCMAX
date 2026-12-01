@@ -103,6 +103,8 @@
     "approvalModeTitle": "Approval mode: off keeps default; on offers Manual (confirm each) or Auto (approve and log)",
     "approvalManual": "Manual",
     "approvalAuto": "Auto",
+    "approvalFull": "Full-auto",
+    "approvalFullConfirm": "All approvals — including high-risk writes (shipment generation, bulk writes, deletes) — will be auto-approved without per-item confirmation. Enable full-auto approval?",
     "taskTab": "Tasks",
     "conversationTab": "Chats",
     "newConversation": "New chat",

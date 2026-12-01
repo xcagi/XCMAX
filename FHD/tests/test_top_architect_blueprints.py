@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-PACK_ROOT = Path(__file__).parents[1] / "mods" / "_employees" / "top-architect"
+PACK_ROOT = Path(__file__).parents[1] / "mods_admin" / "_employees" / "top-architect"
 
 
 def _load_blueprints():

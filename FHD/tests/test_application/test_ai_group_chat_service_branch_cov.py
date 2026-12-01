@@ -546,7 +546,7 @@ class TestEmployeeManifest:
         fake_file.write_text("", encoding="utf-8")
 
         with patch("pathlib.Path.resolve") as mock_resolve:
-            mock_resolve.return_value = MagicMock(parents=[tmp_path, tmp_path, tmp_path])
+            mock_resolve.return_value = MagicMock(parents=[tmp_path, tmp_path, tmp_path, tmp_path])
             with patch("pathlib.Path.read_text", side_effect=["{invalid json"]):
                 result = _employee_manifest("bad-emp")
         assert result == {}
@@ -4121,3 +4121,18 @@ class TestBackfillDepartmentMembers:
         groups = [{"id": "g1", "department_key": "d1", "members": []}]
         svc._backfill_department_members(groups)
         # Should not add employee with empty department_key
+
+
+@pytest.mark.parametrize("enterprise", [False, True])
+def test_migrated_management_manifest_keeps_group_plane(monkeypatch, enterprise):
+    from app.mod_sdk import product_plane
+
+    monkeypatch.setattr(product_plane, "is_enterprise_client_plane", lambda: enterprise)
+    monkeypatch.delenv("XCAGI_ADMIN_MODS_ROOT", raising=False)
+    monkeypatch.delenv("XCAGI_ADMIN_MODS_DIR", raising=False)
+    result = _employee_manifest("top-architect")
+    if enterprise:
+        assert result == {}
+    else:
+        assert result["id"] == "top-architect"
+        assert result["name"]

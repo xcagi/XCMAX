@@ -77,7 +77,7 @@ router = APIRouter(tags=["agent"])
 # 前端每秒轮询列表，若每次都扫描近期载荷会持续占用整核。
 _BACKFILL_TTL_SECONDS = 60.0
 _STREAM_INTERVAL_SECONDS = 1.0
-_SNAPSHOT_TTL_SECONDS = 1.0
+_SNAPSHOT_TTL_SECONDS = 3.0
 _TaskCacheKey = tuple[object, object, str]
 _Value = TypeVar("_Value")
 # The builder owns a shared Future: even cancellation/termination must release
@@ -272,11 +272,60 @@ def _task_envelope(
     payload["active_run"] = (
         public_run_dict(active, read_run=orchestrator.get_run) if active is not None else None
     )
+    if include_runs and active is not None:
+        payload["active_run"] = _with_related_artifacts(orchestrator, active, payload["active_run"])
     payload["capabilities"] = task_capabilities(active) if active is not None else {}
     command = orchestrator.latest_task_control(active.run_id) if active is not None else None
     payload["control_command"] = command.to_dict() if command is not None else None
     payload["execution"] = execution.to_dict() if execution is not None else None
     return cast("dict[str, Any]", payload)
+
+
+def _with_related_artifacts(
+    orchestrator: AgentOrchestrator, run: Any, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge parent and authorized child outputs with authoritative producer identity."""
+    artifacts: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def append_from(producer_run_id: str, values: Any) -> None:
+        if not isinstance(values, list):
+            return
+        for raw in values:
+            if not isinstance(raw, dict):
+                continue
+            artifact = dict(raw)
+            artifact["run_id"] = producer_run_id
+            artifact_id = str(artifact.get("artifact_id") or "")
+            uri = str(artifact.get("uri") or "")
+            identity = artifact_id or uri
+            if not identity:
+                continue
+            key = (producer_run_id, identity)
+            if key in seen:
+                continue
+            seen.add(key)
+            artifacts.append(artifact)
+
+    append_from(str(run.run_id), payload.get("artifacts"))
+    calls = (getattr(run, "metadata", {}) or {}).get("xiaox_runtime") or {}
+    calls = calls.get("calls") if isinstance(calls, dict) else {}
+    if isinstance(calls, dict):
+        for call in calls.values():
+            child_id = str(call.get("child_run_id") or "") if isinstance(call, dict) else ""
+            if not child_id:
+                continue
+            child = orchestrator.get_run(child_id)
+            if (
+                child is None
+                or child.user_id != run.user_id
+                or tenant_id_of_run(child) != tenant_id_of_run(run)
+            ):
+                continue
+            append_from(str(child.run_id), public_run_dict(child).get("artifacts"))
+    if artifacts:
+        payload["artifacts"] = artifacts
+    return payload
 
 
 def _execution_map(

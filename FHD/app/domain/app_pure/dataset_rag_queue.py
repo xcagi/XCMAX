@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import sqlite3
 import threading
+import time
 import uuid
 import weakref
 from contextlib import ExitStack
@@ -13,6 +15,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import psutil
+
+logger = logging.getLogger(__name__)
 
 
 def owner_id() -> str:
@@ -51,17 +55,29 @@ class DatasetStateLock:
         return (path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
 
     def __enter__(self) -> DatasetStateLock:
+        started = time.monotonic()
         with ExitStack() as cleanup:
             self.thread_lock.acquire()
+            waited = time.monotonic() - started
             cleanup.callback(self.__exit__, None, None, None)
             path = self.repository.storage_path
             path.parent.mkdir(parents=True, exist_ok=True)
             self.connection = sqlite3.connect(str(path) + ".lock.sqlite3", timeout=1)
             self.connection.execute("BEGIN IMMEDIATE")
+            reloaded = 0.0
             if self._reload_required or self.revision != self.revision_now():
+                reload_started = time.monotonic()
                 self.repository._load_persisted_state()
+                reloaded = time.monotonic() - reload_started
                 self.revision = self.revision_now()
                 self._reload_required = False
+            if waited > 0.2 or reloaded > 0.2:
+                logger.warning(
+                    "dataset state lock wait=%.2fs reload=%.2fs thread=%s",
+                    waited,
+                    reloaded,
+                    threading.current_thread().name,
+                )
             cleanup.pop_all()
             return self
 
