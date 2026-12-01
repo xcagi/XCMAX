@@ -767,13 +767,27 @@ def _business_snapshot(facts, runs):
     for run in runs:
         original = facts.repository.get(run.run_id).to_dict()
         original.pop("updated_at", None)
-        for key in ("recovery_learning", "verification_recovery", "verification_queue_state"):
+        # Observation recovery appends its own read-only projection; the
+        # business receipt and step state are what this snapshot guards.
+        for step in original.get("steps") or []:
+            step.pop("observations", None)
+        for call in original.get("tool_calls") or []:
+            (call.get("metadata") or {}).pop("observation_pending", None)
+        for key in (
+            "recovery_learning",
+            "verification_recovery",
+            "verification_queue_state",
+            "observation_recovery_pending",
+            "observation_count",
+            "observation_recovery",
+        ):
             original["metadata"].pop(key, None)
         original["events"] = [
             event
             for event in original["events"]
             if event["event_type"]
             not in {"recovery.strategy_promoted", "recovery.strategy_withdrawn"}
+            and not event["event_type"].startswith("observation.")
         ]
         rows = _business_rows(facts, run) if run.run_id in facts.databases else None
         snapshots[run.run_id] = (original, rows)
@@ -788,9 +802,11 @@ def _restart_outcomes(facts):
     )
     try:
         dispatcher._recover_outcomes()
-        assert dispatcher._outcome_worker is not None
-        dispatcher._outcome_worker.join(timeout=10)
-        assert not dispatcher._outcome_worker.is_alive()
+        workers = [item.thread for item in dispatcher._outcome_workers.values()]
+        assert workers and all(thread is not None for thread in workers)
+        for thread in workers:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
     finally:
         dispatcher.stop(timeout=5)
 

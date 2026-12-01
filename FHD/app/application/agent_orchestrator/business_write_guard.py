@@ -23,7 +23,9 @@ def subtask_write_scope(repository, run, *, step=None):
     from app.domain.task_lifecycle.subtask_contract import validate_contract
 
     reference = None
-    if (run.metadata.get("runtime_context") or {}).get("parent_run_id"):
+    if (run.metadata.get("runtime_context") or {}).get("parent_run_id") and run.metadata.get(
+        "subtask_contract"
+    ):
         contract = validate_contract(run.metadata.get("subtask_contract"))
         if contract.run_id != run.run_id:
             raise WorkerLeaseLost("subtask write scope does not match the dispatched run")

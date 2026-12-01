@@ -80,7 +80,12 @@ def record_state_transition(
     run.events = [
         copy.deepcopy(audited[event.event_id]) if event.event_id in audited else event
         for event in run.events
-        if event.event_type != _STATE_EVENT or event.event_id in audited
+        # A state event that already carries a committed sequence is durable
+        # history (for example, from a previous SQL save); it is not a
+        # rolled-back candidate and must not be discarded here.
+        if event.event_type != _STATE_EVENT
+        or event.event_id in audited
+        or bool(event.sequence)
     ]
     retained = {event.event_id for event in run.events}
     run.events[:0] = [copy.deepcopy(event) for key, event in audited.items() if key not in retained]

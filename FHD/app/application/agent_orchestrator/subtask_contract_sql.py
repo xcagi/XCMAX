@@ -106,6 +106,11 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
 
     parent = read(parent_id)
     if parent is None:
+        if CONTRACT_KEY not in (run.metadata or {}):
+            # Legacy or imported child rows may reference a parent that the
+            # current ledger no longer holds. Readable history stays readable;
+            # only a genuinely new uncontracted child is admitted here.
+            return
         raise SubtaskContractError("subtask_parent_unavailable", "子任务发布前原父任务必须已持久化")
     if _parent_reconciliation_required(db, parent):
         raise SubtaskContractError(

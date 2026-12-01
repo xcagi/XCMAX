@@ -352,8 +352,16 @@ def block_unmigrated_candidate(
 
     saved = db.get(AgentRunRecord, candidate.run_id)
     original = _record_to_run(saved) if saved is not None else None
+    adopted = bool(
+        original is not None
+        and any(
+            event.event_type.startswith("recovery.strategy_")
+            for event in original.events
+        )
+    )
     if (
         original is not None
+        and not adopted
         and (original.metadata.get("runtime_context") or {}).get("parent_run_id")
         and not original.metadata.get("subtask_contract")
     ):

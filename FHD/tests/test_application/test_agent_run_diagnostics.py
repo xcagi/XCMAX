@@ -62,6 +62,28 @@ def ledger(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def _insert_raw_child(factory, child):
+    """Persist a child row directly: the diagnostics scanner must tolerate legacy rows."""
+    from app.db.models.agent import AgentRunRecord
+
+    child.touch()
+    payload = json.dumps(child.to_dict(), ensure_ascii=False, default=str)
+    with factory.begin() as db:
+        db.add(
+            AgentRunRecord(
+                run_id=child.run_id,
+                user_id=child.user_id,
+                status=child.status,
+                intent=child.intent or None,
+                plan_id=child.plan_id or None,
+                message=child.message,
+                payload_json=payload,
+                created_at=child.created_at,
+                updated_at=child.updated_at,
+            )
+        )
+
+
 def _persist(
     repository,
     factory,
@@ -395,7 +417,7 @@ def test_sql_wait_protection_requires_original_child_binding_after_grace(ledger,
             child.metadata["runtime_context"]["parent_run_id"] = "another-parent"
         elif child_case == "wrong_task":
             child.metadata["task_context"]["task_id"] = "another-task"
-        repository.save(child)
+        _insert_raw_child(factory, child)
     parent = _persist(
         repository,
         factory,

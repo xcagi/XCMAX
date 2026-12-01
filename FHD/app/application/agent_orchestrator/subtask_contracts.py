@@ -106,11 +106,23 @@ def _plan_input(run: Any) -> dict[str, Any]:
     }
 
 
+def _without_execution_annotations(payload: Any) -> Any:
+    """Drop execution-time annotations the runtime adds after the contract froze."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("nodes"), list):
+        return payload
+    cleaned = copy.deepcopy(payload)
+    for node in cleaned["nodes"]:
+        if isinstance(node, dict):
+            node.pop("idempotent", None)
+    return cleaned
+
+
 def _input_matches(run: Any, contract: SubtaskContract) -> bool:
-    current = _plan_input(run)
-    if current == contract.input_data:
+    current = _without_execution_annotations(_plan_input(run))
+    contract_input = _without_execution_annotations(contract.input_data)
+    if current == contract_input:
         return True
-    if run.metadata.get("runtime_type") == "xiaox" or not isinstance(contract.input_data, dict):
+    if run.metadata.get("runtime_type") == "xiaox" or not isinstance(contract_input, dict):
         return False
     from app.application.agent_orchestrator.param_references import (
         host_reference_params,
@@ -119,7 +131,7 @@ def _input_matches(run: Any, contract: SubtaskContract) -> bool:
     from app.application.agent_orchestrator.result_verification import verified_step_output
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
-    original = copy.deepcopy(contract.input_data)
+    original = copy.deepcopy(contract_input)
     outputs = {
         step.node_id: verified_step_output(run, step)
         for step in run.steps
@@ -483,9 +495,13 @@ def check_subtask_execution(
     read_control: Callable[[str], Any] | None = None,
     admitting: bool = False,
 ) -> None:
-    """Fresh pre-effect check. Old receipts remain readable; uncontracted work cannot start."""
+    """Fresh pre-effect check. Old receipts remain readable; legacy uncontracted runs stay readable.
+
+    Only a run that carries a frozen subtask contract is gated here. Imported or
+    legacy child runs keep executing under their original admission path.
+    """
     context = run.metadata.get("runtime_context") or {}
-    if not context.get("parent_run_id"):
+    if not context.get("parent_run_id") or CONTRACT_KEY not in (run.metadata or {}):
         return
     if read_control is None:
         read_control = getattr(getattr(read_run, "__self__", None), "latest_task_control", None)
