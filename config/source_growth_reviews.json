@@ -565,18 +565,6 @@
       "follow_up": "由 @42433422 结合本次精确base/head/blob和最终CI评审；此记录只登记实际增长的架构评审请求，不代表人工批准。",
       "review_owner": "@42433422"
     },
-    "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
-      "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
-      "base_blob": "0805148faaab858e470739f84ad37c85dba10d94",
-      "head_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
-      "before_lines": 399,
-      "after_lines": 900,
-      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；保留原冻结目标、输出Schema、分批容量及授权证据；容量类型收窄继续拒绝布尔值。 本登记不是人工架构批准。 本轮按用户要求根治多轮修订目标来源不一致；统一冻结来源目录，并仅用原有一次预算修复来源或ID报告错误。",
-      "boundary": "保留原任务、权限、审批、幂等和回执唯一来源，仅在现役入口适配。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。 来源与报告不变项放在已有goal_review_models；历史只约束本轮文字，不提供业务授权；来源错误不能变成执行缺口，原预算、审批及独立回执保持。",
-      "validation": "验证范围：连续三轮JSON文字修订、历史继承、重复ID/未知来源/错误引文、报告实质判断不变、附件wire引文及历史权限、混合写入原回执、核验期间变更拒绝；真实SQL重开后的协调器/网关已结算响应保留首次判断，拒绝改判、过期检查点和第三次调用，发请求前复核当前SQL输入；联测原预算、恢复、准入和审批投影。最终精确提交的完整CI、真实模型复验和主线部署仍单独取证。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
-      "review_owner": "@42433422"
-    },
     "FHD/app/fastapi_routes/ai_open.py": {
       "base_file": "FHD/app/fastapi_routes/ai_open.py",
       "base_blob": "fdf383bceafe0f681ee5a45f4f72bb806f48c3a8",
@@ -1212,6 +1200,66 @@
       "validation": "覆盖原状态 CAS、重复事件幂等、授权过期与跨进程恢复回归，并在原生 PostgreSQL 工作流中执行；全仓原生测试与客户签收仍待完成。",
       "follow_up": "请 @42433422 复核 revision 比较、事件不可变性与 SLO 证据回读的边界；后续评估状态存取与治理职责拆分；本记录是评审请求，不代表人工审批。",
       "review_owner": "@42433422"
+    },
+    "FHD/app/domain/task_lifecycle/agent_runtime_contract.py": {
+      "base_file": "FHD/app/domain/task_lifecycle/agent_runtime_contract.py",
+      "base_blob": "0805148faaab858e470739f84ad37c85dba10d94",
+      "head_blob": "ecc059c78b43f741788bd82e1a2eea7b9fa30de2",
+      "before_lines": 399,
+      "after_lines": 900,
+      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；保留原冻结目标、输出Schema、分批容量及授权证据；容量类型收窄继续拒绝布尔值。 本登记不是人工架构批准。 本轮按用户要求根治多轮修订目标来源不一致；统一冻结来源目录，并仅用原有一次预算修复来源或ID报告错误。",
+      "boundary": "保留原任务、权限、审批、幂等和回执唯一来源，仅在现役入口适配。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。 来源与报告不变项放在已有goal_review_models；历史只约束本轮文字，不提供业务授权；来源错误不能变成执行缺口，原预算、审批及独立回执保持。",
+      "validation": "验证范围：连续三轮JSON文字修订、历史继承、重复ID/未知来源/错误引文、报告实质判断不变、附件wire引文及历史权限、混合写入原回执、核验期间变更拒绝；真实SQL重开后的协调器/网关已结算响应保留首次判断，拒绝改判、过期检查点和第三次调用，发请求前复核当前SQL输入；联测原预算、恢复、准入和审批投影。最终精确提交的完整CI、真实模型复验和主线部署仍单独取证。",
+      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/application/agent_orchestrator/recovery_learning.py": {
+      "base_file": null,
+      "base_blob": null,
+      "head_blob": "f5ec5d88790f08c2eca2f2d40a1f3aefee1d6ebc",
+      "before_lines": 0,
+      "after_lines": 982,
+      "reason": "以原SQL原任务与独立留出证据评估恢复方法、绑定采用和失效撤回；修复worker不能跨任务写历史训练源的真实接线缺口，并由原调度器结果恢复线程补查崩溃遗漏。",
+      "boundary": "只读取原任务和严格绑定的队列停止证明，经原CAS更新建议；复用原独立核验与pending判定、OnlineLearner纯评估及RunKnowledge。worker写资格不变，无新线程、表、规划器、执行器或恢复引擎。",
+      "validation": "原25学习实例诊断通过：22个SQL回归与3个原生客户故障闭环分别取得回执。新增原队列unknown/已知pending正负控及重启分页补查验证最终接缝；未知不计成功、建议不授予业务权限，最终同源码正式CI继续核验。",
+      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/application/agent_orchestrator/verification_development.py": {
+      "base_file": null,
+      "base_blob": null,
+      "head_blob": "63467c7876e046cb6b74abe00f81aeaaf2a55bf3",
+      "before_lines": 0,
+      "after_lines": 894,
+      "reason": "为原开发员工绑定SQL调用与审批、实际Git和文件版本、原生pytest配置和JUnit，并在原父目标核验时重新读回当前交付。",
+      "boundary": "仅承担原开发能力的证据冻结和独立读回；文件写入、测试进程、审批、派工、父任务状态仍由原组件拥有，无新运行时或核验引擎。",
+      "validation": "真实Git、文件字节、原审批和pytest/JUnit合同保留；829开发18实例12通过，6项在原替代图检查前失败，当前修正夹具终点及类型收窄，原18实例全部保留。AST/Ruff通过，原生开发资格待新head正式CI。",
+      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/infrastructure/xiaox/queued_runtime.py": {
+      "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
+      "base_blob": "715207188a9ea6070bea9b11f6dfd79625e983e2",
+      "head_blob": "93fb50585254657bea5961b9dbd5eb538027a101",
+      "before_lines": 794,
+      "after_lines": 801,
+      "review_owner": "@42433422",
+      "reason": "原独立目标核验崩溃恢复通过同一活动区间折叠保存真实已运行时间，并在原队列恢复事务前验证计时读集。",
+      "boundary": "只接原recover_abandoned_goal_verification事务，复用原队列租约、检查点和goal_verifier；无新恢复引擎或核验循环。",
+      "validation": "生产AST/Ruff通过；原核验恢复、原始活动时间和等待时长回归保留，当前精确源码的正式范围CI仍待执行。",
+      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。"
+    },
+    "FHD/app/application/agent_orchestrator/budget.py": {
+      "base_file": "FHD/app/application/agent_orchestrator/budget.py",
+      "base_blob": "8da3013c7260175833593c58d332333c5f114109",
+      "head_blob": "4d599f90c5905b8e85cc41147d028c5b6c80f429",
+      "before_lines": 99,
+      "after_lines": 854,
+      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "review_owner": "@42433422",
+      "reason": "G02在原预算模块继承父总额、父子活动并集、未知租约尾段与旧账占额；补齐完整旧命名空间存档，阻止删账、换标记或重新派工重置预算，完成态损坏子任务交原对账保留证据。",
+      "boundary": "仅复用原SQL账本的预算元数据、原队列租约与完整读集fence；时间观察继续经原store.update，不建立新时钟线程、服务、调度器、恢复引擎或事实源。权限、旧worker和原父修订CAS不放宽。",
+      "validation": "088正式PostgreSQL600通过/3原条件跳过，含8个G02 PostgreSQL参数全部通过；本轮合并源本地4个损坏子任务与8个SQLite竞态通过。旧账候选126唯一实例通过，未改动主干3个原控制通过；后续最终源码仍须取得原Python3.11与PostgreSQL CI资格。 原SQL开放归属损坏红测两例均复现整批领取失败；最终Python 3.11原11项加新增5项共16/16通过，证明单条隔离后无关任务可继续、关闭及其他租约历史不误拦、正常完成路径仍回滚拒绝，原始child payload_json及effects保持不变。新head完整CI仍需独立执行。"
     }
   }
 }

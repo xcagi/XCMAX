@@ -40,6 +40,7 @@ class Store:
         self.log = []
         self.auth_error = None
         self.child = None
+        self._child_references = {}
         self.review_kind = "read"
         self.review_missing = False
         self.reviews = []
@@ -52,7 +53,37 @@ class Store:
             self.run.metadata["xiaox_runtime"] = copy.deepcopy(metadata)
 
     def get_run(self, run_id):
-        return copy.deepcopy(self.run if run_id == self.run.run_id else self.child)
+        if run_id == self.run.run_id or self.child is not None:
+            return copy.deepcopy(self.run if run_id == self.run.run_id else self.child)
+        calls = (self.run.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+        call = next((row for row in calls.values() if row.get("child_run_id") == run_id), None)
+        if call is None or not call.get("child_task_id"):
+            return None
+        if run_id not in self._child_references:
+            # These are transport/goal-boundary references, not executed children.
+            # Synthetic receipt text supplies no measured activity or business
+            # ToolCall to the original time fold. SQL execution is tested separately.
+            child = AgentRun(
+                user_id=self.run.user_id,
+                message="Unstarted fixture reference",
+                run_id=run_id,
+                status="queued",
+            )
+            child.metadata["runtime_context"] = {
+                **copy.deepcopy(self.run.metadata.get("runtime_context") or {}),
+                "source": "xiaox_runtime",
+                "parent_run_id": self.run.run_id,
+                "task_id": call["child_task_id"],
+            }
+            self._child_references[run_id] = child
+        return copy.deepcopy(self._child_references[run_id])
+
+    def reconcile_active_time(self, run_id):
+        from app.application.agent_orchestrator.budget import fold_runtime_time
+
+        return self.update(
+            run_id, lambda run, metadata: fold_runtime_time(self.repository, run, metadata)
+        )
 
     def get(self, run_id):
         assert run_id == self.run.run_id
