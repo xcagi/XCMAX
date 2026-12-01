@@ -349,3 +349,60 @@ def compare_run_file_table(rows: Any, content: bytes, suffix: str) -> dict[str, 
         "input_rows_sha256": canonical_hash(rows),
         "row_count": len(rows),
     }
+
+
+def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]:
+    """Resolve recursive manifest references against their original verified run."""
+    from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    def _mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    files = {
+        (item["run_id"], item["artifact_id"]): {
+            "run_id": item["run_id"],
+            "artifact_id": item["artifact_id"],
+            "sha256": item["metadata"]["sha256"],
+            "name": item.get("name", ""),
+            "uri": item.get("uri", ""),
+        }
+        for item in verified_receipt_artifacts(rows)
+    }
+    for row in rows:
+        for source in _mapping(_mapping(row.get("receipt")).get("result_manifest")).get(
+            "sources", []
+        ):
+            original = snapshots.get(source["run_id"])
+            for reference in source.get("artifacts", []):
+                artifact = (
+                    next(
+                        (
+                            item.to_dict()
+                            for item in original.artifacts
+                            if item.artifact_id == reference["artifact_id"]
+                        ),
+                        None,
+                    )
+                    if original is not None
+                    else None
+                )
+                if (
+                    artifact is None
+                    or source.get("verification_status") != "verified"
+                    or source.get("version") != original.updated_at
+                    or reference["run_id"] != original.run_id
+                    or reference["uri"] != artifact.get("uri")
+                    or reference["sha256"] != _mapping(artifact.get("metadata")).get("sha256")
+                ):
+                    raise XiaoxBindingError("delivery_changed", "后代交付文件缺少匹配的独立证明")
+                try:
+                    read_verified_run_file(original.run_id, artifact)
+                except (OSError, ValueError) as exc:
+                    raise XiaoxBindingError("delivery_changed", "后代交付文件内容已变化") from exc
+                item = {**reference, "name": artifact["name"]}
+                key = (original.run_id, artifact["artifact_id"])
+                if key in files and files[key] != item:
+                    raise XiaoxBindingError("delivery_changed", "交付文件版本发生冲突")
+                files[key] = item
+    return [files[key] for key in sorted(files)]

@@ -105,6 +105,18 @@ describe('agentRunsApi', () => {
     expect(agentRunsApi.taskEventStreamPath()).toBe('/api/agent/tasks/events/stream')
   })
 
+  it('binds delivery review and explicit acceptance to one version and the current Mod', async () => {
+    writeActiveExtensionModIdToStorage('customer-mod')
+    const url = '/api/agent/tasks/task%2F1/delivery'
+    const body = { decision: 'reject' as const, request_id: 'acceptance-1', manifest_sha256: 'a'.repeat(64), notes: '缺少库存明细' }
+    await agentRunsApi.getTaskDelivery('task/1')
+    await agentRunsApi.decideTaskDelivery('task/1', body)
+    const options = { timeoutMs: 30_000, quiet: true, headers: { 'X-XCAGI-Active-Mod-Id': 'customer-mod' } }
+    expect(apiMock.get).toHaveBeenCalledWith(url, {}, options)
+    expect(apiMock.post).toHaveBeenCalledExactlyOnceWith(url, body, options)
+    expect(apiMock.post.mock.calls.some(([path]) => String(path).endsWith('/read'))).toBe(false)
+  })
+
   it('preserves empty filters and resumes without fabricating a context or stream cursor', async () => {
     await agentRunsApi.listTasks()
     await agentRunsApi.listRuns()

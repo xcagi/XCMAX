@@ -170,6 +170,13 @@ def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent
     child = verify_child()
     assert child.status == "completed", child.to_dict()
     assert child.tool_calls[0].output == original and len(child.tool_calls) == 1
+    rows = state.store.receipt_snapshot(state.parent_id)
+    manifest = rows[0]["receipt"]["result_manifest"]
+    assert manifest["complete"] is True and manifest["conflicts"] == []
+    source = next(item for item in manifest["sources"] if item["run_id"] == child.run_id)
+    assert source["execution_status"] == "completed"
+    assert source["verification_status"] == "verified"
+    assert source["evidence"][0]["output"] == original
     _read_parent(state)
     _queue_original_parent(state.repository)
     _drain_verified_parent(state)

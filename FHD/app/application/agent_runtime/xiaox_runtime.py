@@ -463,6 +463,11 @@ async def run_xiaox_agent(
                     and call.get("verification_job_id") == job["job_id"]
                     and call.get("verification_input_digest") == job["input_digest"]
                     and call.get("verification_response_digest") == canonical_digest(raw)
+                    and (
+                        not job.get("batch_checkpoint")
+                        or call.get("verification_batch_id")
+                        == f"batch-{len(job['batch_checkpoint'].get('reports') or [])}"
+                    )
                 ):
                     replay = {
                         "state": "response_received",
@@ -470,6 +475,7 @@ async def run_xiaox_agent(
                         "verifier_version": VERIFIER_VERSION,
                         "response_digest": canonical_digest(raw),
                         "attempt": 1,
+                        "batch_id": call.get("verification_batch_id"),
                         "input": review_input_identity(job),
                     }
                     break

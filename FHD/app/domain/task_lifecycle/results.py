@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 STATE_DIMENSION_PROTOCOL = "xcmax.task-state-dimensions.v1"
 STATE_DIMENSION_FIELDS = (
@@ -226,6 +228,54 @@ def verification_supports_surface_completion(report: Any, contract: Any, output:
         )
     except (TypeError, ValueError):
         return False
+class ResultArtifactReference(BaseModel):
+    """An authorized reference to original bytes, never a copied business file."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    run_id: str
+    artifact_id: str
+    uri: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ResultSource(BaseModel):
+    """Versioned projection of the existing SQL Run and its original calls."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    run_id: str
+    parent_run_id: str
+    task_id: str
+    generation: int = Field(ge=0)
+    version: str
+    execution_status: str
+    verification_status: Literal["verified", "contract_checked", "unverified"]
+    output_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    call_ids: list[str]
+    step_ids: list[str]
+    children: list[str]
+    dependencies: list[str]
+    evidence: list[dict[str, Any]]
+    artifacts: list[ResultArtifactReference]
+    subtree_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ResultManifest(BaseModel):
+    """A reproducible index over SQL evidence, with no execution or success authority."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    protocol: Literal["xcmax.result-manifest.v1"] = "xcmax.result-manifest.v1"
+    root_run_id: str
+    user_id: str
+    tenant_id: str
+    mod_id: str
+    complete: bool
+    state: str
+    sources: list[ResultSource] = Field(max_length=10000)
+    conflicts: list[dict[str, Any]]
+    affected_run_ids: list[str]
+    preserved_run_ids: list[str]
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def goal_receipt_evidence(row: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bool]:

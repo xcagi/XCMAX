@@ -207,8 +207,13 @@ def restore_review_repair(
         or context["digest"]
         != canonical_digest({key: value for key, value in context.items() if key != "digest"})
         or not isinstance(context["review"], dict)
-        or GoalReview.model_validate(context["review"]).model_dump() != context["review"]
     ):
+        raise ValueError("Original source repair checkpoint is invalid or changed")
+    normalized = GoalReview.model_validate(context["review"]).model_dump()
+    for original, goal in zip(context["review"]["goals"], normalized["goals"], strict=True):
+        if "source_span_ids" not in original:
+            goal.pop("source_span_ids", None)
+    if normalized != context["review"]:
         raise ValueError("Original source repair checkpoint is invalid or changed")
     wire = context["wire"]
     if (
@@ -235,6 +240,13 @@ def _current_rows(metadata: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -> bool:
+    checkpoint = job.get("batch_checkpoint")
+    batch_id = None
+    if isinstance(checkpoint, dict):
+        completed = len(checkpoint.get("reports") or [])
+        if completed == checkpoint.get("batch_count") and completed > 0:
+            return True  # All metered batches settled; only deterministic merge remains.
+        batch_id = f"batch-{completed}"
     progress = job.get("progress") or {}
     if (
         progress.get("state") == "response_received"
@@ -242,6 +254,7 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
         and progress.get("input") == review_input_identity(job)
         and isinstance(progress.get("response"), dict)
         and progress.get("response_digest") == canonical_digest(progress["response"])
+        and (batch_id is None or progress.get("batch_id") == batch_id)
     ):
         return True
     return any(
@@ -250,6 +263,7 @@ def _settled_response_available(job: dict[str, Any], metadata: dict[str, Any]) -
         and row.get("verification_job_id") == job.get("job_id")
         and row.get("verification_input_digest") == job.get("input_digest")
         and row.get("verification_version") == VERIFIER_VERSION
+        and (batch_id is None or row.get("verification_batch_id") == batch_id)
         and isinstance(row.get("verification_response"), dict)
         and row.get("verification_response_digest")
         == canonical_digest(row["verification_response"])
@@ -462,6 +476,9 @@ def begin_verification(
         }
         if same and previous.get("progress", {}).get("state") == "response_received":
             job["progress"] = copy.deepcopy(previous["progress"])
+        if same and isinstance(previous.get("batch_checkpoint"), dict):
+            job["batch_checkpoint"] = copy.deepcopy(previous["batch_checkpoint"])
+            job["progress"] = copy.deepcopy(previous.get("progress") or {})
         if same and "review_repair" in previous:
             job["review_repair"] = copy.deepcopy(previous["review_repair"])
         if same and "review_segments" in previous:
@@ -512,11 +529,18 @@ def save_verification_progress(
             and _identity(run, _current_rows(metadata), job.get("output", ""))["job_id"] != job_id
         ):
             raise XiaoxBindingError("goal_verification_changed", "核验请求前原目标或证据已变化")
+        if progress.get("state") == "requesting":
+            store._validate_current(run, metadata, generation)
         # This is only an observation. It neither extends a deadline nor
         # publishes a verdict; completion rechecks live authority and evidence.
         if isinstance(progress.get("review_segments"), dict):
             validate_saved_review_segments(job, metadata, progress["review_segments"])
         job["progress"] = copy.deepcopy(progress)
+        if isinstance(progress.get("batch_checkpoint"), dict):
+            batch_checkpoint = progress["batch_checkpoint"]
+            if batch_checkpoint.get("input") != review_input_identity(job):
+                raise XiaoxBindingError("goal_verification_changed", "核验批次不属于原任务输入")
+            job["batch_checkpoint"] = copy.deepcopy(batch_checkpoint)
         if isinstance(progress.get("review_repair"), dict):
             job["review_repair"] = copy.deepcopy(progress["review_repair"])
         if isinstance(progress.get("review_segments"), dict):
@@ -788,3 +812,83 @@ def enqueue_pending_goal_verifications(
         except XiaoxBindingError:
             continue  # Cancellation, ownership, metering and the original lease win.
     return queued
+
+
+def _verify_plan_capabilities(
+    binding: Any,
+    calls: list[dict[str, Any]],
+    *,
+    require_documented_params: bool = False,
+) -> tuple[list[dict[str, str]], str]:
+    from app.application.agent_orchestrator.param_references import (
+        host_reference_params,
+        unresolved_placeholders,
+        validate_plan_references,
+    )
+    from app.application.agent_orchestrator.tool_spec import validate_tool_call
+    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode, validate_plan_graph
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+    from app.infrastructure.xiaox.tools import XiaoxToolBridge, action_schema_violation
+
+    if len(calls) > 64:
+        return [], "单次方案最多核对 64 项动作，请保留未核对项目"
+    nodes = [
+        WorkflowNode(
+            **{key: call[key] for key in ("node_id", "tool_id", "action", "params", "depends_on")}
+        )
+        for call in calls
+    ]
+    if error := validate_plan_graph(
+        PlanGraph(binding.run.run_id, binding.run.message, nodes=nodes)
+    ):
+        return [], error
+    proofs: list[dict[str, str]] = []
+    for node, call in zip(nodes, calls, strict=True):
+        identity = f"{node.tool_id}.{node.action}"
+        try:
+            params = XiaoxToolBridge.action_parameters(call)
+            spec = XiaoxToolBridge.authorized_action_spec(binding, call)
+        except XiaoxBindingError as exc:
+            return [], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。"
+        if (node.tool_id, node.action) != (spec.tool_id, spec.action):
+            return [], f"方案动作 {identity} 与真实契约标识不一致"
+        schema = spec.input_schema
+        properties = schema.get("properties")
+        if (
+            require_documented_params
+            and isinstance(properties, dict)
+            and schema.keys().isdisjoint(
+                {
+                    "additionalProperties",
+                    "patternProperties",
+                    "unevaluatedProperties",
+                    "allOf",
+                    "anyOf",
+                    "oneOf",
+                    "$ref",
+                }
+            )
+            and params.keys() - properties.keys()
+        ):
+            return [], f"方案动作 {identity} 包含契约中未登记的参数"
+        host_params, _ = host_reference_params(node.tool_id, node.action, params)
+        dependencies = set(node.depends_on)
+        if error := validate_plan_references(host_params, dependencies):
+            return [], f"方案动作 {identity}：{error}"
+        validation = validate_tool_call(
+            node.tool_id,
+            node.action,
+            params,
+            allow_references_from=dependencies,
+            resolved_spec=spec,
+        )
+        if not validation.ok:
+            return [], f"方案动作 {identity}：{validation.message}"
+        if not unresolved_placeholders(host_params) and (
+            violation := action_schema_violation(spec, params)
+        ):
+            return [], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}"
+        if call["approval_required"] != spec.approval_required:
+            return [], f"方案动作 {identity} 的审批说明与当前契约不符"
+        proofs.append({"call_digest": canonical_digest(call), "schema_digest": spec.schema_digest})
+    return proofs, ""

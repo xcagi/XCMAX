@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import copy
 import json
+import sqlite3
 import uuid
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -362,6 +365,114 @@ def _client(
     return TestClient(app, raise_server_exceptions=False)
 
 
+@pytest.fixture
+def delivery_route_boundary(monkeypatch):
+    from app.application.ai_chat import queued_chat_delivery
+
+    repository = get_agent_run_repository()
+    run = repository.save(
+        AgentRun(
+            user_id="u1",
+            message="private delivery boundary",
+            metadata={
+                "runtime_context": {"tenant_id": "7", "_mod_authorization": {"mod_id": "mod-a"}},
+                "task_context": {"task_id": "delivery-route-task", "attempt": 2},
+            },
+        )
+    )
+    task = repository.get_task(user_id="u1", tenant_id="7", task_id="delivery-route-task")
+    original_run, original_task = run.to_dict(), task.to_dict()
+    # Positive session-authenticated SQL decisions are covered by
+    # test_xiaox_chat_delivery; these boundaries must reject before that service.
+    service = MagicMock(side_effect=AssertionError("delivery service must not be reached"))
+    monkeypatch.setattr(queued_chat_delivery, "delivery_acceptance", service)
+    monkeypatch.setattr(queued_chat_delivery, "decide_delivery", service)
+    yield run, task
+    service.assert_not_called()
+    assert repository.get(run.run_id).to_dict() == original_run
+    assert repository.get_task(user_id="u1", tenant_id="7", task_id=task.task_id).to_dict() == (
+        original_task
+    )
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("scope", ["anonymous", "user", "tenant", "mod"])
+def test_delivery_route_rejects_anonymous_and_foreign_scope(delivery_route_boundary, method, scope):
+    _run, task = delivery_route_boundary
+    client = _client(
+        user_id=None if scope == "anonymous" else "other" if scope == "user" else "u1",
+        tenant_id="8" if scope == "tenant" else "7",
+        mod_authorization={"mod_id": "mod-b" if scope == "mod" else "mod-a"},
+    )
+    response = client.request(
+        method,
+        f"/api/agent/tasks/{task.task_id}/delivery",
+        **(
+            {"json": {"decision": "accept", "request_id": "request", "manifest_sha256": "a" * 64}}
+            if method == "POST"
+            else {}
+        ),
+    )
+    assert response.status_code == (401 if scope == "anonymous" else 404), response.text
+    assert "private delivery boundary" not in response.text
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"decision": "deliver"},
+        {"request_id": ""},
+        {"request_id": "r" * 161},
+        {"manifest_sha256": "unverified"},
+        {"notes": "n" * 4001},
+        {"active_run_id": "different-run"},
+    ],
+)
+def test_delivery_route_rejects_invalid_body_before_service(delivery_route_boundary, invalid):
+    _run, task = delivery_route_boundary
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = client.post(
+        f"/api/agent/tasks/{task.task_id}/delivery",
+        json={
+            "decision": "accept",
+            "request_id": "request",
+            "manifest_sha256": "a" * 64,
+            **invalid,
+        },
+    )
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("change", ["missing", "run", "task", "attempt"])
+def test_delivery_route_rejects_stale_task_run_mapping(
+    delivery_route_boundary, monkeypatch, method, change
+):
+    run, task = delivery_route_boundary
+    stale = copy.deepcopy(run)
+    if change == "run":
+        stale.run_id = "historical-run"
+    elif change == "task":
+        stale.metadata["task_context"]["task_id"] = "another-task"
+    elif change == "attempt":
+        stale.metadata["task_context"]["attempt"] = 1
+    monkeypatch.setattr(
+        AgentOrchestrator, "get_run", lambda *_args: None if change == "missing" else stale
+    )
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = client.request(
+        method,
+        f"/api/agent/tasks/{task.task_id}/delivery",
+        **(
+            {"json": {"decision": "accept", "request_id": "request", "manifest_sha256": "a" * 64}}
+            if method == "POST"
+            else {}
+        ),
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "delivery_changed"
+
+
 def test_original_call_receipts_share_authorized_run_readback():
     from app.application.agent_orchestrator.run_models import LLMCall
 
@@ -472,14 +583,71 @@ def _seed_legacy_run(*, user_id="u1", runtime_context=None, write=False, enqueue
     return run
 
 
-def test_get_and_list_historical_agent_run(local_tools, trusted_actor, monkeypatch) -> None:
+@pytest.fixture
+def route_read_source(tmp_path, monkeypatch):
+    """Keep lifecycle fixtures backed by a separate tenant-scoped read connection."""
+    from app.domain.shared_services.tools_workflow_erp import _registered_router_customers
+    from app.domain.shared_services.tools_workflow_erp_master import _registered_router_products
+    from app.infrastructure.tenant_scope import current_tenant_id, tenant_scope
+
+    def prepare(actor, entity, rows, keyword):
+        source = tmp_path / "original-read.sqlite3"
+        with sqlite3.connect(source) as db:
+            db.execute("CREATE TABLE records (tenant_id INTEGER, payload TEXT)")
+            db.executemany(
+                "INSERT INTO records VALUES (?, ?)",
+                [(actor.tenant_id, json.dumps(row, ensure_ascii=False)) for row in rows]
+                + [(actor.tenant_id + 1, json.dumps({"private": keyword}, ensure_ascii=False))],
+            )
+        queries = []
+
+        def read(*, keyword, page, per_page, **_filters):
+            tenant = current_tenant_id()
+            assert tenant == actor.tenant_id
+            queries.append((tenant, keyword, page, per_page))
+            with sqlite3.connect(f"file:{source}?mode=ro", uri=True) as db:
+                data = [
+                    json.loads(row[0])
+                    for row in db.execute(
+                        "SELECT payload FROM records WHERE tenant_id = ? AND payload LIKE ? "
+                        "ORDER BY rowid LIMIT ? OFFSET ?",
+                        (tenant, f"%{keyword}%", per_page, (page - 1) * per_page),
+                    )
+                ]
+            return {"success": True, "data": data, "total": len(data)}
+
+        service = SimpleNamespace(get_products=read, get_all=read)
+        monkeypatch.setattr(
+            "app.services.get_products_service"
+            if entity == "products"
+            else "app.application.get_customer_app_service",
+            lambda: service,
+        )
+        router = (
+            _registered_router_products if entity == "products" else _registered_router_customers
+        )
+        with tenant_scope(actor.tenant_id):
+            output = router("query", {"keyword": keyword}, actor.context, "admin", "")
+        assert output["data"] == rows
+        queries.clear()
+        return output, queries
+
+    return prepare
+
+
+def test_get_and_list_historical_agent_run(
+    local_tools, trusted_actor, monkeypatch, route_read_source
+) -> None:
     get_agent_run_repository().clear()
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(user_id=17, role="admin")
     client = _client(actor=actor)
+    source_output, source_reads = route_read_source(
+        actor, "products", [{"model_number": "XG-5003"}], "XG-5003"
+    )
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": [{"model_number": "XG-5003"}]},
+        return_value=source_output,
     ) as mock_execute:
         queued = _seed_legacy_run(
             user_id=str(actor.user_id),
@@ -498,6 +666,8 @@ def test_get_and_list_historical_agent_run(local_tools, trusted_actor, monkeypat
     assert mock_execute.call_args.args[:2] == ("business_db", "read")
     assert mock_execute.call_args.args[2]["_runtime_context"]["run_id"] == run["run_id"]
     assert run["tool_calls"][0]["output"]["data"] == [{"model_number": "XG-5003"}]
+    assert run["tool_calls"][0]["metadata"]["verification"]["status"] == "verified"
+    assert source_reads == [(actor.tenant_id, "XG-5003", 1, 20)]
 
     get_response = client.get(f"/api/agent/runs/{run['run_id']}")
     assert get_response.status_code == 200
@@ -1191,15 +1361,18 @@ def test_agent_route_internal_failure_returns_stable_public_message() -> None:
     }
 
 
-def test_pause_resume_and_cancel_historical_run(local_tools, trusted_actor, monkeypatch) -> None:
+def test_pause_resume_and_cancel_historical_run(
+    local_tools, trusted_actor, monkeypatch, route_read_source
+) -> None:
     get_agent_run_repository().clear()
     clear_run_controls_for_tests()
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(user_id=17, role="admin")
     client = _client(actor=actor)
+    source_output, source_reads = route_read_source(actor, "products", [], "XG-5003")
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": []},
+        return_value=source_output,
     ) as execute:
         created = _seed_legacy_run(
             user_id=str(actor.user_id), runtime_context=actor.context, enqueue=False
@@ -1216,6 +1389,8 @@ def test_pause_resume_and_cancel_historical_run(local_tools, trusted_actor, monk
         assert resumed_response.json()["data"]["status"] == "queued"
         resumed = _drain_background_run(created["run_id"]).to_dict()
         assert resumed["status"] == "completed"
+        assert resumed["tool_calls"][0]["metadata"]["verification"]["status"] == "verified"
+        assert source_reads == [(actor.tenant_id, "XG-5003", 1, 20)]
         execute.assert_called_once()
 
         second = _seed_legacy_run(
@@ -1550,13 +1725,16 @@ def test_task_ssot_lists_details_and_archives_per_tenant() -> None:
 
 
 def test_completed_workspace_result_is_durably_marked_read_per_tenant(
-    local_tools, trusted_actor, monkeypatch
+    local_tools, trusted_actor, monkeypatch, route_read_source
 ) -> None:
     repository = get_agent_run_repository()
     repository.clear()
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(user_id=17, tenant_id=7, role="admin")
     client = _client(actor=actor)
+    source_output, source_reads = route_read_source(
+        actor, "customers", [{"name": "客户B"}], "客户B"
+    )
     body = {
         "task_id": "workspace-result-001",
         "title": "客户B销售结果",
@@ -1573,11 +1751,14 @@ def test_completed_workspace_result_is_durably_marked_read_per_tenant(
     assert approved.json()["data"]["status"] == "queued"
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        return_value={"success": True, "data": [{"name": "客户B"}]},
+        return_value=source_output,
     ) as execute:
         run = _drain_background_run(created["run_id"])
     assert run.status == "completed", run.error
     assert run.steps[0].status == run.tool_calls[0].status == "completed"
+    assert run.tool_calls[0].metadata["verification"]["status"] == "verified"
+    assert run.tool_calls[0].output["data"] == [{"name": "客户B"}]
+    assert source_reads == [(actor.tenant_id, "客户B", 1, 20)]
     execute.assert_called_once()
 
     unread = client.get("/api/agent/tasks").json()["data"][0]

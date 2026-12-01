@@ -208,6 +208,8 @@ def test_changed_write_cannot_reuse_an_approved_request_identity(bridge_setup):
 
 
 def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monkeypatch):
+    from app.application.facades.tools_facade import execute_registered_workflow_tool
+
     setup = bridge_setup
     run = AgentRun(user_id=setup.run.user_id, message="查询产品并按结果继续查询", status="running")
     run.metadata["runtime_context"] = setup.actor.context
@@ -225,7 +227,7 @@ def test_dynamic_observations_use_reopened_sql_child_evidence(bridge_setup, monk
                 "retryable": True,
                 "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
             }
-        return {"success": True, "data": [{"model_number": params["keyword"]}]}
+        return execute_registered_workflow_tool(tool, action, params)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch

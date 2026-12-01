@@ -169,6 +169,7 @@ def preserve_phase_evidence(run: Any, previous: Any, *, cas: bool) -> None:
             "runtime_goal_verification_task",
             "runtime_goal_verification",
             "delivery_receipts",
+            "delivery_acceptances",
         ):
             if key in previous.metadata:
                 run.metadata[key] = copy.deepcopy(previous.metadata[key])

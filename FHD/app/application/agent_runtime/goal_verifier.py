@@ -26,16 +26,20 @@ from app.application.agent_runtime.goal_admission import (
     review_segment_progress,
     validate_review_segment,
 )
+from app.application.agent_runtime.goal_verification_batches import (
+    verify_runtime_goal as verify_runtime_goal,
+)
+from app.application.agent_runtime.goal_verification_task import (
+    _verify_plan_capabilities,
+    language_continuity_feedback,
+    restore_review_repair,
+    review_repair_checkpoint,
+)
 from app.application.agent_runtime.goal_verification_task import (
     current_review_inputs as _current_review_inputs,
 )
 from app.application.agent_runtime.goal_verification_task import (
     file_citation_catalogue as _file_citation_catalogue,
-)
-from app.application.agent_runtime.goal_verification_task import (
-    language_continuity_feedback,
-    restore_review_repair,
-    review_repair_checkpoint,
 )
 from app.application.agent_runtime.goal_verification_task import (
     resolve_file_citations as _resolve_file_citations,
@@ -74,6 +78,9 @@ from app.domain.task_lifecycle.goal_review_models import (
     GoalReview,
 )
 from app.domain.task_lifecycle.goal_review_models import (
+    _review_result_manifest as _review_result_manifest,
+)
+from app.domain.task_lifecycle.goal_review_models import (
     normalize_review_provenance as _normalize_review_provenance,
 )
 from app.domain.task_lifecycle.goal_review_models import (
@@ -110,7 +117,7 @@ def _review_json_text(value: str) -> str:
     return text
 
 
-def verify_runtime_goal(
+def _verify_runtime_goal_batch(
     binding: Any,
     config: Any,
     *,
@@ -120,6 +127,7 @@ def verify_runtime_goal(
     plan_delivery: PlanVerdict | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     replay_response: dict[str, Any] | None = None,
+    source_batch: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Tool-free review; one extra format request requires the original task's budget."""
     from openai import APIError, APITimeoutError, DefaultHttpxClient, OpenAI
@@ -172,7 +180,11 @@ def verify_runtime_goal(
         )
         return _finish_report(report)
     try:
-        repair_context = restore_review_repair(binding.run, replay_response, input_identity)
+        repair_context = (
+            restore_review_repair(binding.run, replay_response, input_identity)
+            if source_batch is None
+            else None
+        )
     except ValueError:
         report.update(
             error_code="goal_verification_evidence_changed",
@@ -256,7 +268,9 @@ def verify_runtime_goal(
         file_evidence = {
             key: source for key, source in file_evidence.items() if key not in stale_files
         }
-    previous = binding.run.metadata.get("runtime_goal_verification")
+    previous = (
+        binding.run.metadata.get("runtime_goal_verification") if source_batch is None else None
+    )
     if (
         isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
@@ -395,6 +409,19 @@ def verify_runtime_goal(
         "frozen_plan_obligations": frozen_obligations,
         "frozen_obligation_rule": "逐项核对选优前独立冻结的原始义务，保持来源与类型。每项使用独立goals条目，source包含冻结引文；outside_child仍属于父目标，不能省略或改为not_applicable。",
     }
+    if source_batch is not None:
+        payload["source_batch"] = source_batch
+        payload["rules"].append(
+            "这是宿主固定原文段的一个核验批次。只报告 source_batch 中的来源段，"
+            "每段至少一个目标，每个目标以 source_span_ids 中唯一精确 span_id 绑定原文段。"
+            "同一段中的不同原子目标仍逐项列出，不能把不同效果合并。全部原始请求仍用于"
+            "核对共同条件与跨段约束；本批之外的段由其它批核验，不列为遗漏。"
+            "一批最多64目标；超过容量时明确保留缺口，禁止静默省略。"
+        )
+        span_schema = schema["$defs"]["GoalAssessment"]["properties"]["source_span_ids"]
+        span_schema.update(minItems=1, maxItems=1)
+        span_schema["items"]["enum"] = [row["span_id"] for row in source_batch]
+        schema["$defs"]["GoalAssessment"]["required"].append("source_span_ids")
     if hierarchy is not None:
         task_hierarchy, hierarchy_rule = hierarchy_review_payload(hierarchy, rows)
         payload["task_hierarchy"] = task_hierarchy
@@ -721,7 +748,12 @@ def verify_runtime_goal(
                         continue
                     decoded = merge_review_segments(segment_reviews)
                 review, errors = validate_goal_review(
-                    decoded, contract, snapshot, output, file_evidence=file_evidence
+                    decoded,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                    source_batch=source_batch,
                 )
             except (ValueError, TypeError, ValidationError):
                 diagnostic["state"] = "invalid_format"
@@ -748,9 +780,11 @@ def verify_runtime_goal(
                     output,
                     file_evidence=file_evidence,
                     require_completion=False,
+                    source_batch=source_batch,
                 )
                 if (
                     not segment_plan
+                    and source_batch is None
                     and defects
                     and all(item.startswith(REPAIRABLE_GOAL_REVIEW_ERRORS) for item in defects)
                 ):
@@ -823,12 +857,16 @@ def verify_runtime_goal(
                 ),
                 error_code="" if complete else "goal_verification_required",
             )
-            if not complete and not valid_compensation_review(
-                review,
-                contract,
-                snapshot,
-                output,
-                file_evidence=file_evidence,
+            if (
+                source_batch is None
+                and not complete
+                and not valid_compensation_review(
+                    review,
+                    contract,
+                    snapshot,
+                    output,
+                    file_evidence=file_evidence,
+                )
             ):
                 # Invalid provenance or evidence is a review defect, never an
                 # instruction to dispatch an invented "missing" operation.

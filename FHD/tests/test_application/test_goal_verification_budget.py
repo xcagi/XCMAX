@@ -79,6 +79,30 @@ def test_budget_is_reserved_once_inside_original_limits(gateway):
     assert "reserved_cost_units" not in store.run.metadata
 
 
+def test_large_source_budget_reserves_all_batches_without_extending_original_limits(gateway):
+    _, store, _, _, _ = gateway
+    store.run.message = "\n".join(f"解释第{index}项" for index in range(1000))
+    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
+    budget = reserve(store.run, store.binding.metadata, calls=24, seconds=120)
+    assert budget["source_batches"] == 16
+    assert budget["model_calls"] == 16 and budget["max_model_calls"] == 17
+    assert budget["seconds"] == 90 < 120
+    assert budget["model_calls"] < 24
+    assert reserve(store.run, store.binding.metadata, calls=1000, seconds=10000) == budget
+
+
+@pytest.mark.parametrize("insufficient", ["calls", "cost"])
+def test_large_source_admission_rejects_inadequate_original_budget(gateway, insufficient):
+    _, store, _, _, _ = gateway
+    store.run.message = "\n".join(f"解释第{index}项" for index in range(1000))
+    store.run.metadata["runtime_goal_contract"] = build_goal_contract(store.run)
+    if insufficient == "cost":
+        store.run.metadata["ai_cost_budget_units"] = 100
+    with pytest.raises(XiaoxBindingError, match="预算不足"):
+        reserve(store.run, store.binding.metadata, calls=16 if insufficient == "calls" else 24)
+    assert "verification_budget" not in store.binding.metadata
+
+
 @pytest.mark.parametrize("calls", [0, 1])
 def test_budget_too_small_for_execution_and_review_is_rejected(gateway, calls):
     _, store, _, _, _ = gateway
@@ -164,7 +188,7 @@ def test_inadequate_remaining_cost_is_rejected_before_any_call(gateway, amount, 
 
 def test_execution_cannot_consume_final_review_call_allowance(gateway, monkeypatch):
     client, store, calls, _, _ = gateway
-    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", str(store.route_max_model_calls))
+    monkeypatch.delenv("XCAGI_XIAOX_MAX_MODEL_CALLS", raising=False)
     reserve(store.run, store.binding.metadata)
     store.binding.metadata["model_requests"] = {
         str(i): {"state": "completed"} for i in range(store.route_max_model_calls - 3)
@@ -184,6 +208,24 @@ def test_execution_cannot_consume_final_review_cost_allowance(gateway):
     reviewing(store.run, store.binding.metadata)
     assert post_review(client).status_code == 200
     assert len(calls) == 1 and store.run.metadata["ai_cost_units_total"] == 2
+
+
+def test_gateway_records_batch_identity_from_host_job_and_settles_once(gateway):
+    from app.infrastructure.billing.model_reservation import settle_model_usage
+    from app.infrastructure.billing.model_usage import get_model_wallet
+
+    client, store, calls, _, _ = gateway
+    reserve(store.run, store.binding.metadata)
+    reviewing(store.run, store.binding.metadata)
+    store.run.metadata[JOB_KEY]["progress"] = {"batch_id": "batch-2", "state": "requesting"}
+    result = post_review(client, metadata={"verification_batch_id": "forged-batch"})
+    assert result.status_code == 200 and len(calls) == 1
+    row = next(iter(store.binding.metadata["model_requests"].values()))
+    assert row["verification_batch_id"] == "batch-2"
+    assert row["verification_response"] == result.json()
+    assert get_model_wallet("71")["balance_units"] == 98
+    settle_model_usage(row["usage_key"], row["usage"])
+    assert get_model_wallet("71")["balance_units"] == 98
 
 
 @pytest.mark.parametrize("failure", ["forged", "missing_header", "changed_generation", "stream"])

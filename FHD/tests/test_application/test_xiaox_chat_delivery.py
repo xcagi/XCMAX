@@ -13,6 +13,7 @@ from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatch
 from app.application.agent_runtime import gateway
 from tests.fixtures.backend_ci_isolation import conversation_storage as conversation_storage
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import receipt_task as receipt_task
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_xiaox_queued_runtime import create
 

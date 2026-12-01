@@ -1293,3 +1293,97 @@ F=`agent_orchestrator/plan_selection_feedback.py`；S=原 PlanRevision/SQL/dispa
 专项为 `test_plan_selection*.py`、`test_xiaox_plan_candidate_review.py`、`test_xiaox_plan_selection.py`，
 连同实际受影响的原修订/目标核验/模型网关/策略/依赖锁回归。数值通过记录以精确提交的 PR/CI 回执为准；
 没有运行全仓套件，缺环境或进程被中断不登记通过，required CI/独立审查/主线合入/部署不能由本表替代。
+## 12. 008｜结果汇总与独立核验
+
+### 12.1 来源、实现范围与验收口径
+
+本增量以 #3809 的 `654e06268910c11e99ea452c68bc1a5a942418be` 为实施父版本，先后与 `0639d7169d596f5132dfb797aea19567b2bcd14c`、`62d074141457746db24e18522aecba7e4e07dd2b`、`5668883b9837805997b2f0462abc481cdc51d9ca` 合解，保留层级授权、员工连续性、核验投影迁移和 PostgreSQL 门禁修正。本次在 008 冻结提交 `d23a2ba65ccb5b4ed4be922c789fa71f46fdc9cf` 上仅合解已核对的 `ff31104ef7ef12d270d9bf48e8bf8a2df8bda148`，同时保留宿主事实语义与 ELT 预演别名合同。
+
+本候选已纳入主线基线 `322f1fab3a83d6f1309c237bfd794a2535f64590`，包含 #3800 的 ELT、工具合同和原生停滞检测。后续观测 main `fe4da30b7a22b57e89f12c0653c6558b829640fa` 相对该基线仅改变 CHANGELOG、ci_test_scopes.json、line_baseline 和 test_pr_test_scope 四条治理路径；#3833 的 `99fc8fc6c4946721025a3417706877afa4393eed` 已在 ff311 祖先中，仍未进入该新 main。#3809 后续 `9a92ff6c434751a3da987ab0b8c534d41711e8d3` 相对 `16af2ad845` 新增 115 文件并与 008 重叠 17 路径，属于其他实质产品候选，未自动纳入。#3805 / #3809 / #3820 均不能当成已发布产品。原 Codex SDK、LangGraph、PlanGraph、Pydantic/JSON Schema、SQLAlchemy、VerificationEngine、GoalContract、RunRepair、Compensation 和 OpenTelemetry 保留原职责，没有新增执行器、核验引擎、调度器或事实账本。
+
+下表的 **🟢 是限定实现及定向工程证据，🟠 是部分覆盖，🔴 是已确认阻断，⚪ 是没有充分实测证据**。它不是生产成熟度评分，不将受控模型响应等同真实语义准确率，也不把本地测试等同合入、部署或客户验收。已有能力直接复用，没有为了满足条目另建通用模块。
+
+千级真实 SQL 回执负控已证明，逐个子任务通过 `binding.metadata` 复制整份父调用账本使复制量随任务数乘父账本大小增长。本次只在原 `read_call_receipt` 内只读借用当前宿主 Run 快照，`resume_error` 仅取一次本地副本；每次冻结目标、当前授权、子任务身份、独立原件回读及外层代次/CAS 保护不变，公共接口和原 SQL 账本不变。它不缓存结论，也不能据此归因尚未确定原因的 SIGKILL。
+
+动态 `browser_snapshot` 沿原 `verification_surface` 自动匹配事实观察合同，以现有 `read_browser_snapshot` 独立读取同配置、同会话、同 worker 代次的页面。原正文、结构化内容和实际返回字段须完整一致，额外 summary/facts、代码回显、陈旧观察和授权变化均不放行；原 worker 缺失不能新建会话代替。核验范围仅为可见页面当前状态，原导航 URL 约束、点击审批、业务效果范围和禁止重放保护保留。后续合解须处理 `9a92ff6c43` 将 `business_effect_verified=False` 一律排除出 receipt.verified 的接缝，保持独立页面事实与企业业务效果完成的分层，不能把页面观察伪装成业务效果。
+
+| 证据简称 | 原有实现及本次定向入口 |
+|---|---|
+| R 成果 | `domain/task_lifecycle/results.py::ResultManifest`、`agent_orchestrator/run_audit_scope.py::collect_result_manifest`、`infrastructure/xiaox/{binding,receipts}.py`；`test_result_aggregation.py`、`test_xiaox_binding.py`、`test_xiaox_receipt_definite_failure.py` |
+| V 独立事实 | `agent_orchestrator/{result_verification,verification_readback,verification_surface}.py`、`business_db_write_verification.py`、`sales/verification.py`、`agent_orchestrator/verification_workbook.py`；`test_result_verification_engine.py`、`test_verification_readback.py`、`test_surface_verification_readback.py`、`test_browser_agent_loop.py`、`test_browser_tool_process.py`、`test_sales_verification_readback.py`、`test_sales_agent_acceptance.py`、`test_workbook_read_verification.py` |
+| G 原目标 | `agent_runtime/{goal_verifier,goal_verification_batches,goal_verification_task,verification_budget}.py`、`domain/task_lifecycle/{agent_runtime_contract,goal_review_models}.py`、原 `model_gateway.py`；transport、budget、task、repair/recovery、runtime completion/recovery 的现役测试 |
+| P 修复 | `domain/task_lifecycle/react_progress.py`、原 `RunRepair/resilience/Compensation`；`test_react_progress_contract.py`、`test_goal_review_repair.py`、`test_xiaox_child_repair.py` |
+| D 交付 | `ai_chat/queued_chat_delivery.py`、原 `agent/task_routes.py`、`AgentTaskRuntimePanel.vue`；`test_xiaox_chat_delivery.py`、`test_final_delivery_acceptance.py`、`agentRuns.test.ts`、`AgentTaskRuntimePanel.test.ts` |
+
+代码路径相对 `FHD/app/`，后端测试相对 `FHD/tests/test_application/`；基础设施回执测试在 `test_infrastructure/`，前端测试与组件同目录。
+
+### 12.2 全部 48 项映射
+
+| 项目 | 候选状态 | 实现与定向证据 | 尚需满足的条件 |
+|---|---|---|---|
+| A01 统一成果协议 | 🟠 | R：严格 Pydantic 清单及 JSON Schema，原生回执统一投影 | 历史普通 `child_results` 公开响应仍保留兼容形状，未宣称全部入口迁移完成 |
+| A02 成果身份 | 🟢 | R：原 task/run/parent/step/call、generation、当前版本一起绑定 | 原 SQL 身份不可由模型重写；真实跨端验收另计 |
+| A03 来源追踪 | 🟢 | R/V：指向原 SQL 调用、原业务回执及授权文件 URI | 哈希本身不替代内容或事实核验 |
+| A04 版本管理 | 🟢 | R/G：子版本、子树摘要、来源变化使旧证据失效；迟到快照不覆盖新回执 | 业务对象的历史版本继续由原领域账本维护 |
+| A05 验收状态 | 🟠 | R/V/D：执行状态与 verified/contract_checked/unverified、签收分别保存；已知等待不冒充 unknown | 历史四端展示和全部专业员工入口仍需同版本核对 |
+| A06 完整性 | 🟢 | R/G/D：原内容、合同、来源、报告和最终清单摘要互相绑定；改内容或重算单个摘要不能通过 | 实际文件在最终确认时再读字节 |
+| B01 自动回收 | 🟢 | R：原 `receipt_snapshot` 从已登记 SQL 子任务自动读取 | 不依赖人工复制结果 |
+| B02 并发归并 | 🟢 | R：批量快照一次 CAS，代次/调用集/原回执变化时拒绝覆盖 | SQLAlchemy 原事务继续拥有并发权威 |
+| B03 幂等去重 | 🟢 | R/G/D：别名只读取和计量一次，批次重复结算不双扣，签收 request_id 绑定版本和内容 | 未获原回执的未知副作用保持禁止重放 |
+| B04 大成果引用 | 🟠 | R：授权文件 URI/SHA；大于 16 KiB 的叶子结果保留 SQL 定位、摘要及省略标记 | 没有自动展开任意巨大事实正文；上下文不足仍阻断 |
+| B05 持久化恢复 | 🟢 | R/G：真实 SQLite 保存、重开、恢复原回执和结算断点 | PostgreSQL/生产灾备未由 SQLite 用例替代 |
+| B06 缺失发现 | 🟠 | R：对照已登记子任务发现缺失、未绑定、失效与并发改变 | 未登记但本应由规划生成的节点仍须原目标核验发现 |
+| C01 后代索引 | 🟢 | R：混合原生 Agent、员工和 SQL 叶子均沿原父子关系收集；1000 后代/10 层测试 | 收集保护上限 10000 来源、128 层；层级规划准入仍为 128 节点、8 层 |
+| C02 自底向上汇总 | 🟢 | R：显式栈后序归并，每个父来源绑定有效子树摘要；执行仍由原 LangGraph 编排 | 该项证明确定性证据归并，不等同真实模型语义质量 |
+| C03 并行 MapReduce | 🟠 | R：并发执行回执的归并与到达顺序无关；1000 父调用一次 CAS | SQL 读取仍逐源进行，未增加新的并行汇总调度器 |
+| C04 AI-first 综合 | 🟠 | G/R：原 SDK 提示收到全部后代身份、依赖、可用叶子事实和引用；旧失败调用无正文资格 | 真实模型的跨领域综合准确率未验收 |
+| C05 多类型组合 | 🟠 | R/D：原文本/数据/代码调用及深层文件引用进入同一最终清单，复用原下载组件 | 所有真实文件格式、客户原件和软件任务仍需实际验收 |
+| C06 汇总完整性 | 🟠 | R/G：缺失、循环、重复父节点、跨域、旧版本拒绝，父成功不能遮盖未完成后代 | 未登记分支、被替代分支及所有编排入口尚无全覆盖证明 |
+| D01 冲突发现 | 🟠 | R/G：来源、身份、依赖版本、文件摘要冲突；独立模型收到原事实可报告语义缺口 | 冻结语义冲突集 100% 尚未实测 |
+| D02 口径一致性 | 🟠 | R/V：用户、租户、Mod 和原查询范围一致；单位事实可到达独立模型 | 任意单位/时段/统计口径的通用确定性规则未实现 |
+| D03 依赖版本 | 🟠 | R：原子调用 child.updated_at、子树摘要与制品 URI 依赖匹配 | 任意业务关系不能从文字推测为可靠依赖 |
+| D04 跨任务规则 | 🟠 | V/D：复用 `verification_transactions` 的余额、库存及关联检查；最终确认遍历后代回读 | 现有部分规则核对当前累计状态，后续合法分批变更会使早期证据待核对；不宣称任意跨任务历史守恒已完成 |
+| D05 自主裁决 | 🟠 | R/G：不确定冲突保留为失败证据和模型反馈；ELT 报价优先属于原领域规则 | 通用来源权威性排序和自动择优裁决尚未实现，不能用到达顺序选赢家；冻结语义冲突集尚未验收 |
+| D06 局部修复 | 🟠 | R/P：受影响后代/祖先和保留集合进入原修复合同，已满足目标保持完成 | 真实复杂业务局部修复及补偿仍待同版本验收 |
+| E01 独立入口 | 🟠 | V：统一 VerificationEngine 与最终原目标判定，不因执行者自报通过 | 历史 legacy 管理入口未全部迁移 |
+| E02 权限隔离 | 🟠 | V/G/D：独立核验无执行工具；宿主冻结合同与范围；签收重新核授权和会话 | 核验不能授予权限或修改验收条件；全部外部适配器尚无同等隔离验收 |
+| E03 原事实回读 | 🟢 | V：受权 SQL/领域只读端口核对完整返回、计数和查询条件 | 外部渠道仍取决于原授权连接与可读原回执 |
+| E04 制品核验 | 🟢 | V/D：复用实际文件解析、结构/公式证据、SHA和原业务范围；签收重读深层文件 | 可读结构不自动证明任意业务语义或公式选用正确 |
+| E05 只读真实性 | 🟢 | V：事实读取缺适配不放行；完整输出比对拒绝真 data 旁的虚构 summary/facts | 纯控制目录仅为 contract_checked，不升级成事实已核验 |
+| E06 自动匹配 | 🟠 | V：原 ToolSpec/readback 自动匹配；Excel 显式读取、筛选、表头和计算通过原授权文件端口重算；browser_snapshot 使用原会话只读端口独立核对完整观察 | 需要模型解释的问题/自动表头及未覆盖的报表/库存读取保持明确阻断，不能任意标 control |
+| F01 原目标冻结 | 🟢 | G：继续原 GoalContract/批准输入，核验过程不缩减原始要求 | 旧任务仍受其冻结预算约束 |
+| F02 目标映射 | 🟠 | G/R：每个来源段与核验项、原任务、回执和证据标识绑定 | 来源覆盖不能证明所有隐含语义目标都已识别 |
+| F03 超 64 项 | 🟢 | G：单批 64、总报告至多 4096；换行与分号1000来源各16批 | 无分段边界且超过单批容量、上下文或预算不足仍拒绝完成；原计划能力核对仍至多64个动作，分批目标不放宽此门 |
+| F04 分批归并 | 🟢 | G：原 SQL 保存每批报告，恢复已结算响应；最终完整报告再运行原校验 | 多批共用全部原证据，不以截断缩小覆盖范围 |
+| F05 覆盖证明 | 🟠 | G：宿主来源清单摘要、必需/实际覆盖和批次数；删项/伪造绑定/跨批重复写入拒绝 | 语义完整性仍须真实独立模型与业务验收 |
+| F06 根目标验收 | 🟠 | G/D：全部必要来源、原依赖和跨批宿主约束通过后才可完成/签收 | 任意业务领域的跨批规则不是已证明全覆盖 |
+| G01 失败分类 | 🟠 | G/V/P：业务未达成、证据缺失、来源冲突、模型/适配器故障保持不同代码 | 所有外部错误分类与生产故障集未验收 |
+| G02 缺陷定位 | 🟢 | P/R：goal/source/evidence IDs、内容版本、受影响 run 与具体原因进入原修复合同 | 诊断信息本身不授予调度或业务写入权 |
+| G03 影响分析 | 🟠 | R/P：原父子关系与显式制品引用传播失效，未变分支保留摘要 | 未声明的语义依赖不能凭猜测安全增量复用 |
+| G04 增量核验 | 🟠 | G/R：完全相同输入的已结算批次恢复，未变子树摘要可识别 | 证据变化仍使相关整体报告失效，任意跨批局部重验未完成 |
+| G05 自主修复 | 🟠 | P/G：原 SDK 接收可信缺口，保留已完成回执；读/写修复均要求独立回读 | 终态拒收的重新准入和真实业务自动修复仍未完成 |
+| G06 断点与预算 | 🟢 | G：真实 SQLite 重开复用同批已结算响应；batch_id来自宿主账本；不补充旧额度 | 授权、目标、证据或输出变化不得沿用旧结果 |
+| H01 最终清单 | 🟠 | D/R：统一版本清单、授权深层文件和原目标报告；前端可下载核验后的后代文件 | 未完成任务展示仍沿原任务核验反馈，未新增虚假成功清单 |
+| H02 全链报告 | 🟠 | R/G/D：最终摘要追溯目标报告、来源树、原调用和实际字节/业务读回 | 生产审计留存仍沿既有 SQL/OTel 配置；全部企业流程的用户可读报告尚未验收 |
+| H03 原子确认 | 🟠 | D：原 SQL 内锁定父/全部后代版本、task active_run/attempt和当前授权再记录决定 | 外部系统读回与原 SQL 事务不是分布式原子事务；既有聊天投递需分别验收 |
+| H04 客户签收 | 🟠 | D：精确版本 accept/reject、幂等请求、显式反馈；已读不等于签收 | 原终态修复准入当前未接通；拒收只落账 repair_requested，不创建或入队修复任务 |
+| H05 故障规模 | 🟠 | R/G/D：1000来源/10层、1000目标、重复回执、SQL重开、撤权、来源/代次竞争负控 | 1000子任务/10层的自动分解至交付全链路、真实并发压力、数据库故障及8h/72h/30d尚无证据 |
+| H06 真实业务 | ⚪ | 复用现有 Excel/ELT/开发/经营核验入口；受控SQL/文件用例只证明注明合同 | 未提供客户原件、独立人工基线、真实运行环境和持续运行记录，不能标通过 |
+
+### 12.3 定向验证与关闭条件
+
+最终测试须记录同一冻结源码的命令、JUnit与生产/测试文件摘要，不能将不同迭代的通过数相加。`65c21f4cc2be32bf60997ce767b19470782252db` 和 `d23a2ba65ccb5b4ed4be922c789fa71f46fdc9cf` 的记录只证明各自冻结版本及其完整结果覆盖的范围；最新合解须重新绑定源码身份，SIGKILL或缺少完整结果的组不计通过。当前工作按上表受影响模块运行；不运行全仓测试、不添加 skip/xfail，不降低既有门槛，不以固定假模型回答证明真实供应商质量。前端验证沿原 Vitest 和设计 token 检查；本地依赖环境与锁文件有差异时须明确记录，不能据此宣称完整锁文件构建通过。
+
+`4b6951adbdc75a1efb720f5913cead013b25ebf6` 的 61 模块/62 进程实际观测为 1,855 passed、1 个正控夹具失败和 18 个 SIGKILL 进程，验收不完整；缺少 JUnit 的中断不计通过，真实 Calc 无完成结论。员工查询正控夹具改为沿原授权读取完整响应后，已在 `3c2ba782a0a3b8b2cc5da12c14ed295b3612a3f0` 的独立窄范围复验通过，原断言与生产拒绝规则保留。两个复制成本负控分别实测 5,005 > 4,004（1,000 个真实 SQL 子任务）与 45 > 36（恢复失败回执），修复后真实 SQL 成本及返回所有权保护均曾通过。
+
+`3c2ba782a0` 的 12 组实际观测为 82 个唯一 JUnit case：77 passed、5 failed、0 errors/skipped；另 1 组恢复测试 SIGKILL、无 JUnit。五项失败精确定位为一处动态查询正控返回不存在的客户数据，以及四处浏览器观察缺少独立回读适配，本增量分别修正测试成功分支与原适配器。原业务点击次数、审批、旧 run、代次、调用去重和禁止重放断言保留；新增完整观察变化、额外事实、授权及 worker 丢失反例。48 项仍为 18 绿、29 橙、1 白，原有未完成条件全部保留。
+
+随后执行器重置使本地工作目录和隔离测试环境消失。已从远端 `cdb60aa497528ca7d0ad0b994f54ef4a02bf4ac1` 恢复与本地 3c2ba 完全相同的 `b89ffbd15e856caefc0b0ba7518ee5fa87c26265` 文件树，并恢复此前持久检查点的 212 个成员，全部 CRC/逐文件摘要相符；检查点之后的 4b/3c 原始 JUnit、SQL 夹具与日志未完整恢复，上述统计仅保留为此前实际观测，不冒充当前可复验原件。未提交的四个生产/测试文件按失联前整文件 SHA 恢复，新环境版本、冻结源码和后续实际结果另行登记；不生成替代旧原件的假 JUnit，不累计不同轮次通过数。
+
+升级兼容验收必须保留原 SQL 调用、累计次数、已结算费用和停止原因：旧停滞摘要仅从新检测器的事件投影中跳过，不能复位原历史或预算。模型调用仍取原任务冻结上限与当前宿主限制的较小值，环境上调不能扩大旧任务额度；旧 SQL 重开、环境变化和分批核验负控需绑定最终组合源码实测。
+
+本次兼容修复先在原 SQL 场景分别复现旧摘要读取异常、环境上调后越过冻结调用上限两项失败；修复后相同节点及保留停止状态/预算负控共 9 passed，两个进程均正常退出，执行前后源码摘要一致。此结果只证明这两处升级兼容接缝；完整受影响范围、真实 Calc、企业任务和持续运行仍按各自原始证据验收。
+
+本轮工程结果仍须绑定最终 PR/head、可信范围 CI、人工架构审查与主序列合入。真实交付还需 `origin/main` 中精确 SHA 的构建/运行身份、客户原件对账、撤权及故障恢复、连续 8h/72h/30d 证据。没有这些证据时，保持未验收；量化门槛100%和零污染/零重复/零误报是目标，不是本轮生产实测统计。
+
+H04 的自主修复必须与 #3820 的原生命周期共同完成：沿原 Task/SQL queue 准入唯一后继 attempt，保持原 completed run；用受权前代引用延续原业务效果去重；延续剩余模型、工具、费用、时长和核验预算。当前 `claim_call` 的写入身份包含 run_id，旧子回执又绑定旧 parent_run_id；简单新建 run、复制回执或重置额度均会破坏这些合同。`RunRepair` 修复失败步骤，`retry_and_enqueue` 只接受 failed/blocked，不能以修改终态来假装已接通拒收自动修复。

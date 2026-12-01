@@ -66,12 +66,10 @@ _MODEL_CALL_ABSOLUTE_LIMIT = 1000
 
 
 def model_call_ceiling() -> int:
-    """One task's execution ceiling for model calls.
+    """Additional live cap inside each task's frozen model-call allowance.
 
-    The platform value only gates admission: a single agent turn can legitimately
-    need many tool round trips. Rounds are therefore not capped at that value;
-    work that keeps repeating without new information is stopped by the tool
-    no-progress detector, and the request budget and turn deadline still apply.
+    A lower process ceiling can tighten admission. Raising it cannot enlarge
+    the original SQL run's pinned limit or replenish settled call usage.
     """
     raw = os.environ.get("XCAGI_XIAOX_MAX_MODEL_CALLS", "").strip()
     try:
@@ -612,7 +610,7 @@ def _claim(
                 or not 0 < configured_calls <= _MODEL_CALL_ABSOLUTE_LIMIT
             ):
                 raise HTTPException(409, "Task model-call limit is invalid")
-            maximum_calls = model_call_ceiling()
+            maximum_calls = min(configured_calls, model_call_ceiling())
             if len(calls) >= maximum_calls:
                 raise _ModelCallLimitReached(maximum_calls, len(calls))
             reserved_calls, reserved_cost = verification_reserve(metadata)
@@ -678,6 +676,9 @@ def _claim(
                             "input_digest"
                         ),
                         "verification_version": (run.metadata.get(JOB_KEY) or {}).get("version"),
+                        "verification_batch_id": (
+                            (run.metadata.get(JOB_KEY) or {}).get("progress") or {}
+                        ).get("batch_id"),
                     }
                     if verification_job
                     else {}

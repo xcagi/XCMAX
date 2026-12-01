@@ -99,6 +99,9 @@ def freeze_verification_contract(
         "input_sha256": canonical_hash(call.params),
         "tool_version": str(spec.version) if spec else "",
         "read_only": bool(spec and spec.is_read_only_call(call.params)),
+        # Only the registered host contract may waive factual readback. A
+        # caller's output/params never decide whether their claims need proof.
+        "result_semantics": (spec.policy.get("result_semantics", "factual") if spec else "factual"),
         "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
     }
     if (step.tool_id, step.action) == ("reports", "export"):
@@ -450,6 +453,12 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
     if evidence["code"] == "result_verifier_unavailable" and contract["read_only"] and not pending:
         if _declared_files(call.output):
             return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
+        if contract.get("result_semantics") != "control":
+            return {
+                "status": "inconclusive",
+                "code": "read_only_facts_unverified",
+                "checks": [],
+            }
         return {
             "status": "not_required",
             "code": "read_only_output_contract_checked",
@@ -458,7 +467,10 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
                     "check_id": "output_schema",
                     "status": "passed",
                     "source": "host_tool_contract",
-                    "evidence": {"schema_sha256": canonical_hash(schema)},
+                    "evidence": {
+                        "schema_sha256": canonical_hash(schema),
+                        "business_fact_verified": False,
+                    },
                 }
             ],
         }

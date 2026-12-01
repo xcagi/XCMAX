@@ -31,7 +31,10 @@ def supports_surface_verification(tool_id: str, action: str) -> bool:
     return (
         (tool_id, action) in _NATIVE
         or (tool_id == "aiopen" and action in _SCREEN_WRITES)
-        or (tool_id.startswith("mcp__") and action in BROWSER_ACTIONS - BROWSER_OBSERVATIONS)
+        or (
+            tool_id.startswith("mcp__")
+            and action in (BROWSER_ACTIONS - BROWSER_OBSERVATIONS) | {"browser_snapshot"}
+        )
     )
 
 
@@ -137,12 +140,17 @@ def _mcp_action_acceptance(run: Any, step: Any, context: dict) -> dict:
 
     config = browser_server_config(step.tool_id)
     scope = mcp_session_scope({**context, "run_id": run.run_id})
+    if config is None or not scope:
+        raise ValueError("original browser contract unavailable")
+    if step.action == "browser_snapshot":
+        return {
+            "scope": "live_page_observation",
+            "config_sha256": canonical_hash(asdict(config)),
+            "session_scope": scope,
+            "current_state_verified": True,
+        }
     condition = copy.deepcopy(step.params.get("verification"))
-    if (
-        config is None
-        or not scope
-        or not Draft202012Validator(BROWSER_POSTCONDITION_SCHEMA).is_valid(condition)
-    ):
+    if not Draft202012Validator(BROWSER_POSTCONDITION_SCHEMA).is_valid(condition):
         raise ValueError("original browser contract unavailable")
     if step.action == "browser_navigate":
         if condition["kind"] != "url" or condition["expected"] != step.params.get("url"):
@@ -528,6 +536,8 @@ def _mcp_browser(
         or not acceptance["frozen_at"] <= observed["observed_at"] <= time.time() + 5
     ):
         return _report("inconclusive", "result_surface_readback_unavailable", "browser_session")
+    if step.action == "browser_snapshot":
+        return _mcp_snapshot(output, observed, contract, config.name)
     condition = acceptance["assertion"]
     matched = (
         condition["expected"] == snapshot_url(observed)
@@ -546,6 +556,62 @@ def _mcp_browser(
         session_id=generation,
         snapshot_sha256=evidence_hash(snapshot),
         assertion_sha256=evidence_hash(condition),
+        observed_at=observed["observed_at"],
+        contract_sha256=contract["contract_sha256"],
+    )
+
+
+def _mcp_snapshot(output: dict, observed: dict, contract: dict, server: str) -> dict:
+    from app.domain.autonomy.browser_evidence import snapshot_text
+
+    # Only the MCP client's registered envelope is evidence. Arbitrary extra
+    # claims cannot inherit the page's verification, even if the DOM matches.
+    fields = {
+        "success",
+        "tool",
+        "server",
+        "content",
+        "message",
+        "content_blocks",
+        "structured_content",
+        "structuredContent",
+        "result_type",
+        "resultType",
+        "session_id",
+    }
+    claimed = {key: value for key, value in output.items() if key != "observed_at"}
+    actual = {key: value for key, value in observed.items() if key != "observed_at"}
+    acceptance = contract["surface_acceptance"]
+    if (
+        contract.get("read_only") is not True
+        or acceptance.get("scope") != "live_page_observation"
+        or not snapshot_text(output)
+        or not set(claimed) <= fields
+        or not set(actual) <= fields
+        or output.get("server") != server
+        or output.get("tool", "browser_snapshot") != "browser_snapshot"
+        or any(output.get(key, "complete") != "complete" for key in ("result_type", "resultType"))
+        or (
+            "observed_at" in output
+            and (
+                type(output["observed_at"]) not in {int, float}
+                or not acceptance["frozen_at"] <= output["observed_at"] <= time.time() + 5
+            )
+        )
+        or canonical_hash(claimed) != canonical_hash(actual)
+    ):
+        return _report("inconclusive", "result_surface_observation_changed", "browser_session")
+    return _report(
+        "verified",
+        "result_verified",
+        "browser_session",
+        verification_scope="visible_page_observation",
+        current_state_verified=True,
+        business_effect_verified=False,
+        session_id=output["session_id"],
+        snapshot_sha256=evidence_hash(snapshot_text(observed)),
+        observation_sha256=canonical_hash(actual),
+        verified_fields=sorted(claimed),
         observed_at=observed["observed_at"],
         contract_sha256=contract["contract_sha256"],
     )
