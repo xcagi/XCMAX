@@ -1829,8 +1829,8 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     })
 
     await api.syncSessionMessages({ required: true })
-    api.isLoading.value = true
+    api.isExecuting.value = true
     await expect(api.syncSessionMessages({ required: true })).rejects.toThrow('当前会话正在处理，请稍后重试')
-    api.isLoading.value = false
+    api.isExecuting.value = false
   })
 })
