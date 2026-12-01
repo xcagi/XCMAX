@@ -1,0 +1,68 @@
+name: Resolve PR3850 union probe
+
+on:
+  push:
+    branches:
+      - integration/pr3850-union-probe-20261201
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build auditable union candidate against current main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          set +e
+          git merge --no-commit --no-ff origin/main
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "unexpected clean merge"
+            exit 1
+          fi
+
+          mkdir -p .integration/pr3850-union-probe/stages
+          git diff --name-only --diff-filter=U | sort > .integration/pr3850-union-probe/manifest.txt
+          while IFS= read -r path; do
+            safe=$(printf '%s' "$path" | sed 's#/#__#g')
+            git show ":1:$path" > ".integration/pr3850-union-probe/stages/${safe}.base" || :
+            git show ":2:$path" > ".integration/pr3850-union-probe/stages/${safe}.ours"
+            git show ":3:$path" > ".integration/pr3850-union-probe/stages/${safe}.theirs"
+            git merge-file --union -p \
+              ".integration/pr3850-union-probe/stages/${safe}.ours" \
+              ".integration/pr3850-union-probe/stages/${safe}.base" \
+              ".integration/pr3850-union-probe/stages/${safe}.theirs" > "$path"
+            git add "$path"
+          done < .integration/pr3850-union-probe/manifest.txt
+
+          rm -f .github/workflows/zz-probe-pr3850-main-merge.yml
+          git add -u .github/workflows/zz-probe-pr3850-main-merge.yml || true
+          git rm .github/workflows/resolve-pr3850-union-probe.yml
+
+          python -m compileall -q \
+            FHD/app/application/agent_orchestrator/plan_revision_storage.py \
+            FHD/app/application/agent_orchestrator/redecomposition.py \
+            FHD/app/application/agent_orchestrator/run_knowledge.py \
+            FHD/app/infrastructure/xiaox/plan_revisions.py \
+            FHD/app/infrastructure/xiaox/run_repository_v2.py \
+            FHD/app/planning_graph_policy.py \
+            FHD/app/receipts.py \
+            FHD/app/runtime_tools/runtime_tool_names.py \
+            FHD/app/runtime_tools/runtime_tool_schemas.py \
+            FHD/app/runtime_tools/runtime_tools.py
+
+          git status --short > .integration/pr3850-union-probe/status.txt
+          git add .integration/pr3850-union-probe
+          git commit -m "chore(integration): build PR3850 union probe against main"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
