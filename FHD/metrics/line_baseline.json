@@ -1,5 +1,5 @@
 {
-  "lines": 2882093,
+  "lines": 2889151,
   "updated": "2026-12-01",
-  "note": "chore(deps): clear unused visual regression approvals on #3731"
+  "note": "fix(ci): update line baseline on #3850"
 }
