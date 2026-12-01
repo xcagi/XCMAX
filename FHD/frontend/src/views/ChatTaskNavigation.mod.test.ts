@@ -1,3 +1,4 @@
+import { chatComposerText } from '@/test-stubs/chatComposer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { ref, type Component, type Ref } from 'vue'
@@ -164,7 +165,7 @@ describe('shipped chat Mod task navigation', () => {
       ]
       await flushPromises()
       await wrapper!.get('[data-testid="chat-retry-model"]').trigger('click')
-      expect((wrapper!.get('#messageInput').element as HTMLTextAreaElement).value).toBe('')
+      expect(chatComposerText(wrapper!.get('#messageInput').element)).toBe('')
       expect(chatApi.sendMessage).not.toHaveBeenCalled()
       expect(chatApi.retryModelOnly).toHaveBeenCalledWith('仅回答测试', 'test-turn')
       expect(wrapper!.get('[data-testid="chat-error-recovery"]').text()).toContain('结果未知')
@@ -220,7 +221,7 @@ describe('shipped chat Mod task navigation', () => {
       expect(wrapper!.find('.input-area .proactive-suggestions').exists()).toBe(false)
       const choice = rows[3]!.get('.proactive-suggestions__chip')
       await choice.trigger('click')
-      expect((wrapper!.get('#messageInput').element as HTMLTextAreaElement).value).toBe(choice.text())
+      expect(chatComposerText(wrapper!.get('#messageInput').element)).toBe(choice.text())
       expect(chatApi.sendMessage).not.toHaveBeenCalled()
       expect(chatApi.handleAutoAction).not.toHaveBeenCalled()
 

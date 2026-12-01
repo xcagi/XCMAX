@@ -1,5 +1,5 @@
 {
-  "lines": 2882713,
+  "lines": 2889503,
   "updated": "2026-12-01",
-  "note": "fix(frontend): 补齐审批模式、气泡展示与重试辅助单测覆盖，并移除未变更的视觉批准项 (#3874)"
+  "note": "fix(frontend): sync origin/main and keep #3874 coverage + visual approval cleanup"
 }
