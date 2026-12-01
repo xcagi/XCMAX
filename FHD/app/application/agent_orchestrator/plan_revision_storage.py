@@ -495,8 +495,13 @@ def validate_revision_parent(
         or model_unsettled(metadata)
     ):
         raise ValueError("original native decision owner is not active and settled")
+    from app.application.agent_orchestrator.budget import runtime_time_remaining
+
     deadline = metadata.get("execution_deadline_at", metadata.get("deadline_at"))
-    if deadline is not None and (
+    if metadata.get("active_budget"):
+        if runtime_time_remaining(parent_previous, metadata) <= 0:
+            raise ValueError("original native activity budget has expired")
+    elif deadline is not None and (
         type(deadline) not in (int, float) or not math.isfinite(deadline) or time.time() >= deadline
     ):
         raise ValueError("original native decision deadline has expired")

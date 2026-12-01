@@ -33,7 +33,7 @@ export function readAgentArtifactDownloads(value: unknown, expectedRunId?: strin
     const digest = asString(integrity.sha256), size = integrity.size_bytes
     if (integrity.sha256 !== undefined && !sha256Pattern.test(digest)) continue
     if (size !== undefined && (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0)) continue
-    files.set(uri, { run_id: runId, artifact_id: artifactId, uri,
+    files.set(`${runId}:${artifactId}`, { run_id: runId, artifact_id: artifactId, uri,
       artifact_type: row.artifact_type, name: asString(row.name).trim() || '报表.xlsx',
       ...(digest ? { metadata: { sha256: digest, ...(typeof size === 'number' ? { size_bytes: size } : {}) } } : {}) })
   }

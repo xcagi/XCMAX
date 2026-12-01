@@ -277,7 +277,14 @@ def test_scheduler_registers_contract_cron_jobs(monkeypatch) -> None:
         "load_employee_pack",
         lambda session, employee_id: {
             "manifest": json.loads(
-                (root / "FHD" / "mods" / "_employees" / employee_id / "manifest.json").read_text()
+                next(
+                    p
+                    for p in (
+                        root / "FHD" / "mods" / "_employees" / employee_id / "manifest.json",
+                        root / "FHD" / "mods_admin" / "_employees" / employee_id / "manifest.json",
+                    )
+                    if p.exists()
+                ).read_text()
             )
         },
     )

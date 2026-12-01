@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "仅打印动作不实际合并/关闭"
+        description: "只读核对，不写共享状态或执行合并"
         required: false
         default: "false"
         type: choice
@@ -51,11 +51,18 @@ jobs:
       - name: Install pinned GitHub adapter dependencies
         run: pip install -r scripts/ci/requirements-self-heal.txt
 
-      - name: Inventory yesterday's main PRs
+      - name: Refresh shared engineering state
         env:
           GH_TOKEN: ${{ github.token }}
           XCMAX_MAIN_MERGE_QUEUE: ${{ vars.XCMAX_MAIN_MERGE_QUEUE }}
-        run: python scripts/ci/para_pr_integration.py
+        run: |
+          ACTION="refresh --initialize"
+          if [[ "${{ github.event.inputs.dry_run }}" == "true" ]]; then
+            ACTION="snapshot"
+          fi
+          python -m scripts.ci.para_pr_integration $ACTION \
+            --output metrics/engineering-state-snapshot.json
+          python -c 'from scripts.ci.para_pr_integration import report_yesterday; report_yesterday()'
 
       - name: Process ai-self-heal PRs by SLA
         env:
@@ -83,17 +90,17 @@ jobs:
             --auto-merge-r0-hours 12 \
             --auto-merge-r1-hours 48 \
             --stale-r2-days 7 \
-            --close-r2-days 14 \
             --stale-r3-days 7 \
-            --close-r3-days 30 \
             $SCAN_REGULAR \
             $DRY_RUN_FLAG
 
-      - name: Commit stale log
+      - name: Preserve engineering and backlog evidence
         if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add metrics/ai-self-heal-stale.jsonl || true
-          git diff --staged --quiet || git commit -m "chore(self-heal): sla stale log $(date -u +%Y%m%d)"
-          git push || true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: engineering-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            FHD/metrics/engineering-state-snapshot.json
+            FHD/metrics/ai-self-heal-stale.jsonl
+          if-no-files-found: error
+          retention-days: 30

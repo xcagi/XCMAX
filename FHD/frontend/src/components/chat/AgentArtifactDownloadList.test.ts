@@ -82,7 +82,8 @@ describe('verified artifact delivery', () => {
     await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
     expect(request).toHaveBeenCalledExactlyOnceWith(file.uri)
     expect(save.mock.calls[0]?.[1]).toBe(file.name)
-    expect(wrapper.get('.agent-download-result').text()).toContain('已下载')
+    expect(wrapper.get('.agent-download-result').text()).toContain('已发起下载')
+    expect(wrapper.get('.agent-download-result').text()).not.toContain('系统「下载」目录')
   })
 
   it('uses a tool-provided custom download address', async () => {
@@ -93,6 +94,54 @@ describe('verified artifact delivery', () => {
     await wrapper.get('.agent-artifact-download').trigger('click')
     await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
     expect(request).toHaveBeenCalledExactlyOnceWith(custom.uri)
+  })
+
+  it('keeps an absolute same-origin custom address on the authenticated path', async () => {
+    const custom = {
+      ...file,
+      uri: new URL('/api/shipment/documents/42/download', window.location.href).href,
+    }
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl').mockResolvedValue(new Response(content))
+    const save = vi.spyOn(downloads, 'downloadBlob').mockImplementation(() => {})
+    const wrapper = mount(AgentArtifactDownloadList, { props: { files: [custom], scope: 'turn-1' } })
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(request).toHaveBeenCalledExactlyOnceWith(custom.uri)
+  })
+
+  it('opens a cross-origin download without sending site credentials or showing a save picker', async () => {
+    const external = { ...file, uri: 'https://files.example.test/result.txt' }
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl')
+    const picker = vi.fn()
+    Object.assign(window, { showSaveFilePicker: picker })
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const wrapper = mount(AgentArtifactDownloadList, { props: { files: [external], scope: 'turn-1' } })
+
+    await wrapper.get('.agent-artifact-download').trigger('click')
+    await flushPromises()
+
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      external.uri, '_blank', 'noopener,noreferrer',
+    )
+    expect(request).not.toHaveBeenCalled()
+    expect(picker).not.toHaveBeenCalled()
+    expect(wrapper.get('.agent-download-result').text()).toContain('已请求浏览器打开')
+  })
+
+  it('opens a cross-origin preview without fetching it through the authenticated client', async () => {
+    const external = { ...file, uri: 'https://files.example.test/result.txt' }
+    const request = vi.spyOn(agentRunsApi, 'downloadArtifactUrl')
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const wrapper = mount(AgentArtifactDownloadList, { props: { files: [external], scope: 'turn-1' } })
+
+    await wrapper.findAll('button').find(button => button.text() === '预览')!.trigger('click')
+    await flushPromises()
+
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      external.uri, '_blank', 'noopener,noreferrer',
+    )
+    expect(request).not.toHaveBeenCalled()
+    expect(wrapper.find('.agent-preview-mask').exists()).toBe(false)
   })
 
   it('previews only bytes matching the original receipt', async () => {
@@ -129,4 +178,28 @@ describe('verified artifact delivery', () => {
     await flushPromises()
     expect(wrapper.find('.agent-preview-text').exists()).toBe(false)
   })
+
+  it('keeps same-address artifacts from different producers as independent rows', () => {
+    const sharedUri = '/api/shared/results/report.txt'
+    const projected = readAgentArtifactDownloads([
+      { ...file, run_id: 'run-parent', artifact_id: 'parent-output', name: 'parent.txt', uri: sharedUri },
+      { ...file, run_id: 'run-child', artifact_id: 'child-output', name: 'child.txt', uri: sharedUri },
+    ])
+
+    expect(projected).toHaveLength(2)
+    expect(projected.map(item => [item.run_id, item.artifact_id])).toEqual([
+      ['run-parent', 'parent-output'],
+      ['run-child', 'child-output'],
+    ])
+
+    const wrapper = mount(AgentArtifactDownloadList, {
+      props: { files: projected, scope: 'turn-shared-uri' },
+    })
+    expect(wrapper.findAll('.agent-artifact-file')).toHaveLength(2)
+    expect(wrapper.findAll('.agent-artifact-name').map(node => node.text())).toEqual([
+      'parent.txt',
+      'child.txt',
+    ])
+  })
+
 })

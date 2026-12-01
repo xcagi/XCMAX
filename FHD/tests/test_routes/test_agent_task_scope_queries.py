@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from app.application.agent_orchestrator.run_models import AgentRun
+from app.application.agent_orchestrator.run_models import AgentArtifact, AgentRun
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.fastapi_routes.domains.agent import route_support, task_routes
 from app.infrastructure.auth.agent_principal import AgentPrincipal
@@ -38,6 +38,131 @@ def _run(run_id: str, *, user_id: str = "u1", mod_id: str = "") -> Any:
 
 def _principal(mod_id: str = "") -> Any:
     return SimpleNamespace(user_id="u1", tenant_id="t1", mod_authorization={"mod_id": mod_id})
+
+
+def _artifact_run(
+    run_id: str,
+    *,
+    user_id: str = "u1",
+    tenant_id: str = "t1",
+    artifacts: list[AgentArtifact] | None = None,
+    child_run_ids: list[str] | None = None,
+) -> AgentRun:
+    metadata: dict[str, Any] = {"runtime_context": {"tenant_id": tenant_id}}
+    if child_run_ids is not None:
+        metadata["xiaox_runtime"] = {
+            "calls": {
+                f"call-{index}": {"child_run_id": child_id}
+                for index, child_id in enumerate(child_run_ids)
+            }
+        }
+    return AgentRun(
+        run_id=run_id,
+        user_id=user_id,
+        message=run_id,
+        artifacts=list(artifacts or []),
+        metadata=metadata,
+    )
+
+
+def _artifact(artifact_id: str, uri: str) -> AgentArtifact:
+    return AgentArtifact(
+        artifact_id=artifact_id,
+        artifact_type="file",
+        name=f"{artifact_id}.txt",
+        uri=uri,
+    )
+
+
+def test_related_artifacts_merge_parent_and_child_with_authoritative_run_ids() -> None:
+    parent = _artifact_run(
+        "parent-run",
+        artifacts=[_artifact("shared", "/parent/shared")],
+        child_run_ids=["child-run"],
+    )
+    child = _artifact_run(
+        "child-run",
+        artifacts=[
+            _artifact("shared", "/child/shared"),
+            _artifact("child-only", "/child/only"),
+        ],
+    )
+    payload = parent.to_dict()
+
+    projected = task_routes._with_related_artifacts(_Orchestrator([parent, child]), parent, payload)
+
+    assert [
+        (artifact["run_id"], artifact["artifact_id"]) for artifact in projected["artifacts"]
+    ] == [
+        ("parent-run", "shared"),
+        ("child-run", "shared"),
+        ("child-run", "child-only"),
+    ]
+
+
+def test_related_artifacts_deduplicate_only_within_the_same_producer() -> None:
+    parent = _artifact_run(
+        "parent-run",
+        artifacts=[_artifact("same-id", "/parent")],
+        child_run_ids=["child-run", "child-run"],
+    )
+    child = _artifact_run(
+        "child-run",
+        artifacts=[
+            _artifact("same-id", "/child/first"),
+            _artifact("same-id", "/child/second"),
+        ],
+    )
+
+    projected = task_routes._with_related_artifacts(
+        _Orchestrator([parent, child]), parent, parent.to_dict()
+    )
+
+    assert [
+        (artifact["run_id"], artifact["artifact_id"], artifact["uri"])
+        for artifact in projected["artifacts"]
+    ] == [
+        ("parent-run", "same-id", "/parent"),
+        ("child-run", "same-id", "/child/first"),
+    ]
+
+
+def test_related_artifacts_exclude_cross_scope_children_and_keep_parent() -> None:
+    parent = _artifact_run(
+        "parent-run",
+        artifacts=[_artifact("parent", "/parent")],
+        child_run_ids=["other-user", "other-tenant"],
+    )
+    other_user = _artifact_run(
+        "other-user", user_id="u2", artifacts=[_artifact("private-user", "/private-user")]
+    )
+    other_tenant = _artifact_run(
+        "other-tenant",
+        tenant_id="t2",
+        artifacts=[_artifact("private-tenant", "/private-tenant")],
+    )
+
+    projected = task_routes._with_related_artifacts(
+        _Orchestrator([parent, other_user, other_tenant]), parent, parent.to_dict()
+    )
+
+    assert projected["artifacts"] == [
+        {
+            **parent.artifacts[0].to_dict(),
+            "run_id": "parent-run",
+        }
+    ]
+
+
+def test_non_xiaox_parent_artifact_keeps_projection_and_run_identity() -> None:
+    parent = _artifact_run("plain-run", artifacts=[_artifact("plain", "/plain")])
+
+    projected = task_routes._with_related_artifacts(
+        _Orchestrator([parent]), parent, parent.to_dict()
+    )
+
+    assert projected["artifacts"][0]["run_id"] == "plain-run"
+    assert projected["artifacts"][0]["artifact_id"] == "plain"
 
 
 def test_task_scope_uses_listed_runs_without_refetching() -> None:

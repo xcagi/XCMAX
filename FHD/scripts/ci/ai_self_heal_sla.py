@@ -1,4 +1,4 @@
-"""AI self-heal PR SLA 处理：auto-merge / stale 提醒 / 关闭。
+"""AI self-heal PR SLA 处理：受控 auto-merge / 积压提醒。
 
 扫描 open PR，覆盖三类来源：
 - label:ai-self-heal — ai-self-heal workflow 自动修复 PR
@@ -8,8 +8,7 @@
 按 risk:* 标签分流处理：
 - r0：≥ 12h（ai-self-heal）/ ≥ 12h（ai-generated）且二次守卫通过 → auto-merge
 - r1：≥ 48h 且二次守卫通过 → auto-merge
-- r2：≥ 7d stale 评论，≥ 14d 自动关闭（最终策略：维持人工合并，永不 auto-merge）
-- r3：≥ 7d stale 评论，≥ 30d 自动关闭（最终策略：维持人工合并，永不 auto-merge）
+- r2/r3：≥ 7d 积压提醒，维持人工合并；年龄不能授权关闭有效工作
 - 说明：r2/r3 人工合并是正式策略而非临时缺口；若要对子集全自动须另设白名单，不得默认放开
 
 二次守卫（r0/r1 auto-merge 前置）：
@@ -89,6 +88,7 @@ from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
 from scripts.ci.para_pr_integration import (
     QUEUE_VARIABLE,
     REPOSITORY,
+    REPOSITORY_ID,
     WINDOW_CLOSED,
     integration_queue,
     integration_window_open,
@@ -142,9 +142,10 @@ DISPATCH_REJECTED_REASONS = frozenset(
 # ai-self-heal / ai-generated 标签（用于区分普通 PR）
 AI_PR_LABELS = ("ai-self-heal", "ai-generated")
 
-# 最终策略：r2/r3 永不进入 auto-merge 分支（仅 stale→close / 人工）
+# 最终策略：r2/r3 永不进入 auto-merge 分支；积压提醒不授予关闭权限。
 MANUAL_MERGE_RISK_LEVELS = frozenset({"r2", "r3"})
 AUTO_MERGE_RISK_LEVELS = frozenset({"r0", "r1"})
+LEGACY_REPOSITORY = "42433422/XCMAX"
 MERGEABILITY_POLL_ATTEMPTS = max(
     1,
     int(os.environ.get("MERGEABILITY_POLL_ATTEMPTS", "6")),
@@ -229,6 +230,27 @@ class GitHubClient:
             if workflow_dispatch_token
             else None
         )
+
+    def verify_managed_repository(self) -> tuple[bool, str]:
+        """Names select restrictions; only GitHub's stable ID proves a transfer."""
+        if not _is_managed_repository(self.repo):
+            return True, "not_managed_repository"
+        try:
+            response = self.client.get(f"{GITHUB_API}/repos/{self.repo}")
+            if response.status_code != 200:
+                return False, f"repository_identity_unavailable:http_{response.status_code}"
+            metadata = response.json()
+            if (
+                not isinstance(metadata, dict)
+                or type(metadata.get("id")) is not int
+                or metadata["id"] != REPOSITORY_ID
+                or str(metadata.get("full_name", "")).casefold() != REPOSITORY.casefold()
+            ):
+                return False, "repository_identity_mismatch"
+        except RECOVERABLE_ERRORS as exc:
+            return False, f"repository_identity_unavailable:{type(exc).__name__}"
+        self.repo = REPOSITORY
+        return True, "ok"
 
     def _pages(
         self,
@@ -431,7 +453,14 @@ class GitHubClient:
             x for x in pr.labels if x.startswith("risk:")
         ):
             return False, "risk_changed"
-        return _merge_veto(fresh)
+        allowed, reason = _merge_veto(fresh)
+        if not allowed:
+            return False, reason
+        if _is_managed_repository(self.repo):
+            from scripts.ci.para_pr_integration import check_integration_lease
+
+            return check_integration_lease(pr.number, pr.head_sha)
+        return True, "ok"
 
     def get_pr_mergeability(self, pr_number: int) -> tuple[bool | None, str]:
         """查询 PR 是否可合并。
@@ -478,6 +507,14 @@ class GitHubClient:
         """
         if self.branch_update_client is None:
             return False, "branch_update_token_missing"
+        if not _valid_sha(expected_head_sha):
+            return False, "invalid_head_sha"
+        if _is_managed_repository(self.repo):
+            from scripts.ci.para_pr_integration import check_integration_lease
+
+            leased, reason = check_integration_lease(pr_number, expected_head_sha)
+            if not leased:
+                return False, reason
         url = f"{GITHUB_API}/repos/{self.repo}/pulls/{pr_number}/update-branch"
         resp = self.branch_update_client.put(url, json={"expected_head_sha": expected_head_sha})
         if resp.status_code == 202:
@@ -505,11 +542,22 @@ class GitHubClient:
 
         reason 取值：ok / conflict / permission / http_<code>:<message>
         """
-        url = f"{GITHUB_API}/repos/{self.repo}/pulls/{pr_number}/merge"
         if not _valid_sha(expected_head_sha):
             return False, "invalid_head_sha", ""
-        if self.repo.casefold() == REPOSITORY.casefold() and not integration_window_open():
-            return False, WINDOW_CLOSED, ""
+        if _is_managed_repository(self.repo):
+            if not integration_window_open():
+                return False, WINDOW_CLOSED, ""
+            verified, reason = self.verify_managed_repository()
+            if not verified:
+                return False, reason, ""
+            from scripts.ci.para_pr_integration import check_integration_lease
+
+            leased, reason = check_integration_lease(pr_number, expected_head_sha)
+            if not leased:
+                return False, reason, ""
+            if not integration_window_open():
+                return False, WINDOW_CLOSED, ""
+        url = f"{GITHUB_API}/repos/{self.repo}/pulls/{pr_number}/merge"
         resp = self.client.put(url, json={"merge_method": method, "sha": expected_head_sha})
         if resp.status_code == 200:
             try:
@@ -651,7 +699,7 @@ class GitHubClient:
         if response.status_code == 404:
             response = self.client.post(url, json={"name": DELIVERY_LABEL, "color": "fbca04"})
         response.raise_for_status()
-        if not self.add_labels(pr.number, [DELIVERY_LABEL]):
+        if DELIVERY_LABEL not in pr.labels and not self.add_labels(pr.number, [DELIVERY_LABEL]):
             raise ValueError("delivery_label_not_persisted")
         if "comment_id" not in state:
             response = self.client.post(
@@ -890,31 +938,22 @@ class GitHubClient:
             )
 
     def has_issue_comment_containing(self, pr_number: int, needle: str) -> bool:
-        """是否已有包含 needle 的 issue/PR 评论（用于合并失败评论去重）。"""
+        """Find a notice in the complete comment inventory; failed reads raise."""
         if not needle:
             return False
-        url = f"{GITHUB_API}/repos/{self.repo}/issues/{pr_number}/comments"
-        page = 1
-        while page <= 5:
-            resp = self.client.get(url, params={"per_page": 100, "page": page})
-            if resp.status_code != 200:
-                return False
-            items = resp.json() or []
-            if not items:
-                break
-            for item in items:
-                body = str(item.get("body") or "")
-                if needle in body:
-                    return True
-            if len(items) < 100:
-                break
-            page += 1
-        return False
+        return any(
+            needle in str(item.get("body") or "")
+            for item in self._pages(f"issues/{pr_number}/comments")
+        )
 
     def close_pr(self, pr_number: int) -> bool:
-        url = f"{GITHUB_API}/repos/{self.repo}/pulls/{pr_number}"
-        resp = self.client.patch(url, json={"state": "closed"})
-        return resp.status_code == 200
+        """Retired compatibility entry: a number alone cannot prove safe closure."""
+        print(
+            f"[closure] BLOCKED PR #{pr_number}: unverified closure API retired; "
+            "independent integration and mainline evidence required",
+            file=sys.stderr,
+        )
+        return False
 
     def comment(self, pr_number: int, body: str) -> bool:
         url = f"{GITHUB_API}/repos/{self.repo}/issues/{pr_number}/comments"
@@ -930,6 +969,10 @@ class GitHubClient:
         url = f"{GITHUB_API}/repos/{self.repo}/issues/{pr_number}/labels/{label}"
         resp = self.client.delete(url)
         return resp.status_code in (200, 204, 404)
+
+
+def _is_managed_repository(repo: str) -> bool:
+    return repo.casefold() in {REPOSITORY.casefold(), LEGACY_REPOSITORY.casefold()}
 
 
 def _valid_sha(value: Any) -> bool:
@@ -1026,10 +1069,13 @@ def _try_auto_merge(
     返回 auto_merged / branch_updated / post_merge_dispatch_failed /
     merge_failed / skipped。
     """
-    scheduled = client.repo.casefold() == REPOSITORY.casefold()
+    scheduled = _is_managed_repository(client.repo)
     if scheduled and not integration_window_open():
         return WINDOW_CLOSED
     if scheduled:
+        verified, reason = client.verify_managed_repository()
+        if not verified:
+            return reason
         reviews_ok, reason = client.check_integration_reviews(pr)
         if not reviews_ok:
             return reason
@@ -1432,7 +1478,7 @@ def process_pr(
     dry_run: bool = False,
     allow_auto_merge: bool = True,
 ) -> str:
-    """按 SLA 处理单个 PR，返回动作（auto_merged / stale_warned / closed / skipped）。"""
+    """Age permits a reminder only; legacy close-day arguments grant no authority."""
     now = time.time()
     age_hours = (now - pr.created_at) / 3600
     age_days = age_hours / 24
@@ -1483,7 +1529,7 @@ def process_pr(
                 client.comment(
                     pr.number,
                     f"⚠️ 二次守卫未通过（`{reason}`），自动升级为 `risk:r2`，"
-                    f"转 stale→close 流程（7d 提醒 / 14d 关闭）。",
+                    "保持开放，等待评审和有集成证据的后续处理。",
                 )
                 _append_stale(
                     {
@@ -1515,44 +1561,47 @@ def process_pr(
         print(f"  skip: unknown risk={risk!r}（非 r0/r1/r2/r3）")
         return "skipped"
     stale_threshold = r2_stale_days if risk == "r2" else r3_stale_days
-    close_threshold = r2_close_days if risk == "r2" else r3_close_days
-
-    if age_days >= close_threshold:
-        print(f"  超 {close_threshold}d，自动关闭")
-        if not dry_run:
-            client.comment(
-                pr.number,
-                f"🔒 自动关闭：{close_threshold} 天未人工 review（risk:{risk}）。"
-                f"指纹已记录，如需重新触发请推送新提交。",
-            )
-            client.close_pr(pr.number)
-            _append_stale(
-                {
-                    "pr": pr.number,
-                    "kind": pr.kind,
-                    "risk": risk,
-                    "action": f"closed_{close_threshold}d",
-                }
-            )
-        return "closed"
-
     if age_days >= stale_threshold:
         print(f"  超 {stale_threshold}d，发 stale 提醒")
-        if not dry_run:
-            client.comment(
-                pr.number,
-                f"⏰ 该 PR 已 stale {int(age_days)} 天（risk:{risk}），"
-                f"将于 {close_threshold} 天后自动关闭，请尽快 review。",
-            )
-            _append_stale(
-                {
-                    "pr": pr.number,
-                    "kind": pr.kind,
-                    "risk": risk,
-                    "action": f"stale_warned_{stale_threshold}d",
-                }
-            )
-        return "stale_warned"
+        if dry_run:
+            return "stale_warning_dry"
+        marker = f"<!-- ai-self-heal-sla:stale:{risk}:head={pr.head_sha} -->"
+        action = "stale_warning_failed"
+        try:
+            if (
+                not isinstance(pr.head_sha, str)
+                or len(pr.head_sha) != 40
+                or any(char not in "0123456789abcdef" for char in pr.head_sha)
+            ):
+                raise ValueError("stale reminder requires an exact HEAD")
+            already = client.has_issue_comment_containing(pr.number, marker)
+            if already is True:
+                action = "stale_already_warned"
+            elif already is False:
+                posted = client.comment(
+                    pr.number,
+                    f"{marker}\n"
+                    f"⏰ 该 PR 已积压 {int(age_days)} 天（risk:{risk}），请核对施工责任及集成阻塞。"
+                    "有效工作保持开放；关闭须另行核验最新改动、集成提交和主线复验等证据。",
+                )
+                if posted is True:
+                    action = "stale_warned"
+            else:
+                raise ValueError("stale reminder lookup returned an unknown result")
+        except RECOVERABLE_ERRORS as exc:
+            print(f"  stale reminder blocked: {exc}", file=sys.stderr)
+        _append_stale(
+            {
+                "pr": pr.number,
+                "head_sha": pr.head_sha,
+                "kind": pr.kind,
+                "risk": risk,
+                "action": f"stale_warned_{stale_threshold}d"
+                if action == "stale_warned"
+                else action,
+            }
+        )
+        return action
 
     print(f"  skip: 未达 stale 阈值 ({age_days:.1f}d < {stale_threshold}d)")
     return "skipped"
@@ -1569,9 +1618,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--auto-merge-r0-hours", type=int, default=12)
     parser.add_argument("--auto-merge-r1-hours", type=int, default=48)
     parser.add_argument("--stale-r2-days", type=int, default=7)
-    parser.add_argument("--close-r2-days", type=int, default=14)
+    parser.add_argument(
+        "--close-r2-days", type=int, default=14, help="仅兼容旧调用；不按年龄关闭 PR"
+    )
     parser.add_argument("--stale-r3-days", type=int, default=7)
-    parser.add_argument("--close-r3-days", type=int, default=30)
+    parser.add_argument(
+        "--close-r3-days", type=int, default=30, help="仅兼容旧调用；不按年龄关闭 PR"
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--scan-regular-prs",
@@ -1596,6 +1649,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     client = GitHubClient(args.repo, token)
+    scheduled = _is_managed_repository(args.repo)
+    if scheduled:
+        verified, reason = client.verify_managed_repository()
+        if not verified:
+            print(f"[error] BLOCKED: {reason}", file=sys.stderr)
+            return 1
     errors = 0
     # Closed PRs remain discoverable. Recovery runs even when ordinary PR scanning
     # is disabled, and never depends on a runner-local metrics commit surviving.
@@ -1617,7 +1676,6 @@ def main(argv: list[str] | None = None) -> int:
         # Do not merge more PRs while the durable recovery index is unreadable.
         return 1
 
-    scheduled = args.repo.casefold() == REPOSITORY.casefold()
     try:
         ordered = integration_queue(os.environ.get(QUEUE_VARIABLE, "")) if scheduled else {}
     except ValueError as exc:
@@ -1654,7 +1712,6 @@ def main(argv: list[str] | None = None) -> int:
         "post_merge_dispatch_failed": 0,
         "upgraded": 0,
         "stale_warned": 0,
-        "closed": 0,
         "skipped": 0,
     }
     for pr in prs:
@@ -1663,6 +1720,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             action = handle_ai(pr, allow_auto_merge=not scheduled)
             stats[action] = stats.get(action, 0) + 1
+            errors += action == "stale_warning_failed"
         except BOUNDARY_ERRORS as e:
             errors += 1
             print(f"[error] PR #{pr.number} 处理失败: {e}", file=sys.stderr)

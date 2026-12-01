@@ -1,6 +1,6 @@
 <template>
   <div v-if="files.length" class="agent-artifact-downloads" aria-label="任务文件">
-    <div v-for="file in files" :key="file.uri" class="agent-artifact-file">
+    <div v-for="file in files" :key="artifactIdentity(file)" class="agent-artifact-file">
       <FileTypeIcon :name="file.name" :size="16" />
       <span class="agent-artifact-name" :title="file.name">{{ file.name }}</span>
       <button
@@ -8,13 +8,13 @@
         class="btn btn-secondary btn-sm"
         :disabled="Boolean(busyId)"
         @click.stop="preview(file)"
-      >{{ previewId === file.uri ? '预览中…' : '预览' }}</button>
+      >{{ previewId === artifactIdentity(file) ? '预览中…' : '预览' }}</button>
       <button
         type="button"
         class="btn btn-primary btn-sm agent-artifact-download"
         :disabled="Boolean(busyId)"
         @click.stop="download(file)"
-      >{{ downloadId === file.uri ? '下载中…' : '下载' }}</button>
+      >{{ downloadId === artifactIdentity(file) ? '下载中…' : '下载' }}</button>
     </div>
     <p v-if="downloadError" role="alert">{{ downloadError }}</p>
     <p v-if="downloadMessage" class="agent-download-result" role="status" aria-live="polite">{{ downloadMessage }}</p>
@@ -89,6 +89,10 @@ const activeSheet = ref(0)
 const activeRows = computed(() => previewSheets.value[activeSheet.value]?.rows || [])
 let downloadEpoch = 0
 
+function artifactIdentity(file: AgentArtifactDownload): string {
+  return `${file.run_id}:${file.artifact_id}`
+}
+
 function retire(): void {
   downloadEpoch++
   busyId.value = ''
@@ -104,10 +108,19 @@ function retire(): void {
   activeSheet.value = 0
 }
 
-const scopeKey = () => JSON.stringify([props.scope, props.files.map(file => [file.uri, file.metadata]),
+const scopeKey = () => JSON.stringify([props.scope, props.files.map(file => [file.run_id, file.artifact_id, file.uri, file.metadata]),
   getAuthSessionEpoch(), productReadScopeKey(readActiveModIdFromStorage())])
 watch(scopeKey, retire, { flush: 'sync' })
 onBeforeUnmount(retire)
+
+function externalArtifactUrl(uri: string): string | null {
+  try {
+    const url = new URL(uri, window.location.href)
+    return /^https?:$/.test(url.protocol) && url.origin !== window.location.origin ? url.href : null
+  } catch {
+    return null
+  }
+}
 
 async function fetchBlob(file: AgentArtifactDownload): Promise<Blob> {
   const canonical = `/api/agent/runs/${file.run_id}/artifacts/${file.artifact_id}`
@@ -138,11 +151,19 @@ async function download(file: AgentArtifactDownload): Promise<void> {
   const requestedScope = scopeKey()
   const epoch = ++downloadEpoch
   const isCurrent = () => epoch === downloadEpoch && requestedScope === scopeKey()
-  busyId.value = file.uri
-  downloadId.value = file.uri
+  busyId.value = artifactIdentity(file)
+  downloadId.value = artifactIdentity(file)
   downloadError.value = ''
   downloadMessage.value = ''
   try {
+    const externalUrl = externalArtifactUrl(file.uri)
+    if (externalUrl) {
+      window.open(externalUrl, '_blank', 'noopener,noreferrer')
+      if (isCurrent()) {
+        downloadMessage.value = `已请求浏览器打开 ${file.name}，请查看浏览器下载记录。`
+      }
+      return
+    }
     // Ask for the destination first: the native save dialog needs this click's
     // user activation, which a slow network request can consume.
     let handle: SaveFileHandle | null = null
@@ -169,7 +190,7 @@ async function download(file: AgentArtifactDownload): Promise<void> {
       downloadMessage.value = `已保存到「${handle.name}」。`
     } else {
       downloadBlob(blob, file.name)
-      downloadMessage.value = `已下载 ${file.name}，保存在系统「下载」目录。`
+      downloadMessage.value = `已发起下载，请查看浏览器下载记录。`
     }
   } catch (error) {
     if (isCurrent()) downloadError.value = error instanceof ArtifactDownloadIntegrityError ? error.message : '下载失败，请重试。'
@@ -191,8 +212,25 @@ async function preview(file: AgentArtifactDownload): Promise<void> {
   const requestedScope = scopeKey()
   const epoch = ++downloadEpoch
   const isCurrent = () => epoch === downloadEpoch && requestedScope === scopeKey()
-  busyId.value = file.uri
-  previewId.value = file.uri
+  busyId.value = artifactIdentity(file)
+  previewId.value = artifactIdentity(file)
+  downloadError.value = ''
+  downloadMessage.value = ''
+  const externalUrl = externalArtifactUrl(file.uri)
+  if (externalUrl) {
+    try {
+      window.open(externalUrl, '_blank', 'noopener,noreferrer')
+      if (isCurrent()) downloadMessage.value = `已请求浏览器打开 ${file.name}。`
+    } catch {
+      if (isCurrent()) downloadError.value = '无法打开外部文件地址，请重试。'
+    } finally {
+      if (epoch === downloadEpoch) {
+        busyId.value = ''
+        previewId.value = ''
+      }
+    }
+    return
+  }
   previewFile.value = file
   previewName.value = file.name
   previewVisible.value = true

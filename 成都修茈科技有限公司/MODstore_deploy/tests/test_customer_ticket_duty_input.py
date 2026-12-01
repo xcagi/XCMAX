@@ -9,10 +9,18 @@ from modstore_server.duty_workforce_contracts import duty_event_execution_input
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods" / "_employees"
+ADMIN_EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods_admin" / "_employees"
 
 
 def _load(employee_id: str, module_name: str):
-    path = EMPLOYEE_ROOT / employee_id / "backend" / "employees" / f"{module_name}.py"
+    path = next(
+        (
+            root / employee_id / "backend" / "employees" / f"{module_name}.py"
+            for root in (EMPLOYEE_ROOT, ADMIN_EMPLOYEE_ROOT)
+            if (root / employee_id).is_dir()
+        ),
+        EMPLOYEE_ROOT / employee_id / "backend" / "employees" / f"{module_name}.py",
+    )
     spec = importlib.util.spec_from_file_location(f"test_{module_name}_incident", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
