@@ -1,5 +1,5 @@
 {
-  "lines": 2892595,
+  "lines": 2889168,
   "updated": "2026-12-01",
-  "note": "chore: sync origin/main (#3905, #3906) into #3850"
+  "note": "PR #3850 移除 type: ignore 并在测试中屏蔽 sys.modules ortools"
 }
