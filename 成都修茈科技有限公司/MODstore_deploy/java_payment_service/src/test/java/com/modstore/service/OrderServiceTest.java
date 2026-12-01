@@ -225,6 +225,7 @@ class OrderServiceTest {
             plan.setPrice(new BigDecimal("3000.00"));
             plan.setActive(true);
             when(planTemplateRepository.findById(plan.getId())).thenReturn(Optional.of(plan));
+            when(entitlementService.quoteMembership(user, plan)).thenReturn(null);
             Map<String, Object> resolved = orderService.resolveCheckoutFields(
                     Map.of("plan_id", plan.getId(), "total_amount", "0.01"), user);
             assertThat((BigDecimal) resolved.get("total_amount")).isEqualByComparingTo("3000.00");
@@ -263,6 +264,7 @@ class OrderServiceTest {
             plan.setPrice(new BigDecimal("199.00"));
             plan.setActive(true);
             when(planTemplateRepository.findById("pro")).thenReturn(Optional.of(plan));
+            when(entitlementService.quoteMembership(user, plan)).thenReturn(null);
 
             Map<String, Object> req = Map.of("plan_id", "pro", "wallet_recharge", false);
             Map<String, Object> resolved = orderService.resolveCheckoutFields(req, user);

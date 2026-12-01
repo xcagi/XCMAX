@@ -268,6 +268,19 @@ jobs:
           report = ET.parse("elt-postgres-results.xml")
           assert len(report.findall(".//testcase")) >= 37 and not report.findall(".//skipped"), "ELT PostgreSQL transactions must execute"
           PY
+      - name: Verify preserved SQLite migration on the disposable PostgreSQL service
+        working-directory: FHD
+        run: |
+          test -n "$XCAGI_TEST_AGENT_POSTGRES_URL"
+          uv run --no-sync pytest tests/test_scripts/test_migrate_sqlite_to_postgres.py::TestPostgresMigration \
+            -q -o addopts= --junitxml=legacy-data-migration-postgres-results.xml
+          uv run --no-sync python - <<'PY'
+          import xml.etree.ElementTree as ET
+          report = ET.parse("legacy-data-migration-postgres-results.xml")
+          assert len(report.findall(".//testcase")) >= 3, "migration PostgreSQL scenarios must execute"
+          assert not report.findall(".//skipped"), "migration PostgreSQL checks must not skip"
+          assert not report.findall(".//failure") and not report.findall(".//error")
+          PY
       - name: Verify backup snapshot counts on the disposable PostgreSQL service
         working-directory: FHD
         env:
@@ -292,6 +305,7 @@ jobs:
             FHD/purchase-return-postgres-results.xml
             FHD/payment-p0-results.xml
             FHD/postgres-backup-snapshot-results.xml
+            FHD/legacy-data-migration-postgres-results.xml
             FHD/postgres-control-evidence/
           include-hidden-files: true
           if-no-files-found: warn
@@ -1832,7 +1846,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           # Import the real desktop package without installing unrelated audio/ML services.
-          $nativePackages = 'aiohappyeyeballs,aiohttp,aiosignal,attrs,frozenlist,multidict,propcache,yarl,pytest,pytest-asyncio,pygments,sqlalchemy,annotated-doc,annotated-types,anyio,click,cryptography,fastapi,httpx,idna,orjson,pydantic,pydantic-core,python-dotenv,python-multipart,redis,setuptools,sniffio,starlette,typing-inspection,typing-extensions,zstandard'
+          $nativePackages = 'aiohappyeyeballs,aiohttp,aiosignal,attrs,filelock,frozenlist,multidict,propcache,yarl,pytest,pytest-asyncio,pygments,sqlalchemy,annotated-doc,annotated-types,anyio,click,cryptography,fastapi,httpx,idna,orjson,pydantic,pydantic-core,python-dotenv,python-multipart,redis,setuptools,sniffio,starlette,typing-inspection,typing-extensions,zstandard'
           $nativeRequirements = python -c "import sys,tomllib; p=tomllib.load(open('uv.lock','rb')); names=sys.argv[1].split(','); v={n:[x['version'] for x in p['package'] if x['name'].lower().replace('_','-')==n] for n in names}; assert all(len(x)==1 for x in v.values()); print(' '.join(n+'=='+v[n][0] for n in names))" $nativePackages
           if ($LASTEXITCODE -ne 0) { throw 'Locked native test dependencies unavailable' }
           python -m pip install --disable-pip-version-check ($nativeRequirements -split ' ')

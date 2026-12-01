@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import or_
 
 from modstore_server import payment_orders as _po
 from modstore_server.api.auth_deps import require_user
@@ -69,6 +70,8 @@ def patch_auto_renew(
         )
         if not plan:
             raise HTTPException(404, "当前账号没有激活的套餐")
+        if body.auto_renew and plan.membership_contract_json:
+            raise HTTPException(409, "当前会员合同仅支持显式下单续期，尚未批准自动扣款")
         plan.auto_renew = body.auto_renew
         if body.auto_renew:
             plan.renewal_fail_reason = ""
@@ -99,6 +102,10 @@ def renew_expiring_plans() -> dict:
             .filter(
                 UserPlan.is_active == True,  # noqa: E712
                 UserPlan.auto_renew == True,  # noqa: E712
+                or_(
+                    UserPlan.membership_contract_json.is_(None),
+                    UserPlan.membership_contract_json == "",
+                ),
                 UserPlan.expires_at != None,  # noqa: E711
                 UserPlan.expires_at >= now,
                 UserPlan.expires_at <= window_end,
@@ -125,6 +132,8 @@ def renew_expiring_plans() -> dict:
 
 def _renew_one(session, user_plan: UserPlan, now: datetime) -> None:
     """对单个 UserPlan 执行续费，含余额校验、扣款、写 Transaction 和 payment_orders。"""
+    if user_plan.membership_contract_json:
+        raise ValueError("versioned membership requires explicit checkout renewal")
     plan_tmpl = session.query(PlanTemplate).filter(PlanTemplate.id == user_plan.plan_id).first()
     if not plan_tmpl or not plan_tmpl.is_active:
         logger.info("套餐模板不存在或已下架，跳过续费 plan_id=%s", user_plan.plan_id)

@@ -518,3 +518,140 @@ def test_workspace_preferences_use_host_db_even_with_an_active_mod(monkeypatch):
         assert get_request_active_mod_id() == "customer-mod-a"
     finally:
         reset_request_active_mod_id(token)
+
+
+def test_life_identity_is_atomic_and_survives_upgrade_and_real_backup(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app import db as host_db
+    from app.application.tenant_workspace_prefs import workspace_life_identity
+    from app.db.db_base import Base
+    from app.db.models import UserPreference
+    from app.db.models.tenant import Tenant
+    from app.db.models.user import User
+    from app.desktop_runtime.desktop_runtime_paths import ensure_desktop_dirs
+    from app.desktop_runtime.migrate import backup_database
+    from app.domain.identity import LIFE_IDENTITY_KEY
+
+    dirs = ensure_desktop_dirs(tmp_path / "original-host")
+    engine = create_engine(f"sqlite:///{dirs['data'] / 'xcagi.db'}", connect_args={"timeout": 10})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(host_db, "HostSessionLocal", factory)
+    with factory.begin() as db:
+        db.add(User(id=10, username="first-name", password="unused", tier="personal"))
+    barrier = Barrier(4)
+
+    def read():
+        barrier.wait(timeout=10)
+        return workspace_life_identity(10)
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            identities = list(pool.map(lambda _: read(), range(4)))
+        original = identities[0]
+        assert all(item == original for item in identities)
+        assert original["tenant_id"] is None and original["identity_version"] == 1
+        with factory.begin() as db:
+            owner = db.get(User, 10)
+            owner.username, owner.tier, owner.tenant_id = "renamed", "enterprise", 71
+            db.add(Tenant(id=71, code="restored-enterprise", owner_user_id=10))
+            db.add(User(id=11, username="member", password="unused", tenant_id=71, created_by=10))
+        upgraded = workspace_life_identity(10)
+        assert upgraded["life_id"] == original["life_id"]
+        assert upgraded["created_at"] == original["created_at"]
+        assert upgraded["identity_version"] == 2 and upgraded["tenant_id"] == 71
+        assert workspace_life_identity(11) == upgraded
+        with factory() as db:
+            rows = db.scalars(
+                select(UserPreference).where(UserPreference.preference_key == LIFE_IDENTITY_KEY)
+            ).all()
+            assert len(rows) == 1
+        backup = backup_database(dirs["root"], version="identity-contract-test")
+        assert backup is not None
+    finally:
+        engine.dispose()
+
+    # Open the real production hot backup as a separate host, without regenerating IDs.
+    restored = create_engine(f"sqlite:///{backup}")
+    monkeypatch.setattr(host_db, "HostSessionLocal", sessionmaker(bind=restored))
+    try:
+        assert workspace_life_identity(10) == upgraded
+        assert workspace_life_identity(11) == upgraded
+    finally:
+        restored.dispose()
+
+
+def test_life_identity_reserved_store_and_scope_cannot_be_replaced(tmp_path, monkeypatch):
+    import pytest
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app import db as host_db
+    from app.application.tenant_workspace_prefs import workspace_life_identity
+    from app.db.db_base import Base
+    from app.db.models import UserPreference
+    from app.db.models.tenant import Tenant
+    from app.db.models.user import User
+    from app.domain.identity import LIFE_IDENTITY_KEY, LIFE_IDENTITY_OWNER_PREFIX
+    from app.domain.shared_services.user_preference_service import UserPreferenceService
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'identity.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(host_db, "HostSessionLocal", factory)
+    with factory.begin() as db:
+        db.add(User(id=1, username="owner", password="unused", tenant_id=3, tier="enterprise"))
+        db.flush()
+        db.add_all(
+            [
+                User(id=2, username="member", password="unused", tenant_id=3, created_by=1),
+                Tenant(id=3, code="a", owner_user_id=1),
+            ]
+        )
+    try:
+        before = workspace_life_identity(1)
+        service = UserPreferenceService()
+        key = f"{LIFE_IDENTITY_OWNER_PREFIX}1"
+        for operation in (
+            lambda: service.set_preference(key, LIFE_IDENTITY_KEY, "{}"),
+            lambda: service.delete_preference(key, LIFE_IDENTITY_KEY),
+            lambda: service.mutate_preference(key, LIFE_IDENTITY_KEY, lambda _: "{}"),
+        ):
+            with pytest.raises(ValueError, match="life_identity_is_not_a_user_preference"):
+                operation()
+        assert workspace_life_identity(1) == before
+        with factory.begin() as db:
+            db.get(User, 2).is_active = False
+        with pytest.raises(ValueError, match="life_actor_unavailable"):
+            workspace_life_identity(2)
+        with factory.begin() as db:
+            db.get(User, 2).is_active = True
+            db.get(Tenant, 3).owner_user_id = 2
+        with pytest.raises(ValueError, match="life_enterprise_owner_changed"):
+            workspace_life_identity(2)
+        with factory.begin() as db:
+            db.get(Tenant, 3).owner_user_id = 1
+        with factory.begin() as db:
+            db.get(User, 1).tenant_id = 4
+            db.add(Tenant(id=4, code="b", owner_user_id=1))
+        with pytest.raises(ValueError, match="life_identity_scope_conflict"):
+            workspace_life_identity(1)
+        with factory() as db:
+            stored = db.scalar(select(UserPreference).where(UserPreference.user_id == key))
+            assert json.loads(stored.preference_value) == before
+        with factory.begin() as db:
+            db.get(User, 1).tenant_id = 3
+            row = db.scalar(select(UserPreference).where(UserPreference.user_id == key))
+            row.preference_value = "corrupt-identity"
+        with pytest.raises(ValueError):
+            workspace_life_identity(1)
+        with factory() as db:
+            stored = db.scalar(select(UserPreference).where(UserPreference.user_id == key))
+            assert stored.preference_value == "corrupt-identity"
+    finally:
+        engine.dispose()

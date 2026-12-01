@@ -48,6 +48,30 @@ def _execute_job_task(
     from app.application.employee_runtime.scheduler_canonical import submit_occurrence
 
     context = dict(runtime_context or {})
+    if source != "manual":
+        from app.application.tenant_workspace_prefs import workspace_life_identity
+
+        try:
+            # A clock trigger is not an autonomy level. Legacy env/manifest jobs
+            # have no actor binding; never execute them as user 0 or borrow an
+            # identity from input_data. Account-scoped scheduled work retains the
+            # executor's existing RBAC/approval contract.
+            identity = workspace_life_identity(user_id)
+            if identity is None or identity["tenant_id"] is None:
+                raise ValueError("scheduled_enterprise_actor_missing")
+        except RECOVERABLE_ERRORS as exc:
+            error = f"定时任务的原账号无法核验，任务尚未开始：{exc}"
+            return (
+                False,
+                {
+                    "success": False,
+                    "error_code": "scheduled_actor_unavailable",
+                    "error": error,
+                    "retryable": False,
+                    "execution": {"outcome": "not_executed", "committed": False},
+                },
+                error,
+            )
     if str(context.get("user_id") or "") != str(user_id) or not context.get("tenant_id"):
         error = "定时任务缺少可信账号与租户绑定，任务尚未执行"
         return (
@@ -63,6 +87,7 @@ def _execute_job_task(
             error,
         )
     try:
+<<<<<<< HEAD
         if workspace_root:
             if context.get("workspace_root") not in {None, "", workspace_root}:
                 raise UnifiedTaskConflictError("定时任务的工作区与可信绑定不一致")
@@ -155,7 +180,9 @@ def _apply_job_outcome(
         job.failure_count += 1
         job.last_error = error or "employee task failed"
         _facade()._last_error = job.last_error
-        if _facade()._is_non_retryable_configuration_error(job.last_error):
+        if (result or {}).get("error_code") == "scheduled_actor_unavailable" or (
+            _facade()._is_non_retryable_configuration_error(job.last_error)
+        ):
             job.last_status = "blocked_config"
             job.retry_count = 0
             job.next_retry_at = None

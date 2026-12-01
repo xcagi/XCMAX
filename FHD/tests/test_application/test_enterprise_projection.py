@@ -284,6 +284,71 @@ def test_scoped_event_invalidates_without_trusting_payload_and_dedupes(world):
         assert db.scalar(select(EnterpriseEventCursor)).generation == 1
 
 
+def test_shared_business_event_expires_mod_views_without_crossing_tenant_or_replaying(world):
+    service, sessions, clock, _ = world
+
+    def observe(mod_id="", *, tenant_id=11, actor_id="1", entity_id="101"):
+        token = set_request_active_mod_id(mod_id)
+        try:
+            with tenant_scope(tenant_id):
+                return service.get(
+                    "order", entity_id, tenant_id=tenant_id, actor_id=actor_id, mod_id=mod_id
+                )
+        finally:
+            reset_request_active_mod_id(token)
+
+    snapshots = {mod: observe(mod) for mod in ("", "sales", "inventory")}
+    foreign = observe("sales", tenant_id=22, actor_id="2", entity_id="102")
+    with sessions.begin() as db:
+        db.get(SalesOrderItem, 401).delivered_quantity = 8
+    payload = {
+        "tenant_id": 11,
+        "mod_id": "sales",
+        "entity_type": "order",
+        "entity_id": "101",
+        "source_table": "sales_orders",
+        "state": {"paid_amount": 999999},
+    }
+    event = NeuroEvent(
+        "enterprise.entity_changed",
+        payload,
+        metadata=EventMetadata(event_id="shared-order", timestamp=clock[0]),
+        preserve_queue_identity=True,
+    )
+    assert consume_entity_event(event, service=service)
+    assert not consume_entity_event(event, service=service)
+    clock[0] += 1
+    for mod, before in snapshots.items():
+        actual = observe(mod)
+        assert actual["retrieved_from"] == "authority"
+        assert actual["source_version"] != before["source_version"]
+        assert actual["last_event_id"] == "shared-order"
+        assert Decimal(actual["state"]["remaining_quantity"]) == 2
+        assert actual["state"]["paid_amount"] != "999999"
+    untouched = observe("sales", tenant_id=22, actor_id="2", entity_id="102")
+    assert untouched["retrieved_from"] == "projection"
+    assert untouched["source_version"] == foreign["source_version"]
+    assert untouched["last_event_id"] is None
+    with sessions() as db:
+        own = list(
+            db.scalars(
+                select(EnterpriseEventCursor).where(
+                    EnterpriseEventCursor.tenant_id == 11,
+                )
+            )
+        )
+        assert {row.mod_id for row in own} == {"", "sales", "inventory"}
+        assert {row.generation for row in own} == {1}
+    older = NeuroEvent(
+        "enterprise.entity_changed",
+        payload,
+        metadata=EventMetadata(event_id="older-shared-order", timestamp=clock[0] - 10),
+        preserve_queue_identity=True,
+    )
+    assert not consume_entity_event(older, service=service)
+    assert all(observe(mod)["retrieved_from"] == "projection" for mod in snapshots)
+
+
 @pytest.fixture
 def observer(monkeypatch):
     from app.infrastructure import enterprise_cognition_events as source_events

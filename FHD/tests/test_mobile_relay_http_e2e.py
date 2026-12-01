@@ -12,8 +12,8 @@ from sqlalchemy.orm import sessionmaker
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 
-def test_mobile_server_desktop_fixed_git_task_http_round_trip(monkeypatch, tmp_path):
-    """Exercise the real SQL/HTTP transport with a fixed task and explicit test receipt."""
+def test_mobile_server_desktop_codex_relay_http_round_trip(monkeypatch, tmp_path):
+    from app.application.desktop_relay import e2ee
     from app.fastapi_routes import mobile_api
     from app.fastapi_routes import mobile_api_extensions as ext
     from app.services import mobile_relay_service as relay
@@ -54,11 +54,14 @@ def test_mobile_server_desktop_fixed_git_task_http_round_trip(monkeypatch, tmp_p
     app.dependency_overrides[ext.get_mobile_user] = lambda: mobile_user
     client = TestClient(app, client=("127.0.0.1", 50000))
 
+    private_key = e2ee.generate_private_key_b64()
+    public_key = e2ee.public_key_b64(private_key)
     registered_response = client.post(
         "/api/mobile/v1/relay/desktop/register",
         json={
             "label": "HTTP 传输测试桌面",
             "device_id": "desktop-1",
+            "public_key": public_key,
             "relay_base_url": "https://relay.example.test/api",
             "capabilities": {
                 "git": True,
@@ -154,12 +157,22 @@ def test_mobile_server_desktop_fixed_git_task_http_round_trip(monkeypatch, tmp_p
     assert other_account_response.status_code == 404
     mobile_user.id = 7
 
+    heartbeat = client.post(
+        "/api/mobile/v1/relay/desktop/poll",
+        json={
+            "relay_id": registered["relay_id"],
+            "desktop_token": registered["desktop_token"],
+        },
+    )
+    assert heartbeat.status_code == 200
+    envelope, _, _ = e2ee.seal_payload({"message": "Synthetic request"}, public_key)
     create_response = client.post(
         "/api/mobile/v1/relay/tasks",
         json={
             "relay_id": registered["relay_id"],
-            "kind": "git.diff",
-            "payload": {"branch": "synthetic-review-branch"},
+            "kind": "codex.invoke",
+            "payload": envelope,
+            "client_request_id": "http-round-trip",
         },
     )
     assert create_response.status_code == 200
@@ -177,16 +190,19 @@ def test_mobile_server_desktop_fixed_git_task_http_round_trip(monkeypatch, tmp_p
     assert poll_response.status_code == 200
     assert poll_response.json()["data"]["tasks"][0]["status"] == "running"
 
+    _, shared = e2ee.open_envelope(envelope, private_key)
+    sealed_result = e2ee.seal_result(
+        {"ok": True, "codex": {"assistant_message": {"body": "Synthetic completion"}}},
+        shared,
+        ref=envelope["ref"],
+    )
     complete_response = client.post(
         f"/api/mobile/v1/relay/desktop/tasks/{task['task_id']}/complete",
         json={
             "relay_id": registered["relay_id"],
             "desktop_token": registered["desktop_token"],
             "status": "completed",
-            "result": {
-                "ok": True,
-                "summary": "本地 HTTP 固定任务传输回执",
-            },
+            "result": sealed_result,
         },
     )
     assert complete_response.status_code == 200
@@ -203,4 +219,5 @@ def test_mobile_server_desktop_fixed_git_task_http_round_trip(monkeypatch, tmp_p
     assert status_response.status_code == 200
     final_task = status_response.json()["data"]["task"]
     assert final_task["status"] == "completed"
-    assert final_task["result"]["summary"] == "本地 HTTP 固定任务传输回执"
+    assert final_task["result"] == sealed_result
+    assert "Synthetic completion" not in status_response.text

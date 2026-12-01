@@ -97,8 +97,11 @@
           <span class="settings-item__icon settings-row__icon--art" aria-hidden="true">
             <img class="settings-row__icon-art" :src="dataStorageArtSrc" alt="" />
           </span>
-          <span class="settings-item__label">{{ $t('settings.dataStorage') }}</span>
-          <span class="settings-item__value">{{ databaseStorageLabel }}</span>
+          <label class="settings-item__label" for="settings-database-mode">{{ $t('settings.dataStorage') }}</label>
+          <select id="settings-database-mode" v-model="databaseMode" :disabled="loading" class="settings-item__control settings-item__control--select">
+            <option value="local_sqlite">{{ $t('settings.storageLocalSqlite') }}</option>
+            <option value="remote_postgresql">{{ $t('settings.storageRemotePg') }}</option>
+          </select>
         </div>
 
         <div v-if="desktopDatabaseVisible" class="settings-item settings-item--readonly">
@@ -132,15 +135,31 @@
           </select>
         </div>
 
-        <div class="settings-item settings-item--readonly">
-          <span class="settings-item__icon settings-row__icon--art" aria-hidden="true">
-            <img class="settings-row__icon-art" :src="networkPerfArtSrc" alt="" />
-          </span>
-          <span class="settings-item__label">{{ $t('settings.networkPerf') }}</span>
-          <span class="settings-item__value">{{ deploymentModeBadge }}</span>
+        <div class="settings-item">
+          <label class="settings-item__label" for="settings-model-mode">{{ $t('settings.aiMode') }}</label>
+          <select id="settings-model-mode" v-model="aiMode" :disabled="loading" class="settings-item__control settings-item__control--select">
+            <option value="online">{{ $t('settings.aiModeOnline') }}</option>
+            <option value="offline">{{ $t('settings.aiModeOffline') }}</option>
+          </select>
         </div>
+        <div v-if="desktopDatabaseVisible" class="settings-item">
+          <label class="settings-item__label" for="settings-network-scope">{{ $t('settings.networkScope') }}</label>
+          <select id="settings-network-scope" v-model="networkScope" :disabled="loading" class="settings-item__control settings-item__control--select">
+            <option value="lan">{{ $t('settings.networkLan') }}</option>
+            <option value="public">{{ $t('settings.networkPublic') }}</option>
+          </select>
+        </div>
+        <div v-if="desktopDatabaseVisible" class="settings-item">
+          <label class="settings-item__label" for="settings-performance-profile">{{ $t('settings.performanceProfile') }}</label>
+          <select id="settings-performance-profile" v-model="performanceProfile" :disabled="loading" class="settings-item__control settings-item__control--select">
+            <option value="conservative">{{ $t('settings.performanceConservative') }}</option>
+            <option value="balanced">{{ $t('settings.performanceBalanced') }}</option>
+            <option value="performance">{{ $t('settings.performanceHigh') }}</option>
+          </select>
+        </div>
+        <p v-if="desktopDatabaseVisible" class="settings-item__hint">{{ $t('settings.deploymentAxesHint') }}</p>
 
-        <div v-if="performanceModeSelected" class="settings-item settings-item--stacked">
+        <div v-if="desktopDatabaseVisible && databaseMode === 'remote_postgresql'" class="settings-item settings-item--stacked">
           <span class="settings-item__icon settings-row__icon--art" aria-hidden="true">
             <img class="settings-row__icon-art" :src="postgresArtSrc" alt="" />
           </span>
@@ -325,7 +344,6 @@ import systemNameArtSrc from '@/assets/icons/settings/r2c4.png'
 import dataStorageArtSrc from '@/assets/icons/settings/r3c4.png'
 import dbPathArtSrc from '@/assets/icons/settings/r4c1.png'
 import aiDeployArtSrc from '@/assets/icons/settings/r4c2.png'
-import networkPerfArtSrc from '@/assets/icons/settings/r3c3.png'
 import postgresArtSrc from '@/assets/icons/settings/r1c3.png'
 import mobilePairingArtSrc from '@/assets/icons/settings/r4c4.png'
 import extensionsArtSrc from '@/assets/icons/settings/r5c1.png'
@@ -381,6 +399,10 @@ const companyBrandDraft = defineModel<string>('companyBrandDraft', { required: t
 const assistantName = defineModel<string>('assistantName', { required: true })
 const appLocale = defineModel<'zh-CN' | 'en-US'>('appLocale', { required: true })
 const deploymentMode = defineModel<DeploymentModeId>('deploymentMode', { required: true })
+const aiMode = defineModel<string>('aiMode', { required: true })
+const networkScope = defineModel<string>('networkScope', { required: true })
+const performanceProfile = defineModel<string>('performanceProfile', { required: true })
+const databaseMode = defineModel<string>('databaseMode', { required: true })
 const postgresUrlDraft = defineModel<string>('postgresUrlDraft', { required: true })
 const hostPackExpanded = defineModel<boolean>('hostPackExpanded', { required: true })
 </script>
