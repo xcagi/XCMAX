@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import AgentRunRepository
@@ -12,12 +13,124 @@ from app.utils.operational_errors import RECOVERABLE_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def complexity_outcome_projection(run: AgentRun) -> dict[str, Any]:
+    """Project original, independently verified SQL evidence; never invent labels.
+
+    This function performs no I/O and is safe inside the existing run CAS. A
+    successful business outcome does not prove a complexity label was correct.
+    """
+    from app.application.agent_runtime.goal_verification_task import _identity
+    from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        canonical_digest,
+        goal_answers,
+        goal_report_coverage,
+        validate_runtime_goal,
+    )
+    from app.domain.task_lifecycle.agent_runtime_results import model_unsettled
+    from app.domain.task_lifecycle.task_complexity import TASK_COMPLEXITY_PROTOCOL
+
+    blocked = {"status": "blocked", "reason": "independent_evidence_unavailable"}
+    try:
+        assessment = run.metadata.get("task_complexity")
+        if (
+            run.status != "completed"
+            or not isinstance(assessment, dict)
+            or assessment.get("protocol") != TASK_COMPLEXITY_PROTOCOL
+            or assessment.get("status") != "assessed"
+            or assessment.get("level") not in {"C0", "C1", "C2", "C3", "C4", "C5"}
+            or assessment.get("run_id") != run.run_id
+            or assessment.get("goal_digest") != validate_runtime_goal(run)
+            or not assessment.get("assessment_id")
+            or not assessment.get("policy_version")
+        ):
+            return blocked
+        history = [
+            event.data.get("assessment")
+            for event in run.events
+            if event.event_type == "runtime.complexity.assessed"
+        ]
+        if not history or history[-1] != assessment:
+            return {**blocked, "reason": "classification_event_mismatch"}
+        runtime = run.metadata.get("xiaox_runtime") or {}
+        job = run.metadata.get(JOB_KEY) or {}
+        review = run.metadata.get("runtime_goal_verification") or {}
+        calls = runtime.get("calls") or {}
+        rows = [{"call_id": key, **call} for key, call in calls.items()]
+        coverage = goal_report_coverage(
+            run.metadata["runtime_goal_contract"],
+            rows,
+            job.get("output", ""),
+            goal_answers(run),
+            review,
+        )
+        if (
+            model_unsettled(runtime)
+            or job.get("state") != "verified"
+            or not job.get("job_id")
+            or not job.get("input_digest")
+            or job.get("input_digest")
+            != _identity(run, rows, job.get("output", ""))["input_digest"]
+            or job.get("report_digest") != review.get("report_digest")
+            or review.get("verifier_version") != VERIFIER_VERSION
+            or any(
+                job.get(key) != review.get(key)
+                for key in ("goal_digest", "evidence_digest", "response_digest")
+            )
+            or not coverage["completed"]
+        ):
+            return blocked
+        model_rows = [
+            row
+            for row in (runtime.get("model_requests") or {}).values()
+            if row.get("state") == "completed"
+            and row.get("purpose") == "verification"
+            and row.get("verification_job_id") == job["job_id"]
+            and row.get("verification_input_digest") == job["input_digest"]
+            and row.get("verification_version") == VERIFIER_VERSION
+            and isinstance(row.get("verification_response"), dict)
+            and row.get("verification_response_digest")
+            == canonical_digest(row["verification_response"])
+        ]
+        if not model_rows:
+            return {**blocked, "reason": "settled_verifier_request_unavailable"}
+        sample_id = canonical_digest(
+            [run.run_id, assessment["assessment_id"], review["report_digest"]]
+        )
+        return {
+            "status": "observed",
+            "sample_id": sample_id,
+            "run_id": run.run_id,
+            "goal_digest": assessment["goal_digest"],
+            "assessment_id": assessment["assessment_id"],
+            "assessment_digest": canonical_digest(assessment),
+            "policy_version": assessment["policy_version"],
+            "level": assessment.get("level"),
+            "strategy": assessment.get("strategy"),
+            "goal_success": True,
+            "business_success": True if coverage["mode"] == "business" else None,
+            "verification_mode": coverage["mode"],
+            "classification_verdict": "unlabelled",
+            "verification_report_digest": review["report_digest"],
+            "model_receipt_digest": canonical_digest(model_rows),
+            "business_receipt_digest": canonical_digest(rows),
+            "reassessments": len(history) - 1,
+            "classification_sequence": [
+                row.get("level") for row in history if isinstance(row, dict)
+            ],
+            "online_label_update": False,
+        }
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return blocked
+
+
 class RunKnowledge:
     def __init__(self, repository: AgentRunRepository) -> None:
         self.repository = repository
 
     def remember_run_outcome_for(self, run: AgentRun) -> None:
         """Write accepted results back through the existing memory namespace."""
+        self.observe_complexity_outcome_for(run)
         try:
             # Uncertain adopted effects must withdraw advice even when they are
             # ineligible for success memory. Only committed SQL facts are used.
@@ -135,6 +248,61 @@ class RunKnowledge:
             )
         except RECOVERABLE_ERRORS:
             logger.debug("memory writeback hook skipped", exc_info=True)
+
+    def observe_complexity_outcome_for(self, run: AgentRun) -> dict[str, Any]:
+        """Export a derived observation after commit; the run remains the fact source.
+
+        The caller persists the feedback marker with its original run CAS. A
+        lost export acknowledgement may repeat this observational log row; its
+        stable sample_id permits deduplication and no training reward is emitted.
+        """
+        from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
+        if not run.metadata.get("task_complexity"):
+            return {"status": "not_applicable"}
+        try:
+            committed = self.repository.get(run.run_id)
+            projection = complexity_outcome_projection(committed) if committed else {}
+            if (
+                committed is None
+                or canonical_digest(committed.final_output) != canonical_digest(run.final_output)
+                or projection.get("status") != "observed"
+                or projection != complexity_outcome_projection(run)
+            ):
+                return {"status": "blocked", "reason": "terminal_receipt_not_committed"}
+            previous = run.metadata.get("task_complexity_feedback") or {}
+            if (
+                previous.get("sample_id") == projection["sample_id"]
+                and previous.get("exported") is True
+            ):
+                return previous
+            from app.neuro_bus.routing.routing_log import append_routing_decision
+
+            append_routing_decision(
+                trace_id=projection["sample_id"],
+                features=[],
+                action="conscious",
+                latency_ms=0.0,
+                outcome="complexity_observed",
+                reward=None,
+                sla_hit=None,
+                success=None,
+                extra={"source": "task_complexity", "training_eligible": False, **projection},
+            )
+            feedback = {**projection, "exported": True}
+            run.metadata["task_complexity_feedback"] = feedback
+            run.add_event(
+                "runtime.complexity.feedback",
+                "原复杂度决策已关联独立核验结果",
+                {
+                    "sample_id": projection["sample_id"],
+                    "evidence_digest": canonical_digest(projection),
+                },
+            )
+            return feedback
+        except RECOVERABLE_ERRORS:
+            logger.debug("complexity observation export unavailable", exc_info=True)
+            return {"status": "blocked", "reason": "observation_export_unavailable"}
 
     def _propose_recovery_learning(self, run: AgentRun) -> None:
         """Observe original evidence and queue the existing NeuroBus proposal."""

@@ -235,10 +235,23 @@ def mcp_tool_definitions(
             },
         )
         for name in XIAOX_TOOL_NAMES
-        if name not in {"execute_employee", *DIRECT_ACTION_TOOLS}
+        if name not in {"assess_task", "execute_employee", *DIRECT_ACTION_TOOLS}
         if visible != [] or name not in {"capability_describe", "execute_action"}
         for description, props, required in [definitions_by_name[name]]
     ]
+    from app.application.agent_runtime.task_complexity import complexity_tool_schema
+
+    tools.insert(
+        0,
+        Tool(
+            name="assess_task",
+            description=(
+                "用当前SDK推理提交原任务十二维复杂度及策略评估，不执行业务、不扩张目标或权限。"
+                "无参读取当前观察版本和授权能力；提交须匹配版本与摘要。纯回复无需额外识别调用。"
+            ),
+            input_schema=complexity_tool_schema(),
+        ),
+    )
     if visible is None or ("employee", "execute") in visible:
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 

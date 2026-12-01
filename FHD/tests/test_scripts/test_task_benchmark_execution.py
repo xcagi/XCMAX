@@ -11,6 +11,7 @@ import pytest
 
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -228,6 +229,9 @@ def test_native_scripted_answer_uses_the_original_parent_and_keeps_write_approva
             assert delivered == answer["reply"]
         else:
             assert json.loads(delivered.removeprefix("补充参数：")) == answer
+        state.assess(
+            fixture_task_complexity(source=binding.run.message, tools=["customers.create"])
+        )
         receipt = state.execute("customers", "create", {"unit_name": "客户甲"}, "create")
         assert receipt["pending_approval"] is True
         return "等待审批"
@@ -279,7 +283,10 @@ def test_native_answer_cannot_resume_while_a_child_write_needs_approval(execute_
 
     state, execute = execute_native_goal
 
-    def script(_binding, _text):
+    def script(binding, _text):
+        state.assess(
+            fixture_task_complexity(source=binding.run.message, tools=["customers.create"])
+        )
         pending = state.execute("customers", "create", {"unit_name": "客户甲"}, "create")
         assert pending["pending_approval"] is True
         return state.bridge.invoke(state.token, "request_input", {"question": "请提供客户电话"})[

@@ -23,7 +23,7 @@ from tests.fixtures.goal_verification_task import _finish as _finish
 from tests.fixtures.goal_verification_task import _review as _review
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -47,6 +47,13 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     fault = getattr(request, "param", "settled_timeout")
     after_commit = "_after_" in fault
     reply_only = fault.endswith("_after_reply")
+    message = (
+        "解释库存的含义"
+        if reply_only
+        else f"创建客户 {name} 并解释其业务用途"
+        if fault.startswith("queued_")
+        else f"创建客户 {name}"
+    )
     if "process_loss" in fault:
         finish = xiaox_runtime.finish_verification
 
@@ -113,6 +120,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     def script(_binding, _text):
         if reply_only:
             return "库存表示当前持有的货物数量。"
+        state.assess(fixture_task_complexity(source=message, tools=["customers.create"]))
         receipt = state.execute("customers", "create", {"unit_name": name}, "original-write")
         if receipt.get("pending_approval"):
             _approve_and_execute(
@@ -120,10 +128,9 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
                 state.repository.get(receipt["run_id"]),
                 state.actor,
             )
-        receipt = state.bridge.invoke(state.token, "task_evidence", {"call_id": "original-write"})
-        child = state.repository.get(receipt["run_id"])
-        assert receipt["verified"] is True, child.metadata.get("verification")
-        assert names() == [name]
+        state.original_receipt = state.bridge.invoke(
+            state.token, "task_evidence", {"call_id": "original-write"}
+        )
         return "原客户已创建并由原业务读回确认。"
 
     state.script = script
@@ -167,7 +174,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
         accepted = state.client.post(
             "/api/agent/runs",
             json={
-                "message": "解释库存的含义" if reply_only else f"创建客户 {name} 并解释其业务用途",
+                "message": message,
                 "request_id": "original-before-process-loss",
             },
         )
@@ -176,7 +183,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     else:
         result = asyncio.run(
             gateway.run_runtime_task_async(
-                task=f"创建客户 {name}",
+                task=message,
                 system_prompt="按原授权执行，并独立核对真实回执。",
                 runtime_context={**state.actor.context, "turn_id": "wg06-original-turn"},
                 completion_mode="auto",
@@ -192,9 +199,13 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     state.original_parent = state.repository.get(state.parent_id)
     state.names = names
     state.original_rows = XiaoxBindingStore(state.repository).receipt_snapshot(state.parent_id)
+    assert len(state.assessments) == (0 if reply_only else 1)
     assert names() == ([] if reply_only else [name])
     assert len(state.dispatches) == len(state.original_rows) == (0 if reply_only else 1)
     if not reply_only:
+        assert state.assessments[0]["success"] is True, state.assessments
+        assert state.assessments[0]["complexity"]["status"] == "assessed"
+        assert state.original_receipt["verified"] is True, state.original_receipt
         assert state.original_rows[0]["receipt"]["verified"] is True, state.original_rows[0]
     if not fault.endswith(("_after_verified", "_after_reply")):
         assert not result["business_completed"] and not result["ok"], result
@@ -784,8 +795,10 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
     state = pending_business_review
     assert state.crash_run.metadata[JOB_KEY]["state"] == "needs_work"
     original = _restore_last_pre_crash_commit(state)
+    write_attempts = []
 
-    def no_more_writes(*_args, **_kwargs):
+    def no_more_writes(*args, **kwargs):
+        write_attempts.append((args, kwargs))
         pytest.fail("the persisted gap only needs an explanation, not another business write")
 
     monkeypatch.setattr(
@@ -796,6 +809,7 @@ def test_committed_gap_report_recovers_to_original_compensation_without_repeatin
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "0")
     assert stale_run_reconciler.reconcile_stale_running_runs() == 0
     saved = state.drain(state.parent_id)
+    assert write_attempts == [], "compensation must not attempt another business write"
     assert saved.final_output["xiaox_result"]["business_completed"] is True, saved.final_output
     assert _state_changes_after(saved, original) == [
         ("running", "blocked"),

@@ -14,7 +14,7 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import (
     dynamic_chat_runtime as dynamic_chat_runtime,
 )
-from tests.fixtures.xiaox_http_runtime import finish_queued_chat
+from tests.fixtures.xiaox_http_runtime import finish_queued_chat, fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import (
     runtime_entry as runtime_entry,
 )
@@ -37,6 +37,12 @@ def reference_chat(dynamic_chat_runtime, monkeypatch):
         }
 
     def script(binding, text):
+        state.assess(
+            fixture_task_complexity(
+                source="查询候选并以选中名称新增客户",
+                tools=["products.query", "customers.create"],
+            )
+        )
         answers = goal_answers(binding.run)
         if not answers:
             receipt = state.execute("products", "query", {"keyword": "fixture"}, "candidates")
@@ -119,4 +125,6 @@ def test_real_chat_candidate_answer_continues_same_goal_without_write_approval(
     assert len(final.metadata["xiaox_runtime"]["calls"]) == 2
     assert [item["answer"] for item in goal_answers(final)] == ["确认", "第二个"]
     assert len(state.admissions) == 1 and len(state.transports) == 3
+    assert len(state.assessments) == 3
+    assert all(row["success"] is True for row in state.assessments)
     assert state.model_requests == [], "pending approvals must not be audited as completion"

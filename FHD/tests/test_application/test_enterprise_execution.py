@@ -18,6 +18,7 @@ from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from app.db.models.enterprise_goal import EnterpriseGoalBinding
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_enterprise_goals import Projections, definition
 
@@ -52,7 +53,12 @@ def pending_write(execution_env):
             "call_id": "deliver",
         }
     ]
+    recognition = fixture_task_complexity(source=MESSAGE, tools=["sales.deliver"])
+    state.on_turn = lambda _binding: state.assess(recognition)
     state.drain(parent.run_id)
+    assert len(state.assessments) == 1
+    assert state.assessments[0]["success"] is True, state.assessments
+    assert state.assessments[0]["complexity"]["status"] == "assessed"
     parent = repo.get(parent.run_id)
     rows = parent.metadata["xiaox_runtime"]["calls"]
     child = repo.get(rows["deliver"]["child_run_id"])

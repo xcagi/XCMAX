@@ -29,9 +29,7 @@ def digest(value: bytes) -> str:
 
 
 def git(root: Path, *args: str) -> str:
-    return subprocess.check_output(
-        ["git", "-C", str(root), *args], text=True, timeout=15
-    ).strip()
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True, timeout=15).strip()
 
 
 def identity(root: Path, expected: str) -> None:
@@ -96,10 +94,7 @@ def compare(previous: dict, current: dict) -> dict:
 
     def layers(report: dict) -> dict[str, str] | None:
         try:
-            entries = [
-                (row["id"], row["layers"]["integration"])
-                for row in report["scenarios"]
-            ]
+            entries = [(row["id"], row["layers"]["integration"]) for row in report["scenarios"]]
         except (KeyError, TypeError):
             return None
         if (
@@ -135,19 +130,32 @@ def run_node(workspace: Path, node: str, seed: int, output: Path) -> dict:
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
     )
     command = [
-        sys.executable, "-c",
+        sys.executable,
+        "-c",
         "import random,sys; random.seed(int(sys.argv[1])); "
         "import pytest; sys.exit(pytest.main(sys.argv[2:]))",
-        str(seed), node, "-q", "-p", "pytest_asyncio.plugin",
-        "-o", "xfail_strict=true", "--junitxml", str(output),
+        str(seed),
+        node,
+        "-q",
+        "-p",
+        "pytest_asyncio.plugin",
+        "-o",
+        "xfail_strict=true",
+        "--junitxml",
+        str(output),
     ]
     # Explicitly avoid inheriting model keys, database URLs, or pytest option overrides.
     try:
         with tempfile.TemporaryDirectory(prefix="xiaoc-fixture-home-") as home:
             env.update(HOME=home, USERPROFILE=home)
             result = subprocess.run(
-                command, cwd=workspace, env=env, timeout=180,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                command,
+                cwd=workspace,
+                env=env,
+                timeout=180,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
             )
             returncode = result.returncode
     except (OSError, subprocess.TimeoutExpired):
@@ -190,7 +198,7 @@ def environment() -> dict:
         "python": sys.version,
         "platform": platform.platform(),
         "packages": sorted(
-            (dist.metadata.get("Name", ""), dist.version)
+            (dist.metadata["Name"] or "", dist.version)
             for dist in importlib.metadata.distributions()
         ),
     }
@@ -259,7 +267,9 @@ def evaluate(
             for seed in protocol["seeds"]:
                 for kind in ("positive", "negative"):
                     artifact = out / f"{scenario['id']}-{kind}-{seed}.xml"
-                    trial = run_node(candidate / scenario["workspace"], scenario[kind], seed, artifact)
+                    trial = run_node(
+                        candidate / scenario["workspace"], scenario[kind], seed, artifact
+                    )
                     row["trials"].append({"kind": kind, **trial})
             row["layers"]["integration"] = aggregate(
                 [trial["status"] for trial in row["trials"]], 2 * len(protocol["seeds"])
@@ -271,7 +281,52 @@ def evaluate(
     return report
 
 
+def complexity_main(argv: list[str]) -> int:
+    """Compare retained projections only; no models, tools or policy writes."""
+    from app.domain.task_lifecycle.task_complexity_evaluation import (
+        PROTOCOL,
+        evaluate_complexity_regression,
+    )
+
+    parser = argparse.ArgumentParser(description="Compare a frozen complexity dataset and receipts")
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--candidate", type=Path, required=True)
+    parser.add_argument("--expected-dataset-digest", required=True)
+    args = parser.parse_args(argv)
+    try:
+        documents = []
+        for path in (args.dataset, args.baseline, args.candidate):
+            with path.open("rb") as stream:
+                raw = stream.read(16_000_001)
+            if len(raw) > 16_000_000:
+                raise ValueError("input_too_large")
+            documents.append(json.loads(raw))
+        report = evaluate_complexity_regression(
+            *documents,
+            expected_dataset_digest=args.expected_dataset_digest,
+        )
+    except OSError:
+        report = {
+            "protocol": PROTOCOL,
+            "status": "BLOCKED",
+            "reasons": ["input_unavailable"],
+            "promote_policy": False,
+        }
+    except (ValueError, UnicodeDecodeError, TypeError, RecursionError):
+        report = {
+            "protocol": PROTOCOL,
+            "status": "INCOMPARABLE",
+            "reasons": ["invalid_input_document"],
+            "promote_policy": False,
+        }
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2, "INCOMPARABLE": 3}[report["status"]]
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["complexity"]:
+        return complexity_main(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--source-sha", required=True)
@@ -279,11 +334,16 @@ def main() -> int:
     parser.add_argument("--auditor-source-sha", help="owner-approved independent checkout SHA")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--run-isolated-fixtures", action="store_true")
-    parser.add_argument("--baseline", type=Path, help="prior independently retained report; advisory")
+    parser.add_argument(
+        "--baseline", type=Path, help="prior independently retained report; advisory"
+    )
     args = parser.parse_args()
     report = evaluate(
-        args.candidate.resolve(), args.source_sha, args.output.resolve(),
-        args.standard_sha256, args.run_isolated_fixtures,
+        args.candidate.resolve(),
+        args.source_sha,
+        args.output.resolve(),
+        args.standard_sha256,
+        args.run_isolated_fixtures,
         auditor_sha=args.auditor_source_sha,
     )
     if args.baseline:
