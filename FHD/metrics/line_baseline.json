@@ -1,5 +1,5 @@
 {
-  "lines": 2888446,
+  "lines": 2881411,
   "updated": "2026-12-01",
-  "note": "feat(workflow): close candidate evaluation and selection on the original task ledger (#3850)"
+  "note": "chore(ci): sync origin/main into MODstore duty CI scope mapping PR"
 }
