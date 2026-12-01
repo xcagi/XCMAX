@@ -1,5 +1,5 @@
 {
-  "lines": 2886603,
+  "lines": 2886610,
   "updated": "2026-12-01",
-  "note": "PR #3829 修复 dynamic_chat_runtime 自动评估并同步 main 更新基线"
+  "note": "在 test_task_benchmark_execution.py 中为原生目标写入审批测试补充 state.assess 复杂度评估调用（净增 7 行）"
 }
