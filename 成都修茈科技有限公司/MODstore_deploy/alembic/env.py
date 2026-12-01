@@ -10,7 +10,7 @@ from alembic import context
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name, disable_existing_loggers=False)
+    fileConfig(config.config_file_name)
 
 from modstore_server.db.alembic_bootstrap import bootstrap_empty_sqlite  # noqa: E402
 from modstore_server.models import Base  # noqa: E402

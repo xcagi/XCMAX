@@ -95,6 +95,16 @@ def membership_database(request, tmp_path, monkeypatch):
     else:
         url = sa.engine.make_url(f"sqlite:///{tmp_path / 'membership.sqlite'}")
     engine = sa.create_engine(url, poolclass=sa.pool.NullPool)
+    import logging.config
+
+    original_file_config = logging.config.fileConfig
+    monkeypatch.setattr(
+        logging.config,
+        "fileConfig",
+        lambda fname, defaults=None, disable_existing_loggers=False, encoding=None: original_file_config(
+            fname, defaults=defaults, disable_existing_loggers=False, encoding=encoding
+        ),
+    )
     root = Path(__file__).resolve().parents[1]
     cfg = Config(str(root / "alembic.ini"))
     cfg.set_main_option("script_location", str(root / "alembic"))
