@@ -14,7 +14,9 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple, cast
+
+from sqlalchemy.engine import CursorResult
 
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 
@@ -61,14 +63,25 @@ def _mark_change_request_validation_failed(
     from modstore_server.models import EmployeeChangeRequest, get_session_factory
 
     sf = session_factory or get_session_factory()
+    from sqlalchemy import update
+
     with sf() as session:
-        row = session.get(EmployeeChangeRequest, int(change_request_id))
-        if row is None or (row.status or "") != "pending":
-            return False
-        row.status = "failed"
-        row.error = f"narrow_ci_failed:{str(failed_step or 'unknown')}"[:2000]
+        changed = cast(
+            CursorResult[Any],
+            session.execute(
+                update(EmployeeChangeRequest)
+                .where(
+                    EmployeeChangeRequest.id == int(change_request_id),
+                    EmployeeChangeRequest.status == "pending",
+                )
+                .values(
+                    status="failed",
+                    error=f"narrow_ci_failed:{str(failed_step or 'unknown')}"[:2000],
+                )
+            ),
+        )
         session.commit()
-    return True
+    return bool(cast(CursorResult[Any], changed).rowcount == 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -310,7 +323,7 @@ def maybe_auto_approve(
             action_id=f"change-request:{int(change_request_id)}:apply",
             source="modstore.auto_approve_policy",
         )
-        if not risk_decision.allowed:
+        if not risk_decision.allowed or getattr(risk_decision, "requires_confirmation", True):
             return {
                 "auto_approved": False,
                 "reason": risk_decision.reason,
@@ -356,28 +369,21 @@ def maybe_auto_approve(
         from modstore_server.employee_change_request_service import (
             apply_employee_change_request,
         )
-        from modstore_server.models import User
 
-        sf2 = get_session_factory()
-        with sf2() as session:
-            u = (
-                session.query(User)
-                .filter(User.is_admin == True)  # noqa: E712
-                .order_by(User.id.asc())
-                .first()
-            )
-            admin_id = int(u.id) if u else 0
-
-        result = apply_employee_change_request(change_request_id, admin_id or 0)
+        # System approval is re-authorized by the same autonomy policy at apply;
+        # never impersonate the first human administrator in the database.
+        result = apply_employee_change_request(change_request_id, 0)
+        applied = result.get("ok") is True
         logger.info(
-            "auto_approve: CR %d auto-approved (risk=%s): %s",
+            "auto_approve: CR %d confirmed=%s (risk=%s): %s",
             change_request_id,
+            applied,
             risk,
             reason,
         )
         return {
-            "auto_approved": True,
-            "reason": reason,
+            "auto_approved": applied,
+            "reason": reason if applied else str(result.get("error") or "apply not confirmed"),
             "result": result,
             "narrow_ci": narrow_ci,
             "risk_decision": risk_decision.to_dict(),

@@ -25,6 +25,8 @@ def capability_runner(monkeypatch):
 
     def finish(run_id):
         run = runner.get_run(run_id)
+        run.status = "running"
+        runner.save_run(run)
         execute(run_id)
         run.status = "completed"
         run.steps[0].status = "completed"
@@ -340,6 +342,8 @@ def test_registered_completed_outer_keeps_nested_business_state(
 
     def finish(run_id):
         run = runner.get_run(run_id)
+        run.status = "running"
+        runner.save_run(run)
         run.status = "completed"
         run.steps[0].status = "completed"
         run.steps[0].output = {"success": True}
@@ -451,7 +455,13 @@ def test_worker_exception_does_not_overwrite_terminal_race(
     from app.application.agent_orchestrator import AgentRun
 
     runner, _ = capability_runner
-    original = runner.save_run(AgentRun(user_id="owner", message="task", status="running"))
+    original = runner.save_run(
+        AgentRun(
+            user_id="owner",
+            message="task",
+            status="queued" if terminal == "rejected" else "running",
+        )
+    )
     compare_save = runner._repo.save_if_unchanged
 
     def finish_before_failed_receipt(run, previous):
@@ -862,12 +872,15 @@ def test_pre_unified_batch_run_is_read_before_any_new_task_can_be_published(
     assert not str((original.metadata.get("task_context") or {}).get("task_id") or "").startswith(
         "task_erp_"
     )
+    # Review the exact durable graph, including its host-frozen contracts.
+    reviewed_plan = plan_from_dict(original.metadata["plan"])
+    assert reviewed_plan is not None
     approvals = ApprovalService()
     approvals.create_approval_request(
         plan_id=plan.plan_id,
         node=node,
         runtime_context=old_context,
-        plan=plan,
+        plan=reviewed_plan,
         require_persistence=True,
         request_id=legacy_id,
     )
@@ -876,6 +889,10 @@ def test_pre_unified_batch_run_is_read_before_any_new_task_can_be_published(
     )
     repository = get_agent_run_repository()
     if scenario in {"completed", "completed_pointer_conflict"}:
+        original.status = "queued"
+        repository.save(original)
+        original.status = "running"
+        repository.save(original)
         original.status = original.steps[0].status = "completed"
         original.steps[0].output = {"success": True, "deleted": 1}
         if scenario == "completed_pointer_conflict":

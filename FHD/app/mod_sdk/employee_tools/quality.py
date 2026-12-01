@@ -10,6 +10,8 @@ from .results import _command_result, _err, _ok
 
 async def run_pytest(ports: QualityPorts, params: Payload, ctx: Payload) -> Payload:
     """运行 pytest 测试套件。"""
+    if "_development_contract" in ctx:
+        return await _development_pytest(ports, params, ctx)
     args = params.get("args") or ["tests/", "-q", "--tb=short"]
     if isinstance(args, str):
         args = args.split()
@@ -24,6 +26,152 @@ async def run_pytest(ports: QualityPorts, params: Payload, ctx: Payload) -> Payl
         env=env,
     )
     return _command_result("pytest", r, stdout_limit=8000, stderr_limit=4000)
+
+
+_DEVELOPMENT_PYTEST_HOST = r"""
+import json
+import sys
+
+import pytest
+
+
+class OriginalCollection:
+    def __init__(self):
+        self.cases = []
+
+    def pytest_itemcollected(self, item):
+        self.cases.append(item.nodeid)
+        item.user_properties.append(("xcagi_development_nodeid", item.nodeid))
+
+    def pytest_collection_finish(self, session):
+        if self.cases != [item.nodeid for item in session.items]:
+            raise pytest.UsageError("approved development collection was reduced or changed")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtestloop(self, session):
+        if not self.cases or self.cases != [item.nodeid for item in session.items]:
+            raise pytest.UsageError("approved development collection is incomplete")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        from _pytest.junitxml import xml_key
+
+        writer = session.config.stash.get(xml_key, None)
+        if writer is None:
+            raise pytest.UsageError("original JUnit writer is unavailable")
+        writer.add_global_property("xcagi_development_cases", json.dumps(self.cases))
+
+
+raise SystemExit(pytest.main(sys.argv[1:], plugins=[OriginalCollection()]))
+"""
+
+
+async def _development_pytest(ports: QualityPorts, params: Payload, ctx: Payload) -> Payload:
+    """One approved native pytest process; capture before collection-modifying hooks."""
+    import os
+    from pathlib import Path
+
+    from app.application.agent_orchestrator.verification_development import (
+        development_observation,
+        development_pytest_configuration,
+        development_report_path,
+        specialized_development_context,
+    )
+    from app.application.shipment_excel_elt_security import _open_directory_under_root
+    from app.application.tool_execution_deadline import (
+        check_invocation_deadline,
+        remaining_invocation_seconds,
+    )
+
+    attempted = False
+    try:
+        ctx = specialized_development_context(
+            str(ctx.get("employee_id") or ""),
+            {"handler": "specialized", "tool": "run_pytest", "params": params},
+            ctx,
+        )
+        contract = ctx["_development_contract"]
+        root = Path(contract["workspace_root"])
+        relative = development_report_path(ctx)
+        report = root / relative
+        if os.path.lexists(report):
+            raise ValueError(
+                "original pytest report already exists; reconcile instead of replaying"
+            )
+        timeout = min(300, int(params.get("timeout", 300)))
+        timeout = int(remaining_invocation_seconds(timeout))
+        if timeout <= 0:
+            raise ValueError("original pytest time budget is exhausted")
+        descriptor = _open_directory_under_root(root, report.parent, create=True)
+        os.close(descriptor)
+        check_invocation_deadline()
+        configuration = development_pytest_configuration(ctx, create=True)
+        attempted = True
+        result = await ports.run(
+            [
+                ports.python,
+                "-c",
+                _DEVELOPMENT_PYTEST_HOST,
+                *contract["test_files"],
+                "-q",
+                "--tb=short",
+                "-o",
+                "addopts=",
+                "-o",
+                "junit_family=xunit1",
+                "-p",
+                "no:cacheprovider",
+                "-c",
+                str(configuration),
+                "--rootdir",
+                str(root),
+                "--confcutdir",
+                str(root),
+                "--junitxml",
+                str(report),
+            ],
+            cwd=root,
+            timeout=timeout,
+            env={
+                "PYTEST_ADDOPTS": "",
+                "PYTEST_PLUGINS": "",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join((str(root), str(root / "FHD"))),
+            },
+        )
+        if result["returncode"] != 0:
+            return _err(
+                "原 pytest 未通过，保留原报告待核对",
+                returncode=result["returncode"],
+                passed=False,
+                stdout=result["stdout"][-8000:],
+                stderr=result["stderr"][-4000:],
+                retryable=False,
+            )
+        check_invocation_deadline()
+        evidence = development_observation(
+            ctx, report_path=relative, returncode=result["returncode"]
+        )
+        return _ok(
+            "原 pytest 与完整收集集合已执行，等待独立读回",
+            returncode=result["returncode"],
+            passed=True,
+            stdout=result["stdout"][-8000:],
+            stderr=result["stderr"][-4000:],
+            development_evidence=evidence,
+        )
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return _err(
+            str(exc),
+            retryable=False,
+            outcome_unknown=attempted,
+            reconciliation_required=attempted,
+            execution={
+                "outcome": "unknown" if attempted else "not_executed",
+                "committed": False if not attempted else None,
+            },
+        )
 
 
 async def run_ruff_check(ports: QualityPorts, params: Payload, ctx: Payload) -> Payload:

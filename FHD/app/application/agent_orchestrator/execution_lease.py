@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import logging
+import time
 from contextlib import ExitStack
 from typing import Any
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_context import observe_run_phase
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -34,8 +37,11 @@ class DurableExecutionLeaseMixin:
         runtime_context: dict[str, Any],
         approved_step_id: str = "",
     ) -> None:
-        if run.status in {"blocked", "completed", "failed", "cancelled", "rejected"}:
+        if run.status not in {"queued", "planning", "running", "retrying"}:
             return
+        previous = copy.deepcopy(run)
+        if run.status == "queued":
+            run.status = "running"
         execution = dict(run.metadata.get("execution") or {})
         execution.update(
             {
@@ -45,7 +51,26 @@ class DurableExecutionLeaseMixin:
             }
         )
         run.metadata["execution"] = execution
-        self._repo.save(run)
+        from app.application.agent_orchestrator.budget import (
+            finish_child_time,
+            start_child_time,
+            time_budget_write,
+        )
+        from app.application.tool_execution_deadline import (
+            check_invocation_deadline,
+            invocation_deadline,
+        )
+
+        with time_budget_write(run.run_id):
+            deadline = start_child_time(self._repo, run)
+            saved = self._repo.save_if_unchanged(run, previous)
+        if not saved:
+            # A competing control owns both the state and its execution marker.
+            current = self._repo.get(run.run_id)
+            if current is None:
+                raise ValueError("原任务已不存在，不能开始执行")
+            run.__dict__.update(copy.deepcopy(current.__dict__))
+            return
 
         def release_browser(error_type: Any, _error: Any, _traceback: Any) -> None:
             try:
@@ -58,6 +83,11 @@ class DurableExecutionLeaseMixin:
         with ExitStack() as cleanup:
             cleanup.push(release_browser)
             try:
+                if deadline is not None:
+                    cleanup.enter_context(
+                        invocation_deadline(time.monotonic() + max(0.0, deadline - time.time()))
+                    )
+                    check_invocation_deadline()
                 with observe_run_phase(run, "execution"):
                     self._execute_ready_steps(
                         run,
@@ -72,18 +102,15 @@ class DurableExecutionLeaseMixin:
                     execution = dict(run.metadata.get("execution") or {})
                     execution.update(state="idle", updated_at=now, finished_at=now)
                     run.metadata["execution"] = execution
-                    self._repo.save(run)
+                    with time_budget_write(run.run_id):
+                        finish_child_time(run)
+                        self._repo.save(run)
 
     @staticmethod
     def _release_browser_run_resources(
         run: AgentRun, *, runtime_context: dict[str, Any] | None = None
     ) -> None:
-        if run.status not in {
-            "completed",
-            "failed",
-            "cancelled",
-            "rejected",
-        }:
+        if run.status not in AGENT_TERMINAL_STATES:
             return
         if run.status == "failed":
             from app.application.agent_orchestrator.run_lifecycle import (

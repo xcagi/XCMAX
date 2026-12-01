@@ -451,10 +451,13 @@ def test_employee_runner_retries_the_same_run() -> None:
 
 
 def test_dispatcher_timeout_requeues_the_same_execution() -> None:
+    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher
 
     repo = InMemoryTaskExecutionRepository(jitter_ratio=0.0)
     run = _run("dispatcher-timeout")
+    runs = InMemoryAgentRunRepository()
+    runs.save(run)
     repo.enqueue(run)
     claimed = repo.claim("worker", lease_seconds=30)
     assert claimed is not None
@@ -468,6 +471,7 @@ def test_dispatcher_timeout_requeues_the_same_execution() -> None:
 
     dispatcher = AgentTaskDispatcher(
         execution_repository=repo,
+        run_repository=runs,
         orchestrator_factory=lambda repository: TimeoutOrchestrator(),
     )
     dispatcher._execute_claim(claimed, claimed.lease_owner)
@@ -475,3 +479,4 @@ def test_dispatcher_timeout_requeues_the_same_execution() -> None:
     assert stored is not None
     assert stored.state == "queued" and stored.run_id == run.run_id
     assert stored.last_error_code == "timeout"
+    assert stored.execution_count == claimed.execution_count

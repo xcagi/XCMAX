@@ -342,6 +342,15 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
     if second.get("ok") is not True or second.get("exit_status") != "reply_completed":
         print("XIAOX_RESUME_DIAGNOSTIC " + resume_diagnostic)
     assert second["ok"] is True and second["exit_status"] == "reply_completed", resume_diagnostic
+    assert [
+        (event.data["from_status"], event.data["to_status"])
+        for event in saved.events
+        if event.event_type == "run.state_changed"
+    ][-3:] == [
+        ("waiting_user", "queued"),
+        ("queued", "running"),
+        ("running", "completed"),
+    ]
     assert second["business_completed"] is False and second["output"] == "已收到月份回答"
     assert saved.metadata["xiaox_runtime"]["thread_id"] == thread_id
     assert "waiting_input" not in saved.metadata["xiaox_runtime"]

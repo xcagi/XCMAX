@@ -88,6 +88,13 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
         state.calls.append(kwargs)
         store, run_id = kwargs["binding_store"], kwargs["run_id"]
         grant = store.create(run_id, runtime_config=kwargs["runtime_config"])
+
+        def started(parent, metadata):
+            parent.status = "running"
+            metadata["runtime_status"] = "running"
+            parent.add_event("runtime.xiaox.started", "测试运行器已开始执行原任务")
+
+        store.update(run_id, started)
         result = {
             "handler": "agent",
             "runtime": "xiaox",

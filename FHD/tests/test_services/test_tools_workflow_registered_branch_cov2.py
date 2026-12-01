@@ -1776,6 +1776,27 @@ class TestExcelImportRouter:
         assert result["success"] is False
 
 
+class TestIntegrityExcelImport:
+    def test_execute_import_with_run_id_delegates_to_elt(self):
+        with patch(
+            "app.domain.shared_services.tools_workflow_elt._registered_router_elt_import",
+            return_value={"success": True, "data": {"run_id": "r1"}},
+        ) as mock_exec:
+            result = _registered_router_excel_import(
+                "execute_import", {"run_id": "r1", "preview_revision": "rev"}, {}, "admin", ""
+            )
+        assert result["success"] is True
+        action, params = mock_exec.call_args.args[0], mock_exec.call_args.args[1]
+        assert action == "execute"
+        assert params["run_id"] == "r1"
+        assert params["preview_revision"] == "rev"
+
+    def test_execute_import_without_any_target_is_actionable(self):
+        result = _registered_router_excel_import("execute_import", {}, {}, "admin", "")
+        assert result["success"] is False
+        assert result["error_code"] == "excel_import_execute_target_required"
+
+
 class TestExecuteExcelImportRecords:
     def test_empty_records(self):
         result = _execute_excel_import_records([])
@@ -1811,6 +1832,55 @@ class TestExecuteExcelImportRecords:
             )
         assert result["success"] is True
         assert result["data"]["result"]["skipped_products"] == 1
+
+    def test_import_existing_product_updates_price(self):
+        with (
+            patch("app.bootstrap.get_products_service") as mock_products,
+            patch("app.bootstrap.get_customer_app_service") as mock_customers,
+        ):
+            mock_products.return_value.get_products.return_value = {
+                "success": True,
+                "data": [{"id": 7, "name": "P1", "model_number": "M1", "price": 5.0}],
+            }
+            mock_products.return_value.update_product.return_value = {"success": True}
+            mock_customers.return_value.match_purchase_unit.return_value = MagicMock()
+            result = _execute_excel_import_records(
+                [{"unit_name": "Co", "product_name": "P1", "model_number": "M1", "unit_price": 9.0}]
+            )
+        assert result["success"] is True
+        assert result["data"]["result"]["skipped_products"] == 1
+        assert result["data"]["result"]["updated_prices"] == 1
+        mock_products.return_value.update_product.assert_called_once_with(
+            7, {"price": 9.0, "unit_price": 9.0}
+        )
+
+    def test_import_create_keeps_optional_product_fields(self):
+        with (
+            patch("app.bootstrap.get_products_service") as mock_products,
+            patch("app.bootstrap.get_customer_app_service") as mock_customers,
+        ):
+            mock_products.return_value.get_products.return_value = {"success": True, "data": []}
+            mock_products.return_value.create_product.return_value = {"success": True}
+            mock_customers.return_value.match_purchase_unit.return_value = MagicMock()
+            _execute_excel_import_records(
+                [
+                    {
+                        "unit_name": "Co",
+                        "product_name": "P1",
+                        "model_number": "M1",
+                        "unit_price": 1.0,
+                        "specification": "20KG",
+                        "category": "面漆",
+                        "brand": "品牌A",
+                        "description": "备注",
+                    }
+                ]
+            )
+        payload = mock_products.return_value.create_product.call_args.args[0]
+        assert payload["specification"] == "20KG"
+        assert payload["category"] == "面漆"
+        assert payload["brand"] == "品牌A"
+        assert payload["description"] == "备注"
 
     def test_import_customer_service_unavailable(self):
         real_import = __import__
