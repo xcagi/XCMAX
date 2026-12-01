@@ -270,11 +270,8 @@ def _schedule_valid(
 def _solve_schedule(
     rows: list[CandidateEvaluation], scores: dict[str, dict], policy: SelectionPolicy
 ) -> tuple[str, str | None, dict[str, list[int]], str, dict[str, Any]]:
-    import importlib
-
     try:
-        ortools = importlib.import_module("ortools")
-        cp_model = importlib.import_module("ortools.sat.python.cp_model")
+        from ortools.sat.python import cp_model  # type: ignore[import-not-found]
     except ImportError:
         return "UNKNOWN", None, {}, "ortools_unavailable", {}
     model, solver = cp_model.CpModel(), cp_model.CpSolver()
