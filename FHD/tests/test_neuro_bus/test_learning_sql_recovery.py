@@ -354,6 +354,32 @@ def test_canonical_success_saved_by_real_repository_is_recovered_once(ledger, mo
     assert service.reconcile_verified_run_feedback()["observed"] == 0
 
 
+def complete_native_source(store, verifier, status="completed"):
+    from app.application.agent_orchestrator.trace_observation import (
+        freeze_trace_rules,
+        grade_trace,
+        inspect_observation,
+    )
+
+    run = verifier.run
+    run.intent = "xiaox.runtime"
+    bind_decision(store, run)
+    assert inspect_observation(run)["status"] == "PASS"
+    freeze_trace_rules(run)
+    run.add_event("run.started")
+    verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
+    report = verifier.verify()
+    run.metadata["runtime_goal_verification"] = report
+    run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in verifier.rows}
+    _, result = verifier.classify(report)
+    run.status = status
+    run.final_output["xiaox_result"] = result
+    run.add_event("run.completed")
+    run.metadata["trace_quality"] = grade_trace(run)
+    assert run.metadata["trace_quality"]["status"] == "PASS"
+    return run
+
+
 @pytest.mark.parametrize("status", ["unknown", "timed_out"])
 def test_real_writer_uncertain_outcome_never_teaches_a_negative(ledger, monkeypatch, status):
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
