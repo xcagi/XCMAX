@@ -2,6 +2,7 @@
 
 import copy
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -854,4 +855,24 @@ def test_closed_deleted_source_repository_remains_a_historical_observation():
             snapshot_id=snapshot["snapshot_id"],
             token="c" * 32,
             now=NOW,
+        )
+
+def test_live_recheck_runs_in_bounded_parallel_and_fails_closed():
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    rendezvous = Barrier(2, timeout=10)
+
+    def parallel_read(path, method="GET", body=None):
+        if path in {"pulls/1", "pulls/2"}:
+            rendezvous.wait()
+        return source.read(path, method=method, body=body)
+
+    facts.assert_live_snapshot(
+        snapshot, parallel_read, source.read_threads, numbers=(1, 2), now=NOW
+    )
+
+    source.pulls[2]["head"]["sha"] = "f" * 40
+    with pytest.raises(facts.SnapshotBlocked, match="PR #2 changed"):
+        facts.assert_live_snapshot(
+            snapshot, source.read, source.read_threads, numbers=(1, 2), now=NOW
         )
