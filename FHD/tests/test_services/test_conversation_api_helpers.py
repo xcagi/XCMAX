@@ -24,9 +24,7 @@ def test_retired_runtime_helpers_and_application_shims_cannot_return():
 def test_application_package_keeps_domain_module_exports():
     application = import_module("app.application")
 
-    assert application.ai_chat_helpers is import_module(
-        "app.domain.app_pure.ai_chat_helpers"
-    )
+    assert application.ai_chat_helpers is import_module("app.domain.app_pure.ai_chat_helpers")
     assert application.employee_pack_runner is import_module(
         "app.domain.app_pure.employee_pack_runner"
     )
