@@ -1,5 +1,5 @@
 {
-  "lines": 2982580,
+  "lines": 2982606,
   "updated": "2026-12-01",
-  "note": "PR #3809 恢复 #3849 policy_nn.py 完整重规划与有限性校验辅助函数（+420 行），由用户授权全量集成合入"
+  "note": "PR #3809 恢复 test_learning_sql_recovery.py complete_native_source 辅助函数（+26 行），由用户授权全量集成合入"
 }
