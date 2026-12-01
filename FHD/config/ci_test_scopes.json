@@ -711,7 +711,8 @@
         "FHD/.github/workflows/closure-evidence-report.yml",
         ".github/workflows/fhd-closure-evidence-report.yml",
         "FHD/scripts/dev/autonomy_operating_gate.py",
-        "FHD/scripts/dev/autonomy_evolution_evidence.py"
+        "FHD/scripts/dev/autonomy_evolution_evidence.py",
+        "FHD/scripts/dev/verify_desktop_manifest_drift.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_run_trace*.py",
@@ -728,7 +729,8 @@
         "FHD/tests/test_application/test_agent_diagnostic_evidence.py",
         "FHD/tests/test_application/test_agent_run_diagnostics.py",
         "FHD/tests/test_production_prometheus_config.py",
-        "FHD/tests/test_scripts/test_autonomy_operating_gate.py"
+        "FHD/tests/test_scripts/test_autonomy_operating_gate.py",
+        "FHD/tests/release_gate/test_public_desktop_manifest_drift.py"
       ]
     },
     {
@@ -1246,7 +1248,9 @@
       "reason": "Intent benchmark publication retains the original rule and model measurement contract plus source-to-root workflow publication consumers.",
       "paths": [
         "FHD/.github/workflows/intent-benchmark.yml",
-        ".github/workflows/fhd-intent-benchmark.yml"
+        ".github/workflows/fhd-intent-benchmark.yml",
+        "FHD/metrics/benchmark_run_mode.json",
+        "FHD/metrics/task_benchmark_report.json"
       ],
       "backend": [
         "FHD/tests/test_scripts/test_intent_benchmark_contract.py",
@@ -1254,7 +1258,9 @@
         "FHD/tests/benchmarks/test_ai_title_routing.py",
         "FHD/tests/test_application/test_holdout_response_evidence.py",
         "FHD/tests/scripts/test_dora_metrics_pipeline.py",
-        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py",
+        "FHD/tests/test_scripts/test_task_benchmark_evidence.py",
+        "FHD/tests/test_scripts/test_task_benchmark_execution.py"
       ]
     },
     {
