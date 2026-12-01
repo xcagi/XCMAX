@@ -239,6 +239,13 @@ def test_missing_solver_or_forced_enumeration_never_fabricates_a_schedule(monkey
             raise ImportError("not installed")
         return actual_import(name, *args, **kwargs)
 
+    import sys
+
+    for module_name in list(sys.modules):
+        if module_name == "ortools" or module_name.startswith("ortools."):
+            monkeypatch.setitem(sys.modules, module_name, None)
+    monkeypatch.setitem(sys.modules, "ortools", None)
+    monkeypatch.setitem(sys.modules, "ortools.sat.python.cp_model", None)
     monkeypatch.setattr(builtins, "__import__", absent)
     result = select_candidates(_set("a"), [row])
     assert result["status"] == "UNKNOWN" and result["reason"] == "ortools_unavailable"
