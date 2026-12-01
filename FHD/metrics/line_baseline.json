@@ -1,5 +1,5 @@
 {
-  "lines": 2882093,
+  "lines": 2882098,
   "updated": "2026-12-01",
-  "note": "chore(deps): clear unused visual regression approvals on #3731"
+  "note": "补齐桌面壳与 MODstore 市场四个 package-lock.json 锁文件的可信测试范围映射（净增 5 行：ci_test_scopes.json +4、CHANGELOG.md +1），治理配置对齐，无产品代码变更。"
 }
