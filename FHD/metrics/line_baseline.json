@@ -1,5 +1,5 @@
 {
-  "lines": 2882674,
+  "lines": 2882675,
   "updated": "2026-12-01",
-  "note": "本分支（含任务面板简化的历史提交与本次 MCP 目录修复）合并 main 后累计净增 1266 行；本次修复部分仅 +83 行（静态目录缓存、mods/routes 移出事件循环、未知结果保留回答及 3 个回归测试）。"
+  "note": "补充 CI 测试范围映射：MODstore_deploy 路径此前未登记，导致 change_classifier 直接报 unmapped 使全部 CI 作业失败；新增 1 行映射（+1 行）。"
 }
