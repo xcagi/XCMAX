@@ -1,36 +1,37 @@
-"""Regression guards for retired runtime helpers and compatibility shells."""
+"""Regression guards for retired runtime helpers and compatibility shims."""
 
 from importlib import import_module, util
 from pathlib import Path
 
 
-def test_retired_runtime_helpers_and_application_shims_cannot_return():
+def test_retired_conversation_helpers_cannot_return():
     root = Path(__file__).resolve().parents[2]
     retired = (
         root / "app/domain/shared_services/conversation/api.py",
         root / "app/domain/shared_services/conversation/api_llm.py",
         root / "app/domain/shared_services/conversation/handlers.py",
-        root / "app/application/account_tier_derivation.py",
-        root / "app/application/ai_chat_helpers.py",
-        root / "app/application/employee_pack_runner.py",
-        root / "app/application/excel_template_decompose.py",
-        root / "app/application/market_account_live.py",
-        root / "app/application/sales/__init__.py",
     )
 
     assert [str(path.relative_to(root)) for path in retired if path.exists()] == []
 
 
-def test_application_package_keeps_domain_module_exports():
-    application = import_module("app.application")
+def test_application_compat_modules_reexport_domain_symbols():
+    compat_chat = import_module("app.application.ai_chat_helpers")
+    canonical_chat = import_module("app.domain.app_pure.ai_chat_helpers")
+    for name in (
+        "build_shipment_preview_response_dict",
+        "normalize_batch_messages_payload",
+        "recognize_intents",
+    ):
+        assert getattr(compat_chat, name) is getattr(canonical_chat, name)
 
-    assert application.ai_chat_helpers is import_module("app.domain.app_pure.ai_chat_helpers")
-    assert application.employee_pack_runner is import_module(
-        "app.domain.app_pure.employee_pack_runner"
-    )
+    compat_runner = import_module("app.application.employee_pack_runner")
+    canonical_runner = import_module("app.domain.app_pure.employee_pack_runner")
+    for name in ("execute_employee_pack_tool", "try_execute_employee_planner_tool"):
+        assert getattr(compat_runner, name) is getattr(canonical_runner, name)
 
 
-def test_sales_modules_remain_importable_as_namespace_package():
+def test_sales_modules_remain_importable():
     for module in (
         "app.application.sales.idempotency",
         "app.application.sales.references",
