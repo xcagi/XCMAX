@@ -19,6 +19,7 @@ from app.application.enterprise_cognition.service import EnterpriseCognitionServ
 from app.application.tools.enterprise_cognition import execute_enterprise_cognition
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 from tests.test_application.test_enterprise_acceptance import _seed_order
 from tests.test_application.test_sales_verification_readback import verify
@@ -128,6 +129,7 @@ def test_goal_claim_without_original_persisted_binding_is_not_verified(cognition
 def test_plan_verifies_only_original_child_admission_and_preserves_business_approval(
     cognition, dynamic_chat_runtime
 ):
+    state = dynamic_chat_runtime
     actor, repository, definition = cognition
     output = execute_enterprise_cognition("bind_goal", definition, actor.context)
     assert output["success"]
@@ -197,7 +199,12 @@ def test_plan_verifies_only_original_child_admission_and_preserves_business_appr
     assert business["status"] == "pending" and business["success"] is False
     assert business["evidence"]["business_effect_verified"] is False
     assert business["evidence"]["admitted_tasks"][0]["source"] == "enterprise_authority"
-    waiting = dynamic_chat_runtime.drain(child.run_id)
+    recognition = fixture_task_complexity(source=params["message"], tools=["sales.confirm"])
+    state.on_turn = lambda _binding: state.assess(recognition)
+    waiting = state.drain(child.run_id)
+    assert len(state.assessments) == 1
+    assert state.assessments[0]["success"] is True, state.assessments
+    assert state.assessments[0]["complexity"]["status"] == "assessed"
     assert waiting.status == "waiting_user"
     business_child_id = waiting.metadata["xiaox_runtime"]["calls"]["confirm"]["child_run_id"]
     business_child = repository.get(business_child_id)

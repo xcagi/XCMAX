@@ -183,7 +183,54 @@ def xiaox_eval_runtime(stack: ExitStack, root: Path, client, task: dict):
         async def stream_turn(self, text, *, goal_feedback=None, output_schema=None):
             state.inputs.append(text)
             bridge = state.servers[-1].state.xiaox_tool_bridge
-            for action in task.get("runtime_actions", []):
+            actions = task.get("runtime_actions", [])
+            if actions:
+                # 复现 SDK 侧提交一次复杂度评估的既有流程，使原派遣与审批继续被核验。
+                from app.domain.task_lifecycle.task_complexity import DIMENSIONS
+
+                message = task["message"]
+                current = bridge.invoke(self.config.mcp_token, "assess_task", {})
+                assessment = {
+                    "intent": "execution",
+                    "explicit_goals": [
+                        {
+                            "goal_id": "fixture-goal",
+                            "source_id": "request",
+                            "source_excerpt": message,
+                            "text": message,
+                        }
+                    ],
+                    "implicit_prerequisites": [],
+                    "constraints": [],
+                    "conflicts": [],
+                    "dimensions": {
+                        name: {"score": 0, "confidence": 0.9, "evidence": [message]}
+                        for name in DIMENSIONS
+                    },
+                    "required_tools": sorted(
+                        {f"{row['tool_id']}.{row['action']}" for row in actions}
+                    ),
+                    "dependency_edges": [],
+                    "collaboration": {
+                        "needed": False,
+                        "benefit": 0.0,
+                        "cost": 0.0,
+                        "reason": "离线夹具不使用协作委派",
+                    },
+                    "persistent_goal": {"requested": False, "evidence": []},
+                    "confidence": 0.9,
+                }
+                view = current.get("complexity") or {}
+                bridge.invoke(
+                    self.config.mcp_token,
+                    "assess_task",
+                    {
+                        "assessment": assessment,
+                        "expected_revision": view.get("revision", 0),
+                        "observation_digest": view.get("observation_digest", ""),
+                    },
+                )
+            for action in actions:
                 described = bridge.invoke(
                     self.config.mcp_token,
                     "capability_describe",

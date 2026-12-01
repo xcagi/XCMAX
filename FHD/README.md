@@ -4,6 +4,14 @@ XCAGI 位于 [XCMAX](https://github.com/xcagi/XCMAX) 的 `FHD/` 子树。Windows
 
 本页只保留入口。功能、版本、架构和发布事实在既有 SSOT 中维护，避免重复说明漂移。
 
+候选计划选优复用 [Google OR-Tools v9.15](https://github.com/google/or-tools/tree/v9.15) 的
+`ortools==9.15.6755`（[Apache-2.0](https://github.com/google/or-tools/blob/v9.15/LICENSE)），
+由原 Codex 工具提交候选，Pydantic 验证协议，CP-SAT 处理依赖、资源容量和期限。
+简单有限候选直接比较；原 SoftConstraints 保存宿主权重，原 SQL 保存评估及切换证据。
+自有代码只负责本产品原目标、账号/租户、审批、回执、预算和 CAS 的连接；通用求解、
+模型运输和业务执行仍归原组件。求解最优仅指冻结候选及明确目标函数，不能证明模型预测成真。
+48 项落点、单次目录时间上界与生产验收限制见 [流程 SSOT §10](docs/architecture/PROCESS_FLOW_SSOT.md#10-wg06-候选计划评估与最优选择)。
+
 ## 快速入口
 
 | 内容 | 文档 |
@@ -37,6 +45,7 @@ XCAGI 位于 [XCMAX](https://github.com/xcagi/XCMAX) 的 `FHD/` 子树。Windows
 
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
 
+复杂任务识别沿同一 [Codex SDK 0.171.0](https://github.com/openai/codex/tree/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e)（Apache-2.0）轮次和既有 MCP/Pydantic 契约校验，复用 CognitiveRouter、ModelRouter、GoalContract、PlanGraph 及原 SQL CAS；不新增依赖。十二维语义、C0–C5、来源绑定与风险/授权/预算分离是 XCMAX 产品协议，通用 SDK 不拥有这些业务事实，因此仅增加宿主适配。默认 `FHD_TASK_COMPLEXITY_ENABLED=1`，显式 `0` 保留停用。原运行冻结的模型、任务及预算不因等级改变；纯文字回复复用已付费的原独立核验。冻结集比较接入 `scripts/dev/xiaoc_independent_eval.py complexity`，观察数据不直接训练或发布线上权重；完整48项落点及未验收边界见 [流程 SSOT](docs/architecture/PROCESS_FLOW_SSOT.md#复杂任务识别001)。
 替代策略继续由上述固定 Codex SDK `0.171.0`（Apache-2.0）的原线程生成、比较与细化。宿主使用现有严格模型合同、PlanGraph 校验、SQLAlchemy CAS 和原工具桥登记候选；这些薄适配绑定 XCMax 的原目标、租户、授权、预算和业务回执，通用搜索或工作流组件不能替代这些产品事实。候选登记不会派发业务，已选方案通过原 `revise_task_plan` 原子交接同一任务；未新增模型循环、规划器、调度器、数据库表或依赖。原始探查、ELT 原生预演与工作簿签名计划审查分别标注证据范围；进程隔离不作为业务沙箱，当前并发容量不作为未来资源预留。实现、源码回归与真实模型/业务验收边界见 [流程 SSOT §2.5](docs/architecture/PROCESS_FLOW_SSOT.md#25-wg05-替代策略自主生成)。
 
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。

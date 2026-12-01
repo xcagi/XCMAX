@@ -236,6 +236,141 @@ def _valid_planning_replacement(run: AgentRun, previous: AgentRun) -> bool:
     )
 
 
+def _preserve_task_complexity(run: AgentRun, previous: AgentRun, *, cas: bool) -> None:
+    """Keep classification history on the original run; only its CAS advances it."""
+    from app.domain.task_lifecycle.agent_runtime_contract import (
+        canonical_digest,
+        validate_runtime_goal,
+    )
+    from app.domain.task_lifecycle.task_complexity import TASK_COMPLEXITY_PROTOCOL
+
+    keys = (
+        "task_complexity",
+        "task_complexity_config",
+        "task_complexity_feedback",
+        "task_complexity_reassessment",
+    )
+    old_events = {
+        event.event_id: event
+        for event in previous.events
+        if event.event_type.startswith("runtime.complexity.")
+    }
+    incoming_events = [
+        event for event in run.events if event.event_type.startswith("runtime.complexity.")
+    ]
+    for event in run.events:
+        prior = old_events.get(event.event_id)
+        if prior is not None and event.to_dict() != prior.to_dict():
+            raise ValueError("task complexity history cannot change")
+    added = [event for event in incoming_events if event.event_id not in old_events]
+    if not cas:
+        if added:
+            raise ValueError("task complexity observations require the original run CAS")
+        for key in keys:
+            if key in previous.metadata:
+                run.metadata[key] = copy.deepcopy(previous.metadata[key])
+            else:
+                run.metadata.pop(key, None)
+        return
+    config = run.metadata.get("task_complexity_config")
+    old_config = previous.metadata.get("task_complexity_config")
+    if config != old_config and (
+        old_config is not None
+        or not isinstance(config, dict)
+        or set(config) - {"enabled", "protocol", "model_capacities"}
+        or type(config.get("enabled")) is not bool
+        or config.get("protocol") != TASK_COMPLEXITY_PROTOCOL
+        or not isinstance(config.get("model_capacities", {}), dict)
+        or any(
+            key not in {"context_window", "max_output_tokens"}
+            or type(value) is not int
+            or not 0 < value <= 10_000_000
+            for key, value in (config.get("model_capacities") or {}).items()
+        )
+    ):
+        raise ValueError("task complexity configuration is frozen")
+    current, old = run.metadata.get("task_complexity"), previous.metadata.get("task_complexity")
+    assessments = [event for event in added if event.event_type == "runtime.complexity.assessed"]
+    if current != old:
+        revision = current.get("revision") if isinstance(current, dict) else None
+        old_revision = old.get("revision", 0) if isinstance(old, dict) else 0
+        goal_digest = validate_runtime_goal(run)
+        if (
+            not isinstance(current, dict)
+            or current.get("protocol") != TASK_COMPLEXITY_PROTOCOL
+            or current.get("run_id") != run.run_id
+            or current.get("goal_digest") != goal_digest
+            or (
+                previous.metadata.get("runtime_goal_contract") is not None
+                and validate_runtime_goal(previous) != goal_digest
+            )
+            or type(revision) is not int
+            or type(old_revision) is not int
+            or not isinstance(config, dict)
+            or config.get("enabled") is not True
+        ):
+            raise ValueError("task complexity assessment identity is invalid")
+        initial = (
+            old is None
+            and revision == 0
+            and current.get("status") == "unknown"
+            and current.get("level") is None
+            and current.get("source") == "awaiting_sdk_semantics"
+            and "assessment_id" not in current
+            and not assessments
+        )
+        if not initial and (
+            revision != old_revision + 1
+            or not 1 <= revision <= 32
+            or len(assessments) != 1
+            or assessments[0].run_id != run.run_id
+            or assessments[0].data.get("assessment") != current
+            or current.get("assessment_id")
+            != canonical_digest(
+                [
+                    run.run_id,
+                    current["goal_digest"],
+                    revision,
+                    {key: value for key, value in current.items() if key != "assessment_id"},
+                ]
+            )
+        ):
+            raise ValueError("task complexity revision requires its original assessment event")
+    elif assessments:
+        raise ValueError("task complexity event has no new assessment")
+    feedback_events = [
+        event for event in added if event.event_type == "runtime.complexity.feedback"
+    ]
+    feedback = run.metadata.get("task_complexity_feedback")
+    if feedback != previous.metadata.get("task_complexity_feedback"):
+        if (
+            not isinstance(feedback, dict)
+            or not isinstance(current, dict)
+            or feedback.get("status") != "observed"
+            or feedback.get("exported") is not True
+            or any(
+                feedback.get(key) != current.get(key)
+                for key in (
+                    "run_id",
+                    "goal_digest",
+                    "assessment_id",
+                )
+            )
+            or len(feedback_events) != 1
+            or feedback_events[0].run_id != run.run_id
+            or feedback_events[0].data.get("sample_id") != feedback.get("sample_id")
+            or feedback_events[0].data.get("evidence_digest")
+            != canonical_digest(
+                {key: value for key, value in feedback.items() if key != "exported"}
+            )
+        ):
+            raise ValueError("task complexity feedback requires its original evidence event")
+    elif feedback_events:
+        raise ValueError("task complexity event has no new feedback")
+    if len(added) != len(assessments) + len(feedback_events):
+        raise ValueError("unknown task complexity observation")
+
+
 def preserve_run_evidence(
     run: AgentRun,
     previous: AgentRun | None,
@@ -256,6 +391,7 @@ def preserve_run_evidence(
             raise ValueError("恢复投影必须绑定已存在的原任务")
         return
     _validate_run_status(previous.status)
+    _preserve_task_complexity(run, previous, cas=allow_planning_replacement)
     old = previous.metadata
     settled_xiaox = bool(
         allow_verified_xiaox_recovery

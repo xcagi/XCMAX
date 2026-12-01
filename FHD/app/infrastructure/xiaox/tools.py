@@ -221,6 +221,8 @@ class XiaoxToolBridge:
         self.orchestrator = orchestrator or AgentOrchestrator(repository=store.repository)
         self.gate = gate
         self.run_id = run_id
+        # Ephemeral original gateway grant; never serialized in run metadata.
+        self.plan_review_config: Any | None = None
 
     def _check_gate(self, binding: XiaoxBinding, spec: ToolActionSpecV2, params: dict) -> None:
         from app.application.enterprise_cognition.execution import validate_goal_action
@@ -380,11 +382,17 @@ class XiaoxToolBridge:
                 result,
                 generation=binding.metadata["generation"],
             )
-            return result
+            from app.application.agent_runtime.task_complexity import observe_complexity
+
+            return observe_complexity(self, binding, name, result)
 
     def _invoke_bound(
         self, binding: XiaoxBinding, name: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
+        if name == "assess_task":
+            from app.application.agent_runtime.task_complexity import assess_task
+
+            return assess_task(self, binding, arguments)
         if name == "capability_search":
             words = str(arguments.get("query") or "").strip().casefold()[:200].split()
             limit = arguments.get("limit", 12)
@@ -481,6 +489,10 @@ class XiaoxToolBridge:
             from app.infrastructure.xiaox.plan_revisions import submit_revision
 
             return submit_revision(self, binding, arguments)
+        if name == "evaluate_task_plans":
+            from app.infrastructure.xiaox.plan_selection import evaluate_task_plans
+
+            return evaluate_task_plans(self, binding, arguments)
         if name == "propose_task_strategies":
             from app.infrastructure.xiaox.strategy_proposals import propose_strategies
 
@@ -557,6 +569,10 @@ class XiaoxToolBridge:
         spec = self.authorized_action_spec(binding, args)
         params = coerce_schema_scalars(spec.input_schema, params)
         args = {**args, "params": params}
+        from app.application.agent_runtime.task_complexity import execution_advice
+
+        if advice := execution_advice(binding, spec, params):
+            return advice
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
         from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
 

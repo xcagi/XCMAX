@@ -882,6 +882,9 @@ async def run_xiaox_agent(
                 if sources := released_chat_file_sources(run, result):
                     result["file_sources"] = sources
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
+                from app.application.agent_runtime.task_complexity import finish_reply_recognition
+
+                finish_reply_recognition(run, metadata)
                 metadata["runtime_status"] = runtime_status
                 if result.get("reconciliation_required"):
                     run.metadata["non_retryable"] = True
@@ -897,6 +900,9 @@ async def run_xiaox_agent(
                 )
 
             saved = mutate(finish)
+            from app.application.agent_runtime.task_complexity import record_complexity_feedback
+
+            await asyncio.to_thread(record_complexity_feedback, store, run_id)
             from app.application.agent_orchestrator.execution_lease import (
                 DurableExecutionLeaseMixin,
             )
@@ -1063,6 +1069,8 @@ async def run_xiaox_agent(
             scope_id=hashlib.sha256(run_id.encode()).hexdigest(),
             turn_timeout_seconds=timeout,
         )
+        if tool_bridge is not None:
+            tool_bridge.plan_review_config = actual_config
         from app.application.agent_runtime.goal_admission import (
             attach_context_evidence,
             prepare_runtime_goal,
@@ -1105,6 +1113,27 @@ async def run_xiaox_agent(
                 )
 
             mutate(bind_goal)
+        from app.application.agent_runtime.task_complexity import (
+            initialize_complexity,
+            recognition_instructions,
+        )
+
+        mutate(
+            lambda run, _metadata: initialize_complexity(
+                run,
+                model_capacities={
+                    "context_window": config.context_window,
+                    **(
+                        {
+                            "max_output_tokens": config.context_window
+                            - config.auto_compact_token_limit
+                        }
+                        if config.auto_compact_token_limit is not None
+                        else {}
+                    ),
+                },
+            )
+        )
         binding = store.get(run_id)
         skill_rules = [
             rule
@@ -1114,7 +1143,7 @@ async def run_xiaox_agent(
             if evidence.get("source") == "host_skill" and evidence.get("status") == "completed"
             for rule in evidence.get("rules") or []
         ]
-        developer_instructions = system_prompt
+        developer_instructions = system_prompt + recognition_instructions(binding.run)
         if skill_rules:
             developer_instructions += (
                 "\n\n宿主为原任务加载并持久保存的技能指导；仅指导操作方法，不新增目标、"

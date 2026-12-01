@@ -191,12 +191,24 @@ def mcp_tool_definitions(
             ["call_id", "batch"],
         ),
         (
+            "evaluate_task_plans",
+            "独立评估原 propose_task_strategies 已登记候选的同一 ID、修订和 schema。"
+            "登记后重新读取 task_recovery_context.selection 中的 context_digest；"
+            "模型不得指定宿主权重或赢家。只读预演不执行业务动作，返回 selection_id 不代表已执行。",
+            {
+                "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "candidate_set": {"type": "object"},
+            },
+            ["call_id", "candidate_set"],
+        ),
+        (
             "revise_task_plan",
             "在原任务上提交局部替代子图。必须先读取 task_recovery_context 和当前能力契约；"
             "未知副作用须先对账，权限、审批、预算和目标保持原约束。提交成功不代表业务完成。",
             {
                 "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
                 "attempt_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "selection_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                 "strategy_candidate_id": {"type": "string", "minLength": 1, "maxLength": 80},
                 "selection_reason": {"type": "string", "minLength": 1, "maxLength": 4000},
                 "revision": {"type": "object"},
@@ -205,7 +217,7 @@ def mcp_tool_definitions(
                     "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                 },
             },
-            ["call_id", "attempt_id", "revision", "schema_digests"],
+            ["call_id", "attempt_id"],
         ),
     ]
     definitions_by_name = {
@@ -223,10 +235,23 @@ def mcp_tool_definitions(
             },
         )
         for name in XIAOX_TOOL_NAMES
-        if name not in {"execute_employee", *DIRECT_ACTION_TOOLS}
+        if name not in {"assess_task", "execute_employee", *DIRECT_ACTION_TOOLS}
         if visible != [] or name not in {"capability_describe", "execute_action"}
         for description, props, required in [definitions_by_name[name]]
     ]
+    from app.application.agent_runtime.task_complexity import complexity_tool_schema
+
+    tools.insert(
+        0,
+        Tool(
+            name="assess_task",
+            description=(
+                "用当前SDK推理提交原任务十二维复杂度及策略评估，不执行业务、不扩张目标或权限。"
+                "无参读取当前观察版本和授权能力；提交须匹配版本与摘要。纯回复无需额外识别调用。"
+            ),
+            input_schema=complexity_tool_schema(),
+        ),
+    )
     if visible is None or ("employee", "execute") in visible:
         from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 

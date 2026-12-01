@@ -41,7 +41,7 @@ from app.domain.shared_services import user_memory_service
 from app.infrastructure.tenant_scope import tenant_scope
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
-from tests.fixtures.xiaox_http_runtime import fixture_goal_review
+from tests.fixtures.xiaox_http_runtime import fixture_goal_review, fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -139,6 +139,9 @@ def test_sql_approval_cannot_forget_its_original_enterprise_binding(
             "call_id": "confirm",
         }
     ]
+    message = "先审批确认订单，再审批交付全部数量"
+    recognition = fixture_task_complexity(source=message, tools=["sales.confirm", "sales.deliver"])
+    state.on_turn = lambda _binding: state.assess(recognition)
     executor = SimpleNamespace(execute=AgentToolExecutor().execute)
     goals = GoalService(actor.factory, projections=ProjectionService(session_factory=actor.factory))
     service = EnterpriseExecutionService(
@@ -162,11 +165,14 @@ def test_sql_approval_cannot_forget_its_original_enterprise_binding(
         run = service.plan(
             goal["goal_id"],
             "original-approval",
-            "先审批确认订单，再审批交付全部数量",
+            message,
             **scope,
             runtime_context=actor.context,
         )
         waiting = state.drain(run.run_id)
+        assert len(state.assessments) == 1
+        assert state.assessments[0]["success"] is True, state.assessments
+        assert state.assessments[0]["complexity"]["status"] == "assessed"
         assert waiting.status == "waiting_user", waiting.to_dict()
         child_id = waiting.metadata["xiaox_runtime"]["calls"]["confirm"]["child_run_id"]
         run = repository.get(child_id)
@@ -283,6 +289,9 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
             "call_id": "deliver",
         },
     ]
+    message = "先审批确认订单，再审批交付全部数量"
+    recognition = fixture_task_complexity(source=message, tools=["sales.confirm", "sales.deliver"])
+    state.on_turn = lambda _binding: state.assess(recognition)
 
     def review(prompt):
         verified = {
@@ -330,7 +339,7 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
             },
             **scope,
         )
-        arguments = (goal["goal_id"], "one-order-one-request", "先审批确认订单，再审批交付全部数量")
+        arguments = (goal["goal_id"], "one-order-one-request", message)
         run = execution.plan(*arguments, **scope, runtime_context=actor.context)
         task_id = run.metadata["task_context"]["task_id"]
         assert run.metadata["task_context"]["workspace_id"] == task_id
@@ -348,6 +357,9 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
         assert memory.list_memories(owner) == []
 
         waiting = state.drain(run.run_id)
+        assert len(state.assessments) == 1
+        assert state.assessments[0]["success"] is True, state.assessments
+        assert state.assessments[0]["complexity"]["status"] == "assessed"
         assert waiting.status == "waiting_user", waiting.to_dict()
         confirm_id = waiting.metadata["xiaox_runtime"]["calls"]["confirm"]["child_run_id"]
         confirm_child = repository.get(confirm_id)
@@ -373,6 +385,10 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
         assert delivered.status == "completed", delivered.to_dict()
         assert len(delivered.tool_calls) == 1
         completed = state.drain(run.run_id)
+        assert all(
+            assessment["success"] and assessment["complexity"]["status"] == "assessed"
+            for assessment in state.assessments
+        ), state.assessments
         result = completed.final_output["xiaox_result"]
         assert completed.status == "completed", (
             result.get("error"),

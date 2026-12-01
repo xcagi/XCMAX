@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import pytest
 
+from app.domain.task_lifecycle.task_complexity import POLICY_VERSION, TASK_COMPLEXITY_PROTOCOL
 from app.infrastructure.llm.model_router import (
     ModelRouter,
     RoutingDecision,
@@ -128,6 +131,101 @@ class TestModelRouterRouting:
         decision = router.route(RoutingRequest(message="你好", intent="greeting"))
         assert decision.model_tier == "small"
         assert "default" in decision.reason or "cost" in decision.reason
+
+
+class TestModelRouterTaskComplexity:
+    @staticmethod
+    def assessment(level="C0", **overrides):
+        return {
+            "protocol": TASK_COMPLEXITY_PROTOCOL,
+            "policy_version": POLICY_VERSION,
+            "run_id": "run-complexity",
+            "goal_digest": "a" * 64,
+            "status": "assessed",
+            "level": level,
+            "minimum_level": level,
+            "confidence": 0.9,
+            **overrides,
+        }
+
+    @pytest.mark.parametrize("level", ["C0", "C1"])
+    def test_host_simple_assessment_precedes_keyword_and_length_fallback(self, level):
+        assessment = self.assessment(level)
+        original = deepcopy(assessment)
+        decision = ModelRouter().route(
+            RoutingRequest(
+                message="分析" * 2001,
+                intent="workflow",
+                tool_count=9,
+                conversation_history_len=20,
+                task_complexity=assessment,
+            )
+        )
+        assert decision.model_tier == "small"
+        assert decision.reason == f"host task complexity {level}"
+        assert assessment == original
+
+    @pytest.mark.parametrize("level", ["C2", "C3", "C4", "C5"])
+    def test_host_complex_assessment_precedes_short_message_fallback(self, level):
+        decision = ModelRouter().route(
+            RoutingRequest(message="继续", task_complexity=self.assessment(level))
+        )
+        assert decision.model_tier == "large"
+        assert decision.reason == f"host task complexity {level}"
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"protocol": "unrecognized"},
+            {"policy_version": "future"},
+            {"status": "unknown"},
+            {"status": "blocked"},
+            {"status": "degraded"},
+            {"level": None},
+            {"minimum_level": "C5"},
+            {"confidence": 0.59},
+            {"confidence": True},
+            {"confidence": float("nan")},
+            {"goal_digest": ""},
+        ],
+    )
+    def test_unknown_assessment_cannot_fall_through_to_small(self, overrides):
+        decision = ModelRouter().route(
+            RoutingRequest(message="hi", task_complexity=self.assessment(**overrides))
+        )
+        assert decision.model_tier == "large"
+        assert decision.reason == "task complexity unknown"
+
+    def test_trusted_flag_cannot_enable_small_model_advice(self):
+        decision = ModelRouter().route(
+            RoutingRequest(message="hi", task_complexity={"level": "C0", "trusted": True})
+        )
+        assert decision.model_tier == "large"
+
+    @pytest.mark.parametrize(
+        "profile,level,tier", [("fast", "C5", "small"), ("reasoning", "C0", "large")]
+    )
+    def test_explicit_profile_still_wins(self, profile, level, tier):
+        decision = ModelRouter().route(
+            RoutingRequest(message="hi", profile=profile, task_complexity=self.assessment(level))
+        )
+        assert decision.model_tier == tier
+        assert f"profile={profile}" in decision.reason
+
+    def test_disabled_router_keeps_existing_configuration(self, monkeypatch):
+        monkeypatch.setenv("FHD_MODEL_ROUTING_ENABLED", "0")
+        decision = ModelRouter().route(
+            RoutingRequest(message="hi", task_complexity=self.assessment("C5"))
+        )
+        assert decision.model_tier == "small"
+        assert "routing disabled" in decision.reason
+
+    def test_assessment_cannot_supply_model_or_credentials(self, monkeypatch):
+        monkeypatch.setenv("FHD_MODEL_LARGE", "configured-large")
+        assessment = self.assessment("C5", model_name="unapproved", api_key="untrusted")
+        decision = ModelRouter().route(RoutingRequest(message="hi", task_complexity=assessment))
+        assert decision.model_name == "configured-large"
+        assert set(decision.to_dict()) == {"model_tier", "model_name", "reason"}
 
 
 class TestModelRouterTokenEstimation:

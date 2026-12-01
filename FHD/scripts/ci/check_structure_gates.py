@@ -53,7 +53,7 @@ BASELINE = {
     # G10: MODstore_deploy mechanical part* files (ratchet down; forbid growth)
     "modstore_part_files": 0,
     # G11: repo-wide *.py > 40KB (ratchet; especially tests)
-    "py_gt_40kb": 186,  # Raised 2026-11-25 for #3558: cognition growth.
+    "py_gt_40kb": 187,  # Raised 2026-12-02 for #3829: frozen goal contract + state dimensions (owner review required).
     "py_gt_40kb_testish": 124,
     # debt19 ratchets
     "ports_repo_wide": 15,

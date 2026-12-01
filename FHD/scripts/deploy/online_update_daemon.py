@@ -39,6 +39,7 @@ if str(FHD_ROOT) not in sys.path:
     sys.path.insert(0, str(FHD_ROOT))
 
 from app.neuro_bus.routing.policy_paths import resolve_policy_file
+from app.neuro_bus.routing.routing_log import observation_only
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 DEFAULT_LOG = resolve_policy_file("routing_decisions.jsonl")
@@ -70,7 +71,8 @@ def _load_state() -> int:
     """读取上次处理到的字节偏移。"""
     try:
         if STATE_FILE.is_file():
-            return json.loads(STATE_FILE.read_text()).get("offset", 0)
+            offset = json.loads(STATE_FILE.read_text()).get("offset", 0)
+            return offset if type(offset) is int and offset >= 0 else 0
     except RECOVERABLE_ERRORS:
         pass
     return 0
@@ -116,6 +118,8 @@ def _extract_reward(row: dict) -> tuple[float | None, bool | None, bool | None]:
     影子模式样本无 SLA 数据，用 action 作为弱监督信号（reward=1.0），
     教 NN 模仿规则路由的决策分布。
     """
+    if observation_only(row):
+        return None, None, None
     sla_hit = row.get("sla_hit")
     success = row.get("success")
     reward = row.get("reward")
@@ -142,7 +146,7 @@ def _evaluate_nn_accuracy(samples: list[dict]) -> float:
 
     correct = 0
     total = 0
-    for row in samples[-500:]:  # 最近 500 条
+    for row in [row for row in samples if not observation_only(row)][-500:]:
         features = list(row.get("features") or [])
         if len(features) != 16:
             continue
@@ -169,7 +173,7 @@ def _auto_adjust_canary(accuracy: float) -> tuple[float, str]:
 
 
 def _write_canary_state(
-    canary_ratio: float, mode: str, accuracy: float, version: int | None
+    canary_ratio: float, mode: str, accuracy: float, version: str | int | None
 ) -> None:
     """写入 canary_state.json，policy_router 会动态读取。"""
     import datetime
@@ -226,6 +230,9 @@ def run_once(args: argparse.Namespace) -> dict:
     fed = 0
     skipped = 0
     for row in samples:
+        if observation_only(row):
+            skipped += 1
+            continue
         features = list(row.get("features") or [])
         if len(features) != 16:
             skipped += 1
@@ -259,6 +266,8 @@ def run_once(args: argparse.Namespace) -> dict:
         "canary_mode": None,
         "canary_ratio": None,
     }
+    if not fed:
+        return result  # Observation-only traffic cannot change weights or canary state.
 
     logger.info(
         "读取 %d 条，喂入 %d 条，跳过 %d 条；窗口 %d/%d",
