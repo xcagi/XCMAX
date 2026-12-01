@@ -741,11 +741,16 @@
         "FHD/frontend/src/components/chat/*",
         "FHD/frontend/src/composables/chat-orchestration/*",
         "FHD/frontend/src/composables/useAgentRunEvents.ts",
+        "FHD/frontend/src/composables/useApprovalMode.ts",
+        "FHD/frontend/src/composables/useAutomaticDockingApproval.ts",
         "FHD/frontend/src/composables/useChat*.ts",
+        "FHD/frontend/src/i18n/locales/en-US/chat.json",
+        "FHD/frontend/src/i18n/locales/zh-CN/chat.json",
         "FHD/frontend/src/stores/accountRuntime.ts",
         "FHD/frontend/src/styles/css/components/chat.css",
         "FHD/frontend/src/types/agentRunEvents.generated.ts",
         "FHD/frontend/src/types/chat*.ts",
+        "FHD/frontend/src/utils/agentArtifactDownloads.ts",
         "FHD/frontend/src/utils/agentRunTraceModel.ts",
         "FHD/frontend/src/utils/agentStepChain.ts",
         "FHD/frontend/src/utils/chat*.ts",
@@ -778,6 +783,8 @@
         "FHD/frontend/src/components/chat/*.test.*",
         "FHD/frontend/src/composables/chat-orchestration/*.test.*",
         "FHD/frontend/src/composables/useAgentRunEvents.test.*",
+        "FHD/frontend/src/composables/useApprovalMode.test.*",
+        "FHD/frontend/src/composables/useAutomaticDockingApproval.test.*",
         "FHD/frontend/src/composables/useChat*.test.*",
         "FHD/frontend/src/stores/accountRuntime.test.*",
         "FHD/frontend/src/utils/agentRunTraceModel.test.*",
@@ -807,7 +814,8 @@
         "FHD/requirements.txt",
         "FHD/uv.lock",
         "FHD/scripts/package/xcagi_backend.spec",
-        "FHD/scripts/dev/regenerate_requirements_lock.py"
+        "FHD/scripts/dev/regenerate_requirements_lock.py",
+        "FHD/scripts/dev/verify_desktop_manifest_drift.py"
       ],
       "backend": [
         "FHD/tests/test_application/test_xiaox*.py",
@@ -824,7 +832,9 @@
         "FHD/tests/release_gate/test_dependency_manifest_ssot.py",
         "FHD/tests/release_gate/test_locked_dependency_snapshot.py",
         "FHD/tests/release_gate/test_desktop_packaging_policy.py",
-        "FHD/tests/test_workflow_langgraph_dependency.py"
+        "FHD/tests/release_gate/test_public_desktop_manifest_drift.py",
+        "FHD/tests/test_workflow_langgraph_dependency.py",
+        "FHD/tests/test_dev/test_desktop_manifest_drift.py"
       ]
     },
     {
@@ -1246,15 +1256,22 @@
       "reason": "Intent benchmark publication retains the original rule and model measurement contract plus source-to-root workflow publication consumers.",
       "paths": [
         "FHD/.github/workflows/intent-benchmark.yml",
-        ".github/workflows/fhd-intent-benchmark.yml"
+        ".github/workflows/fhd-intent-benchmark.yml",
+        "FHD/metrics/benchmark_run_mode.json",
+        "FHD/metrics/task_benchmark_report.json",
+        "FHD/scripts/dev/task_benchmark_report.py"
       ],
       "backend": [
         "FHD/tests/test_scripts/test_intent_benchmark_contract.py",
+        "FHD/tests/test_scripts/test_task_benchmark_execution.py",
+        "FHD/tests/benchmarks/test_task_success.py",
         "FHD/tests/test_dev/test_publish_ci_workflows.py",
         "FHD/tests/benchmarks/test_ai_title_routing.py",
         "FHD/tests/test_application/test_holdout_response_evidence.py",
         "FHD/tests/scripts/test_dora_metrics_pipeline.py",
-        "FHD/tests/test_utils/test_slo_metrics_workflow.py"
+        "FHD/tests/test_utils/test_slo_metrics_workflow.py",
+        "FHD/tests/test_scripts/test_task_benchmark_report.py",
+        "FHD/tests/test_scripts/test_task_benchmark_evidence.py"
       ]
     },
     {
