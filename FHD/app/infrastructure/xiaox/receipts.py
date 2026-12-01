@@ -584,10 +584,14 @@ def read_call_receipt(
         from app.application.agent_orchestrator.redecomposition import build_redecomposition_context
 
         recovery = {"recovery": _safe_output(build_redecomposition_context(child))}
+    from app.infrastructure.xiaox.plan_selection import selection_receipt
+
+    selection = selection_receipt(binding, child)
     return {
         "success": verified,
         "verified": verified,
         **recovery,
+        **({"candidate_selection": selection} if selection is not None else {}),
         **(
             {
                 "plan_revision": {

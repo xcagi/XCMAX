@@ -75,6 +75,11 @@ class RunKnowledge:
                     },
                 )
                 return
+            from app.application.agent_orchestrator.plan_selection_feedback import (
+                propose_selection_learning,
+            )
+
+            propose_selection_learning(self.repository, run)
             if not agent_runtime_hooks_enabled():
                 return
             ctx = dict(run.metadata.get("runtime_context") or {})

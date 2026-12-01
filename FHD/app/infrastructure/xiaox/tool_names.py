@@ -9,6 +9,7 @@ XIAOX_TOOL_NAMES = (
     "execute_excel_structure",
     "task_evidence",
     "task_recovery_context",
+    "evaluate_task_plans",
     "propose_task_strategies",
     "revise_task_plan",
     "request_input",
