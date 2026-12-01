@@ -16,7 +16,7 @@
     "FHD/app/application/agent_orchestrator/orchestrator.py": {
       "base_file": "FHD/app/application/agent_orchestrator/orchestrator.py",
       "base_blob": "84a016e045b500c1ee78b2e29d9bc55ded1c5391",
-      "head_blob": "964b25f6518333275753ea3f9c85eab90f6bb6a5",
+      "head_blob": "28f07fc2d8382da87cf1812c34abbac37c41681f",
       "before_lines": 1900,
       "after_lines": 1953,
       "reason": "在原blocked与独立QC拒绝的持久化返回接缝调用已有RunKnowledge，确保未知副作用立即触发已采用恢复建议撤回。",
@@ -184,7 +184,7 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "836f79040fd894e1a5d3d64cd933a5d4b0c2b9e0",
+      "head_blob": "9200836f3fac14ec91707a729c3bc4b6998bc544",
       "before_lines": 1577,
       "after_lines": 2031,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",

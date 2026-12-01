@@ -957,7 +957,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         run.intent = plan.intent
         plan_metadata = dict(plan.metadata or {})
         run.metadata["plan"] = plan_to_dict(plan)
-        from app.application.agent_orchestrator.run_trace_quality import (
+        from app.application.agent_orchestrator.trace_observation import (
             freeze_trace_rules,
             record_plan_quality,
         )

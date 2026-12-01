@@ -490,9 +490,7 @@ def test_global_replanning_protocol_cannot_replace_a_frozen_decomposition_candid
         "automatically_applied": False,
     }
     with pytest.raises(ValueError, match="cannot replace a frozen training candidate"):
-        ports.dispatch(
-            {"optimization": {"surface": "replanning_strategy", "status": "proposed"}}
-        )
+        ports.dispatch({"optimization": {"surface": "replanning_strategy", "status": "proposed"}})
     assert workspace._load(request_id)[1] == before
     assert not [call for call in run["calls"] if call[0] == "POST"]
 

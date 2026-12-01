@@ -163,9 +163,9 @@ def verify_host_source(source, target_sha):
     repository = configuration()["repository"]
     baseline, source_sha256, core = _host_source(repository, bundle["source_sha"])
     candidate, _, actual_core = _host_source(repository, target_sha)
-    files = github(
-        "GET", f"/repos/{repository}/compare/{bundle['source_sha']}...{target_sha}"
-    ).get("files")
+    files = github("GET", f"/repos/{repository}/compare/{bundle['source_sha']}...{target_sha}").get(
+        "files"
+    )
     if (
         not isinstance(files, list)
         or len(files) != 1

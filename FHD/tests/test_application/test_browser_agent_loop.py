@@ -107,7 +107,19 @@ def harness(monkeypatch, tmp_path, trusted_actor):
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
     repository.save(parent)
     store = XiaoxBindingStore(repository)
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
+
     grant = store.create(parent.run_id)
+    admitted = store.update(
+        parent.run_id,
+        lambda run, _metadata: freeze_inventory(
+            run,
+            [
+                {"source": "使用浏览器点击保存", "kind": "write"},
+                {"source": "确认页面显示保存成功 #42", "kind": "read"},
+            ],
+        ),
+    )
     page = {
         "saved": False,
         "apply": True,
@@ -226,6 +238,7 @@ def harness(monkeypatch, tmp_path, trusted_actor):
             calls=calls,
             probes=probes,
             config=config,
+            inventory_calls=admitted.run.llm_calls,
         )
     finally:
         set_agent_run_repository_for_tests(None)
@@ -270,7 +283,10 @@ def test_dynamic_browser_uses_exact_schema_original_approval_and_independent_pag
     assert verification_supports_business_completion(receipt["verification"]) is False
     replay = h.invoke("browser_click", click_params(), "retry")
     assert replay["run_id"] == child.run_id and len(h.calls) == 2
-    assert all(not run.llm_calls for run in h.repo.list_recent())
+    assert all(
+        run.llm_calls == (h.inventory_calls if run.run_id == h.parent.run_id else [])
+        for run in h.repo.list_recent()
+    )
 
     # The real, successful page receipt must not certify an external order write.
     goal = build_goal_contract(

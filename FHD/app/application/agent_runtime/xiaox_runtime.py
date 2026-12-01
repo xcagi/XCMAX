@@ -153,17 +153,17 @@ def _decomposition_experience_view(patterns: list[dict[str, Any]]) -> str:
     """Render bounded structural hints; preserve complete evidence digests in SQL."""
 
     def text(value: Any, limit: int = 96) -> str:
-        value = str(value) if isinstance(value, (str, int, float, bool)) else "未知"
-        return value[:limit].replace("\n", " ").replace("\r", " ") + (
-            "…" if len(value) > limit else ""
+        rendered = str(value) if isinstance(value, (str, int, float, bool)) else "未知"
+        return rendered[:limit].replace("\n", " ").replace("\r", " ") + (
+            "…" if len(rendered) > limit else ""
         )
 
     views = []
     for index, row in enumerate(patterns[:3], 1):
-        nodes = row.get("nodes") if isinstance(row.get("nodes"), list) else []
-        actions = (
-            row.get("observed_actions") if isinstance(row.get("observed_actions"), list) else []
-        )
+        raw_nodes = row.get("nodes")
+        nodes: list[Any] = raw_nodes if isinstance(raw_nodes, list) else []
+        raw_actions = row.get("observed_actions")
+        actions: list[Any] = raw_actions if isinstance(raw_actions, list) else []
         lines = [
             f"经验 {index}：{text(row.get('kind'), 40)}；状态={text(row.get('status'), 16)}；来源={text(row.get('source_scope'), 80)}",
             "view_truncated=true；这是结构摘要，SQL 原始经验未改变。节点引用只显示摘要前缀。",
@@ -474,7 +474,7 @@ def _compensation_feedback(binding: Any, rows: list[dict[str, Any]]) -> str | No
             raise XiaoxBindingError(
                 "goal_verification_invalid_gap", "已完成写入与待补缺口尚未形成可分离的原目标"
             )
-    from app.application.agent_orchestrator.run_trace_quality import decomposition_feedback
+    from app.application.agent_orchestrator.trace_observation import decomposition_feedback
 
     return json.dumps(
         {

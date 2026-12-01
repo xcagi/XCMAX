@@ -22,9 +22,7 @@ TERMINAL = {"completed", "rejected", "failed", "cancelled", "customer_impact_rej
 
 
 def catalog():
-    root = Path(
-        os.environ.get("XCMAX_MONOREPO_ROOT") or Path(__file__).resolve().parents[3]
-    )
+    root = Path(os.environ.get("XCMAX_MONOREPO_ROOT") or Path(__file__).resolve().parents[3])
     return json.loads((root / "FHD/config/audit_benchmark_ssot.json").read_text())
 
 
@@ -43,9 +41,7 @@ def checkpoint():
         with SqliteSaver.from_conn_string(dsn.removeprefix("sqlite:///")) as saver:
             yield saver
     else:
-        raise ValueError(
-            "Retort 持久流程尚未配置；请选择已有 PostgreSQL 或隔离验收数据库"
-        )
+        raise ValueError("Retort 持久流程尚未配置；请选择已有 PostgreSQL 或隔离验收数据库")
 
 
 @contextmanager
@@ -56,9 +52,7 @@ def run_lock(request_id):
     if engine.dialect.name == "sqlite":
         from filelock import FileLock
 
-        with FileLock(
-            str(engine.url.database) + "." + key.replace(":", "-") + ".lock", timeout=0
-        ):
+        with FileLock(str(engine.url.database) + "." + key.replace(":", "-") + ".lock", timeout=0):
             yield
         return
     with engine.connect() as connection:
@@ -108,9 +102,7 @@ def create_run(
     )
     with (
         surface_lock,
-        nullcontext(_session)
-        if _session is not None
-        else get_session_factory()() as db,
+        nullcontext(_session) if _session is not None else get_session_factory()() as db,
     ):
         previous = db.get(RetortEvolutionRun, protocol["request_id"])
         if previous:
@@ -121,26 +113,19 @@ def create_run(
                 != customer_feedback
                 or json_loads(previous.effects_json, {}).get("training_candidate")
                 != training_candidate
-                or json_loads(previous.effects_json, {}).get("life_reflection")
-                != life_reflection
+                or json_loads(previous.effects_json, {}).get("life_reflection") != life_reflection
             ):
                 raise ValueError("相同请求编号已绑定其他任务")
             return previous.id
         if lifecycle:
-            active = db.query(RetortEvolutionRun).filter(
-                RetortEvolutionRun.status.notin_(TERMINAL)
-            )
+            active = db.query(RetortEvolutionRun).filter(RetortEvolutionRun.status.notin_(TERMINAL))
             for other in active:
                 effects = json_loads(other.effects_json, {})
-                prior = (
-                    effects.get("customer_feedback")
-                    or effects.get("training_candidate")
-                    or {}
-                )
+                prior = effects.get("customer_feedback") or effects.get("training_candidate") or {}
                 prior_lifecycle = (prior.get("growthbook") or {}).get("lifecycle") or {}
-                if prior_lifecycle and surface_identity(
-                    prior_lifecycle
-                ) == surface_identity(lifecycle):
+                if prior_lifecycle and surface_identity(prior_lifecycle) == surface_identity(
+                    lifecycle
+                ):
                     raise ValueError("experiment_surface_already_reserved")
         row = RetortEvolutionRun(
             id=protocol["request_id"],
@@ -177,8 +162,7 @@ def create_run(
                 != customer_feedback
                 or json_loads(previous.effects_json, {}).get("training_candidate")
                 != training_candidate
-                or json_loads(previous.effects_json, {}).get("life_reflection")
-                != life_reflection
+                or json_loads(previous.effects_json, {}).get("life_reflection") != life_reflection
             ):
                 raise ValueError("相同请求编号已绑定其他任务") from None
             return previous.id
@@ -298,10 +282,7 @@ class ComponentPorts:
             "public_title": protocol["title"],
             "public_body": protocol["goal"]
             + "\n\n验收要求：\n"
-            + "\n".join(
-                f"- {item['id']}: {item['requirement']}"
-                for item in protocol["criteria"]
-            )
+            + "\n".join(f"- {item['id']}: {item['requirement']}" for item in protocol["criteria"])
             + "\n\n参考：\n"
             + "\n".join(f"- {s['url']} @ {s['source_commit']}" for s in sources)
             + "\n\n测试协议："
@@ -364,13 +345,8 @@ class ComponentPorts:
             if effects.get("training_candidate"):
                 raise ValueError("replanning dispatch cannot replace a frozen training candidate")
             attempt = effects.get("replanning_optimization") or {}
-            if (
-                attempt.get("stage") != "measured"
-                or attempt.get("result") != state["optimization"]
-            ):
-                raise ValueError(
-                    "replanning dispatch lacks its measured original attempt"
-                )
+            if attempt.get("stage") != "measured" or attempt.get("result") != state["optimization"]:
+                raise ValueError("replanning dispatch lacks its measured original attempt")
             _verify_host_replanning_sources(attempt["protocol"])
         check_dispatch(self.request_id, state)
         check_life_dispatch(self.request_id, state)
@@ -431,9 +407,7 @@ class ComponentPorts:
         from modstore_server.retort_feedback_recovery import recover_release
 
         self.remember(state)
-        policy = (
-            state.get("plan", {}).get("feedback_policy", {}).get("growthbook") or {}
-        )
+        policy = state.get("plan", {}).get("feedback_policy", {}).get("growthbook") or {}
         experiment = {}
         if policy.get("lifecycle"):
             from modstore_server.retort_feedback_experiments import advance_experiment
@@ -453,15 +427,13 @@ class ComponentPorts:
         return result
 
     def remember(self, state):
-        if (state.get("optimization") or {}).get(
-            "surface"
-        ) == "replanning_strategy" and state.get("impact", {}).get("status") not in {
+        if (state.get("optimization") or {}).get("surface") == "replanning_strategy" and state.get(
+            "impact", {}
+        ).get("status") not in {
             "customer_impact_verified",
             "customer_impact_rejected",
         }:
-            raise ValueError(
-                "independent host replanning impact is required before success memory"
-            )
+            raise ValueError("independent host replanning impact is required before success memory")
         rejected = state.get("impact", {}).get("status") == "customer_impact_rejected"
         knowledge = {
             "request_id": self.request_id,
@@ -473,9 +445,7 @@ class ComponentPorts:
             "optimization": state["optimization"],
             "evidence_verified": True,
             "scope": (
-                "rejected_shared_host_delivery"
-                if rejected
-                else "accepted_shared_host_delivery"
+                "rejected_shared_host_delivery" if rejected else "accepted_shared_host_delivery"
             ),
             "outcome": "rejected" if rejected else "accepted",
             "recovery": state.get("recovery", {}),
@@ -512,9 +482,7 @@ def advance_run(request_id, *, approval=None, ports=None):
                 sources.get("customer_feedback") or sources.get("training_candidate")
             )
             recheck = row.status == "impact_recheck"
-        graph = workflow.build_evolution_graph(
-            ports or ComponentPorts(request_id), saver
-        )
+        graph = workflow.build_evolution_graph(ports or ComponentPorts(request_id), saver)
         config = {"configurable": {"thread_id": request_id}}
         before = graph.get_state(config)
         if recheck and before.values.get("status") == "completed":
@@ -615,9 +583,7 @@ def reflect(messages, *, max_tokens=4096):
     if isinstance(messages, str):
         messages = [{"role": "user", "content": messages}]
     return run_coro_sync(
-        chat_dispatch_via_platform_only(
-            provider, model, messages, max_tokens=max_tokens
-        )
+        chat_dispatch_via_platform_only(provider, model, messages, max_tokens=max_tokens)
     )
 
 
@@ -666,9 +632,7 @@ def outcome_knowledge(limit=8):
             == "deployment_verified"
             and (
                 r.status == "completed"
-                or json_loads(r.knowledge_json, {})
-                .get("customer_impact", {})
-                .get("status")
+                or json_loads(r.knowledge_json, {}).get("customer_impact", {}).get("status")
                 == "customer_impact_rejected"
             )
         ]
@@ -685,8 +649,7 @@ def outcome_knowledge(limit=8):
             "customer_impact": {
                 key: value
                 for key, value in r.get("customer_impact", {}).items()
-                if key
-                in {"status", "reason", "release_sha", "experiment", "commercial"}
+                if key in {"status", "reason", "release_sha", "experiment", "commercial"}
             },
             "recovery_status": r.get("recovery", {}).get("status", "not_required"),
         }

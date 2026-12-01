@@ -366,6 +366,8 @@ describe('groupAgentRunsIntoTasks', () => {
     expect(tasks[0].payload?.stateDimensions).toEqual({
       execution_status: 'unknown', approval_status: 'unknown', verification_status: 'unknown', delivery_status: 'unknown',
     })
+  })
+
   it('keeps task files from a lightweight snapshot that has no run payload', () => {
     const artifact = {
       artifact_id: 'xlsx_1', artifact_type: 'file', name: '发货单.xlsx',
