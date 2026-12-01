@@ -12,11 +12,6 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from app.domain.app_pure import (
-        ai_chat_helpers as ai_chat_helpers,
-        employee_pack_runner as employee_pack_runner,
-    )
-
     from .ai_chat_app_service import (
         AIChatApplicationService as AIChatApplicationService,
         get_ai_chat_app_service as get_ai_chat_app_service,
@@ -96,6 +91,8 @@ if TYPE_CHECKING:
         get_user_preference_app_service as get_user_preference_app_service,
     )
     from . import (
+        ai_chat_helpers,
+        employee_pack_runner,
         excel_template_http_app_service,
         facades,
         ocr_app_service,
@@ -147,9 +144,10 @@ _SERVICE_EXPORTS: dict[str, str] = {
     "UserPreferenceApplicationService": "user_preference_app_service",
     "get_user_preference_app_service": "user_preference_app_service",
 }
-_DOMAIN_MODULE_EXPORTS = frozenset(["ai_chat_helpers", "employee_pack_runner"])
 _MODULE_EXPORTS = frozenset(_SERVICE_EXPORTS.values()) | frozenset(
     [
+        "ai_chat_helpers",
+        "employee_pack_runner",
         "excel_template_http_app_service",
         "facades",
         "session_account_meta",
@@ -208,11 +206,6 @@ def __getattr__(name: str) -> Any:
     module = _SERVICE_EXPORTS.get(name)
     if module is not None:
         return getattr(import_module(f"{__name__}.{module}"), name)
-    if name in _DOMAIN_MODULE_EXPORTS:
-        value = import_module(f"app.domain.app_pure.{name}")
-        sys.modules[f"{__name__}.{name}"] = value
-        globals()[name] = value
-        return value
     if name in _MODULE_EXPORTS:
         value = import_module(f"{__name__}.{name}")
         globals()[name] = value
@@ -230,6 +223,4 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(
-        set(globals()) | _SERVICE_EXPORTS.keys() | _MODULE_EXPORTS | _DOMAIN_MODULE_EXPORTS
-    )
+    return sorted(set(globals()) | _SERVICE_EXPORTS.keys() | _MODULE_EXPORTS)
