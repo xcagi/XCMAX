@@ -1,5 +1,5 @@
 {
-  "lines": 2882677,
+  "lines": 2882678,
   "updated": "2026-12-01",
-  "note": "fix(ci): update line baseline for #3874 ELT hardening and source_growth_reviews"
+  "note": "fix(ci): update line baseline for #3874 after merge"
 }
