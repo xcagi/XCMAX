@@ -564,7 +564,9 @@ def read_call_receipt(
         readback_failure: dict[str, Any] = {}
         try:
             validate_contract_output(child.metadata["subtask_contract"], child.final_output)
-            if isinstance(child.metadata.get("xiaox_runtime"), dict):
+            if isinstance(child.metadata.get("xiaox_runtime"), dict) or not any(
+                step.action.startswith("browser_") for step in completed_steps
+            ):
                 verified = _independently_verified_child(
                     copy.deepcopy(child),
                     store.repository.get,
