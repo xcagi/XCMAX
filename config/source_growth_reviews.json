@@ -40,7 +40,7 @@
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py",
       "base_blob": "9392e5ed2975b70efbb8c60d1172de229293e58e",
-      "head_blob": "400bca42303968bd89c0599e7c3181d4a4937404",
+      "head_blob": "5342addef5d71f4f71cdbaecca0cc61256da6654",
       "before_lines": 895,
       "after_lines": 918,
       "reason": "原队列按独立业务回执结算确切完成marker，并在原租约接管及胜者状态切换时保存最后已观测活动时间，避免重启释放未知尾段预算。",
@@ -184,7 +184,7 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "0d90b9e00174530e9f08631602a6a65054b7faa9",
-      "head_blob": "653c4332f5dbde0403d28b21c3537de8d06afa1b",
+      "head_blob": "a3dbf6aefda81feea5f1d818b4c83f7926c3a52d",
       "before_lines": 1548,
       "after_lines": 1710,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
@@ -1240,9 +1240,9 @@
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
       "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
       "base_blob": "93fb50585254657bea5961b9dbd5eb538027a101",
-      "head_blob": "97e402e40163f429ac717dc552c8cfb5a65fdceb",
+      "head_blob": "1a9a27628c44d624cf20c094a4ab4819e746fffa",
       "before_lines": 801,
-      "after_lines": 814,
+      "after_lines": 817,
       "review_owner": "@42433422",
       "reason": "原独立目标核验崩溃恢复通过同一活动区间折叠保存真实已运行时间，并在原队列恢复事务前验证计时读集。",
       "boundary": "只接原recover_abandoned_goal_verification事务，复用原队列租约、检查点和goal_verifier；无新恢复引擎或核验循环。",
@@ -1360,7 +1360,7 @@
     "FHD/app/infrastructure/xiaox/transport.py": {
       "base_file": "FHD/app/infrastructure/xiaox/transport.py",
       "base_blob": "b87b14c390895349ba6961f96897eaae8f6e7b6e",
-      "head_blob": "b8747430402d1aed31f838101f9ebae3f42d6a80",
+      "head_blob": "157007f64e0c6b5071688e8f1f58aab2220c252f",
       "before_lines": 732,
       "after_lines": 854,
       "reason": "Converge runtime/SQL/receipts in #3809",
@@ -1368,6 +1368,18 @@
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
       "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
       "review_owner": "@xcagi/runtime-owners"
+    },
+    "FHD/app/application/agent_runtime/verification_budget.py": {
+      "base_file": "FHD/app/application/agent_runtime/verification_budget.py",
+      "base_blob": "a09295c1d8b717659df02dc91a19e4366ccb1872",
+      "head_blob": "7b12e163c123c836550ec94e00ed3e2249ef73ab",
+      "before_lines": 121,
+      "after_lines": 893,
+      "reason": "将时间预算与验证配额从 domain/task_lifecycle/budget.py 收敛至 application/agent_runtime/verification_budget.py，满足 layer-ratchet 分层约束。",
+      "boundary": "仅承接应用层预算编排与适配，不改变原有领域预算语义与 SQL 持久化账本。",
+      "validation": "dev_guards.py layer-ratchet 与 type-debt 已全部通过。",
+      "follow_up": "以最终 head blob 复核。",
+      "review_owner": "@42433422"
     }
   }
 }
