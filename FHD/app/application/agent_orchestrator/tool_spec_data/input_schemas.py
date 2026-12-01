@@ -1164,7 +1164,7 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
     )
 
     schemas = {
-        ("excel_analysis", "read"): _workbook_input_schema("excel_analysis", ["file_path"]),
+        ("excel_analysis", "read"): _workbook_input_schema("excel_analysis", []),
         ("excel_analysis", "structure"): _workbook_input_schema("excel_analysis", ["file_path"]),
         ("excel_analysis", "aggregate"): _workbook_input_schema(
             "excel_analysis", ["file_path", "metrics"]
@@ -1176,6 +1176,10 @@ def workbook_input_schemas() -> dict[tuple[str, str], dict[str, Any]]:
             "excel_join_compare", ["file_path_a", "file_path_b", "key_columns"]
         ),
     }
+    schemas[("excel_analysis", "read")]["anyOf"] = [
+        {"required": ["file_path"]},
+        {"required": ["file_paths"]},
+    ]
     schemas[("excel_join_compare", "join")]["properties"]["file_paths"].update(
         minItems=2, maxItems=2
     )
