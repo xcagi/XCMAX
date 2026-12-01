@@ -1,5 +1,5 @@
 {
-  "lines": 2884051,
+  "lines": 2884053,
   "updated": "2026-12-01",
-  "note": "PR #3874 补充前端覆盖率测试并同步 main 更新基线"
+  "note": "PR #3874 修复 reconcileTurnMock 引用并更新基线"
 }
