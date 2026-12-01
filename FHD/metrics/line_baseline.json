@@ -1,5 +1,5 @@
 {
-  "lines": 2889152,
+  "lines": 2892595,
   "updated": "2026-12-01",
-  "note": "fix(mypy): annotate variables dict in plan_selection.py on #3850"
+  "note": "chore: sync origin/main (#3905, #3906) into #3850"
 }
