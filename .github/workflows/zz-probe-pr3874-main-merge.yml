@@ -1,4 +1,4 @@
-# Bootstrap note: this second commit lets the push trigger observe the workflow from its parent.
+# Temporary branch-only diagnostic. Delete before the product PR is merged.
 name: Probe current main merge for PR 3874
 
 on:
@@ -20,6 +20,7 @@ jobs:
     env:
       EXPECTED_PRODUCT_HEAD: 8169dd91c4ec36bae1d16a3057baca8f7a4f71ef
       EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
+      PROBE_PATH: .github/workflows/zz-probe-pr3874-main-merge.yml
     steps:
       - name: Checkout exact probe commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -28,16 +29,31 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify immutable inputs and probe merge
+      - name: Verify immutable inputs and capture three-way merge
+        id: probe
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$EXPECTED_PRODUCT_HEAD"
+          git cat-file -e "$EXPECTED_PRODUCT_HEAD^{commit}"
+          extra_paths="$(git diff --name-only "$EXPECTED_PRODUCT_HEAD"..HEAD | grep -Fvx "$PROBE_PATH" || true)"
+          if [ -n "$extra_paths" ]; then
+            echo 'Probe ancestry contains non-diagnostic changes:' >&2
+            printf '%s\n' "$extra_paths" >&2
+            exit 2
+          fi
+
           git fetch --no-tags origin "$EXPECTED_MAIN:refs/remotes/origin/pr3874-main"
           test "$(git rev-parse refs/remotes/origin/pr3874-main)" = "$EXPECTED_MAIN"
-          echo "product_head=$EXPECTED_PRODUCT_HEAD"
-          echo "main_head=$EXPECTED_MAIN"
-          echo "merge_base=$(git merge-base HEAD refs/remotes/origin/pr3874-main)"
+          git checkout --detach "$EXPECTED_PRODUCT_HEAD"
+
+          out="$RUNNER_TEMP/pr3874-merge-probe"
+          mkdir -p "$out/base" "$out/product" "$out/main" "$out/combined"
+          {
+            echo "product_head=$EXPECTED_PRODUCT_HEAD"
+            echo "main_head=$EXPECTED_MAIN"
+            echo "merge_base=$(git merge-base HEAD refs/remotes/origin/pr3874-main)"
+            echo "probe_commit=$GITHUB_SHA"
+          } > "$out/metadata.txt"
 
           set +e
           git -c user.name='github-actions[bot]' \
@@ -45,21 +61,49 @@ jobs:
               merge --no-commit --no-ff refs/remotes/origin/pr3874-main
           merge_rc=$?
           set -e
+          echo "merge_rc=$merge_rc" >> "$out/metadata.txt"
+          git status --porcelain=v1 > "$out/status.txt"
+          git ls-files -u > "$out/unmerged-index.txt"
+          git diff --name-only --diff-filter=U | LC_ALL=C sort > "$out/conflicts.txt"
+          git diff --cached --binary > "$out/staged.patch" || true
+          git diff --binary > "$out/worktree.patch" || true
 
-          if [ "$merge_rc" -ne 0 ]; then
-            echo 'CONFLICTS_BEGIN'
-            git diff --name-only --diff-filter=U | LC_ALL=C sort | tee /tmp/pr3874-conflicts.txt
-            echo 'CONFLICTS_END'
-            while IFS= read -r path; do
-              [ -n "$path" ] || continue
-              echo "::group::conflict $path"
-              git diff --cc -- "$path" || true
-              echo '::endgroup::'
-            done < /tmp/pr3874-conflicts.txt
-            git status --short
-            exit 1
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            for side in base product main; do
+              case "$side" in
+                base) stage=1 ;;
+                product) stage=2 ;;
+                main) stage=3 ;;
+              esac
+              mkdir -p "$out/$side/$(dirname "$path")"
+              git show ":$stage:$path" > "$out/$side/$path" 2> /dev/null || true
+            done
+            mkdir -p "$out/combined/$(dirname "$path")"
+            git diff --cc -- "$path" > "$out/combined/$path.patch" || true
+          done < "$out/conflicts.txt"
+
+          if [ "$merge_rc" -eq 0 ]; then
+            git diff --cached --check
+            echo clean > "$out/result.txt"
+          else
+            echo conflicts > "$out/result.txt"
           fi
 
-          git diff --cached --check
-          echo 'MERGE_PROBE_CLEAN'
-          git merge --abort
+      - name: Upload exact merge probe
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr3874-current-main-merge-probe-${{ github.sha }}
+          path: ${{ runner.temp }}/pr3874-merge-probe
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Fail when conflicts exist
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/pr3874-merge-probe/result.txt"
+          test -f "$result"
+          test "$(cat "$result")" = clean
