@@ -63,7 +63,7 @@ def queue_lease_adapter(monkeypatch):
     calls = []
 
     @contextmanager
-    def adapter(number, head_sha, *, dry_run):
+    def adapter(number, head_sha, *, dry_run, receipt_resolver=None):
         calls.append((number, head_sha, dry_run))
         yield
 
@@ -852,7 +852,11 @@ def independent_source_boundary(monkeypatch):
         return evidence
 
     monkeypatch.setattr(engineering_state, "check_evidence", observation)
-    monkeypatch.setattr(engineering_state, "integration_readiness", lambda snapshot, pull: None)
+    monkeypatch.setattr(
+        engineering_state,
+        "integration_readiness",
+        lambda snapshot, pull, receipt=None: None,
+    )
 
 
 @pytest.mark.parametrize("forged_ready", [False, True])
@@ -887,7 +891,7 @@ def test_live_queue_keeps_raw_api_greens_blocked_without_independent_source():
     assert snapshot["pulls"][0]["checks"]["status"] == "BLOCKED"
     assert snapshot["pulls"][0]["checks"]["source_proof"] == "UNKNOWN"
     store = MemoryStateStore(snapshot, ready=False)
-    with pytest.raises(coordination.CoordinationBlocked, match="CI or review evidence"):
+    with pytest.raises(coordination.CoordinationBlocked, match="lifecycle|independent"):
         with integration.integration_lease(
             2,
             SHA,
