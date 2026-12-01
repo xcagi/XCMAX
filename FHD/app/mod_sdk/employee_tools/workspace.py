@@ -44,6 +44,8 @@ async def list_docs(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Pay
 
 async def read_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Payload:
     """读取文件内容（限项目内、限 50KB）。"""
+    if "_development_contract" in ctx:
+        return await _development_file(ports, params, ctx, writing=False)
     rel = str(params.get("path") or "").strip()
     if not rel:
         return _err("缺少 path 参数")
@@ -94,6 +96,8 @@ async def write_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Pa
 
     传入 ``undo_snapshot_id`` 时撤销该次写入；否则返回 diff 与快照编号。
     """
+    if "_development_contract" in ctx:
+        return await _development_file(ports, params, ctx, writing=True)
     if not params.get("confirm"):
         return _err("write_file 需 params.confirm=True 二次确认")
     rel_path = str(params.get("path") or "").strip()
@@ -128,6 +132,82 @@ async def write_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Pa
         bytes_written=len(content.encode()),
         **preview,
     )
+
+
+async def _development_file(
+    ports: WorkspacePorts, params: Payload, ctx: Payload, *, writing: bool
+) -> Payload:
+    from filelock import FileLock
+
+    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.business_write_guard import recheck_worker_claim
+    from app.application.agent_orchestrator.verification_development import (
+        development_observation,
+        read_development_file,
+        specialized_development_context,
+    )
+    from app.application.employee_runtime.loader import load_employee_pack_from_disk
+    from app.application.employee_runtime.workspace_guard import build_employee_gate
+    from app.application.shipment_excel_elt_security import _open_elt_output_under_root
+    from app.application.tool_execution_deadline import check_invocation_deadline
+    from app.utils.path_io.path_utils import get_app_data_dir
+
+    attempted = False
+    try:
+        employee = str(ctx.get("employee_id") or "")
+        action = "write_file" if writing else "read_file"
+        payload = {"handler": "specialized", "tool": action, "params": params}
+        bound = specialized_development_context(employee, payload, ctx)
+        contract = bound["_development_contract"]
+        root = Path(contract["workspace_root"])
+        [original] = contract["files"]
+        rel = original["path"]
+        target = root / rel
+        pack = load_employee_pack_from_disk(employee)
+        gate = build_employee_gate(employee, pack["manifest"], {}, str(root))
+        if gate is not None and gate(action, params).get("ok") is not True:
+            raise PermissionError(
+                "development path is outside the original employee workspace scope"
+            )
+        if not writing:
+            content = read_development_file(root, rel).decode("utf-8")
+            return _ok(
+                f"{len(content)} 字符",
+                content=content,
+                path=rel,
+                truncated=False,
+                development_evidence=development_observation(bound),
+            )
+        lock_root = Path(get_app_data_dir()) / "development-file-locks"
+        lock_root.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(lock_root / (canonical_hash([str(root), rel]) + ".lock")), timeout=5):
+            bound = specialized_development_context(employee, payload, ctx)
+            content = params["content"].encode()
+            before = read_development_file(root, rel) if original["exists"] else None
+            preview = snapshot_payload(rel, before, content, target=target, context=bound)
+            recheck_worker_claim()
+            check_invocation_deadline()
+            attempted = True
+            with _open_elt_output_under_root(target, root) as stream:
+                stream.write(content)
+            return _ok(
+                f"已写入 {rel}",
+                path=rel,
+                bytes_written=len(content),
+                **preview,
+                development_evidence=development_observation(bound),
+            )
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return _err(
+            str(exc),
+            retryable=False,
+            outcome_unknown=attempted,
+            reconciliation_required=attempted,
+            execution={
+                "outcome": "unknown" if attempted else "not_executed",
+                "committed": False if not attempted else None,
+            },
+        )
 
 
 async def patch_file(ports: WorkspacePorts, params: Payload, ctx: Payload) -> Payload:

@@ -393,6 +393,18 @@ class XiaoxToolBridge:
             from app.infrastructure.xiaox.hierarchy_tools import invoke_plan_tool
 
             return invoke_plan_tool(self, binding, name, arguments)
+        if name == "task_recovery_context":
+            from app.infrastructure.xiaox.plan_revisions import recovery_context
+
+            return recovery_context(self, binding, str(arguments.get("call_id") or ""))
+        if name == "revise_task_plan":
+            from app.infrastructure.xiaox.plan_revisions import submit_revision
+
+            return submit_revision(self, binding, arguments)
+        if name == "propose_task_strategies":
+            from app.infrastructure.xiaox.strategy_proposals import propose_strategies
+
+            return propose_strategies(self, binding, arguments)
         if name == "execute_action":
             from app.application.tool_execution_deadline import invocation_deadline
 
@@ -525,6 +537,9 @@ class XiaoxToolBridge:
         review, approval_preview = {}, ""
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):
+            from app.application.agent_orchestrator.verification_development import (
+                trusted_development_reader,
+            )
             from app.application.agent_orchestrator.verification_workbook import (
                 WorkbookFormulaSyntaxError,
                 WorkbookPlanError,
@@ -533,6 +548,8 @@ class XiaoxToolBridge:
                 trusted_workbook_reader,
             )
 
+            if trusted_development_reader(params):
+                safe_read = True
             workbook_employee = scoped_workbook_employee(params)
             if workbook_employee == WORKBOOK_READER:
                 isolated_artifact = trusted_workbook_reader(params)

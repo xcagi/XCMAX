@@ -267,7 +267,10 @@ def recover_abandoned_goal_verification(
             or accumulated < 0
         ):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务活跃预算记录无效")
-        current["active_seconds"] = accumulated + max(0, stopped - started)
+        from app.application.agent_orchestrator.budget import fold_runtime_time, record_runtime_time
+
+        fold_runtime_time(store.repository, run, current)
+        record_runtime_time(current, started, max(started, stopped))
         current.pop("active_started_at", None)
         interrupted_verification(run, current, cancelled=False)
         checkpoint["next_attempt_at"] = 0
@@ -401,7 +404,10 @@ def recover_abandoned_goal_verification(
         # transaction; a failed second CAS rolls the parked receipt back too.
         previous = store.get(run_id).run
         current = copy.deepcopy(previous)
+        from app.application.agent_orchestrator.budget import fence_time_observations, time_budget_write
+
         with (
+            time_budget_write(run_id),
             api_key_execution_publication_scope(
                 current.metadata.get("runtime_context") or {}
             ) as credential_current,
@@ -429,6 +435,8 @@ def recover_abandoned_goal_verification(
                 raise XiaoxBindingError("reconciliation_required", "原业务效果尚未核对，未恢复队列")
             publication_guard(db, current, current.metadata["xiaox_runtime"], credential_current)
             recover(current, current.metadata["xiaox_runtime"])
+            if not fence_time_observations(db, current):
+                raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
             if not store.repository.save_if_unchanged_in_session(db, current, previous):
                 raise XiaoxBindingError("binding_conflict", "原核验执行权已变化，未恢复队列")
             if current.metadata[JOB_KEY]["state"] in {"pending", "needs_work"}:
@@ -437,7 +445,25 @@ def recover_abandoned_goal_verification(
                 if not store.repository.save_if_unchanged_in_session(db, current, parked):
                     raise XiaoxBindingError("binding_conflict", "原核验队列已变化，恢复事务已回滚")
     else:
-        store.update(run_id, recover, guard=publication_guard)
+        previous = binding.run
+        current = copy.deepcopy(previous)
+        from app.application.agent_orchestrator.budget import fence_time_observations, time_budget_write
+
+        with time_budget_write(run_id), store.repository.transaction() as db:
+            parked = recover(current, current.metadata["xiaox_runtime"])
+            if not fence_time_observations(db, current):
+                raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
+            db.query(AgentRunRecord).filter_by(run_id=run_id).update(
+                {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+            )
+            store._validate_control(previous)
+            expected = previous
+            if parked is not None:
+                if not store.repository.save_if_unchanged_in_session(db, parked, previous):
+                    raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
+                expected = parked
+            if not store.repository.save_if_unchanged_in_session(db, current, expected):
+                raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
     return True
 
 
@@ -518,6 +544,8 @@ def enqueue_resume(
     store: XiaoxBindingStore,
     parent: AgentRun,
     mutation: Callable[[AgentRun, dict[str, Any]], None],
+    *,
+    receipt_continuation: bool = False,
 ) -> AgentRun:
     """Publish a continuation and its queue row in the same host transaction."""
     from app.application.agent_orchestrator.task_models import task_from_run
@@ -616,14 +644,18 @@ def enqueue_resume(
         expected, first_admission = parent, False
         if canonicalize("agent", parent.status) == "running":
             first_admission = stage_continuation_checkpoint(db, queue, current, execution)
+        if first_admission or receipt_continuation:
+            # Parent queue -> child queue/run -> parent run. Existing and first
+            # queues must both settle exact original effects before admitting
+            # another decision turn; a final parent CAS rolls all changes back.
+            validate_synchronous_continuation_receipts(db, parent, first_admission=first_admission)
+        if canonicalize("agent", parent.status) == "running":
             if not repository.save_if_unchanged_in_session(db, current, parent):
                 raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")
             expected = copy.deepcopy(current)
             # Commands share this run fence. Recheck after acquiring it, while
             # the original parent still supplies its resumable control state.
             store._validate_control(parent)
-            if first_admission:
-                validate_synchronous_continuation_receipts(db, parent)
         mutation(current, metadata)
         if not repository.save_if_unchanged_in_session(db, current, expected):
             raise XiaoxBindingError("binding_conflict", "原任务状态已变化，请重新读取")

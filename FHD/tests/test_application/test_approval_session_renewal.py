@@ -2,6 +2,8 @@
 
 import os
 import uuid
+import weakref
+from contextlib import ExitStack
 
 import pytest
 from sqlalchemy import create_engine
@@ -23,29 +25,34 @@ from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 @pytest.fixture
 def renewal_engine(tmp_path):
-    postgres_url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
-    admin = None
-    schema = "agent_test_" + uuid.uuid4().hex
-    if postgres_url:
-        admin = create_engine(postgres_url)
-        with admin.begin() as db:
-            db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
-        engine = create_engine(
-            postgres_url,
-            connect_args={
-                "options": f"-csearch_path={schema} -clock_timeout=3000 -cstatement_timeout=10000",
-            },
-        )
-    else:
-        engine = create_engine(f"sqlite:///{tmp_path / 'renewal.db'}")
-    try:
-        yield engine
-    finally:
-        engine.dispose()
-        if admin is not None:
+    from app.application.agent_orchestrator import task_execution_repository as task_queues
+
+    with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
+        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_task_execution_repository", None)
+        postgres_url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
+        if postgres_url:
+            admin = create_engine(postgres_url)
+            resources.callback(admin.dispose)
+            schema = "agent_test_" + uuid.uuid4().hex
             with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+                db.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+
+            def drop_schema():
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+
+            resources.callback(drop_schema)
+            engine = create_engine(
+                postgres_url,
+                connect_args={
+                    "options": f"-csearch_path={schema} -clock_timeout=3000 -cstatement_timeout=10000",
+                },
+            )
+        else:
+            engine = create_engine(f"sqlite:///{tmp_path / 'renewal.db'}")
+        resources.callback(engine.dispose)
+        yield engine
 
 
 @pytest.fixture

@@ -372,6 +372,9 @@ def verify_independent_result(
     from app.domain.workbook_write_contract import WORKBOOK_WRITER
 
     workbook_write = action == ("employee", "execute") and employee == WORKBOOK_WRITER
+    from app.application.agent_orchestrator.verification_development import development_action
+
+    development = action == ("employee", "execute") and bool(development_action(step.params)[1])
     catalog_action = step.tool_id == "catalog_products_v1" and step.action in {
         "append_price",
         "correct_price",
@@ -457,6 +460,7 @@ def verify_independent_result(
         or file_action
         or attachment_read
         or workbook_write
+        or development
         or sales_action
         or sales_closed_loop
         or purchase_action
@@ -527,6 +531,12 @@ def verify_independent_result(
             return verify_assignment_completion(run, step, call, context, output=output) or _report(
                 "inconclusive", "employee_assignment_unverified", "employee_assignment_run"
             )
+        if development:
+            from app.application.agent_orchestrator.verification_development import (
+                verify_development,
+            )
+
+            return verify_development(run, step, call, output, context)
         if workbook_write:
             from app.application.agent_orchestrator.verification_workbook import verify_workbook
 

@@ -18,7 +18,13 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall, utc_now_iso
+from app.application.agent_orchestrator.run_models import (
+    AgentRun,
+    AgentStep,
+    ToolCall,
+    active_plan_steps,
+    utc_now_iso,
+)
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, execution_tool_identity
 from app.domain.task_lifecycle.results import (
     execution_result_envelopes,
@@ -146,6 +152,13 @@ def freeze_verification_contract(
 
         if is_workbook_write(step.params):
             contract["workbook_template"] = capture_template(step.params, context)
+        from app.application.agent_orchestrator.verification_development import (
+            capture_development,
+            development_action,
+        )
+
+        if development_action(step.params)[1]:
+            contract["development"] = capture_development(run, step, context)
     if step.tool_id == "dataset_rag" and step.action in {
         "ingest_document",
         "rollback_version",
@@ -731,7 +744,7 @@ def verified_effect_receipt(run: AgentRun, step: AgentStep) -> bool:
 
 def summarize_verification(run: AgentRun) -> dict[str, Any]:
     reports = []
-    for step in run.steps:
+    for step in active_plan_steps(run, include_compensations=True):
         call = latest_step_call(run, step)
         if call is not None and call.metadata.get("verification_contract"):
             report = copy.deepcopy(call.metadata.get("verification") or {})
@@ -779,7 +792,10 @@ def summarize_verification(run: AgentRun) -> dict[str, Any]:
 
 
 def verification_blocked(run: AgentRun) -> bool:
-    return any(step_verification_blocked(run, step) for step in run.steps)
+    return any(
+        step_verification_blocked(run, step)
+        for step in active_plan_steps(run, include_compensations=True)
+    )
 
 
 def project_verification(run: AgentRun) -> dict[str, Any]:

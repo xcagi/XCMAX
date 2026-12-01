@@ -148,6 +148,7 @@ class AgentTaskDispatcher:
         self._feedback_status: dict[str, object] = {}
         self._feedback_started_at = 0.0
         self._feedback_completed_at = 0.0
+        self._recovery_learning_cursor: dict[str, str] = {}
 
     @property
     def instance_id(self) -> str:
@@ -394,6 +395,12 @@ class AgentTaskDispatcher:
             ),
             ("feedback", None, "_recover_feedback", None),
             (
+                "recovery_learning",
+                "app.application.agent_orchestrator.recovery_learning",
+                "reconcile_recovery_learning",
+                self._recovery_learning_cursor,
+            ),
+            (
                 "telemetry",
                 "app.infrastructure.llm.trace_store",
                 "maintain_trace_delivery",
@@ -428,6 +435,7 @@ class AgentTaskDispatcher:
                         "agent recovery observer %s could not start (%s)", kind, type(exc).__name__
                     )
 
+<<<<<<< HEAD
     def _recover_outcome(
         self,
         kind: str,
@@ -439,6 +447,21 @@ class AgentTaskDispatcher:
     ) -> None:
         outcome, error_type = "stopped", ""
         deadline = observer.started_at + self._recovery_timeout_seconds
+=======
+        def recover() -> None:
+            from app.application.agent_orchestrator.recovery_learning import (
+                reconcile_recovery_learning,
+            )
+            from app.application.agent_orchestrator.verification_recovery import (
+                reconcile_pending_verifications,
+            )
+            from app.application.agent_runtime.goal_verification_task import (
+                enqueue_pending_goal_verifications,
+            )
+            from app.application.ai_chat.queued_chat_delivery import reconcile_pending_chat_replies
+            from app.application.enterprise_cognition.outcomes import reconcile_pending_outcomes
+            from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
+>>>>>>> origin/main
 
         def cancelled() -> bool:
             return stopped.is_set() or time.monotonic() >= deadline
@@ -842,6 +865,17 @@ class AgentTaskDispatcher:
                     execution_count=execution.execution_count,
                     error_code=error_code,
                 )
+                if finished is not None:
+                    from app.application.agent_orchestrator.recovery_learning import (
+                        observe_recovery_learning,
+                    )
+
+                    try:
+                        committed = self._run_repo.get(execution.run_id)
+                        if committed is not None:
+                            observe_recovery_learning(self._run_repo, committed)
+                    except RECOVERABLE_ERRORS:
+                        logger.warning("settled recovery advice remains pending", exc_info=True)
                 if finished is not None and finished.state == "succeeded":
                     from app.application.enterprise_cognition.outcomes import (
                         recover_terminal_outcome,

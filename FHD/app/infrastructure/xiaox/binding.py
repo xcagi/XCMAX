@@ -18,6 +18,12 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from app.application.agent_orchestrator.budget import (
+    fold_runtime_time,
+    reconcile_runtime_time,
+    runtime_time_exhausted,
+    time_budget_write,
+)
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
@@ -192,7 +198,7 @@ class XiaoxBindingStore:
         guard: Callable[[Any, AgentRun, dict[str, Any], bool], None] | None = None,
         skip_unchanged: bool = False,
     ) -> XiaoxBinding:
-        """Retry only pure metadata changes, never replay a business callback."""
+        """Retry metadata CAS, never business callbacks."""
         for _ in range(8):
             previous = self.repository.get(run_id)
             if previous is None:
@@ -204,51 +210,52 @@ class XiaoxBindingStore:
                 self._validate_current(current, metadata, generation)
             if retry_failed:
                 self._validate_authority(previous, metadata)
-            if guard is None:
-                mutation(current, metadata)
-                if skip_unchanged and current.to_dict() == previous.to_dict():
-                    # Re-observing identical receipts must not create a new SQL
-                    # version. The full mutation still validates and settles facts.
-                    return self.get(run_id)
-                accepted = self.repository.save_if_unchanged(
-                    current, previous, allow_safe_retry=retry_failed
-                )
-            else:
-                from app.application.aiopen.service import api_key_execution_publication_scope
-                from app.db.models.agent import AgentRunRecord
-
-                # Current control commands share this original run fence.
-                # The callback only inspects authority and mutates metadata;
-                # it never performs model/tool I/O or commits this session.
-                # Credential revocation already owns the registry lock. Hold
-                # that scope before acquiring SQL locks and through commit.
-                with (
-                    api_key_execution_publication_scope(
-                        previous.metadata.get("runtime_context") or {}
-                    ) as credential_current,
-                    self.repository.transaction() as db,
-                ):
-                    db.query(AgentRunRecord).filter_by(run_id=run_id).update(
-                        {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
-                    )
-                    record = db.get(AgentRunRecord, run_id, populate_existing=True)
-                    locked = self.repository._record_to_run(record) if record is not None else None
-                    if locked is None:
-                        raise XiaoxBindingError("binding_missing", "原任务不存在")
-                    if locked.to_dict() != previous.to_dict():
-                        continue
-                    guard(db, current, metadata, credential_current)
+            with time_budget_write(run_id):
+                if guard is None:
                     mutation(current, metadata)
-                    accepted = skip_unchanged and current.to_dict() == previous.to_dict()
-                    if not accepted:
-                        accepted = self.repository.save_if_unchanged_in_session(
-                            db, current, previous, allow_safe_retry=retry_failed
+                    if skip_unchanged and current.to_dict() == previous.to_dict():
+                        # Re-observing identical receipts must not create a new SQL
+                        # version. The full mutation still validates and settles facts.
+                        return self.get(run_id)
+                    accepted = self.repository.save_if_unchanged(
+                        current, previous, allow_safe_retry=retry_failed
+                    )
+                else:
+                    from app.application.aiopen.service import api_key_execution_publication_scope
+                    from app.db.models.agent import AgentRunRecord
+
+                    # Current control commands share this original run fence.
+                    # The callback only inspects authority and mutates metadata;
+                    # it never performs model/tool I/O or commits this session.
+                    # Credential revocation already owns the registry lock. Hold
+                    # that scope before acquiring SQL locks and through commit.
+                    with (
+                        api_key_execution_publication_scope(
+                            previous.metadata.get("runtime_context") or {}
+                        ) as credential_current,
+                        self.repository.transaction() as db,
+                    ):
+                        db.query(AgentRunRecord).filter_by(run_id=run_id).update(
+                            {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
                         )
-                    if not accepted:
-                        db.rollback()
-            if accepted:
-                return self.get(run_id)
-        raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
+                        record = db.get(AgentRunRecord, run_id, populate_existing=True)
+                        locked = self.repository._record_to_run(record) if record is not None else None
+                        if locked is None:
+                            raise XiaoxBindingError("binding_missing", "原任务不存在")
+                        if locked.to_dict() != previous.to_dict():
+                            continue
+                        guard(db, current, metadata, credential_current)
+                        mutation(current, metadata)
+                        accepted = skip_unchanged and current.to_dict() == previous.to_dict()
+                        if not accepted:
+                            accepted = self.repository.save_if_unchanged_in_session(
+                                db, current, previous, allow_safe_retry=retry_failed
+                            )
+                        if not accepted:
+                            db.rollback()
+                if accepted:
+                    return self.get(run_id)
+            raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
 
     def publication_error_in_session(
         self,
@@ -389,6 +396,9 @@ class XiaoxBindingStore:
             return exc
         return None
 
+    def reconcile_active_time(self, run_id: str) -> XiaoxBinding:
+        return reconcile_runtime_time(self, run_id)
+
     @staticmethod
     def _validate_goal(run: AgentRun, metadata: dict[str, Any]) -> str:
         from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
@@ -517,6 +527,7 @@ class XiaoxBindingStore:
             )
             metadata.setdefault("calls", {})
             run.metadata["runtime_type"] = "xiaox"
+            fold_runtime_time(self.repository, run, metadata)
 
         binding = self.update(run_id, grant)
         return XiaoxGrant(binding, tokens["mcp"], tokens["model"])
@@ -571,11 +582,18 @@ class XiaoxBindingStore:
 
     def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:
         binding = self.get(run_id)
+        self._validate_current(binding.run, binding.metadata, generation, check_budget=False)
+        binding = self.reconcile_active_time(run_id)
         self._validate_current(binding.run, binding.metadata, generation)
         return binding
 
     def _validate_current(
-        self, run: AgentRun, metadata: dict[str, Any], generation: int | None
+        self,
+        run: AgentRun,
+        metadata: dict[str, Any],
+        generation: int | None,
+        *,
+        check_budget: bool = True,
     ) -> None:
         self._validate_control(run)
         self._validate_grant(run, metadata, generation)
@@ -585,15 +603,12 @@ class XiaoxBindingStore:
     def _validate_grant(run: AgentRun, metadata: dict[str, Any], generation: int | None) -> None:
         """Recheck the original grant inside an execution admission transaction."""
         from app.application.agent_runtime.verification_budget import phase_deadline
-
         if metadata.get("revoked"):
             code = str(metadata.get("close_reason") or "token_invalid")
             raise XiaoxBindingError(code, "运行授权已结束")
         if float(metadata.get("expires_at", 0)) <= time.time():
             raise XiaoxBindingError("token_expired", "运行授权已过期")
-        if metadata.get("active_started_at") is not None and (
-            phase_deadline(run, metadata) <= time.time()
-        ):
+        if check_budget and runtime_time_exhausted(run, metadata):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         if generation is not None and metadata.get("generation") != generation:
             raise XiaoxBindingError("token_invalid", "运行授权已被更新")
@@ -1215,6 +1230,7 @@ class XiaoxBindingStore:
             for key, row in metadata["calls"].items():
                 if key != call_id and row["child_task_id"] == call["child_task_id"]:
                     metadata["calls"][key] = copy.deepcopy(call)
+            fold_runtime_time(self.repository, run, metadata)
 
         return self.update(run_id, record, skip_unchanged=True)
 

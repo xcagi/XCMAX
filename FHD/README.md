@@ -1,6 +1,6 @@
 # XCAGI 企业 AI 桌面平台
 
-XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Windows 与 macOS 共用由 `main` 构建的宿主；客户定制通过版本化 Mod、账号权益和数据归属隔离交付。
+XCAGI 位于 [XCMAX](https://github.com/xcagi/XCMAX) 的 `FHD/` 子树。Windows 与 macOS 共用由 `main` 构建的宿主；客户定制通过版本化 Mod、账号权益和数据归属隔离交付。
 
 本页只保留入口。功能、版本、架构和发布事实在既有 SSOT 中维护，避免重复说明漂移。
 
@@ -9,6 +9,7 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 | 内容 | 文档 |
 |---|---|
 | 日常工作与维护文档 | [START_HERE](docs/START_HERE.md)、[SSOT_INDEX](docs/SSOT_INDEX.md) |
+| 多 AI 施工、共享工程状态与 PR 生命周期 | [根仓 CI SSOT](../docs/CI_SSOT.md#共享工程状态与-pr-生命周期) |
 | 开发环境与运行 | [QUICK_START](docs/QUICK_START.md) |
 | 功能边界与目录职责 | [FEATURE_MAP](docs/FEATURE_MAP.md) |
 | Mod 开发与权限 | [MOD_AUTHORING_GUIDE](docs/guides/MOD_AUTHORING_GUIDE.md) |
@@ -44,6 +45,7 @@ Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK�
 异常与补偿沿用上述检查点、SQL 账本和独立核验器；退避仍复用已锁定的 [Tenacity 9.1.4](https://github.com/jd/tenacity/tree/9.1.4)（Apache-2.0）。`domain/task_lifecycle/failure_protocol.py` 只把宿主确认的异常、派发和副作用事实投影为恢复动作，不执行重试或创建状态存储。通用重试库不掌握本产品的原请求回执、审批范围与补偿核验，故这些判定保留为薄适配；`RECOVERABLE_ERRORS` 仅定义捕获边界，不代表可再次执行。协议与验证范围见[流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
 A01 入口收敛和历史 JSON 续跑协议的退休边界统一维护于 [唯一执行链](docs/architecture/PROCESS_FLOW_SSOT.md#21-智能对话与业务工作流的唯一执行链)。员工及群聊回复使用原 Runtime，固定业务计划继续使用原 AgentOrchestrator；架构门禁阻止薄适配器重新引入模型选工具或自行重派。固定预览、已签名员工包的工具原语与外部 CLI 进程读写不作为第二个 Agent 内核。
 旧聊天的 `ApiMixin`、`ConversationLlmMixin`、`IntentMixin` 和 `HandlersMixin` 已删除；调用方使用 `AIChatApplicationService`，经 `agent_runtime.chat` 转发至现役内核。会话配置、身份、历史、记忆及权限仍由原模块维护。超级员工的历史消息回读只消费原请求记录，不注入生成回复或启动 CLI 的能力；旧会话工作树创建、进程全局模式切换与不可达批量分支也已清退。离线评测通过现有 Runtime 计量接口和实际账本读回验证用量，不再实例化旧聊天执行器。本次清退不新增组件或依赖；员工连续性及外部工具执行入口的迁移须另按当前代码和原回执验收，不能由这些无消费者模块的删除推定完成。
+替代策略继续由上述固定 Codex SDK `0.171.0`（Apache-2.0）的原线程生成、比较与细化。宿主使用现有严格模型合同、PlanGraph 校验、SQLAlchemy CAS 和原工具桥登记候选；这些薄适配绑定 XCMax 的原目标、租户、授权、预算和业务回执，通用搜索或工作流组件不能替代这些产品事实。候选登记不会派发业务，已选方案通过原 `revise_task_plan` 原子交接同一任务；未新增模型循环、规划器、调度器、数据库表或依赖。原始探查、ELT 原生预演与工作簿签名计划审查分别标注证据范围；进程隔离不作为业务沙箱，当前并发容量不作为未来资源预留。实现、源码回归与真实模型/业务验收边界见 [流程 SSOT §2.5](docs/architecture/PROCESS_FLOW_SSOT.md#25-wg05-替代策略自主生成)。
 
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。
 
@@ -90,7 +92,7 @@ Computer Use 在现有 `desktop_automation` 工具内复用 [Playwright Python 1
 
 开发自动化继续使用 [LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2 与已吸收的 PostgreSQL 适配版本见 `packages/retort_engine/pyproject.toml`）保存审批、中断和交付等待，不增加另一套任务引擎。GitHub 执行迁移到官方 Actions 独立 job：执行候选、受信发布、恢复原验证、独立验收；[checkout 4.4.0](https://github.com/actions/checkout/tree/11d5960a326750d5838078e36cf38b85af677262)、[upload-artifact 4.6.2](https://github.com/actions/upload-artifact/tree/ea165f8d65b6e75b540449e92b4886f43607fa02)、[setup-node 4.4.0](https://github.com/actions/setup-node/tree/49933ea5288caeca8642d1e84afbd3f7d6820020)、[setup-python 7.1.0](https://github.com/actions/setup-python/tree/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0) 均为 MIT，并在相关源 workflow 固定完整提交。候选用 Git 原生 bundle 传递，发布任务只导入对象，不执行候选代码；原共享身份发布入口保持禁用。
 
-GitHub 业务适配复用 [HTTPX 0.28.1](https://github.com/encode/httpx/tree/0.28.1)（BSD-3-Clause）及 GitHub REST `2022-11-28` 的 merge SHA 并发守卫、dispatch run ID、Issues/Actions 持久回执；配置使用 PyYAML 6.0.3（MIT）。只保留任务归属、风险门禁、可信回执和最终版本校验等产品胶水。已知 Para 控制任务优先恢复；未知外部写入结果保留待核对，不能保证跨 GitHub/Para 的恰好一次。正式完成需受保护主干合入、同提交 CI/安全扫描、已有发布审批、部署证据及线上 SHA/制品摘要一致；分支验收不会提前归档为上线成功。共享宿主交付不替代桌面安装包及客户 Mod 的原有验收。操作入口见根仓 [CI SSOT](../docs/CI_SSOT.md#自治闭环autonomy)。
+GitHub 业务适配复用 [HTTPX 0.28.1](https://github.com/encode/httpx/tree/0.28.1)（BSD-3-Clause；沿用既有依赖锁）及 GitHub REST `2022-11-28` 的 merge SHA 并发守卫、dispatch run ID、Issues/Actions 持久回执；配置使用 PyYAML 6.0.3（MIT）。共享工程状态继续使用现有 [GitHub CLI](https://github.com/cli/cli)（[MIT](https://github.com/cli/cli/blob/trunk/LICENSE)）和 [Git References REST](https://docs.github.com/en/rest/git/refs?apiVersion=2022-11-28#update-a-reference)，复用 Git 不可变对象、单父提交与非强制快进实现台账 CAS；Git/gh 沿用现有 runner 安装，不新增下载器、依赖锁或协调服务。产品适配仅增加仓库/PR 身份、路径租约、快照新鲜度和生命周期合同，规则只在[共享工程状态权威节](../docs/CI_SSOT.md#共享工程状态与-pr-生命周期)维护。已知 Para 控制任务优先恢复；未知外部写入结果保留待核对，不能保证跨 GitHub/Para 的恰好一次。正式完成需受保护主干合入、同提交 CI/安全扫描、已有发布审批、部署证据及线上 SHA/制品摘要一致；分支验收不会提前归档为上线成功。共享宿主交付不替代桌面安装包及客户 Mod 的原有验收。交付操作见根仓 [CI SSOT](../docs/CI_SSOT.md#自治闭环autonomy)。
 
 Retort 复用 Git 原生归档与 [GitHub Compare REST 2022-11-28](https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#compare-two-commits) 核对修复提交与实际发布的祖先关系。MODstore 通过 [GitHub artifact attestations](https://github.com/actions/attest-build-provenance/tree/e8998f949152b193b063cb0ec769d69d929409be)（MIT，锁定提交 `e8998f949152b193b063cb0ec769d69d929409be`）签署原生 Git tar（Git GPL-2.0），由 GitHub CLI 验证签名和签名工作流身份。部署回执绑定签名制品摘要、版本、实际发布 SHA 与公共运行读回。策展员沿用已审查执行包、Python 标准库 `zipfile` 和 Retort 已有加密证据存储，核对批准和原包后生成私有候选 `.xcemp`，读回包与执行凭证后登记完成。
 

@@ -18,7 +18,7 @@ import re
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 def _time(value: str) -> datetime:
@@ -245,6 +245,476 @@ def analyze_snapshot(snapshot: dict) -> dict:
             "measurement_complete": False,
             "issues": [str(exc)],
         }
+
+
+def _pr_sha(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value) or value == "0" * 40:
+        raise ValueError("Exact nonzero commit SHA required")
+    return value
+
+
+def _pr_identity(pull):
+    """REST PR associations must name the same repositories, refs and commits."""
+    try:
+        identity = [pull["number"], pull["id"]]
+        for side in ("head", "base"):
+            item = pull[side]
+            if not isinstance(item["ref"], str) or not item["ref"]:
+                raise ValueError("CI PR ref unavailable")
+            identity.extend([_pr_sha(item["sha"]), item["ref"], item["repo"]["id"]])
+        if any(type(identity[i]) is not int or identity[i] < 1 for i in (0, 1, 4, 7)):
+            raise ValueError("CI PR repository or number unavailable")
+        return identity
+    except (KeyError, TypeError) as error:
+        raise ValueError("CI PR association unavailable") from error
+
+
+def _pr_association(rows):
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise ValueError("CI PR association missing or ambiguous")
+    return _pr_identity(rows[0])
+
+
+def _pr_run_identity(run):
+    if any(
+        type(run.get(key)) is not int or run[key] < 1
+        for key in ("id", "workflow_id", "check_suite_id", "run_attempt")
+    ) or any(
+        type((run.get(key) or {}).get("id")) is not int or (run.get(key) or {}).get("id", 0) < 1
+        for key in ("repository", "head_repository")
+    ):
+        raise ValueError("workflow identity has invalid numeric fields")
+    _pr_association(run.get("pull_requests"))
+    fields = (
+        "id",
+        "workflow_id",
+        "path",
+        "event",
+        "head_sha",
+        "head_branch",
+        "check_suite_id",
+        "run_attempt",
+        "status",
+        "conclusion",
+        "created_at",
+        "updated_at",
+        "pull_requests",
+    )
+    return [run.get(key) for key in fields] + [
+        (run.get(key) or {}).get(field)
+        for key in ("repository", "head_repository")
+        for field in ("id", "full_name")
+    ]
+
+
+def _pr_execution(api, paginate, run, pull, main_sha, repository, repository_id):
+    """Collect original attempts for the existing required-check analyzer."""
+    target = {
+        "repository": repository,
+        "head_sha": pull["head"]["sha"],
+        "event": "pull_request",
+        "pull_request_number": pull["number"],
+        "base_sha": pull["base"]["sha"],
+    }
+    if _identity(run, target) or (
+        _pr_association(run.get("pull_requests")) != _pr_identity(pull)
+        or (run.get("repository") or {}).get("id") != repository_id
+        or (run.get("head_repository") or {}).get("id") != pull["head"]["repo"]["id"]
+        or (run.get("head_repository") or {}).get("full_name") != pull["head"]["repo"]["full_name"]
+        or run.get("head_branch") != pull["head"]["ref"]
+    ):
+        raise ValueError("workflow belongs to another PR/base/repository")
+    if any(
+        type(run.get(key)) is not int or run[key] < 1
+        for key in ("id", "workflow_id", "check_suite_id", "run_attempt")
+    ):
+        raise ValueError("workflow/run/attempt identity unavailable")
+    path = run.get("path")
+    if not isinstance(path, str) or not re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", path):
+        raise ValueError("workflow path unavailable")
+    workflow = api(f"actions/workflows/{run['workflow_id']}")
+    if type(workflow.get("id")) is not int or (
+        workflow.get("id"),
+        workflow.get("path"),
+        workflow.get("state"),
+    ) != (
+        run["workflow_id"],
+        path,
+        "active",
+    ):
+        raise ValueError("workflow registration differs from the original run")
+    route = f"actions/runs/{run['id']}"
+    if _pr_run_identity(api(route)) != _pr_run_identity(run):
+        raise ValueError("workflow inventory and original run differ")
+    attempt = api(f"{route}/attempts/{run['run_attempt']}")
+    if _pr_run_identity(attempt) != _pr_run_identity(run):
+        raise ValueError("original workflow attempt changed")
+    blobs = {}
+    for ref in dict.fromkeys((main_sha, pull["base"]["sha"], pull["head"]["sha"])):
+        item = api(f"contents/{quote(path, safe='/')}?ref={ref}")
+        if item.get("type") != "file":
+            raise ValueError("workflow source unavailable at the bound commit")
+        blobs[ref] = _pr_sha(item.get("sha"))
+    if len(set(blobs.values())) != 1:
+        raise ValueError("candidate workflow differs from current main")
+    jobs = paginate(f"{route}/jobs?filter=all", key="jobs")
+    if any(
+        type(job.get(key)) is not int or job[key] < 1
+        for job in jobs
+        for key in ("id", "run_id", "run_attempt")
+    ):
+        raise ValueError("job/run/attempt identity unavailable")
+    if _pr_run_identity(api(route)) != _pr_run_identity(run):
+        raise ValueError("workflow changed during evidence collection")
+    return (
+        target,
+        jobs,
+        {
+            "run_id": run["id"],
+            "run_attempt": run["run_attempt"],
+            "workflow_id": run["workflow_id"],
+            "workflow_path": path,
+            "check_suite_id": run["check_suite_id"],
+            "event": run["event"],
+            "repository_id": repository_id,
+            "head_repository_id": pull["head"]["repo"]["id"],
+            "source_pr": pull["number"],
+            "head_sha": pull["head"]["sha"],
+            "base_sha": pull["base"]["sha"],
+            "base_ref": pull["base"]["ref"],
+            "main_sha": main_sha,
+            "workflow_blob_sha": blobs[main_sha],
+            "workflow_source": "matches_main_blob",
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion"),
+        },
+    )
+
+
+def _pr_run_observation(
+    repository,
+    sha,
+    base_sha,
+    number,
+    required,
+    checks,
+    api,
+    paginate,
+    *,
+    pull=None,
+    main_sha=None,
+    repository_id=None,
+):
+    """Attribute original attempts; current PR metadata does not prove their checkout."""
+    if type(number) is not int or number < 1:
+        raise ValueError("Exact PR and base identity are required")
+    pull = pull if pull is not None else api(f"pulls/{number}")
+    target = _pr_identity(pull)
+    if repository_id is None:
+        repo = api("")
+        if repo.get("full_name") != repository:
+            raise ValueError("repository stable identity unavailable")
+        repository_id = repo.get("id")
+    main_sha = _pr_sha(main_sha or api("branches/main")["commit"]["sha"])
+    if (
+        type(repository_id) is not int
+        or repository_id < 1
+        or target[0] != number
+        or target[2] != sha
+        or target[5] != _pr_sha(base_sha)
+        or target[7] != repository_id
+        or pull["base"]["repo"].get("full_name") != repository
+        or (pull["base"]["ref"] == "main" and base_sha != main_sha)
+    ):
+        raise ValueError("CI target differs from current PR/main/repository")
+    keys = _required_keys({"checks": required})
+    selected, rejected = [], []
+    for check in checks:
+        if (check["name"], check["app"]["id"]) not in keys:
+            continue
+        if _pr_association(check.get("pull_requests")) != target:
+            rejected.append({"check_run_id": check["id"], "reason": "different PR/base"})
+            continue
+        suite = check["check_suite"]
+        if "pull_requests" in suite and _pr_association(suite["pull_requests"]) != target:
+            raise ValueError("check suite belongs to another PR/base")
+        url = urlparse(check.get("details_url") or "")
+        match = re.fullmatch(
+            rf"/{re.escape(repository)}/actions/runs/([1-9][0-9]*)/job/([1-9][0-9]*)",
+            url.path,
+        )
+        if (
+            url.scheme != "https"
+            or url.netloc != "github.com"
+            or not match
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("required check has no canonical workflow run owner")
+        if type(suite.get("id")) is not int or suite["id"] < 1:
+            raise ValueError("required check suite identity is unknown")
+        selected.append((check, int(match[1]), int(match[2])))
+    workflows = (
+        paginate(f"actions/runs?head_sha={sha}&event=pull_request", key="workflow_runs")
+        if selected
+        else []
+    )
+    grouped, issues, invalid = {}, [], False
+    for check, owner, job_id in selected:
+        candidates = [
+            run for run in workflows if run.get("check_suite_id") == check["check_suite"]["id"]
+        ]
+        if len(candidates) != 1 or candidates[0].get("id") != owner:
+            issues.append("missing or ambiguous original workflow owner")
+            invalid = True
+            continue
+        grouped.setdefault(owner, (candidates[0], [], {}))[1].append(check)
+        grouped[owner][2][check["id"]] = job_id
+    sources, original_runs, outcomes, ignored, reports = [], [], {}, [], []
+    failed, pending = [], []
+    for run, rows, job_ids in grouped.values():
+        contexts = sorted({(row["name"], row["app"]["id"]) for row in rows})
+        try:
+            binding, jobs, source = _pr_execution(
+                api, paginate, run, pull, main_sha, repository, repository_id
+            )
+            by_check = {_check_id(job, repository): job for job in jobs}
+            if any(
+                check_id in by_check and by_check[check_id]["id"] != job_id
+                for check_id, job_id in job_ids.items()
+            ):
+                raise ValueError("check details URL differs from the original job identity")
+            report = analyze_snapshot(
+                {
+                    **binding,
+                    "required": {
+                        "checks": [{"context": name, "app_id": app} for name, app in contexts]
+                    },
+                    "runs": [run],
+                    "checks": {"total_count": len(rows), "check_runs": rows},
+                    "jobs": [{"total_count": len(jobs), "jobs": jobs}],
+                }
+            )
+            reports.append(report)
+            invalid |= report["status"] == "invalid"
+            issues.extend(f"run {run['id']}: {message}" for message in report.get("issues", []))
+            source["checks"] = report.get("checks", [])
+            source["issues"] = report.get("issues", [])
+            source["jobs"] = [
+                {
+                    key: job.get(key)
+                    for key in (
+                        "id",
+                        "check_run_url",
+                        "run_id",
+                        "run_attempt",
+                        "head_sha",
+                        "name",
+                        "status",
+                        "conclusion",
+                    )
+                }
+                for job in jobs
+            ]
+            source["ignored_old_attempt_check_ids"] = report.get(
+                "ignored_old_attempt_check_ids", []
+            )
+            ignored.extend(source["ignored_old_attempt_check_ids"])
+            sources.append(source)
+            original_runs.append(run)
+            for row in source["checks"]:
+                key = row["context"], row["app_id"]
+                outcomes.setdefault(key, []).append(run["id"])
+                if row["status"] != "completed" or run.get("status") != "completed":
+                    pending.append(row["context"])
+                elif row.get("conclusion") != "success" or run.get("conclusion") != "success":
+                    failed.append(row["context"])
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            invalid = True
+            issues.append(f"run {run.get('id')}: {error}")
+    if (
+        _pr_identity(api(f"pulls/{number}")) != target
+        or api("branches/main")["commit"]["sha"] != main_sha
+    ):
+        raise ValueError("PR or main changed during CI observation")
+    missing = []
+    for key in keys:
+        owners = outcomes.get(key, [])
+        if not owners:
+            missing.append(key[0])
+        elif len(owners) != 1:
+            pending.append(key[0])
+            issues.append(f"{key[0]}: ambiguous independent runs need supersession proof")
+    status = (
+        "not_successful"
+        if failed
+        else "invalid"
+        if invalid
+        else "incomplete"
+        if issues or missing or pending
+        else "success"
+    )
+    return {
+        "schema": 1,
+        "scope": "github_required_checks_observation",
+        "status": status,
+        "measurement_complete": not issues and not missing and not pending,
+        "observed_checks_complete": all(r.get("observed_checks_complete") for r in reports)
+        and bool(reports),
+        "merge_authorized": False,
+        "test_source_sha_verified": False,
+        "repository": repository,
+        "head_sha": sha,
+        "base_sha": base_sha,
+        "main_sha": main_sha,
+        "required_count": len(keys),
+        "checks": [row for s in sources for row in s["checks"]],
+        "issues": issues,
+        "missing": missing,
+        "failed": failed,
+        "pending": pending,
+        "ignored_old_attempt_check_ids": sorted(ignored),
+        "sources": sources,
+        "rejected_sources": rejected,
+        "workflows": original_runs,
+    }
+
+
+def collect_pr_checks(
+    repository,
+    sha,
+    required,
+    *,
+    api,
+    paginate,
+    number=None,
+    base_sha=None,
+    verify_runs=False,
+    pull=None,
+    main_sha=None,
+    repository_id=None,
+):
+    """One collector for shared facts and targeted source attribution, never merge authority.
+
+    Bulk reads do not request Actions. Original runs/attempts can explain observed
+    checks, but cannot prove their tested source or semantic acceptance. Only a
+    proved later attempt of the same run supersedes older attempt checks.
+    """
+    keys = _required_keys({"checks": required})
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("A canonical repository identity is required")
+    _pr_sha(sha)
+    number = number if number is not None else (pull or {}).get("number")
+    base_sha = base_sha if base_sha is not None else ((pull or {}).get("base") or {}).get("sha")
+    rows = paginate(f"commits/{sha}/check-runs?filter=all", key="check_runs")
+    checks = []
+    for original in rows:
+        row = {
+            key: original.get(key)
+            for key in (
+                "id",
+                "name",
+                "head_sha",
+                "status",
+                "conclusion",
+                "completed_at",
+                "html_url",
+                "details_url",
+                "pull_requests",
+            )
+        }
+        row["app"] = {"id": (original.get("app") or {}).get("id")}
+        row["check_suite"] = {
+            key: original["check_suite"][key]
+            for key in ("id", "pull_requests")
+            if key in (original.get("check_suite") or {})
+        }
+        if any(type(value) is not int or value < 1 for value in (row["id"], row["app"]["id"])):
+            raise ValueError("check run or App identity is unknown")
+        if row["head_sha"] != sha:
+            raise ValueError("check result belongs to another HEAD")
+        checks.append(row)
+    if len({row["id"] for row in checks}) != len(checks):
+        raise ValueError("duplicate check run identity")
+    matched = [row for row in checks if (row["name"], row["app"]["id"]) in keys]
+    missing = [
+        name
+        for name, app in keys
+        if not any((row["name"], row["app"]["id"]) == (name, app) for row in matched)
+    ]
+    failed = sorted(
+        {
+            row["name"]
+            for row in matched
+            if row["status"] == "completed" and row["conclusion"] != "success"
+        }
+    )
+    pending = sorted({row["name"] for row in matched if row["status"] != "completed"})
+    raw_failed = list(failed)
+    observation = {"status": "not_collected", "measurement_complete": False, "issues": []}
+    if verify_runs:
+        try:
+            observation = _pr_run_observation(
+                repository,
+                sha,
+                base_sha,
+                number,
+                required,
+                checks,
+                api,
+                paginate,
+                pull=pull,
+                main_sha=main_sha,
+                repository_id=repository_id,
+            )
+        except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError) as error:
+            observation = {
+                "status": "invalid",
+                "measurement_complete": False,
+                "issues": [str(error)],
+            }
+        failed, pending = observation.get("failed", []), observation.get("pending", [])
+        missing = observation.get("missing", missing)
+    statuses = paginate(f"commits/{sha}/statuses")
+    for row in statuses:
+        if not row.get("context") or type(row.get("id")) is not int or row["id"] < 1:
+            raise ValueError("commit status identity missing")
+        if row.get("state") in {"error", "failure"}:
+            failed.append("status:" + row["context"])
+        elif row.get("state") != "success":
+            pending.append("status:" + row["context"])
+    failed, pending = sorted(set(failed)), sorted(set(pending))
+    attribution = (
+        "FAIL"
+        if failed
+        else "PASS"
+        if observation["status"] == "success" and not missing and not pending
+        else "BLOCKED"
+    )
+    return {
+        "head_sha": sha,
+        "base_sha": base_sha,
+        "main_sha": observation.get("main_sha", main_sha),
+        "source_pr": number,
+        "pull_request_number": number,
+        "status": "FAIL" if failed else "BLOCKED",
+        "attribution_status": attribution,
+        "source_proof": "UNKNOWN",
+        "test_source_sha_verified": False,
+        "independent_verification": "BLOCKED",
+        "missing": missing,
+        "failed": failed,
+        "raw_failed": raw_failed,
+        "pending": pending,
+        "runs": checks,
+        "commit_statuses": sorted(statuses, key=lambda row: (row["context"], row["id"])),
+        "observation": observation,
+        "sources": observation.get("sources", []),
+        "issues": observation["issues"],
+        "rejected_sources": observation.get("rejected_sources", []),
+        "ignored_old_attempt_check_ids": observation.get("ignored_old_attempt_check_ids", []),
+        "blockers": ["independently verified tested-source receipt is unavailable"],
+    }
 
 
 def _github(path: str, *, paginate: bool = False, protection: bool = False):
