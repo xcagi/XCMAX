@@ -44,6 +44,10 @@ class WorkspacePrefsVersionConflict(ValueError):
     """The client edited a stale workspace snapshot; reload before retrying."""
 
 
+class WorkspacePrefsScopeConflict(ValueError):
+    """The persisted account relationship no longer authorizes this snapshot."""
+
+
 def workspace_prefs_revision(value: dict[str, Any]) -> int:
     """Unversioned legacy preferences begin at revision zero."""
     revision = value.get(WORKSPACE_PREFS_REVISION_KEY, 0)
@@ -159,6 +163,214 @@ def enterprise_intelligence_scope(user: Any) -> tuple[str, bool] | None:
     return (f"tenant:{tid}", tenant.owner_user_id == user.id) if tenant is not None else None
 
 
+def _life_principal(db, actor_id: int, *, lock: bool = False):
+    """Resolve the current account relationship from host SQL, never session hints."""
+    from sqlalchemy import select
+
+    from app.db.models.tenant import Tenant
+    from app.db.models.user import User
+
+    def read(model, identifier):
+        query = select(model).where(model.id == identifier)
+        return db.scalar(query.with_for_update() if lock else query)
+
+    actor = read(User, actor_id)
+    if actor is None or not actor.is_active:
+        raise ValueError("life_actor_unavailable")
+    if actor.role in {"admin", "superadmin"} or actor.tier == "admin":
+        return None, None  # The existing management Life Runtime owns its identity.
+    if actor.tenant_id is None:
+        if actor.created_by is not None:
+            # Legacy created accounts can keep reading their own preferences,
+            # but an absent company binding cannot create a second life.
+            return None, None
+        return actor, None
+    tenant = read(Tenant, actor.tenant_id)
+    owner = read(User, tenant.owner_user_id) if tenant and tenant.owner_user_id else None
+    if (
+        tenant is None
+        or not tenant.is_active
+        or owner is None
+        or not owner.is_active
+        or owner.tenant_id != tenant.id
+    ):
+        raise ValueError("life_enterprise_owner_unavailable")
+    return owner, tenant
+
+
+def workspace_life_identity(actor_id: int) -> dict[str, Any] | None:
+    """Bind one identity in the existing backed-up host preference table.
+
+    The reserved namespace is not editable through user preference APIs. Both
+    creation and personal-to-enterprise binding use the existing SQL write lock;
+    relationship checks run again under that transaction before returning data.
+    """
+    from sqlalchemy import select
+
+    from app.db.models import UserPreference
+    from app.db.session import get_host_db
+    from app.domain.identity import LIFE_IDENTITY_KEY, LIFE_IDENTITY_OWNER_PREFIX, LifeIdentity
+    from app.domain.shared_services.user_preference_service import _lock_preference_write
+
+    if type(actor_id) is not int or actor_id <= 0:
+        raise ValueError("life_actor_unavailable")
+    with get_host_db() as db:
+        principal, _ = _life_principal(db, actor_id)
+        if principal is None:
+            return None
+        principal_id = principal.id
+    storage_owner = f"{LIFE_IDENTITY_OWNER_PREFIX}{principal_id}"
+    with get_host_db() as db:
+        _lock_preference_write(db, storage_owner, LIFE_IDENTITY_KEY)
+        principal, tenant = _life_principal(db, actor_id, lock=True)
+        if principal is None or principal.id != principal_id:
+            raise ValueError("life_principal_changed")
+        if tenant is not None:
+            # Tenant's locked row serializes this pointer even if its owner is
+            # concurrently replaced. The account record remains the only identity.
+            tenant_key = f"identity:tenant:{tenant.id}"
+            reference = db.scalar(
+                select(UserPreference).where(
+                    UserPreference.user_id == tenant_key,
+                    UserPreference.preference_key == "life_owner",
+                )
+            )
+            if reference is not None and reference.preference_value != str(principal_id):
+                raise ValueError("life_enterprise_owner_changed")
+            if reference is None:
+                db.add(
+                    UserPreference(
+                        user_id=tenant_key,
+                        preference_key="life_owner",
+                        preference_value=str(principal_id),
+                    )
+                )
+        row = db.scalar(
+            select(UserPreference).where(
+                UserPreference.user_id == storage_owner,
+                UserPreference.preference_key == LIFE_IDENTITY_KEY,
+            )
+        )
+        identity = (
+            LifeIdentity.model_validate_json(row.preference_value)
+            if row is not None
+            else LifeIdentity(owner_user_id=principal_id, tenant_id=tenant.id if tenant else None)
+        ).bind(principal_id, tenant.id if tenant else None)
+        encoded = identity.model_dump_json()
+        if row is None:
+            db.add(
+                UserPreference(
+                    user_id=storage_owner,
+                    preference_key=LIFE_IDENTITY_KEY,
+                    preference_value=encoded,
+                )
+            )
+        elif row.preference_value != encoded:
+            row.preference_value = encoded
+        return identity.model_dump(mode="json")
+
+
+def enterprise_autonomy_facts(actor_id: int, prefs: dict[str, Any]) -> dict[str, Any]:
+    """Company rights come from its owner; member memberships do not change them."""
+    from app.application.tenant_subscription_app_service import subscription_status_for_user
+    from app.db.session import get_host_db
+    from app.domain.identity import autonomy_facts
+    from app.infrastructure.billing.saas_plans import plan_by_id
+
+    with get_host_db() as db:
+        owner, tenant = _life_principal(db, actor_id)
+        if owner is None or tenant is None:
+            raise ValueError("life_enterprise_owner_unavailable")
+        owner_id = owner.id
+    license_state = subscription_status_for_user(owner_id)
+    plan = plan_by_id(str(license_state.get("plan_id") or "")) or {}
+    active = license_state.get("active") is True and (
+        license_state.get("reason") == "trial"
+        or (
+            license_state.get("reason") == "paid_plan"
+            and plan.get("license_type") in {"permanent", "trial"}
+        )
+    )
+    return autonomy_facts(
+        # Session tier strings neither prove a locked contract nor its validity.
+        membership=None,
+        enterprise_active=active,
+        execution_level=workspace_intelligence_level(prefs),
+    )
+
+
+def workspace_membership_binding(
+    actor_id: int, snapshot: dict[str, Any] | None = None
+) -> tuple[str, int] | None:
+    """Use the life owner's live SQL session, never a member's or browser's tier."""
+    from sqlalchemy import select
+
+    from app.db.models.user import Session as UserSession
+    from app.db.session import get_host_db
+    from app.infrastructure.session.session_manager import session_has_expired
+    from app.utils.time import utc_now_naive
+
+    now = utc_now_naive()
+    with get_host_db() as db:
+        owner, tenant = _life_principal(db, actor_id)
+        if snapshot is not None:
+            identity = snapshot.get("life_identity") or {}
+            if (
+                owner is None
+                or tenant is None
+                or owner.tier != "enterprise"
+                or snapshot.get("owner_id") != f"tenant:{tenant.id}"
+                or identity.get("owner_user_id") != owner.id
+                or identity.get("tenant_id") != tenant.id
+                or snapshot.get("editable") != (owner.id == actor_id)
+            ):
+                raise WorkspacePrefsScopeConflict("workspace_prefs_owner_changed")
+        if owner is None or not owner.market_user_id:
+            return None
+        row = db.scalar(
+            select(UserSession)
+            .where(
+                UserSession.user_id == owner.id,
+                UserSession.market_user_id == owner.market_user_id,
+                UserSession.expires_at > now,
+                UserSession.verified_trial_expires_at.is_(None)
+                | (UserSession.verified_trial_expires_at > now),
+                UserSession.impersonating_market_user_id.is_(None),
+                UserSession.market_is_admin.is_(False),
+                UserSession.market_access_token.isnot(None),
+                UserSession.market_access_token != "",
+            )
+            .order_by(UserSession.id.desc())
+            .limit(1)
+        )
+        if row is None or session_has_expired(db, row):
+            return None
+        token = str(row.market_access_token or "").strip()
+        return (token, owner.market_user_id) if token else None
+
+
+def enforce_autonomy_for_actor(actor_id: int, *, required_level: int = 4) -> None:
+    """Admit new background AI work; manual tasks retain their original gates.
+
+    Call this at a server-owned trigger, before model calls or task publication.
+    Request payloads and ordinary model protocol qualifications cannot certify L4+.
+    """
+    if type(required_level) is not int or not 4 <= required_level <= 6:
+        raise ValueError("autonomy_level_invalid")
+    identity = workspace_life_identity(actor_id)
+    if identity is None or identity["tenant_id"] is None:
+        raise ValueError("autonomy_enterprise_identity_required")
+    prefs = get_workspace_prefs(f"tenant:{identity['tenant_id']}", strict=True)
+    facts = enterprise_autonomy_facts(actor_id, prefs)
+    if (facts["execution_autonomy_level"] or 0) < required_level:
+        raise ValueError("autonomy_level_not_enabled")
+    if facts["entitled_autonomy_level"] < required_level:
+        raise ValueError("enterprise_license_inactive")
+    verified = facts["verified_autonomy_level"]
+    if type(verified) is not int or verified < required_level:
+        raise ValueError("independent_certification_missing")
+
+
 def workspace_intelligence_level(prefs: dict[str, Any]) -> int | None:
     level = prefs.get(ENTERPRISE_LEVEL_KEY)
     if level is not None and (type(level) is not int or not 1 <= level <= 6):
@@ -216,6 +428,13 @@ def set_owner_preference(owner_id: str, key: str, value: str) -> None:
         get_user_preference_service().set_preference(owner_id, _OWNER_PREF_PREFIX + key, value)
 
 
+def delete_owner_preference(owner_id: str, key: str) -> bool:
+    from app.domain.shared_services.user_preference_service import get_user_preference_service
+
+    with _workspace_base_db_scope():
+        return get_user_preference_service().delete_preference(owner_id, _OWNER_PREF_PREFIX + key)
+
+
 def workspace_owner_id_from_user(user: Any) -> str | None:
     """Resolve the persisted workspace owner for a DB-backed user object."""
     tid = _safe_positive_int(getattr(user, "tenant_id", None) if user is not None else None)
@@ -254,6 +473,7 @@ def patch_workspace_prefs(
     partial: dict[str, Any],
     *,
     expected_revision: int | None = None,
+    enterprise_actor_id: int | None = None,
 ) -> dict[str, Any]:
     """Merge fields atomically; optional revision token fences stale clients."""
     if expected_revision is not None and (
@@ -264,6 +484,34 @@ def patch_workspace_prefs(
     if not owner:
         return {}
     from app.domain.shared_services.user_preference_service import get_user_preference_service
+
+    def authorize(db) -> None:
+        from sqlalchemy import select
+
+        from app.db.models.tenant import Tenant
+        from app.db.models.user import User
+        from app.domain.identity import LIFE_IDENTITY_KEY, LIFE_IDENTITY_OWNER_PREFIX
+        from app.domain.shared_services.user_preference_service import _lock_preference_write
+
+        # Share the life binding's account lock before locking the actor/tenant.
+        # SQLite already holds the original preference writer reservation.
+        if db.get_bind().dialect.name == "postgresql":
+            _lock_preference_write(
+                db, f"{LIFE_IDENTITY_OWNER_PREFIX}{enterprise_actor_id}", LIFE_IDENTITY_KEY
+            )
+        actor = db.scalar(select(User).where(User.id == enterprise_actor_id).with_for_update())
+        if (
+            actor is None
+            or not actor.is_active
+            or actor.tier != "enterprise"
+            or actor.role in {"admin", "superadmin"}
+            or actor.tenant_id is None
+            or owner != f"tenant:{actor.tenant_id}"
+        ):
+            raise WorkspacePrefsScopeConflict("workspace_prefs_actor_changed")
+        tenant = db.scalar(select(Tenant).where(Tenant.id == actor.tenant_id).with_for_update())
+        if tenant is None or not tenant.is_active or tenant.owner_user_id != actor.id:
+            raise WorkspacePrefsScopeConflict("workspace_prefs_owner_changed")
 
     def merge(raw: str | None) -> str:
         current = json.loads(raw) if raw is not None else {}
@@ -293,7 +541,10 @@ def patch_workspace_prefs(
         return json.dumps(merged, ensure_ascii=False)
 
     with _workspace_base_db_scope():
-        saved = get_user_preference_service().mutate_preference(owner, WORKSPACE_PREFS_KEY, merge)
+        validation = {"validate": authorize} if enterprise_actor_id is not None else {}
+        saved = get_user_preference_service().mutate_preference(
+            owner, WORKSPACE_PREFS_KEY, merge, **validation
+        )
     prefs = json.loads(saved)
     if not isinstance(prefs, dict):
         raise ValueError("Workspace preferences must contain a JSON object")

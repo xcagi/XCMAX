@@ -5,6 +5,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -26,6 +29,15 @@ from app.desktop_runtime.sunbird_delivery_seed import (
     apply_sunbird_roster_seed_if_needed,
     sync_sunbird_delivery_files,
 )
+
+
+@pytest.fixture(autouse=True)
+def _restore_database_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("DATABASE_URL", "VECTOR_DB_URL", "DATABASE_PATH"):
+        if key in os.environ:
+            monkeypatch.setenv(key, os.environ[key])
+        else:
+            monkeypatch.delenv(key, raising=False)
 
 
 def test_configure_desktop_environment_sets_local_defaults(tmp_path, monkeypatch):
@@ -52,6 +64,96 @@ def test_database_profile_creates_default_json(tmp_path):
     assert path.name == "database.json"
     assert path.parent.name == "config"
     assert profile["mode"] == "local"
+
+
+def test_database_profile_parallel_first_read_keeps_one_complete_profile(tmp_path):
+    ready = Barrier(8)
+
+    def read():
+        ready.wait(timeout=5)
+        return load_or_create_profile(tmp_path)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: read(), range(8)))
+    path, profile = results[0]
+    assert all(item == (path, profile) for item in results)
+    assert json.loads(path.read_text()) == profile
+
+
+def test_database_profile_readers_never_see_an_incomplete_save(tmp_path, monkeypatch):
+    import io
+
+    path, original = load_or_create_profile(tmp_path)
+    original_bytes = path.read_bytes()
+    started, release = Event(), Event()
+    real_open = io.open
+
+    class InterruptedWrite:
+        def __init__(self, stream):
+            self.stream = stream
+            self.first = True
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def write(self, value):
+            if self.first:
+                self.first = False
+                self.stream.write(value[:1])
+                self.stream.flush()
+                started.set()
+                assert release.wait(timeout=5)
+                self.stream.write(value[1:])
+                return len(value)
+            return self.stream.write(value)
+
+    def interrupted_open(file, mode="r", *args, **kwargs):
+        stream = real_open(file, mode, *args, **kwargs)
+        if "w" in mode and isinstance(file, (str, os.PathLike)):
+            target = Path(file)
+            if target == path.parent or target.parent == path.parent:
+                return InterruptedWrite(stream)
+        return stream
+
+    monkeypatch.setattr(io, "open", interrupted_open)
+    remote = {
+        "mode": "remote",
+        "remote": {"enabled": True, "database_url": "postgresql://u:p@h/original"},
+    }
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saving = pool.submit(save_profile, tmp_path, remote)
+        try:
+            assert started.wait(timeout=5)
+            assert path.read_bytes() == original_bytes
+            assert load_or_create_profile(tmp_path) == (path, original)
+        finally:
+            release.set()
+        _, saved = saving.result(timeout=5)
+    assert load_or_create_profile(tmp_path) == (path, saved)
+    assert saved["remote"]["database_url"] == remote["remote"]["database_url"]
+
+
+def test_database_profile_failed_publication_preserves_original_bytes(tmp_path, monkeypatch):
+    from app.desktop_runtime import database_profile
+
+    path, original = load_or_create_profile(tmp_path)
+    original_bytes = path.read_bytes()
+
+    def unavailable(_source, _target):
+        raise OSError("publication unavailable")
+
+    monkeypatch.setattr(database_profile.os, "replace", unavailable)
+    with pytest.raises(OSError, match="publication unavailable"):
+        save_profile(tmp_path, {"mode": "remote"})
+    assert path.read_bytes() == original_bytes
+    assert load_or_create_profile(tmp_path) == (path, original)
+    assert not list(path.parent.glob(".database-*"))
 
 
 def test_resolve_storage_mode_local_sqlite():
@@ -343,3 +445,43 @@ def test_install_injects_creationflags_into_real_popen(monkeypatch):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
     assert seen == [no_console_children.CREATE_NO_WINDOW]
+
+
+def test_orm_reuses_explicit_desktop_postgres_profile(tmp_path, monkeypatch):
+    import app.db as database
+
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+    monkeypatch.setattr(database, "_get_test_db_manager", lambda: None)
+    url = "postgresql+psycopg://user:secret@db/company"
+    path, _ = save_profile(
+        tmp_path, {"mode": "remote", "remote": {"enabled": True, "database_url": url}}
+    )
+    original = path.read_bytes()
+    assert database._get_database_url() == url
+    assert path.read_bytes() == original
+    assert os.environ["DATABASE_URL"] == url
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{broken",
+        "[]",
+        '{"mode":"remote","remote":{"enabled":true,"database_url":"invalid-secret"}}',
+    ],
+)
+def test_existing_invalid_database_profile_never_silently_selects_a_new_store(
+    tmp_path, monkeypatch, raw
+):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:secret@current/company")
+    path = tmp_path / "config" / "database.json"
+    path.parent.mkdir()
+    path.write_text(raw)
+    original = dict(os.environ)
+    with pytest.raises(RuntimeError, match="核对") as error:
+        apply_database_profile_to_env(tmp_path, local_sqlite_url=sqlite_database_url(tmp_path))
+    assert dict(os.environ) == original
+    assert path.read_text() == raw
+    assert "secret" not in str(error.value)

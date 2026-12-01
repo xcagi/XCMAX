@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验证 XCAGI_MOD_ISOLATED_DATABASES 开启后，不同 mod 会被路由到不同 PG 库且能读到各自数据。"""
+"""Read-only verification that every Mod resolves to the same enterprise database."""
 
 from __future__ import annotations
 
@@ -63,6 +63,8 @@ def main() -> int:
         print(f"[mod={mid}]")
         set_request_active_mod_id(mid)
         url = resolve_database_url_for_active_mod(base)
+        if url != base:
+            raise RuntimeError("Mod selected a different enterprise database")
         print(f"  resolved -> {make_url(url).database}")
         try:
             info = _probe(url)

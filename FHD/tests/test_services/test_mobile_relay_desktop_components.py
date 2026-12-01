@@ -842,11 +842,15 @@ def test_desktop_components_round_trip_through_local_asgi_and_sqlite(relay, monk
                 json={"pairing_code": registered["pairing_code"]},
             )
             assert bound.status_code == 200
+            # The real desktop poll owns the online lease used by task admission.
+            relay._poll_once()
+            assert workers == []
             created = server.post(
                 "/api/mobile/v1/relay/tasks",
                 json={
                     "relay_id": registered["relay_id"],
                     "kind": "codex.invoke",
+                    "client_request_id": "relay-components-round-trip",
                     "payload": envelope,
                 },
             )

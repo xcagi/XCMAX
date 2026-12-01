@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.fastapi_routes.domains.static.static_routes import router
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
 def _assert_shared_vite_svg_0(self, _shared_literal_0, _shared_literal_1, _shared_literal_2):
@@ -1046,38 +1047,127 @@ class TestCustomersBatchDelete:
 
 
 class TestPreferencesDeleteKey:
-    def test_success(self):
-        app = _create_app()
-        client = TestClient(app)
-        mock_svc = MagicMock()
-        mock_svc.delete_preference.return_value = True
-        with patch(
-            "app.application.facades.conversation_facade.get_user_preference_service",
-            return_value=mock_svc,
-        ):
-            resp = client.delete("/api/preferences/test_key?user_id=user1")
-            assert resp.status_code == 200
-            assert resp.json()["success"] is True
+    @pytest.fixture
+    def accounts(self, trusted_actor):
+        from app.db.models.tenant import Tenant
 
-    def test_delete_failure(self):
-        app = _create_app()
-        client = TestClient(app)
-        mock_svc = MagicMock()
-        mock_svc.delete_preference.return_value = False
-        with patch(
-            "app.application.facades.conversation_facade.get_user_preference_service",
-            return_value=mock_svc,
-        ):
-            resp = client.delete("/api/preferences/test_key")
-            assert resp.status_code == 200
-            assert resp.json()["success"] is False
+        owner = trusted_actor(tenant_id=71)
+        other = trusted_actor(tenant_id=72)
+        member = trusted_actor(tenant_id=71, tier="personal")
+        with owner.factory.begin() as db:
+            db.add_all(
+                [
+                    Tenant(
+                        id=71,
+                        code="delete-a",
+                        owner_user_id=owner.user_id,
+                        plan_id="saas-permanent-standard",
+                    ),
+                    Tenant(
+                        id=72,
+                        code="delete-b",
+                        owner_user_id=other.user_id,
+                        plan_id="saas-permanent-standard",
+                    ),
+                ]
+            )
+        return owner, other, member
 
-    def test_recoverable_error_returns_500(self):
-        app = _create_app()
-        client = TestClient(app)
-        with patch(
-            "app.application.facades.conversation_facade.get_user_preference_service",
-            side_effect=ConnectionError("db down"),
+    @pytest.mark.parametrize("query", ["", "?user_id=tenant:71"])
+    def test_success(self, accounts, query):
+        from app.application import tenant_workspace_prefs as prefs
+
+        owner, _, _ = accounts
+        prefs.set_owner_preference("tenant:71", "theme", "dark")
+        with TestClient(_create_app()) as client:
+            resp = client.delete(f"/api/preferences/theme{query}", headers=owner.headers)
+            assert resp.status_code == 200 and resp.json()["success"] is True
+            assert prefs.get_owner_preferences("tenant:71") == {}
+            assert client.delete("/api/preferences/theme", headers=owner.headers).json() == {
+                "success": False,
+                "message": "删除失败",
+            }
+
+    def test_anonymous_and_cross_account_delete_are_denied(self, accounts):
+        from app.application import tenant_workspace_prefs as prefs
+
+        owner, other, member = accounts
+        prefs.set_owner_preference("tenant:71", "theme", "dark")
+        private_owner = f"session:{owner.user_id}"
+        prefs.set_owner_preference(private_owner, "theme", "private")
+        with TestClient(_create_app()) as client:
+            url = "/api/preferences/theme?user_id=tenant:71"
+            assert client.delete(url).status_code == 401
+            assert client.delete(url, headers=other.headers).status_code == 403
+            assert (
+                client.delete(
+                    f"/api/preferences/theme?user_id={private_owner}", headers=member.headers
+                ).status_code
+                == 403
+            )
+        assert prefs.get_owner_preferences("tenant:71") == {"theme": "dark"}
+        assert prefs.get_owner_preferences(private_owner) == {"theme": "private"}
+
+    @pytest.mark.parametrize("revocation", ["disabled", "session_deleted", "session_expired"])
+    def test_revoked_session_cannot_delete(self, accounts, revocation):
+        from datetime import timedelta
+
+        from app.application import tenant_workspace_prefs as prefs
+        from app.db.models.user import Session as UserSession
+        from app.db.models.user import User
+        from app.utils.time import utc_now_naive
+
+        owner, _, _ = accounts
+        prefs.set_owner_preference("tenant:71", "theme", "dark")
+        with owner.factory.begin() as db:
+            if revocation == "disabled":
+                db.get(User, owner.user_id).is_active = False
+            elif revocation == "session_deleted":
+                db.delete(db.get(UserSession, owner.session_row_id))
+            else:
+                db.get(UserSession, owner.session_row_id).expires_at = utc_now_naive() - timedelta(
+                    seconds=1
+                )
+        with TestClient(_create_app()) as client:
+            denied = client.delete("/api/preferences/theme", headers=owner.headers)
+        assert denied.status_code == (403 if revocation == "disabled" else 401)
+        assert prefs.get_owner_preferences("tenant:71") == {"theme": "dark"}
+
+    def test_generic_delete_cannot_touch_life_or_workspace_records(self, accounts):
+        from app.application import tenant_workspace_prefs as prefs
+        from app.domain.shared_services.user_preference_service import UserPreferenceService
+
+        owner, _, member = accounts
+        life = prefs.workspace_life_identity(owner.user_id)
+        stored = prefs.patch_workspace_prefs("tenant:71", {"enterprise_intelligence_level": 6})
+        with TestClient(_create_app()) as client:
+            response = client.delete(
+                "/api/preferences/workspace_prefs?user_id=tenant:71", headers=member.headers
+            )
+            assert response.status_code == 200 and response.json()["success"] is False
+            assert (
+                client.delete(
+                    f"/api/preferences/life_identity?user_id=identity:account:{owner.user_id}",
+                    headers=member.headers,
+                ).status_code
+                == 403
+            )
+        service = UserPreferenceService()
+        with pytest.raises(ValueError, match="workspace_preferences_require_authorized_mutation"):
+            service.delete_preference("tenant:71", "workspace_prefs")
+        with pytest.raises(ValueError, match="life_identity_is_not_a_user_preference"):
+            service.delete_preference(f"identity:account:{owner.user_id}", "life_identity")
+        assert prefs.workspace_life_identity(owner.user_id) == life
+        assert prefs.get_workspace_prefs("tenant:71", strict=True) == stored
+
+    def test_recoverable_error_returns_500(self, accounts):
+        owner, _, _ = accounts
+        with (
+            patch(
+                "app.application.tenant_workspace_prefs.delete_owner_preference",
+                side_effect=ConnectionError("db down"),
+            ),
+            TestClient(_create_app()) as client,
         ):
-            resp = client.delete("/api/preferences/test_key")
+            resp = client.delete("/api/preferences/test_key", headers=owner.headers)
             assert resp.status_code == 500

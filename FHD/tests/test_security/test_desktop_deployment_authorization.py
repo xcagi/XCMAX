@@ -70,23 +70,31 @@ def test_logged_in_desktop_user_can_configure_without_leaking_pg_password(deploy
     secret = "synthetic-secret-should-never-be-in-http"
     dsn = f"postgresql+psycopg://demo:{secret}@db.example:5432/product"
     headers = actors["owner"].headers
+    from app.desktop_runtime.database_profile import save_profile
 
+    path, _ = save_profile(
+        data_dir, {"mode": "remote", "remote": {"enabled": True, "database_url": dsn}}
+    )
+    original = path.read_bytes()
     updated = client.put(
         "/api/desktop/deployment",
         headers=headers,
-        json={"mode": "performance", "postgresUrl": dsn},
+        json={"mode": "performance", "aiMode": "offline"},
     )
     assert updated.status_code == 200, updated.text
     assert updated.json()["success"] is True
-    assert updated.json()["restartRequired"] is True
+    assert updated.json()["restartRequired"] is False
+    assert updated.json()["effective"]["aiMode"] == "offline"
+    assert path.read_bytes() == original
     assert secret not in updated.text
-    assert "<postgres-url>" in updated.json()["syncPlan"]["syncCommand"]
+    assert updated.json()["syncPlan"] is None
 
     read = client.get("/api/desktop/deployment", headers=headers)
     assert read.status_code == 200, read.text
     assert read.json()["currentMode"] == "performance"
     assert secret not in read.text
-    assert "<postgres-url>" in read.json()["syncPlan"]["syncCommand"]
+    assert read.json()["syncPlan"]["syncCommand"] == ""
+    assert read.json()["syncPlan"]["requiresReconciliation"] is True
     assert dsn in (data_dir / "config" / "database.json").read_text(encoding="utf-8")
 
 
@@ -100,3 +108,26 @@ def test_web_runtime_must_not_read_or_change_desktop_profiles(deployment_http, m
         == 403
     )
     assert not (data_dir / "config" / "database.json").exists()
+
+
+def test_logged_in_user_cannot_detach_existing_data_without_migration(deployment_http):
+    client, data_dir, actors = deployment_http
+    headers = actors["owner"].headers
+    assert client.get("/api/desktop/deployment", headers=headers).status_code == 200
+    database = data_dir / "data" / "xcagi.db"
+    database.write_bytes(b"existing enterprise records")
+    profile = data_dir / "config" / "database.json"
+    deployment = data_dir / "config" / "deployment.json"
+    original = (profile.read_bytes(), deployment.read_bytes(), database.read_bytes())
+    response = client.put(
+        "/api/desktop/deployment",
+        headers=headers,
+        json={
+            "databaseMode": "remote_postgresql",
+            "postgresUrl": "postgresql://user:secret@db/company",
+        },
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "MIGRATION_REQUIRED"
+    assert "secret" not in response.text
+    assert (profile.read_bytes(), deployment.read_bytes(), database.read_bytes()) == original

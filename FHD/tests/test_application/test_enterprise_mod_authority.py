@@ -1,9 +1,10 @@
-"""Real host/Mod stores must agree across authenticated HTTP, tools and bus workers."""
+"""One enterprise authority must agree across HTTP, Mod tools and bus workers."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 from decimal import Decimal
 
 import pytest
@@ -52,7 +53,8 @@ def mod_world(trusted_actor, tmp_path, monkeypatch):
         ],
     )
     mod_sessions = sessionmaker(mod_engine)
-    monkeypatch.setenv("XCAGI_MOD_DATABASE_URLS", json.dumps({"sales": str(mod_engine.url)}))
+    # Preserve unreconciled legacy facts without selecting them as the live store.
+    monkeypatch.delenv("XCAGI_MOD_DATABASE_URLS", raising=False)
     monkeypatch.delenv("FHD_ALLOW_X_USER_ID_HEADER", raising=False)
     stamp = "2026-11-21T00:00:00+00:00"
     for factory, label, delivered in (
@@ -133,8 +135,8 @@ def test_http_and_model_use_mod_order_but_management_routes_remain_host(mod_worl
     assert should_use_base_database_for_path("/api/enterprise/profile")
     mod = query(actor, client)
     host = query(actor, client, host=True)
-    assert mod["mod_id"] == "sales" and mod["state"]["order_no"] == "MOD"
-    assert Decimal(mod["state"]["remaining_quantity"]) == 2
+    assert mod["mod_id"] == "sales" and mod["state"]["order_no"] == "HOST"
+    assert Decimal(mod["state"]["remaining_quantity"]) == 8
     assert host["mod_id"] == "" and host["state"]["order_no"] == "HOST"
     assert Decimal(host["state"]["remaining_quantity"]) == 8
     model = execute_registered_workflow_tool(
@@ -145,13 +147,15 @@ def test_http_and_model_use_mod_order_but_management_routes_remain_host(mod_worl
     assert model["success"] is True
     assert model["data"]["snapshots"][0]["source_version"] == mod["source_version"]
     assert model["data"]["snapshots"][0]["retrieved_from"] == "projection"
-    with actor.factory() as db:
+    with tenant_scope(actor.tenant_id), actor.factory() as db:
         cached = list(db.scalars(select(EnterpriseStateProjection)))
         assert {row.mod_id for row in cached} == {"", "sales"}
-    with mod_sessions() as db:
+    with tenant_scope(actor.tenant_id), mod_sessions() as db:
         assert not any(
             name.startswith("enterprise_") for name in inspect(db.get_bind()).get_table_names()
         )
+        assert db.get(SalesOrder, 101).order_no == "MOD"
+        assert db.get(SalesOrderItem, 401).delivered_quantity == 8
     denied = client.post(
         "/api/enterprise/cognition",
         headers={**actor.headers, "X-XCAGI-Active-Mod-Id": "not-entitled"},
@@ -225,7 +229,7 @@ async def test_neurobus_worker_uses_event_mod_and_host_task_source(mod_world, mo
     try:
         mod_token = set_request_active_mod_id("sales")
         try:
-            with tenant_scope(actor.tenant_id), mod_sessions.begin() as db:
+            with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
                 db.get(SalesOrderItem, 401).delivered_quantity = 9
         finally:
             reset_request_active_mod_id(mod_token)
@@ -235,8 +239,12 @@ async def test_neurobus_worker_uses_event_mod_and_host_task_source(mod_world, mo
         assert Decimal(after["state"]["remaining_quantity"]) == 1
         assert after["retrieved_from"] == "authority" and after["last_event_id"]
         host_after = query(actor, client, host=True)
-        assert host_after["source_version"] == host_before["source_version"]
-        assert host_after["retrieved_from"] == "projection"
+        assert host_after["source_version"] != host_before["source_version"]
+        assert host_after["source_version"] == after["source_version"]
+        assert host_after["retrieved_from"] == "authority"
+        assert host_after["last_event_id"] == after["last_event_id"]
+        with tenant_scope(actor.tenant_id), mod_sessions() as db:
+            assert db.get(SalesOrderItem, 401).delivered_quantity == 8
 
         # Original task completion runs in host storage without an active Mod.
         with actor.factory.begin() as db:
@@ -253,7 +261,7 @@ async def test_neurobus_worker_uses_event_mod_and_host_task_source(mod_world, mo
             employee = query(actor, client, "employee", "employee-a", host=host)
             assert employee["state"]["display_name"] == "HOST-EMPLOYEE-UPDATED"
             assert employee["retrieved_from"] == "authority" and employee["last_event_id"]
-        with actor.factory() as db:
+        with tenant_scope(actor.tenant_id), actor.factory() as db:
             assert (
                 db.scalar(
                     select(EnterpriseEventCursor).where(
@@ -271,3 +279,28 @@ async def test_neurobus_worker_uses_event_mod_and_host_task_source(mod_world, mo
             ("after_soft_rollback", source_events._rolled_back),
         ):
             event.remove(Session, name, handler)
+
+
+def test_unreconciled_legacy_mod_facts_cannot_replace_the_enterprise_authority(
+    mod_world, monkeypatch
+):
+    from pathlib import Path
+
+    from app.infrastructure.db.mod_database_url import UnreconciledModDatabase
+
+    actor, client, legacy_sessions = mod_world
+    with tenant_scope(actor.tenant_id), legacy_sessions() as db:
+        legacy_url = db.get_bind().url
+        legacy_path = Path(legacy_url.database)
+        assert db.get(SalesOrder, 101).order_no == "MOD"
+        assert db.get(SalesOrder, 101).total_amount == 100
+    original_bytes = legacy_path.read_bytes()
+    mapping = json.dumps({"sales": str(legacy_url)})
+    monkeypatch.setenv("XCAGI_MOD_DATABASE_URLS", mapping)
+    with pytest.raises(UnreconciledModDatabase, match="人工核对"):
+        query(actor, client)
+    assert legacy_path.read_bytes() == original_bytes
+    assert os.environ["XCAGI_MOD_DATABASE_URLS"] == mapping
+    with tenant_scope(actor.tenant_id), actor.factory() as db:
+        assert db.get(SalesOrder, 101).order_no == "HOST"
+        assert db.get(SalesOrderItem, 401).delivered_quantity == 2

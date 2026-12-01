@@ -72,6 +72,7 @@ def keyed_relay(monkeypatch, tmp_path):
         },
         auth={"relay_id": desktop["relay_id"], "desktop_token": desktop["desktop_token"]},
     )
+    assert service.poll_desktop(**context.auth) is not None
     try:
         yield context
     finally:
@@ -346,3 +347,68 @@ def test_existing_relay_schema_gains_request_identity_without_rewriting_rows(tmp
             with admin_engine.begin() as connection:
                 connection.execute(DropSchema(schema, cascade=True))
             admin_engine.dispose()
+
+
+@pytest.mark.parametrize("legacy", ["no_encryption", "no_request_id"])
+def test_new_legacy_request_is_rejected_without_queue_writes(keyed_relay, legacy):
+    context = keyed_relay
+    with context.database() as db:
+        db.execute(text("UPDATE mobile_relay_desktops SET desktop_public_key = ''"))
+    request = dict(context.request)
+    if legacy == "no_encryption":
+        request.update(payload={"business": "must not persist"}, client_request_id=None)
+    else:
+        request.pop("client_request_id")
+    with pytest.raises(ValueError):
+        context.service.create_task(**request)
+    with context.database() as db:
+        assert db.execute(text("SELECT COUNT(*) FROM mobile_relay_tasks")).scalar_one() == 0
+
+
+@pytest.mark.parametrize(
+    "last_seen", [None, "2000-01-01T00:00:00+00:00", "9999-01-01T00:00:00+00:00"]
+)
+def test_offline_desktop_rejects_new_task_without_queue_writes(keyed_relay, last_seen):
+    context = keyed_relay
+    with context.database() as db:
+        db.execute(
+            text("UPDATE mobile_relay_desktops SET last_seen_at = :seen"), {"seen": last_seen}
+        )
+    with pytest.raises(ValueError, match="offline"):
+        context.service.create_task(**context.request)
+    with context.database() as db:
+        assert db.execute(text("SELECT COUNT(*) FROM mobile_relay_tasks")).scalar_one() == 0
+
+
+def test_original_request_remains_readable_offline_but_not_after_revocation(keyed_relay):
+    context = keyed_relay
+    original = context.service.create_task(**context.request)
+    with context.database() as db:
+        db.execute(text("UPDATE mobile_relay_desktops SET last_seen_at = NULL"))
+    assert context.service.create_task(**context.request) == original
+    with context.database() as db:
+        db.execute(text("UPDATE mobile_relay_desktops SET status = 'revoked'"))
+    assert context.service.create_task(**context.request) is None
+
+
+def test_reconnected_desktop_never_replays_work_queued_under_an_expired_lease(keyed_relay):
+    context = keyed_relay
+    original = context.service.create_task(**context.request)
+    with context.database() as db:
+        db.execute(text("UPDATE mobile_relay_desktops SET last_seen_at = '2000-01-01'"))
+    assert context.service.poll_desktop(**context.auth)["tasks"] == []
+    receipt = context.service.create_task(**context.request)
+    assert receipt["task_id"] == original["task_id"]
+    assert receipt["status"] == "cancelled"
+    assert context.service.poll_desktop(**context.auth)["tasks"] == []
+
+
+def test_invalid_desktop_token_cannot_renew_the_admission_lease(keyed_relay):
+    context = keyed_relay
+    with context.database() as db:
+        db.execute(text("UPDATE mobile_relay_desktops SET last_seen_at = NULL"))
+    assert (
+        context.service.poll_desktop(**{**context.auth, "desktop_token": "invalid-token"}) is None
+    )
+    with pytest.raises(ValueError, match="offline"):
+        context.service.create_task(**context.request)

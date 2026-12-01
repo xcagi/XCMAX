@@ -113,14 +113,23 @@ def api_payment_account_plans():
 @router.get("/my-plan")
 def api_my_plan(user: User = Depends(_get_current_user)):
     from modstore_server.account_lifecycle import active_membership_plan
+    from modstore_server.membership_contract import membership_rights
 
     sf = get_session_factory()
     with sf() as session:
         row = active_membership_plan(session, int(user.id))
         if not row:
-            return {"plan": None, "quotas": [], "membership": _membership_meta(None)}
+            return {
+                "plan": None,
+                "quotas": [],
+                "membership": {
+                    **_membership_meta(None),
+                    **membership_rights(session, int(user.id), None),
+                },
+            }
         plan = session.query(PlanTemplate).filter(PlanTemplate.id == row.plan_id).first()
         membership = _membership_meta(row.plan_id)
+        membership.update(membership_rights(session, int(user.id), row))
         quotas = session.query(Quota).filter(Quota.user_id == user.id).all()
         return {
             "plan": {

@@ -369,6 +369,10 @@ async def fetch_market_membership_tier(market_token: str) -> str | None:
     return await _membership().tier(market_token)
 
 
+async def fetch_market_subscription_level(market_token: str, owner_user_id: int) -> int | None:
+    return await _membership().subscription_level(market_token, owner_user_id)
+
+
 @router.get("/membership-plans")
 async def market_membership_plans():
     """会员套餐列表（代理市场公开接口 ``GET /api/payment/plans``）。

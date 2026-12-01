@@ -230,6 +230,8 @@
               v-model:sidebar-theme-preset="sidebarThemePreset" v-model:company-brand-draft="companyBrandDraft"
               v-model:assistant-name="assistantName" v-model:app-locale="appLocale"
               v-model:deployment-mode="deploymentMode" v-model:postgres-url-draft="postgresUrlDraft"
+              v-model:ai-mode="aiMode" v-model:network-scope="networkScope"
+              v-model:performance-profile="performanceProfile" v-model:database-mode="databaseMode"
               v-model:host-pack-expanded="hostPackExpanded"
             />
             </section>
@@ -406,6 +408,9 @@ const {
   settingsSaveSummary,
   settingsSaveHadFailures,
   aiMode,
+  networkScope,
+  performanceProfile,
+  databaseMode,
   deploymentModes,
   deploymentMode,
   deploymentSaving,

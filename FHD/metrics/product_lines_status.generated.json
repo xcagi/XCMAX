@@ -1,6 +1,6 @@
 {
   "schema": "xcagi.product_lines_status/v1",
-  "generated_at": "2026-11-22 21:21 UTC",
+  "generated_at": "2026-11-30 09:54 UTC",
   "generator": "FHD/scripts/dev/product_lines_status.py",
   "config": "FHD/config/product_lines.yaml",
   "policy": "本文件为生成物：版本/发布/能力/覆盖率的数字全部取自各自权威源，禁止手改；三线「成熟度」只呈现能力目录自有的证据分级计数与 Release Gate 结论，不合成任何自造评分。",
@@ -488,7 +488,7 @@
   "lines": [
     {
       "id": "desktop-erp",
-      "name": "企业桌面 ERP + AI",
+      "name": "XCAGI 桌面宿主",
       "priority": "P0",
       "role": "主交付",
       "paths": [
@@ -576,7 +576,7 @@
     },
     {
       "id": "ai-store",
-      "name": "AI 员工商店",
+      "name": "统一商店与平台服务",
       "priority": "P1",
       "role": "商业化线",
       "paths": [
@@ -612,9 +612,9 @@
     },
     {
       "id": "mobile-app",
-      "name": "移动 AI 协同 App",
+      "name": "XCAGI 移动客户端",
       "priority": "P2",
-      "role": "配套线",
+      "role": "移动交互交付",
       "paths": [
         "FHD/mobile-flutter-poc/"
       ],

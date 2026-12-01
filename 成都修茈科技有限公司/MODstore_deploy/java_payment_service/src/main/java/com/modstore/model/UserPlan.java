@@ -31,6 +31,9 @@ public class UserPlan {
     @Column(name = "source_order_id", length = 64)
     private String sourceOrderId = "";
 
+    @Column(name = "membership_contract_json", columnDefinition = "TEXT")
+    private String membershipContractJson = "";
+
     @Column(name = "started_at")
     private LocalDateTime startedAt;
 

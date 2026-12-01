@@ -331,7 +331,8 @@ def test_db_dispose_and_recreate_engine_clears_cache() -> None:
 
 def test_db_mod_isolated_databases_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XCAGI_MOD_ISOLATED_DATABASES", "true")
-    assert db_mod._mod_isolated_databases_enabled() is True
+    with pytest.raises(RuntimeError, match="人工核对"):
+        db_mod._database_url_for_active_mod("sqlite:///:memory:")
 
 
 # ---------------------------------------------------------------------------

@@ -25,7 +25,7 @@ export const DATABASE_STORAGE_MODES = [
     "engine": "postgresql",
     "profileMode": "remote",
     "desktopProfilePath": "<desktop-data-dir>/config/database.json",
-    "summary": "性能模式数据库，支持长期记忆、向量索引和高并发协作。",
+    "summary": "独立选择的企业数据库后端；切换前必须备份、迁移并核对已有数据。",
     "requiresDatabaseUrl": true,
     "vectorIndexReady": true
   }
@@ -36,10 +36,12 @@ export const DATABASE_STORAGE_TRANSITIONS = {
     "to": "remote_postgresql",
     "requires_backup": true,
     "requires_alembic_upgrade": true,
-    "sync_strategy": "copy_sqlite_tables_to_postgresql_then_switch_profile",
-    "sync_command": "python scripts/migrate_sqlite_to_postgres.py --sqlite-path <desktop-sqlite-db> --database-url <postgres-url>",
+    "sync_strategy": "backup_migrate_reconcile_before_switch",
+    "sync_command": "",
     "profile_path": "<desktop-data-dir>/config/database.json",
-    "restart_required": true
+    "restart_required": true,
+    "requires_reconciliation": true,
+    "allowed": false
   },
   "postgresql_to_sqlite": {
     "from": "remote_postgresql",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -26,3 +27,51 @@ def test_sqlite_mod_suffix_disabled_when_isolated_flag_off(monkeypatch: pytest.M
     finally:
         reset_request_active_mod_id(token)
     assert url == "sqlite:///tmp/xcagi.db"
+
+
+@pytest.mark.parametrize("adapter", ["orm", "sync"])
+@pytest.mark.parametrize(
+    "legacy",
+    [
+        {"XCAGI_MOD_ISOLATED_DATABASES": "1"},
+        {"XCAGI_MOD_DATABASE_URLS": '{"sales":"postgresql://u:secret@host/sales"}'},
+        {"XCAGI_MOD_DATABASE_URLS": "invalid-json"},
+        {"XCAGI_MOD_DATABASE_URL_SALES": "sqlite:///sales.db"},
+    ],
+)
+def test_shared_business_database_refuses_unreconciled_legacy_config(
+    monkeypatch, tmp_path, adapter, legacy
+):
+    from app.infrastructure.db.mod_database_url import resolve_database_url_for_active_mod
+
+    for key, value in legacy.items():
+        monkeypatch.setenv(key, value)
+    before = dict(os.environ)
+    resolve = (
+        db_mod._database_url_for_active_mod
+        if adapter == "orm"
+        else resolve_database_url_for_active_mod
+    )
+    with pytest.raises(RuntimeError, match="备份.*人工核对") as exc:
+        resolve(f"sqlite:///{tmp_path}/xcagi.db")
+    assert "secret" not in str(exc.value)
+    assert dict(os.environ) == before
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("adapter", ["orm", "sync"])
+def test_shared_business_database_preserves_old_mod_file(monkeypatch, tmp_path, adapter):
+    from app.infrastructure.db.mod_database_url import resolve_database_url_for_active_mod
+
+    monkeypatch.setenv("XCAGI_MOD_ISOLATED_DATABASES", "0")
+    legacy = tmp_path / "xcagi__sales.db"
+    legacy.write_bytes(b"original customer data")
+    resolve = (
+        db_mod._database_url_for_active_mod
+        if adapter == "orm"
+        else resolve_database_url_for_active_mod
+    )
+    with pytest.raises(RuntimeError, match="备份.*人工核对"):
+        resolve(f"sqlite:///{tmp_path}/xcagi.db")
+    assert legacy.read_bytes() == b"original customer data"
+    assert not (tmp_path / "xcagi.db").exists()
