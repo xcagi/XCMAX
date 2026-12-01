@@ -1,5 +1,5 @@
 {
-  "lines": 2882099,
+  "lines": 2889326,
   "updated": "2026-12-01",
-  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
+  "note": "合并最新 origin/main 到 #3723 (codex/tabular-final-completion-20261127) 并解决冲突，保留主干 2882099 基线及 #3723 已授权的表格与文档读取/质检/回归净增 7227 行，不删除无关代码凑数"
 }
