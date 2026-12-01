@@ -1,5 +1,5 @@
 {
-  "lines": 2888449,
+  "lines": 2888461,
   "updated": "2026-12-01",
-  "note": "feat(workflow): update line baseline for #3850 candidate plan selection"
+  "note": "chore(ci): update line baseline after source_growth_reviews on #3850"
 }
