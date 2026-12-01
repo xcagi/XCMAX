@@ -1,5 +1,5 @@
 {
-  "lines": 2887273,
+  "lines": 2882099,
   "updated": "2026-12-01",
-  "note": "chore: sync origin/main (#3906) into #3854"
+  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
 }
