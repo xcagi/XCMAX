@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shlex
 import subprocess
@@ -217,3 +218,23 @@ def test_cleanup_failure_after_verified_deploy_does_not_retry_release(
     assert completed.returncode == 0, completed.stderr
     assert "release remains committed" in completed.stdout
     assert "旧学习 cron 清理失败" in completed.stdout + completed.stderr
+
+
+def test_offline_training_excludes_observations_without_creating_policy(tmp_path):
+    from scripts import train_routing_policy as offline
+
+    path, output = tmp_path / "observations.jsonl", tmp_path / "policy.pt"
+    observation = {
+        "action": "conscious",
+        "features": [0.1] * 16,
+        "reward": None,
+        "outcome": "complexity_observed",
+        "extra": {"training_eligible": False},
+    }
+    path.write_text(json.dumps(observation) + "\n")
+    assert offline.load_rows(path) == []
+    assert offline.train(path, output, epochs=1, lr=0.01) is False
+    assert not output.exists()
+    valid = {"action": "reflex", "features": [0.2] * 16, "reward": 0.6}
+    path.write_text(json.dumps(observation) + "\n" + json.dumps(valid) + "\n")
+    assert offline.load_rows(path) == [valid]

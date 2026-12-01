@@ -312,7 +312,9 @@ def test_history_import_is_once_and_cannot_become_instructions(setup_runtime):
         invoke(store, transport, completion_mode="reply", on_event=request_original_input)
     )
     assert result["needs_user_input"] and store.run.status == "waiting_user"
-    assert transport.started == ["可信员工说明"]
+    # 复杂任务识别会在可信员工说明后追加受信的复杂度指引；历史注入仍不得进入指令。
+    assert transport.started and transport.started[0].startswith("可信员工说明")
+    assert "SECRET_" not in transport.started[0]
     assert "原用户内容" in transport.inputs[0]
     assert "原查询范围" in transport.inputs[0]
     assert "SECRET_" not in transport.inputs[0]

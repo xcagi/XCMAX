@@ -9,11 +9,9 @@
 路由规则（可配置，``config/model_routing.json`` + 环境变量覆盖）：
     1. profile="reasoning"  → 强制 large
     2. profile="fast"       → 强制 small
-    3. 复杂意图（intent 命中 large_intent_keywords 或消息命中关键词） → large
-    4. 消息长度 > 阈值       → large
-    5. 工具数 > 阈值         → large
-    6. 对话历史 > 阈值       → large
-    7. 默认                  → small（成本优先）
+    3. 宿主核对的 C0–C5 评估 → C0/C1 small，其余或未知 large
+    4. 无统一评估时保留关键词、长度、工具数和历史轮数兜底
+    5. 默认                  → small（成本优先）
 
 环境变量（优先级高于配置文件）：
     - ``FHD_MODEL_ROUTING_ENABLED``：总开关（默认自动启用，显式 ``0`` 关闭）
@@ -39,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 if TYPE_CHECKING:
     from app.infrastructure.xiaox.policy import RuntimeSettings
 
+from app.domain.task_lifecycle.task_complexity import validated_complexity_level
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -91,6 +90,7 @@ class RoutingRequest:
         tool_count: 本次请求预期的工具调用数量（用于复杂度判定）。
         conversation_history_len: 当前会话历史轮次数（用于上下文长度判定）。
         profile: 强制画像；``"reasoning"`` 强制 large，``"fast"`` 强制 small，``None`` 走规则。
+        task_complexity: 宿主核对后传入的统一评估；不包含或授予模型、工具权限。
     """
 
     message: str
@@ -99,6 +99,7 @@ class RoutingRequest:
     conversation_history_len: int = 0
     profile: str | None = None
     required_capabilities: tuple[str, ...] = ()
+    task_complexity: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if any(
@@ -430,11 +431,9 @@ class ModelRouter:
         规则优先级（高 → 低）：
             1. ``profile="reasoning"`` → 强制 large
             2. ``profile="fast"`` → 强制 small
-            3. 复杂意图（intent 或 message 命中 ``large_intent_keywords``） → large
-            4. 消息长度 > ``large_message_length`` → large
-            5. 工具数 > ``large_tool_count`` → large
-            6. 对话历史 > ``large_history_turns`` → large
-            7. 默认 → small（成本优先）
+            3. 宿主统一评估：C0/C1 → small，其余及未知 → large
+            4. 无统一评估时，保留关键词、长度、工具数量与历史轮数兜底
+            5. 默认 → small（成本优先）
 
         Args:
             request: 路由请求。
@@ -464,6 +463,17 @@ class ModelRouter:
                 model_tier="small",
                 model_name=cfg.small_model,
                 reason="profile=fast forces small",
+            )
+
+        if request.task_complexity is not None:
+            level = validated_complexity_level(request.task_complexity)
+            small = level is not None and level <= 1
+            return RoutingDecision(
+                model_tier="small" if small else "large",
+                model_name=cfg.small_model if small else cfg.large_model,
+                reason=f"host task complexity C{level}"
+                if level is not None
+                else "task complexity unknown",
             )
 
         # 2) 复杂意图 / 关键词

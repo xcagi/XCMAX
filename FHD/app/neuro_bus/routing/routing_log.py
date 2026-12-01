@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any
 
 
+def observation_only(row: dict[str, Any]) -> bool:
+    """An unlabelled observation cannot become a reward or accuracy label."""
+    extra = row.get("extra")
+    return row.get("outcome") == "complexity_observed" or (
+        isinstance(extra, dict)
+        and (extra.get("source") == "task_complexity" or extra.get("training_eligible") is False)
+    )
+
+
 def _default_log_path() -> Path:
     from app.neuro_bus.routing.policy_paths import resolve_policy_file
 

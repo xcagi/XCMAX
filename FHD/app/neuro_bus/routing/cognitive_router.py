@@ -24,6 +24,7 @@ from app.domain.neuro.cognition.plan_constraints import (
     select_processor_by_cost,
 )
 from app.domain.neuro.processors.coordinator import ProcessorType, RoutingDecision
+from app.domain.task_lifecycle.task_complexity import validated_complexity_level
 from app.neuro_bus.events.events_base import NeuroEvent
 from app.neuro_bus.routing.policy_router import decide_processor_with_policy
 from app.neuro_bus.routing.routing_log import append_routing_decision
@@ -46,6 +47,29 @@ class CognitiveRouter:
     决定意图走 Reflex / Subconscious / Conscious 哪一级。
     MLP 未启用或 shadow 模式时返回 None，调用方回退到规则路由。
     """
+
+    @staticmethod
+    def route_task_complexity(assessment: dict[str, Any]) -> RoutingDecision:
+        """Project the host's assessment without selecting another execution loop.
+
+        The runtime calls this after validating the original goal and live facts.
+        This is a cost/attention recommendation, never an authorization, a model
+        switch, or permission to bypass the existing reflex/MLP admission rules.
+        Unknown or incomplete assessments must not be reported as simple tasks.
+        """
+        level = validated_complexity_level(assessment)
+        if level is None:
+            return RoutingDecision(ProcessorType.CONSCIOUS, 0.0, "task complexity unknown")
+        processor = (
+            ProcessorType.REFLEX
+            if level == 0
+            else ProcessorType.SUBCONSCIOUS
+            if level == 1
+            else ProcessorType.CONSCIOUS
+        )
+        return RoutingDecision(
+            processor, float(assessment["confidence"]), f"host task complexity C{level}"
+        )
 
     def route(
         self,

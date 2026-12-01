@@ -16,10 +16,6 @@ import sys
 import time
 from pathlib import Path
 
-import torch
-import torch.nn as nn
-import torch.optim as optim
-
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -29,6 +25,7 @@ from app.neuro_bus.routing.policy_nn import (
     RoutingMLP,
     save_policy_state_dict,
 )
+from app.neuro_bus.routing.routing_log import observation_only
 
 
 def _action_to_idx(action: str) -> int:
@@ -37,7 +34,7 @@ def _action_to_idx(action: str) -> int:
 
 
 def load_rows(path: Path) -> list[dict]:
-    rows = []
+    rows: list[dict] = []
     if not path.is_file():
         return rows
     with path.open(encoding="utf-8") as f:
@@ -46,14 +43,23 @@ def load_rows(path: Path) -> list[dict]:
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
+                if isinstance(row, dict) and not observation_only(row):
+                    rows.append(row)
             except json.JSONDecodeError:
                 continue
     return rows
 
 
-def train(data: Path, out: Path, epochs: int, lr: float) -> None:
+def train(data: Path, out: Path, epochs: int, lr: float) -> bool:
     rows = load_rows(data)
+    if not rows:
+        print("[train_routing_policy] no eligible labelled rows; policy unchanged")
+        return False
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+
     xs: list[list[float]] = []
     ys: list[int] = []
     for r in rows:
@@ -75,7 +81,7 @@ def train(data: Path, out: Path, epochs: int, lr: float) -> None:
         print(f"[train_routing_policy] not enough rows ({len(xs)}), writing init model only")
         model = RoutingMLP()
         save_policy_state_dict(out, model)
-        return
+        return True
 
     x_t = torch.tensor(xs, dtype=torch.float32)
     y_t = torch.tensor(ys, dtype=torch.long)
@@ -96,6 +102,7 @@ def train(data: Path, out: Path, epochs: int, lr: float) -> None:
     save_policy_state_dict(out, model)
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
     print(f"[train_routing_policy] saved {out} sha256={digest[:16]}...")
+    return True
 
 
 def main() -> None:
@@ -120,7 +127,8 @@ def main() -> None:
         print(f"[train_routing_policy] init weights -> {out0}")
         return
 
-    train(data, out, epochs=args.epochs, lr=args.lr)
+    if not train(data, out, epochs=args.epochs, lr=args.lr):
+        return
     manifest = root / "resources/routing_policies/manifest.json"
     if manifest.is_file():
         m = json.loads(manifest.read_text(encoding="utf-8"))

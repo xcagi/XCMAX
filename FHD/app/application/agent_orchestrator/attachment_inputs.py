@@ -315,6 +315,8 @@ def resolve_attachment_inputs(
                     "metadata": {
                         "upload_id": row.id,
                         "sha256": row.sha256,
+                        "size_bytes": row.size_bytes,
+                        "suffix": row.suffix,
                         "parser_used": "owned_upload",
                         "skip_dataset_ingest": True,
                     },

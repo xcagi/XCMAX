@@ -39,6 +39,9 @@ os.environ.setdefault(
 )
 os.environ.setdefault("XCAGI_PLAN_GRAPH_LOG", str(_PYTEST_RUNTIME_ROOT / "plan_graphs.jsonl"))
 os.environ.setdefault(
+    "XCAGI_ROUTING_LOG_PATH", str(_PYTEST_RUNTIME_ROOT / "routing-decisions.jsonl")
+)
+os.environ.setdefault(
     "XIUCI_PLATFORM_MADE_TOKENS_PATH", str(_PYTEST_RUNTIME_ROOT / "platform_made_tokens.json")
 )
 os.environ.setdefault("XCAGI_SLA_SNAPSHOT_PATH", str(_PYTEST_RUNTIME_ROOT / "sla-snapshot.json"))
