@@ -1,0 +1,470 @@
+[
+  {
+    "path": "FHD/app/application/agent_orchestrator/plan_revision_storage.py",
+    "hunk": 1,
+    "ours_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "prepare_plan_revision",
+        "line": 1,
+        "end_line": 133
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "validate_revision_update",
+        "line": 136,
+        "end_line": 187
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_verified_input_progress",
+        "line": 190,
+        "end_line": 232
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_selection_record_valid",
+        "line": 235,
+        "end_line": 258
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_validate_selection_transition",
+        "line": 261,
+        "end_line": 341
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_protect_selection_evidence",
+        "line": 344,
+        "end_line": 389
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "preserve_revision_evidence",
+        "line": 392,
+        "end_line": 512
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "validate_revision_parent",
+        "line": 515,
+        "end_line": 602
+      },
+      {
+        "kind": "ClassDef",
+        "name": "RevisionConflict",
+        "line": 605,
+        "end_line": 606
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "bind_selected_activation",
+        "line": 618,
+        "end_line": 645
+      }
+    ],
+    "ours_imports": [],
+    "theirs_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "prepare_plan_revision",
+        "line": 1,
+        "end_line": 129
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "validate_revision_update",
+        "line": 132,
+        "end_line": 176
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_verified_input_progress",
+        "line": 179,
+        "end_line": 221
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "preserve_revision_evidence",
+        "line": 224,
+        "end_line": 343
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "validate_revision_parent",
+        "line": 346,
+        "end_line": 438
+      },
+      {
+        "kind": "ClassDef",
+        "name": "RevisionConflict",
+        "line": 441,
+        "end_line": 442
+      }
+    ],
+    "theirs_imports": [],
+    "overlap": [
+      "RevisionConflict",
+      "_verified_input_progress",
+      "prepare_plan_revision",
+      "preserve_revision_evidence",
+      "validate_revision_parent",
+      "validate_revision_update"
+    ],
+    "ours_only": [
+      "_protect_selection_evidence",
+      "_selection_record_valid",
+      "_validate_selection_transition",
+      "bind_selected_activation"
+    ],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/redecomposition.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_syntax_error": "unexpected indent:1",
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/run_knowledge.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:3",
+    "theirs_symbols": [],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/run_knowledge.py",
+    "hunk": 2,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_syntax_error": "unexpected indent:1",
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
+    "hunk": 1,
+    "ours_symbols": [],
+    "ours_imports": [],
+    "theirs_syntax_error": "unexpected indent:1",
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/application/agent_runtime/instructions.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/application/workflow/planning_graph_policy.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_syntax_error": "unexpected indent:1",
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/plan_revisions.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_syntax_error": "unexpected indent:1",
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/receipts.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/receipts.py",
+    "hunk": 2,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/tool_names.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/tool_schemas.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_syntax_error": "unexpected indent:1",
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/app/infrastructure/xiaox/tools.py",
+    "hunk": 1,
+    "ours_syntax_error": "unexpected indent:1",
+    "theirs_symbols": [],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": []
+  },
+  {
+    "path": "FHD/tests/test_application/test_xiaox_plan_revision_customer.py",
+    "hunk": 1,
+    "ours_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "test_customer_replacement_keeps_one_business_write_and_requires_new_approval",
+        "line": 38,
+        "end_line": 262
+      }
+    ],
+    "ours_imports": [
+      "from __future__ import annotations",
+      "import copy",
+      "from types import SimpleNamespace",
+      "import pytest",
+      "from app.application.agent_orchestrator import set_agent_run_repository_for_tests",
+      "from app.application.agent_orchestrator.approval_grant import issue_approval_grant",
+      "from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue",
+      "from app.application.agent_orchestrator.orchestrator import AgentOrchestrator",
+      "from app.application.agent_orchestrator.redecomposition import recovery_learning_candidate",
+      "from app.application.agent_orchestrator.run_models import AgentRun",
+      "from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository",
+      "from app.application.agent_orchestrator.strategy_assessment import candidate_quality",
+      "from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher",
+      "from app.application.agent_orchestrator.task_execution_sql_repository import SQLAlchemyTaskExecutionRepository",
+      "from app.application.agent_orchestrator.tool_executor import AgentToolExecutor",
+      "from app.domain.task_lifecycle.agent_runtime_results import receipt_verified",
+      "from app.domain.task_lifecycle.results import execution_result_proven_not_executed",
+      "from app.infrastructure.tenant_scope import tenant_scope",
+      "from app.infrastructure.xiaox.binding import XiaoxBindingStore",
+      "from app.infrastructure.xiaox.tools import XiaoxToolBridge",
+      "from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor",
+      "from tests.test_application.test_tool_execution_deadline import isolated_circuit_state as isolated_circuit_state",
+      "from tests.test_application.test_xiaox_tools import _bind_goal, _invoke"
+    ],
+    "theirs_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "_exercise_business_replacement",
+        "line": 42,
+        "end_line": 487
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_customer_replacement_keeps_one_business_write_and_requires_new_approval",
+        "line": 493,
+        "end_line": 498
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_inventory_replacement_updates_real_erp_ledger_once_and_preserves_tenant",
+        "line": 501,
+        "end_line": 504
+      }
+    ],
+    "theirs_imports": [
+      "from __future__ import annotations",
+      "import copy",
+      "from decimal import Decimal",
+      "from types import SimpleNamespace",
+      "import pytest",
+      "from app.application.agent_orchestrator import set_agent_run_repository_for_tests",
+      "from app.application.agent_orchestrator.approval_grant import issue_approval_grant",
+      "from app.application.agent_orchestrator.approval_transaction import approve_and_enqueue",
+      "from app.application.agent_orchestrator.orchestrator import AgentOrchestrator",
+      "from app.application.agent_orchestrator.redecomposition import recovery_learning_candidate",
+      "from app.application.agent_orchestrator.run_models import AgentRun",
+      "from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository",
+      "from app.application.agent_orchestrator.strategy_assessment import candidate_quality",
+      "from app.application.agent_orchestrator.task_dispatcher import AgentTaskDispatcher",
+      "from app.application.agent_orchestrator.task_execution_sql_repository import SQLAlchemyTaskExecutionRepository",
+      "from app.application.agent_orchestrator.tool_executor import AgentToolExecutor",
+      "from app.domain.task_lifecycle.agent_runtime_results import receipt_verified",
+      "from app.domain.task_lifecycle.results import execution_result_proven_not_executed",
+      "from app.infrastructure.tenant_scope import tenant_scope",
+      "from app.infrastructure.xiaox.binding import XiaoxBindingStore",
+      "from app.infrastructure.xiaox.tools import XiaoxToolBridge",
+      "from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor",
+      "from tests.fixtures.xiaox_goal_review import complete_original_goal, goal, original_goal_runtime_config, review",
+      "from tests.test_application.test_tool_execution_deadline import isolated_circuit_state as isolated_circuit_state",
+      "from tests.test_application.test_xiaox_tools import _bind_goal, _invoke"
+    ],
+    "overlap": [
+      "test_customer_replacement_keeps_one_business_write_and_requires_new_approval"
+    ],
+    "ours_only": [],
+    "theirs_only": [
+      "_exercise_business_replacement",
+      "test_inventory_replacement_updates_real_erp_ledger_once_and_preserves_tenant"
+    ]
+  },
+  {
+    "path": "FHD/tests/test_application/test_xiaox_plan_revision_workbook.py",
+    "hunk": 1,
+    "ours_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "_revision_arguments",
+        "line": 4,
+        "end_line": 38
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_exercise_writer_revision",
+        "line": 41,
+        "end_line": 186
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_failed_writer_redecomposes_into_inspection_and_one_verified_write",
+        "line": 189,
+        "end_line": 192
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_revised_writer_no_effect_failure_keeps_original_parent_recoverable",
+        "line": 195,
+        "end_line": 198
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_revised_reader_cites_only_the_original_verified_artifact",
+        "line": 201,
+        "end_line": 267
+      }
+    ],
+    "ours_imports": [
+      "from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime"
+    ],
+    "theirs_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "_revision_arguments",
+        "line": 5,
+        "end_line": 39
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_complete_workbook_goal",
+        "line": 42,
+        "end_line": 90
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_exercise_writer_revision",
+        "line": 93,
+        "end_line": 252
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_failed_writer_redecomposes_into_inspection_and_one_verified_write",
+        "line": 255,
+        "end_line": 258
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_revised_writer_no_effect_failure_keeps_original_parent_recoverable",
+        "line": 261,
+        "end_line": 264
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_revised_reader_cites_only_the_original_verified_artifact",
+        "line": 267,
+        "end_line": 334
+      }
+    ],
+    "theirs_imports": [
+      "from tests.fixtures.xiaox_goal_review import complete_original_goal, goal, review",
+      "from tests.fixtures.xiaox_workbook_runtime import workbook_runtime as workbook_runtime"
+    ],
+    "overlap": [
+      "_exercise_writer_revision",
+      "_revision_arguments",
+      "test_failed_writer_redecomposes_into_inspection_and_one_verified_write",
+      "test_revised_reader_cites_only_the_original_verified_artifact",
+      "test_revised_writer_no_effect_failure_keeps_original_parent_recoverable"
+    ],
+    "ours_only": [],
+    "theirs_only": [
+      "_complete_workbook_goal"
+    ]
+  },
+  {
+    "path": "FHD/tests/test_application/test_xiaox_plan_revisions.py",
+    "hunk": 1,
+    "ours_symbols": [],
+    "ours_imports": [],
+    "theirs_symbols": [
+      {
+        "kind": "FunctionDef",
+        "name": "_time_budget_bridge",
+        "line": 3,
+        "end_line": 37
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "_controlled_runtime_clock",
+        "line": 40,
+        "end_line": 54
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_original_time_budget_survives_revisions_restart_and_new_child",
+        "line": 57,
+        "end_line": 195
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_parent_child_overlap_is_one_active_interval",
+        "line": 198,
+        "end_line": 248
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "test_unstarted_approval_wait_does_not_consume_original_active_time",
+        "line": 251,
+        "end_line": 284
+      }
+    ],
+    "theirs_imports": [],
+    "overlap": [],
+    "ours_only": [],
+    "theirs_only": [
+      "_controlled_runtime_clock",
+      "_time_budget_bridge",
+      "test_original_time_budget_survives_revisions_restart_and_new_child",
+      "test_parent_child_overlap_is_one_active_interval",
+      "test_unstarted_approval_wait_does_not_consume_original_active_time"
+    ]
+  }
+]
