@@ -96,7 +96,9 @@ def _plan_input(run: Any) -> dict[str, Any]:
             "objective": run.message,
             "input": copy.deepcopy(run.metadata.get("_xiaox_input_data")),
         }
-    plan = run.metadata.get("plan") or {}
+    revision = run.metadata.get("plan_revision") or {}
+    history = revision.get("history") or []
+    plan = (history[0].get("plan") if history else None) or run.metadata.get("plan") or {}
     return {
         "plan_id": plan.get("plan_id"),
         "nodes": copy.deepcopy(plan.get("nodes") or []),

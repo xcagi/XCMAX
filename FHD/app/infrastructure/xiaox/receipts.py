@@ -447,7 +447,7 @@ def read_call_receipt(
         from app.application.agent_orchestrator.subtask_contracts import validate_subtask_binding
 
         try:
-            validate_subtask_binding(child, binding.run)
+            validate_subtask_binding(child, binding.run, current_goal=False)
         except ValueError as exc:
             raise XiaoxBindingError("evidence_mismatch", "原子任务合同与回执不一致") from exc
     # Unknown outcomes still belong to one frozen operation. Validate before
@@ -564,9 +564,7 @@ def read_call_receipt(
         readback_failure: dict[str, Any] = {}
         try:
             validate_contract_output(child.metadata["subtask_contract"], child.final_output)
-            if isinstance(child.metadata.get("xiaox_runtime"), dict) or not any(
-                step.action.startswith("browser_") for step in completed_steps
-            ):
+            if isinstance(child.metadata.get("xiaox_runtime"), dict):
                 verified = _independently_verified_child(
                     copy.deepcopy(child),
                     store.repository.get,

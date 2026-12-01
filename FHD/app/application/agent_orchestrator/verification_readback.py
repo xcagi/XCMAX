@@ -553,7 +553,7 @@ def verify_independent_result(
             )
 
             return verify_employee_completion(run, step, call, output, context, employee)
-        if employee:
+        if employee and not file_action and not employee_admission:
             from app.application.agent_orchestrator.subtask_contracts import (
                 verify_native_employee_completion,
             )
