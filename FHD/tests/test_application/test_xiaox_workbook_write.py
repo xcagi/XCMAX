@@ -24,7 +24,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     runtime_file_evidence,
 )
 from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY
-from app.domain.workbook_write_contract import WORKBOOK_READER
+from app.domain.workbook_write_contract import WORKBOOK_READER, WORKBOOK_WRITER
 from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.mod_sdk.employee_tool_registry import office_output_paths
