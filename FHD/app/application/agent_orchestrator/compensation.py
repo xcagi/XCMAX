@@ -596,15 +596,17 @@ def apply_failure_compensations(
                 runtime_context=runtime_context,
                 source_step_id=source_step_id,
             ),
-            reconcile=lambda tool_id, action, params, source_step_id="": execute_authorized_compensation(
-                orchestrator,
-                run,
-                tool_id,
-                action,
-                params,
-                runtime_context=runtime_context,
-                source_step_id=source_step_id,
-                reconcile_only=True,
+            reconcile=lambda tool_id, action, params, source_step_id="": (
+                execute_authorized_compensation(
+                    orchestrator,
+                    run,
+                    tool_id,
+                    action,
+                    params,
+                    runtime_context=runtime_context,
+                    source_step_id=source_step_id,
+                    reconcile_only=True,
+                )
             ),
             runtime_context=runtime_context,
             affected_node_ids=affected_node_ids,
