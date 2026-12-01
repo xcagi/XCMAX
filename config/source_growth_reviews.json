@@ -1268,7 +1268,10 @@
       "before_lines": 730,
       "after_lines": 853,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/agent_orchestrator/run_lifecycle.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_lifecycle.py",
@@ -1277,7 +1280,10 @@
       "before_lines": 582,
       "after_lines": 925,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/agent_orchestrator/task_dispatcher.py": {
       "base_file": "FHD/app/application/agent_orchestrator/task_dispatcher.py",
@@ -1286,7 +1292,10 @@
       "before_lines": 594,
       "after_lines": 942,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/agent_runtime/configuration.py": {
       "base_file": "FHD/app/application/agent_runtime/configuration.py",
@@ -1295,7 +1304,10 @@
       "before_lines": 792,
       "after_lines": 866,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/enterprise_cognition/outcomes.py": {
       "base_file": "FHD/app/application/enterprise_cognition/outcomes.py",
@@ -1304,7 +1316,10 @@
       "before_lines": 787,
       "after_lines": 817,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/domain/task_lifecycle/hierarchy.py": {
       "base_file": null,
@@ -1313,7 +1328,10 @@
       "before_lines": 0,
       "after_lines": 853,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/infrastructure/xiaox/receipt_projection.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipt_projection.py",
@@ -1322,7 +1340,10 @@
       "before_lines": 780,
       "after_lines": 906,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
@@ -1331,7 +1352,10 @@
       "before_lines": 737,
       "after_lines": 889,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/infrastructure/xiaox/transport.py": {
       "base_file": "FHD/app/infrastructure/xiaox/transport.py",
@@ -1340,7 +1364,10 @@
       "before_lines": 732,
       "after_lines": 854,
       "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands"
+      "follow_up": "Split or extract helpers after #3809 lands",
+      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "review_owner": "@xcagi/runtime-owners"
     }
   }
 }
