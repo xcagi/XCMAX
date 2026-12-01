@@ -1,5 +1,5 @@
 {
-  "lines": 2886269,
+  "lines": 2889689,
   "updated": "2026-12-01",
-  "note": "同步 origin/main 到 PR #3854 (charter-v11-convergence)"
+  "note": "fix(charter): converge host identity, data preservation and commercial fulfillment with main"
 }
