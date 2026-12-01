@@ -641,8 +641,8 @@ def resume_ready_xiaox_runs(
         _continuation_ready,
         projection_allowed,
         refresh_xiaox_receipts,
-        resume_error,
     )
+    from app.infrastructure.xiaox.receipts import resume_error
     from app.utils.operational_errors import RECOVERABLE_ERRORS
 
     logger = logging.getLogger(__name__)

@@ -77,7 +77,7 @@ def schedule_local_file_observations(*, limit: int = 20) -> dict[str, Any]:
     device = get_stable_device_id()
     if not device:
         return {"status": "device_binding_required", "queued": 0}
-    from app.application.local_file_access.observation import reconcile_file_observations
+    from app.application.local_file_access.paths import reconcile_file_observations
     from app.infrastructure.enterprise_cognition_events import install_source_observer
 
     install_source_observer()

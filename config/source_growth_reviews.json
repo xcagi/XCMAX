@@ -28,9 +28,9 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "095a3a0a8bdb654a8a8a26f99c7bf72e5785c73d",
-      "head_blob": "62fc42e5628d9a198511077ebcfc069fa3ca329b",
+      "head_blob": "121f70eff0acd1bfb0455d4e5e44fe0b46a59d50",
       "before_lines": 1593,
-      "after_lines": 1817,
+      "after_lines": 1816,
       "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
       "boundary": "复用原SQLAlchemy事务和queue到child到parent锁顺序；原budget仅投影同一任务账本，不新增计时服务、Runtime、任务表或第二事实源。",
       "validation": "显式skip_unchanged分支通过原类型签名，默认调用继续兼容原override；未改变原完整CAS、锁序及租约fence。当前本地SQLite无写观察和父子竞态通过；088 PostgreSQL对应8实例通过仅属历史证据，最终head需重新取证。",

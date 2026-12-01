@@ -788,8 +788,8 @@ def execute_queued_runtime(repository: Any, execution: Any, owner: str) -> dict[
     import copy
     import logging
 
-    from app.application.agent_orchestrator.run_models import AGENT_TERMINAL_STATES
     from app.application.agent_runtime.gateway import _failure
+    from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.queued_runtime import (
         _ClaimedRuntimeRepository,
