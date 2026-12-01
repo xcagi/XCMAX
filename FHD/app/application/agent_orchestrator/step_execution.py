@@ -328,14 +328,16 @@ class StepExecution:
             if success or pending
             else redact_log_text(str(step.output.get("error_type") or error_code))[:128]
         )
-        if execution_result_outcome_unknown(step.output, include_execution=True):
+        # 明确的超时是已知原因，不能被通用 unknown 判定覆盖：E28 依据该执行状态
+        # 区分“超时未执行完”与“结果不确定”，覆盖后超时会退化成 unknown。
+        if error_code == "tool_timeout_unknown":
+            execution_status = "timeout"
+        elif execution_result_outcome_unknown(step.output, include_execution=True):
             execution_status = "unknown"
         elif success:
             execution_status = "succeeded"
         elif pending:
             execution_status = "accepted"
-        elif error_code == "tool_timeout_unknown":
-            execution_status = "timeout"
         elif error_code == "tool_cancelled":
             execution_status = "cancelled"
         else:
