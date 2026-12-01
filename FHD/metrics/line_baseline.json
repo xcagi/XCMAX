@@ -1,5 +1,5 @@
 {
-  "lines": 2933720,
+  "lines": 2882099,
   "updated": "2026-12-01",
-  "note": "fix(xiaox): 非浏览器子任务保留 _independently_verified_child 核验 (#3809)"
+  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
 }
