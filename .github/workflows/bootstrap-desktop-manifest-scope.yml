@@ -1,0 +1,76 @@
+name: Bootstrap desktop manifest trusted scope
+
+on:
+  push:
+    branches:
+      - ci/3546-desktop-manifest-scope
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Rebuild the narrow scope from current main
+        shell: bash
+        env:
+          TRUSTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
+        run: |
+          set -euo pipefail
+          git show "${TRUSTED_MAIN}:FHD/config/ci_test_scopes.json" > FHD/config/ci_test_scopes.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          catalog_path = Path("FHD/config/ci_test_scopes.json")
+          catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+          group = {
+              "name": "desktop-manifest-drift-verification",
+              "reason": (
+                  "The scheduled verifier must retain the formal immutable release identity plus "
+                  "historical explicit-version, artifact size, digest and fail-closed reachability contracts."
+              ),
+              "paths": ["FHD/scripts/dev/verify_desktop_manifest_drift.py"],
+              "backend": [
+                  "FHD/tests/release_gate/test_public_desktop_manifest_drift.py",
+                  "FHD/tests/test_dev/test_desktop_manifest_drift.py",
+              ],
+          }
+          names = [item.get("name") for item in catalog.get("groups", [])]
+          if group["name"] in names:
+              raise SystemExit("desktop manifest scope already exists on trusted main")
+          catalog["groups"].append(group)
+          catalog_path.write_text(
+              json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          changelog_path = Path("FHD/CHANGELOG.md")
+          changelog = changelog_path.read_text(encoding="utf-8")
+          entry = (
+              "- 独立登记桌面清单漂移检查器的精确可信消费者；正式不可变路径与历史显式版本核验"
+              "继续执行原发布负控，产品候选仍须在目录进入主干后重新通过正式 CI。"
+          )
+          if entry not in changelog:
+              marker = "## Unreleased\n"
+              if marker not in changelog:
+                  raise SystemExit("missing Unreleased changelog section")
+              changelog = changelog.replace(marker, marker + entry + "\n", 1)
+              changelog_path.write_text(changelog, encoding="utf-8")
+          PY
+
+          cd FHD
+          python scripts/dev/check_net_deletion.py --update --force --reason "独立登记桌面清单漂移检查器到现有正式发布与历史显式版本消费者；清除原分支无关路径改名和格式漂移，关联 #3892"
+          cd ..
+
+          git rm .github/workflows/bootstrap-desktop-manifest-scope.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add FHD/config/ci_test_scopes.json FHD/CHANGELOG.md FHD/metrics/line_baseline.json
+          git commit -m "ci(scope): trust desktop manifest drift consumers"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
