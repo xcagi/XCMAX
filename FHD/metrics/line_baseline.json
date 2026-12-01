@@ -1,5 +1,5 @@
 {
-  "lines": 2887274,
+  "lines": 2887284,
   "updated": "2026-12-01",
-  "note": "PR #3854 修复 MODstore alembic/env.py 日志配置并同步 main 更新基线"
+  "note": "PR #3854 改在 test_upgrade_database.py 中保留已有 logger 并更新基线"
 }
