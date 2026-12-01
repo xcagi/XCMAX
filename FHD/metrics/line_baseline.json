@@ -1,5 +1,5 @@
 {
-  "lines": 2881408,
+  "lines": 2881411,
   "updated": "2026-12-01",
-  "note": "将 #3893 已验证的任务基准可信目录同步到 #3888；保留未验证口径与真实执行门禁"
+  "note": "chore(ci): sync origin/main into MODstore duty CI scope mapping PR"
 }
