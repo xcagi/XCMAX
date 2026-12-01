@@ -46,7 +46,7 @@ class RelayTaskExecutor:
         payload: dict[str, Any] = dict(raw_payload) if isinstance(raw_payload, dict) else {}
         if kind in GIT_OP_KINDS:
             return self.ports.git_op(kind, payload)
-        from app.application.desktop_relay.authorization import VerifiedRelayExecution
+        from app.application.desktop_relay.configuration import VerifiedRelayExecution
 
         claim = task.get("_verified_relay_execution")
         if not isinstance(claim, VerifiedRelayExecution) or not claim.consume(task):

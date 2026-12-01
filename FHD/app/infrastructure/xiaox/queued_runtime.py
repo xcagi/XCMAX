@@ -455,21 +455,17 @@ def recover_abandoned_goal_verification(
             fence_time_observations,
             time_budget_write,
         )
+        from app.db.models.agent import AgentRunRecord
 
         with time_budget_write(run_id), store.repository.transaction() as db:
-            parked = recover(current, current.metadata["xiaox_runtime"])
+            recover(current, current.metadata["xiaox_runtime"])
             if not fence_time_observations(db, current):
                 raise XiaoxBindingError("goal_verification_changed", "原活动时间证据已变化")
             db.query(AgentRunRecord).filter_by(run_id=run_id).update(
                 {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
             )
             store._validate_control(previous)
-            expected = previous
-            if parked is not None:
-                if not store.repository.save_if_unchanged_in_session(db, parked, previous):
-                    raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
-                expected = parked
-            if not store.repository.save_if_unchanged_in_session(db, current, expected):
+            if not store.repository.save_if_unchanged_in_session(db, current, previous):
                 raise XiaoxBindingError("goal_verification_changed", "原核验检查点已变化")
     return True
 

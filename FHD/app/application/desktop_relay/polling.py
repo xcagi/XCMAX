@@ -271,7 +271,7 @@ class RelayTaskDelivery:
 
     def _execution_task(self, task, payload, binding):
         """Only a task received by our authenticated poll can enter a native worker."""
-        from app.application.desktop_relay.authorization import VerifiedRelayExecution
+        from app.application.desktop_relay.configuration import VerifiedRelayExecution
         from app.application.super_employee.relay import EXTERNAL_KINDS, ORIGIN_KEY
 
         clean = {key: value for key, value in task.items() if key != "_relay_delivery_claim"}

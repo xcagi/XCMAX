@@ -699,11 +699,18 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
             )
         damaged_child = child.to_dict()
     elif tamper == "intent":
+        import json
+
+        from app.db.models.agent import AgentRunRecord
+
         call["params"]["unit_name"] = "a-different-business-intent"
         call["fingerprint"] = canonical_digest(
             {key: call[key] for key in ("tool_id", "action", "params")}
         )
-        state.repository.save(parent)
+        with state.actor.factory.begin() as db:
+            db.get(AgentRunRecord, parent.run_id).payload_json = json.dumps(
+                parent.to_dict(), ensure_ascii=False
+            )
     else:
         with state.actor.factory.begin() as db:
             book = SessionBook(db)

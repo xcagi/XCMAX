@@ -655,7 +655,7 @@ def verify_receipt(*, run, step, call, output, context) -> dict[str, Any]:
     """Read the existing outbox; never re-run a CLI, re-dispatch, or promote an ACK."""
     from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-    from app.application.super_employee.readback import observe_remote, report
+    from app.application.super_employee.relay import observe_remote, report
 
     if (
         execution_denial(context, step.params) is not None

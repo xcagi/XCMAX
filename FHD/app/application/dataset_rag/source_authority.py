@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from app.application.dataset_rag.access_policy import (
     DATASET_WRITE_PERMISSION,
@@ -482,7 +482,7 @@ def rollback_document_version_impl(
         access_context=access_context,
     )
     result["rolled_back_from"] = target_doc.to_dict()
-    return result
+    return cast("dict[str, Any]", result)
 
 
 def build_document_version_diff(

@@ -16,8 +16,7 @@ from typing import Any, cast
 
 from sqlalchemy import func, or_, select
 
-from app.application.local_file_access.extract import extract_text
-from app.application.local_file_access.paths import iter_candidate_files
+from app.application.local_file_access.paths import extract_text, iter_candidate_files
 from app.application.local_file_access.service import DATASET_ID, LocalFileAccessError
 from app.db.models.local_file import LocalFileDocument, LocalFileGrant
 from app.db.session import get_db, get_host_db

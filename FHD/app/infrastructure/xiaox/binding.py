@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -258,7 +258,7 @@ class XiaoxBindingStore:
                             db.rollback()
                 if accepted:
                     return self.get(run_id)
-            raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
+        raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
 
     def publication_error_in_session(
         self,
@@ -273,8 +273,16 @@ class XiaoxBindingStore:
             publication_error_in_session as _publication_error_in_session,
         )
 
-        return _publication_error_in_session(
-            self, db, run, metadata, generation=generation, credential_current=credential_current
+        return cast(
+            "XiaoxBindingError | None",
+            _publication_error_in_session(
+                self,
+                db,
+                run,
+                metadata,
+                generation=generation,
+                credential_current=credential_current,
+            ),
         )
 
     def reconcile_active_time(self, run_id: str) -> XiaoxBinding:
@@ -749,8 +757,11 @@ class XiaoxBindingStore:
         )
 
         prepare_plan_revision(self, run_id, proposal, generation=generation, validator=validator)
-        return commit_plan_revision(
-            self, run_id, proposal, generation=generation, validator=validator
+        return cast(
+            "XiaoxBinding",
+            commit_plan_revision(
+                self, run_id, proposal, generation=generation, validator=validator
+            ),
         )
 
     def claim_call(

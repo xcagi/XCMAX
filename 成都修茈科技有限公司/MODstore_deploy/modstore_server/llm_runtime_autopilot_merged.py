@@ -325,9 +325,7 @@ async def reconcile_llm_route_autopilot(
             "provider_quota"
             if current_quota.get("visibility") == "exact"
             and quota_state in {"exhausted", "warning"}
-            else "configured_catalog"
-            if not current_available
-            else "route_probe"
+            else "configured_catalog" if not current_available else "route_probe"
         ),
     }
     if current_state == "healthy":
