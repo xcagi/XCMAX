@@ -1,0 +1,118 @@
+name: autonomy-ci-scope-repair-once
+
+on:
+  push:
+    branches:
+      - autonomy/ci-map-task-benchmark-metrics-20261201
+
+permissions:
+  contents: write
+
+jobs:
+  patch-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the exact governance branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: autonomy/ci-map-task-benchmark-metrics-20261201
+          fetch-depth: 0
+
+      - name: Apply exact trusted scope registrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import fnmatch
+          import json
+          from pathlib import Path
+
+          path = Path("FHD/config/ci_test_scopes.json")
+          catalog = json.loads(path.read_text(encoding="utf-8"))
+          groups = {group["name"]: group for group in catalog["groups"]}
+          assert len(groups) == len(catalog["groups"]), "duplicate scope group"
+
+          def append_unique(values: list[str], additions: tuple[str, ...]) -> None:
+              for value in additions:
+                  if value not in values:
+                      values.append(value)
+
+          benchmark = groups["intent-benchmark-publication"]
+          append_unique(
+              benchmark["paths"],
+              (
+                  "FHD/metrics/benchmark_run_mode.json",
+                  "FHD/metrics/task_benchmark_report.json",
+              ),
+          )
+          append_unique(
+              benchmark["backend"],
+              (
+                  "FHD/tests/test_scripts/test_task_benchmark_evidence.py",
+                  "FHD/tests/test_scripts/test_task_benchmark_execution.py",
+              ),
+          )
+
+          release = groups["runtime-observability-production-evidence"]
+          append_unique(
+              release["paths"],
+              ("FHD/scripts/dev/verify_desktop_manifest_drift.py",),
+          )
+          append_unique(
+              release["backend"],
+              ("FHD/tests/release_gate/test_public_desktop_manifest_drift.py",),
+          )
+
+          expected = {
+              "FHD/metrics/benchmark_run_mode.json": "intent-benchmark-publication",
+              "FHD/metrics/task_benchmark_report.json": "intent-benchmark-publication",
+              "FHD/scripts/dev/verify_desktop_manifest_drift.py": "runtime-observability-production-evidence",
+          }
+          for changed, expected_group in expected.items():
+              selected = [
+                  group["name"]
+                  for group in catalog["groups"]
+                  if any(fnmatch.fnmatchcase(changed, pattern) for pattern in group["paths"])
+              ]
+              assert expected_group in selected, (changed, selected)
+
+          # Exact registration must not authorize neighboring metric or release scripts.
+          for unknown in (
+              "FHD/metrics/unreviewed_benchmark_claim.json",
+              "FHD/scripts/dev/verify_unreviewed_release.py",
+          ):
+              assert not any(
+                  fnmatch.fnmatchcase(unknown, pattern)
+                  for group in catalog["groups"]
+                  for pattern in group["paths"]
+              ), unknown
+
+          path.write_text(
+              json.dumps(catalog, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          python3 -m json.tool FHD/config/ci_test_scopes.json >/dev/null
+          python3 -m unittest scripts.dev.test_change_classifier
+
+      - name: Remove the one-shot worker and update the line ratchet
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rm .github/workflows/autonomy-ci-scope-repair-once.yml
+          python3 FHD/scripts/dev/check_net_deletion.py --update --force \
+            --reason "精确登记桌面发布核验与任务基准证据消费者，保持未知路径安全失败"
+          python3 FHD/scripts/dev/check_net_deletion.py --json
+
+      - name: Commit the catalog-only governance result
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "xcagi-autonomy"
+          git config user.email "xcagi-autonomy@users.noreply.github.com"
+          git add FHD/config/ci_test_scopes.json FHD/metrics/line_baseline.json
+          git diff --cached --check
+          git commit -m "ci(scope): register release and benchmark evidence"
+          git push origin HEAD:autonomy/ci-map-task-benchmark-metrics-20261201
