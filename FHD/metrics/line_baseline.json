@@ -1,5 +1,5 @@
 {
-  "lines": 2886586,
+  "lines": 2882099,
   "updated": "2026-12-01",
-  "note": "fix(tests): sync origin/main (#3902) and align net-deletion baseline on #3829"
+  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
 }
