@@ -1,5 +1,5 @@
 {
-  "lines": 2881411,
+  "lines": 2932927,
   "updated": "2026-12-01",
-  "note": "chore(ci): sync origin/main into MODstore duty CI scope mapping PR"
+  "note": "refactor(runtime): update line baseline for #3809"
 }
