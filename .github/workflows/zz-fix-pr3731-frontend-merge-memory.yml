@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
-      EXPECTED_PARENT: e7711815bb184cc10b81f02884cc2c25b5e1122a
+      EXPECTED_PARENT: 5e816921db0ea1c17d658eaa35b1cdfda1bc1f93
       BRANCH: dependabot/npm_and_yarn/FHD/frontend/multi-2af2088394
     steps:
       - name: Checkout immutable failing candidate
@@ -40,21 +40,25 @@ jobs:
 
           source = Path('FHD/.github/workflows/ci-cd.yml')
           text = source.read_text(encoding='utf-8')
-          needle = """      - name: Verify all shards and merge native Vitest coverage
-        if: needs.guard-temp-scripts.outputs.frontend == 'true'
-        working-directory: frontend
-        run: node ../scripts/ci/frontend_shards.mjs merge shards
-"""
-          replacement = """      - name: Verify all shards and merge native Vitest coverage
-        if: needs.guard-temp-scripts.outputs.frontend == 'true'
-        working-directory: frontend
-        env:
-          # Four sealed blob/coverage reports can exceed V8's default old-space
-          # while Vitest reconstructs the native merged evidence. Scope the
-          # larger heap to aggregation only; shard execution and thresholds stay unchanged.
-          NODE_OPTIONS: "--max-old-space-size=6144"
-        run: node ../scripts/ci/frontend_shards.mjs merge shards
-"""
+          needle = "\n".join([
+              "      - name: Verify all shards and merge native Vitest coverage",
+              "        if: needs.guard-temp-scripts.outputs.frontend == 'true'",
+              "        working-directory: frontend",
+              "        run: node ../scripts/ci/frontend_shards.mjs merge shards",
+              "",
+          ])
+          replacement = "\n".join([
+              "      - name: Verify all shards and merge native Vitest coverage",
+              "        if: needs.guard-temp-scripts.outputs.frontend == 'true'",
+              "        working-directory: frontend",
+              "        env:",
+              "          # Four sealed blob/coverage reports can exceed V8's default old-space",
+              "          # while Vitest reconstructs the native merged evidence. Scope the",
+              "          # larger heap to aggregation only; shard execution and thresholds stay unchanged.",
+              "          NODE_OPTIONS: \"--max-old-space-size=6144\"",
+              "        run: node ../scripts/ci/frontend_shards.mjs merge shards",
+              "",
+          ])
           if text.count(needle) != 1:
               raise SystemExit(f'expected exactly one merge step, found {text.count(needle)}')
           source.write_text(text.replace(needle, replacement), encoding='utf-8')
@@ -69,13 +73,22 @@ jobs:
           test "$(grep -Fc -- '--max-old-space-size=6144' .github/workflows/fhd-ci-cd.yml)" -eq 1
 
           rm .github/workflows/zz-fix-pr3731-frontend-merge-memory.yml
-          mapfile -t changed < <(git status --short | sed 's/^...//' | LC_ALL=C sort)
-          expected=(.github/workflows/fhd-ci-cd.yml FHD/.github/workflows/ci-cd.yml)
-          test "${#changed[@]}" -eq "${#expected[@]}"
-          test "${changed[0]}" = "${expected[0]}"
-          test "${changed[1]}" = "${expected[1]}"
+          python3 - <<'PY'
+          import subprocess
+
+          changed = {
+              line[3:]
+              for line in subprocess.check_output(['git', 'status', '--short'], text=True).splitlines()
+          }
+          expected = {
+              '.github/workflows/fhd-ci-cd.yml',
+              '.github/workflows/zz-fix-pr3731-frontend-merge-memory.yml',
+              'FHD/.github/workflows/ci-cd.yml',
+          }
+          if changed != expected:
+              raise SystemExit(f'unexpected changed paths: {sorted(changed)!r}')
+          PY
           git diff --check
-          git diff -- FHD/.github/workflows/ci-cd.yml .github/workflows/fhd-ci-cd.yml
 
           git add FHD/.github/workflows/ci-cd.yml .github/workflows/fhd-ci-cd.yml .github/workflows/zz-fix-pr3731-frontend-merge-memory.yml
           git diff --cached --check
