@@ -1,5 +1,5 @@
 {
-  "lines": 2933720,
+  "lines": 2933721,
   "updated": "2026-12-01",
-  "note": "fix(xiaox): 非浏览器子任务保留 _independently_verified_child 核验 (#3809)"
+  "note": "合并 origin/main 后按其新增变更并账，净增 1 行（2933721 对 2933720）；仅同步主分支已合入内容，不新增本 PR 代码"
 }
