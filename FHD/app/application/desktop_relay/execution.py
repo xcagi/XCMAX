@@ -14,6 +14,11 @@ from app.application.desktop_relay.protocols import (
     SuperEmployeeFactory,
     TerminalMessageCall,
 )
+from app.domain.desktop_relay.status import (
+    CLAIM_REQUIRED_ERROR_CODE,
+    CLAIM_REQUIRED_MESSAGE,
+    RELAY_STATUS_BLOCKED,
+)
 from app.infrastructure.relay.gitops import GIT_OP_KINDS
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -51,9 +56,9 @@ class RelayTaskExecutor:
         claim = task.get("_verified_relay_execution")
         if not isinstance(claim, VerifiedRelayExecution) or not claim.consume(task):
             return {
-                "error": "外部工具缺少已验证的原任务领取凭据",
-                "error_code": "canonical_relay_claim_required",
-                "_relay_status": "blocked",
+                "error": CLAIM_REQUIRED_MESSAGE,
+                "error_code": CLAIM_REQUIRED_ERROR_CODE,
+                "_relay_status": RELAY_STATUS_BLOCKED,
             }
         message = str(
             payload.get("message")
@@ -137,7 +142,7 @@ class RelayTaskExecutor:
                 return {
                     "error": "桌面端未配置原任务所需工厂能力",
                     "error_code": "factory_capability_unavailable",
-                    "_relay_status": "blocked",
+                    "_relay_status": RELAY_STATUS_BLOCKED,
                 }
         if branch and (not str(context.get("branch") or "").strip()):
             context["branch"] = branch
@@ -175,14 +180,14 @@ class RelayTaskExecutor:
                 }
             if dispatch.get("accepted") is not True:
                 reason = str(dispatch.get("reason") or f"{tool_label}/MCP 调度器当前不可用").strip()
-                return {"error": reason, "codex": result, "_relay_status": "blocked"}
+                return {"error": reason, "codex": result, "_relay_status": RELAY_STATUS_BLOCKED}
             request_id = str(dispatch.get("request_id") or "").strip()
             task_id = str(dispatch.get("task_id") or "").strip()
             if not request_id and not task_id:
                 return {
                     "error": f"{tool_label} 已派发，但缺少回写关联标识",
                     "codex": result,
-                    "_relay_status": "blocked",
+                    "_relay_status": RELAY_STATUS_BLOCKED,
                 }
             timeout = max(
                 0.0,
@@ -219,7 +224,7 @@ class RelayTaskExecutor:
             return {
                 "error": f"{tool_label} 已派发，但在 {timeout:g} 秒内未回写{suffix}",
                 "codex": result,
-                "_relay_status": "blocked",
+                "_relay_status": RELAY_STATUS_BLOCKED,
             }
         except RECOVERABLE_ERRORS as exc:
             self.logger.exception("mobile relay Codex task failed")

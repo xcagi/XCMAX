@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from threading import Lock
 
 from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+from app.domain.desktop_relay.claim import claim_matches_task
 
 
 @dataclass
@@ -20,13 +21,7 @@ class VerifiedRelayExecution:
 
     def consume(self, task: dict) -> bool:
         with self._lock:
-            if (
-                self._used
-                or task.get("task_id") != self.task_id
-                or task.get("created_by_user_id") != self.user_id
-                or task.get("kind") != self.kind
-                or canonical_hash(task.get("payload") or {}) != self.payload_sha256
-            ):
+            if self._used or not claim_matches_task(self, task, canonical_hash):
                 return False
             self._used = True
             return True
