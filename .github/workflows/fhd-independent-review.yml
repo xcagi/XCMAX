@@ -1,0 +1,278 @@
+# CI SSOT: generated from FHD/.github/workflows/independent-review.yml — DO NOT edit here.
+# Edit that source, then run: python scripts/dev/publish_ci_workflows_to_root.py
+name: FHD Independent Review Receipt
+run-name: >-
+  Independent review PR #${{ inputs.pr }} @ ${{ inputs.head_sha }}
+
+# Produces the `independent_review` receipt that the shared engineering ledger
+# requires for READY_FOR_INTEGRATION. The workflow must be dispatched from
+# `main`: the controller checkout (this workflow file and scripts/ci) is trusted
+# main code, while only the reviewed source is checked out at the exact PR head.
+# The receipt records the contracted backend/frontend scope at that head only.
+# Mobile (Flutter) scope is refused: it has no reviewed execution lane here.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number under independent review"
+        required: true
+        type: string
+      head_sha:
+        description: "Exact 40-character reviewed head SHA"
+        required: true
+        type: string
+      base_sha:
+        description: "Current base SHA that GitHub reports for the pull request"
+        required: true
+        type: string
+      snapshot_id:
+        description: "Shared engineering ledger snapshot the receipt binds to"
+        required: true
+        type: string
+      main_sha:
+        description: "Current main SHA recorded in that ledger snapshot"
+        required: true
+        type: string
+      reason:
+        description: "Why this source passed independent review"
+        required: true
+        type: string
+      semantic_reviewer:
+        description: "Named reviewer who approved semantic safety"
+        required: true
+        type: string
+      semantic_safety:
+        description: "Semantic review verdict"
+        required: true
+        type: choice
+        options: [PASS, FAIL]
+        default: PASS
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: independent-review-${{ inputs.pr }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.11"
+  INPUT_PR: ${{ inputs.pr }}
+  INPUT_HEAD: ${{ inputs.head_sha }}
+  INPUT_BASE: ${{ inputs.base_sha }}
+  INPUT_SNAPSHOT_ID: ${{ inputs.snapshot_id }}
+  INPUT_MAIN_SHA: ${{ inputs.main_sha }}
+  INPUT_REASON: ${{ inputs.reason }}
+  INPUT_SEMANTIC_REVIEWER: ${{ inputs.semantic_reviewer }}
+  INPUT_SEMANTIC_SAFETY: ${{ inputs.semantic_safety }}
+
+
+defaults:
+  run:
+    working-directory: FHD
+
+jobs:
+  independent-review:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      XCAGI_SKIP_LEGACY_COMPAT_ROUTES: "1"
+      INTENT_BENCHMARK_RUN: "1"
+    steps:
+      - name: Refuse a dispatch that did not come from main
+        run: test "${GITHUB_REF}" = refs/heads/main
+
+      - name: Validate the reviewed source identity
+        run: |
+          set -euo pipefail
+          [[ "${INPUT_PR}" =~ ^[1-9][0-9]*$ ]]
+          [[ "${INPUT_HEAD}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${INPUT_BASE}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${INPUT_MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          test -n "${INPUT_SNAPSHOT_ID}"
+          test -n "${INPUT_REASON}"
+          test -n "${INPUT_SEMANTIC_REVIEWER//[[:space:]]/}"
+
+      # Trusted controller: this workflow and every script it runs come from main.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Confirm live pull request facts before spending test minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          facts="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PR}")"
+          test "$(printf '%s' "${facts}" | jq -r '.head.sha')" = "${INPUT_HEAD}"
+          test "$(printf '%s' "${facts}" | jq -r '.base.sha')" = "${INPUT_BASE}"
+          test "$(printf '%s' "${facts}" | jq -r '.state')" = open
+          test "$(printf '%s' "${facts}" | jq -r '.draft')" = false
+          test "$(printf '%s' "${facts}" | jq -r '[.labels[].name] | index("hold-merge") | not')" = true
+
+      # Reviewed source only: exactly the head SHA the receipt will name.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha }}
+          path: independent-source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Bind the source checkout to the reviewed head
+        run: |
+          set -euo pipefail
+          test "$(git -C "${GITHUB_WORKSPACE}/independent-source" rev-parse HEAD)" = "${INPUT_HEAD}"
+
+      # The merge preview is used only to compute the contracted test selection;
+      # tests always execute in the reviewed head checkout above.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          path: independent-scope
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Compute the trusted test scope from main's contract
+        run: |
+          set -euo pipefail
+          scope_root="${GITHUB_WORKSPACE}/independent-scope"
+          merge_sha="$(git -C "${scope_root}" rev-parse HEAD)"
+          parents="$(git -C "${scope_root}" rev-list --parents -n 1 HEAD)"
+          test "$(printf '%s\n' "${parents}" | awk '{print $3}')" = "${INPUT_HEAD}"
+          python scripts/ci/pr_test_scope.py create \
+            --root "${scope_root}" \
+            --source "${merge_sha}" \
+            --head "${INPUT_HEAD}" \
+            --output "${GITHUB_WORKSPACE}/independent-scope.json"
+
+      - name: Keep only scope files that exist at the reviewed head
+        run: |
+          set -euo pipefail
+          python3 - "${GITHUB_WORKSPACE}/independent-scope.json" "${GITHUB_WORKSPACE}/independent-source" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          scope = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          source = pathlib.Path(sys.argv[2])
+          mobile = scope["lanes"]["mobile"]["tests"]
+          if mobile:
+              raise SystemExit(
+                  "mobile scope requires the dedicated mobile review lane: "
+                  + ", ".join(mobile)
+              )
+          backend = [
+              name
+              for name in scope["lanes"]["backend"]["tests"]
+              if (source / "FHD" / name).is_file()
+          ]
+          frontend = [
+              name
+              for name in scope["lanes"]["frontend"]["tests"]
+              if (source / "FHD" / "frontend" / name).is_file()
+          ]
+          absent = [
+              name
+              for name in scope["lanes"]["backend"]["tests"]
+              + scope["lanes"]["frontend"]["tests"]
+              if name not in backend and name not in frontend
+          ]
+          pathlib.Path(sys.argv[1]).with_name("backend-tests.txt").write_text(
+              "\n".join(backend) + ("\n" if backend else "")
+          )
+          pathlib.Path(sys.argv[1]).with_name("frontend-tests.txt").write_text(
+              "\n".join(frontend) + ("\n" if frontend else "")
+          )
+          print(
+              f"backend={len(backend)} frontend={len(frontend)} "
+              f"absent-at-head={len(absent)}"
+          )
+          PY
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up cached uv installer
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            independent-source/FHD/requirements-server-api.txt
+            independent-source/FHD/ops/deploy/requirements-dev.txt
+            independent-source/FHD/uv.lock
+            independent-source/FHD/pyproject.toml
+            independent-source/FHD/packages/**/pyproject.toml
+
+      - name: Install the reviewed backend dependencies
+        working-directory: independent-source/FHD
+        run: |
+          set -euo pipefail
+          test_pins="$(python scripts/dev/check_requirements_lock.py --test-toolchain-pins)"
+          read -r -a test_requirements <<< "${test_pins}"
+          uv --version
+          uv pip install --system --python "$(command -v python)" \
+            -r requirements-server-api.txt \
+            -r ops/deploy/requirements-dev.txt \
+            "${test_requirements[@]}"
+          uv pip check --system --python "$(command -v python)"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: independent-source/FHD/frontend/package-lock.json
+
+      - name: Install the reviewed frontend dependencies
+        working-directory: independent-source/FHD/frontend
+        run: bash ../scripts/ci/npm_ci_with_network_retry.sh --no-audit --no-fund
+
+      - name: Run the trusted backend scope at the reviewed head
+        working-directory: independent-source/FHD
+        run: |
+          set -euo pipefail
+          mapfile -t files < "${GITHUB_WORKSPACE}/backend-tests.txt"
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No backend tests selected for this source change."
+            exit 0
+          fi
+          export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+          python -m pytest "${files[@]}" -q
+
+      - name: Run the trusted frontend scope at the reviewed head
+        working-directory: independent-source/FHD/frontend
+        run: |
+          set -euo pipefail
+          mapfile -t files < "${GITHUB_WORKSPACE}/frontend-tests.txt"
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No frontend tests selected for this source change."
+            exit 0
+          fi
+          npm test -- "${files[@]}"
+
+      - name: Publish the independent review receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git -C "${GITHUB_WORKSPACE}/independent-source" rev-parse HEAD)" = "${INPUT_HEAD}"
+          python scripts/ci/integration_receipt.py \
+            --publish \
+            --pr "${INPUT_PR}" \
+            --head "${INPUT_HEAD}" \
+            --snapshot-id "${INPUT_SNAPSHOT_ID}" \
+            --main-sha "${INPUT_MAIN_SHA}" \
+            --reason "${INPUT_REASON}" \
+            --tested-root "${GITHUB_WORKSPACE}/independent-source" \
+            --semantic-reviewer "${INPUT_SEMANTIC_REVIEWER}" \
+            --semantic-safety "${INPUT_SEMANTIC_SAFETY}" \
+            --tests-status PASS

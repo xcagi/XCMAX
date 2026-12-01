@@ -85,6 +85,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.utils.operational_errors import BOUNDARY_ERRORS, RECOVERABLE_ERRORS
+from scripts.ci.integration_receipt import resolve_receipt as resolve_integration_receipt
 from scripts.ci.para_pr_integration import (
     QUEUE_VARIABLE,
     REPOSITORY,
@@ -1746,7 +1747,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[integration] approved queue entries={len(ordered)}")
         try:
             completed = process_integration_queue(
-                ordered, client.get_pr, handle_ordered, dry_run=args.dry_run
+                ordered,
+                client.get_pr,
+                handle_ordered,
+                dry_run=args.dry_run,
+                receipt_resolver=resolve_integration_receipt,
             )
         except BOUNDARY_ERRORS as exc:
             print(f"[error] integration queue paused: {exc}", file=sys.stderr)

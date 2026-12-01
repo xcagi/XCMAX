@@ -195,6 +195,23 @@ def test_changes_during_collection_are_not_fresh_authorization(mutation):
         source.snapshot()
 
 
+def test_ci_run_telemetry_advancing_does_not_change_the_decision():
+    source = GitHubFacts()
+    item = source.checks[HEAD][0]
+
+    def advance(count):
+        if count != 2:
+            return
+        item["id"] = 901
+        item["completed_at"] = "2026-11-30T12:30:00Z"
+        item["html_url"] = "https://github.com/xcagi/XCMAX/actions/runs/1"
+
+    source.on_open_read = advance
+    checks = source.snapshot()["pulls"][0]["checks"]
+    assert checks["status"] == "BLOCKED"
+    assert checks["failed"] == [] and checks["missing"] == [] and checks["pending"] == []
+
+
 def test_missing_required_checks_cannot_be_hidden_by_successful_cancel_workflow():
     source = GitHubFacts()
     source.checks[HEAD][0]["name"] = "Complete cancellation of superseded CI"
@@ -606,7 +623,7 @@ def test_readiness_requires_current_head_eligible_latest_approvals():
     approval["commit_id"] = HEAD
     snapshot = source.snapshot()
     # A valid approval does not manufacture the missing independent source receipt.
-    with pytest.raises(facts.SnapshotBlocked, match="required checks"):
+    with pytest.raises(facts.SnapshotBlocked, match="receipt adapter"):
         facts.integration_readiness(snapshot, snapshot["pulls"][0])
     source.reviews[1] = [{**approval, "id": 2, "state": "DISMISSED"}, approval]
     snapshot = source.snapshot()

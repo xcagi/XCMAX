@@ -326,6 +326,7 @@ def _integration_readiness(state, pull, receipt_resolver):
         raise CoordinationBlocked(
             "integration lifecycle receipt changed; independent review required"
         )
+    return checked["events"][-1]["proof"]
 
 
 def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_resolver=None):
@@ -347,8 +348,11 @@ def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_
     ):
         raise CoordinationBlocked("integration requires an analysed current main/PR identity")
     if (
-        pull.get("checks", {}).get("status") != "PASS"
+        not isinstance(pull.get("checks"), dict)
         or pull["checks"].get("head_sha") != head_sha
+        or pull["checks"].get("failed") not in (None, [])
+        or pull["checks"].get("missing") not in (None, [])
+        or pull["checks"].get("pending") not in (None, [])
         or not isinstance(pull.get("unresolved_threads"), list)
         or pull["unresolved_threads"]
         or not isinstance(pull.get("reviews"), dict)
@@ -357,8 +361,8 @@ def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_
         raise CoordinationBlocked("integration CI or review evidence is not ready")
     if pull.get("draft") is not False or "hold-merge" in pull.get("labels", []):
         raise CoordinationBlocked("integration PR is draft or held")
-    integration_readiness(snapshot, pull)
-    _integration_readiness(state, pull, receipt_resolver)
+    proof = _integration_readiness(state, pull, receipt_resolver)
+    integration_readiness(snapshot, pull, receipt=proof)
     return pull
 
 
@@ -401,11 +405,12 @@ def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, 
         _, latest = active["store"].read()
         check_claim(latest, **active["binding"], paths=active["paths"], now=active["clock"]())
         latest_pull = next(row for row in latest["snapshot"]["pulls"] if row["number"] == number)
-        _integration_readiness(latest, latest_pull, active["receipt_resolver"])
+        proof = _integration_readiness(latest, latest_pull, active["receipt_resolver"])
         # Receipt lookup can overlap a live hold/HEAD change as well as a ledger
         # downgrade. Resolve proof before this final live-facts and lease fence.
-        from scripts.ci.para_pr_state import assert_live_snapshot
+        from scripts.ci.para_pr_state import assert_live_snapshot, integration_readiness
 
+        integration_readiness(latest["snapshot"], latest_pull, receipt=proof)
         assert_live_snapshot(
             latest["snapshot"],
             active["read"],
@@ -525,6 +530,7 @@ def process_integration_queue(
     process: Callable[[dict[str, Any]], str],
     *,
     dry_run: bool,
+    receipt_resolver=None,
 ) -> bool:
     """Stop at the first unready entry so successors cannot overtake it."""
     for number, head_sha in queue.items():
@@ -550,7 +556,9 @@ def process_integration_queue(
             print(f"[integration] PR #{number}: closed without a merge receipt; queue paused")
             break
         try:
-            with integration_lease(number, head_sha, dry_run=dry_run):
+            with integration_lease(
+                number, head_sha, dry_run=dry_run, receipt_resolver=receipt_resolver
+            ):
                 result = process(pr)
         except _INTEGRATION_STATE_ERRORS as exc:
             print(f"[integration] PR #{number}: BLOCKED: {exc}; queue paused")
