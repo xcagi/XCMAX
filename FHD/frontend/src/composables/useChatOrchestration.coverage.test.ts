@@ -1726,7 +1726,30 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     api.setTaskFilter('all')
     api.jumpToTaskMessage('t1')
     api.openAssistantFloatFromTaskPanel()
+    api.showHistoryPanel()
+    api.clearHistorySessions()
+    api.stopReply()
+    api.cancelTask()
+    expect(api.isStartPrintMessage('开始打印')).toBe(true)
+    await api.handleAutoAction('unknown_action')
+    await api.syncSessionMessages('helpers-session')
     await api.retryModelOnly('重试消息', 'turn-1')
     await api.confirmDestructive('确认写入', 'turn-2')
+
+    const { useApprovalMode } = await import('./useApprovalMode')
+    const { nextTick } = await import('vue')
+    const approval = useApprovalMode()
+    approval.setEnabled(true)
+    approval.setMode('full')
+    api.messages.value.push({
+      role: 'ai',
+      time: '',
+      content: '等待确认',
+      agentRunTrace: { run_id: 'run-full-auto', status: 'waiting', terminal: false } as never,
+    })
+    await nextTick()
+    expect(api.lastMessage.value?.role).toBe('ai')
+    approval.setEnabled(false)
+    approval.setMode('manual')
   })
 })
