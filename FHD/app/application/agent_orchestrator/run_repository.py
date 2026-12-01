@@ -25,6 +25,7 @@ from app.application.agent_orchestrator.task_models import (
     task_from_run,
     tenant_id_of_run,
 )
+from app.domain.task_lifecycle.adapters import LegacyTransitionError, assert_legacy_transition
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,15 @@ class AgentRunRepository(Protocol):
     def save(self, run: AgentRun) -> AgentRun: ...
 
     def save_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool: ...
+
+    def commit_plan_revision(
+        self,
+        run: AgentRun,
+        previous: AgentRun,
+        *,
+        parent: AgentRun | None = None,
+        parent_previous: AgentRun | None = None,
+    ) -> bool: ...
 
     def save_stream_interruption_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool: ...
 
@@ -159,6 +169,8 @@ class InMemoryAgentRunRepository:
         *,
         allow_safe_retry: bool = False,
         allow_planning_replacement: bool = False,
+        require_requested_status: bool = False,
+        allow_plan_revision: bool = False,
     ) -> AgentRun:
         from app.application.agent_orchestrator.business_harness import (
             ensure_terminal_business_result,
@@ -173,8 +185,14 @@ class InMemoryAgentRunRepository:
                 previous,
                 allow_safe_retry=allow_safe_retry,
                 allow_planning_replacement=allow_planning_replacement,
+                allow_plan_revision=allow_plan_revision,
             )
+            preserved_status = run.status
             ensure_terminal_business_result(run)
+            if previous is not None and run.status != preserved_status:
+                assert_legacy_transition("agent", previous.status, run.status)
+            if require_requested_status and run.status != requested_status:
+                raise LegacyTransitionError("权威回执未接受请求的任务状态")
             from app.application.agent_orchestrator.run_terminal_metrics import (
                 record_state_transition,
                 record_terminal_transition,
@@ -224,11 +242,60 @@ class InMemoryAgentRunRepository:
                 or current.to_dict() != previous.to_dict()
             ):
                 return False
-            self._save(run, allow_planning_replacement=True)
+            try:
+                self._save(run, allow_planning_replacement=True, require_requested_status=True)
+            except LegacyTransitionError:
+                return False
             return True
 
     def save_if_unchanged(self, run: AgentRun, previous: AgentRun) -> bool:
         return self._save_if_unchanged(run, previous)
+
+    def commit_plan_revision(
+        self,
+        run: AgentRun,
+        previous: AgentRun,
+        *,
+        parent: AgentRun | None = None,
+        parent_previous: AgentRun | None = None,
+    ) -> bool:
+        from app.application.agent_orchestrator.plan_revision_storage import (
+            validate_revision_parent,
+            validate_revision_update,
+        )
+
+        validate_revision_parent(previous, parent, parent_previous)
+        validate_revision_update(run, previous)
+        with self._lock:
+            pairs = [(run, previous)]
+            if parent is not None and parent_previous is not None:
+                pairs.insert(0, (parent, parent_previous))
+            for candidate, original in pairs:
+                current = self._runs.get(original.run_id)
+                if current is None or current.to_dict() != original.to_dict():
+                    return False
+            identities = {original.run_id for _, original in pairs}
+            if any(
+                command.run_id in identities
+                and command.status == "requested"
+                and command.action in {"pause", "cancel"}
+                for command in self._commands.values()
+            ):
+                return False
+            original_runs, original_tasks = copy.deepcopy(self._runs), copy.deepcopy(self._tasks)
+            try:
+                validate_revision_parent(previous, parent, parent_previous)
+                for candidate, original in pairs:
+                    self._save(
+                        candidate,
+                        allow_planning_replacement=True,
+                        allow_plan_revision=candidate.run_id == run.run_id,
+                        require_requested_status=True,
+                    )
+            except (ValueError, TypeError):
+                self._runs, self._tasks = original_runs, original_tasks
+                raise
+            return True
 
     def get(self, run_id: str) -> AgentRun | None:
         with self._lock:

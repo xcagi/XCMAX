@@ -92,7 +92,8 @@ describe('useChatVoiceInput', () => {
       } as Response)
       document.body.innerHTML = '<textarea id="messageInput"></textarea>'
 
-      const api = useChatVoiceInput({ messageInput, isLoading: ref(false) })
+      const focusInput = vi.fn()
+      const api = useChatVoiceInput({ messageInput, isLoading: ref(false), focusInput })
       vi.setSystemTime(1_000)
       await api.startVoiceRecording()
       expect(api.voiceButtonIcon.value).toBe('fa-stop-circle')
@@ -108,6 +109,7 @@ describe('useChatVoiceInput', () => {
         signal: expect.any(AbortSignal),
       })
       expect(messageInput.value).toBe('你好')
+      expect(focusInput).toHaveBeenCalledOnce()
     } finally {
       vi.useRealTimers()
     }

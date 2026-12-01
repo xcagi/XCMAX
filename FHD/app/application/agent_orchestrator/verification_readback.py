@@ -344,7 +344,9 @@ def verify_independent_result(
     *, run: Any, step: Any, call: Any, output: dict[str, Any], context: dict[str, Any]
 ) -> dict[str, Any]:
     """Read server-selected evidence under the original authenticated task scope."""
-    action = (step.tool_id, step.action)
+    from app.application.agent_orchestrator.tool_spec import execution_tool_identity
+
+    action = execution_tool_identity(step.tool_id, step.action, step.params)
     if action == ("super_employee", "execute"):
         from app.application.super_employee.canonical import verify_receipt
 
@@ -370,6 +372,9 @@ def verify_independent_result(
     from app.domain.workbook_write_contract import WORKBOOK_WRITER
 
     workbook_write = action == ("employee", "execute") and employee == WORKBOOK_WRITER
+    from app.application.agent_orchestrator.verification_development import development_action
+
+    development = action == ("employee", "execute") and bool(development_action(step.params)[1])
     catalog_action = step.tool_id == "catalog_products_v1" and step.action in {
         "append_price",
         "correct_price",
@@ -450,6 +455,7 @@ def verify_independent_result(
         or file_action
         or attachment_read
         or workbook_write
+        or development
         or sales_action
         or sales_closed_loop
         or purchase_action
@@ -512,6 +518,12 @@ def verify_independent_result(
             )
 
             return verify_surface_result(run, step, call, output, context)
+        if development:
+            from app.application.agent_orchestrator.verification_development import (
+                verify_development,
+            )
+
+            return verify_development(run, step, call, output, context)
         if workbook_write:
             from app.application.agent_orchestrator.verification_workbook import verify_workbook
 

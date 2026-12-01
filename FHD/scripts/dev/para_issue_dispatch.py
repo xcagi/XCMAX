@@ -916,13 +916,45 @@ def run(args: argparse.Namespace) -> None:
                     ),
                 },
             )
-        result.pr_url = str(pr.get("html_url") or "")
-        result.pr_number = int(pr.get("number") or 0)
-        _write_report(result)
-        if not result.pr_number:
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] < 1:
             finish("pr_failed", "创建 PR 未确认；恢复时会先核验已有 PR，避免重复创建", 6)
+        result.pr_number = pr["number"]
+        result.pr_url = f"https://github.com/{repo}/pull/{result.pr_number}"
+        _write_report(result)
         if str((pr.get("head") or {}).get("sha") or "") != remote_head:
             finish("head_mismatch", "PR head 与已核验提交不同，请保持草稿并人工检查", 6)
+        # A search or POST response is only a locator; re-read the current candidate.
+        current = impl._gh_get(
+            f"https://api.github.com/repos/{repo}/pulls/{result.pr_number}", args.token
+        )
+        if (
+            not isinstance(current, dict)
+            or current.get("number") != result.pr_number
+            or current.get("state") != "open"
+            or current.get("merged") is not False
+            or current.get("merged_at") is not None
+            or any(
+                not isinstance(ref, dict)
+                or ref.get("ref") != expected
+                or not isinstance(ref.get("repo"), dict)
+                or str(ref["repo"].get("full_name", "")).casefold() != repo.casefold()
+                or not re.fullmatch(r"[0-9a-f]{40}", str(ref.get("sha") or ""))
+                for ref, expected in (
+                    (current.get("head"), branch),
+                    (current.get("base"), args.base_branch),
+                )
+            )
+        ):
+            finish("pr_failed", "原 PR 已关闭或当前身份不可核验；保留原任务与 PR，拒绝重复创建", 6)
+        if current["head"]["sha"] != remote_head:
+            finish("head_mismatch", "PR 回读 HEAD 与已核验提交不同，拒绝成功回执", 6)
+    except (OSError, ValueError, TypeError) as exc:
+        finish(
+            "pr_failed",
+            f"创建或查询 PR 结果未确认：{type(exc).__name__}；恢复时先查询已有 PR",
+            6,
+        )
+    try:
         labels = impl._gh_post(
             f"https://api.github.com/repos/{repo}/issues/{result.pr_number}/labels",
             args.token,
@@ -931,12 +963,6 @@ def run(args: argparse.Namespace) -> None:
         if isinstance(labels, dict) and labels.get("_error"):
             result.notification_error = f"label HTTP {labels['_error']}"
     except (OSError, ValueError) as exc:
-        if not result.pr_number:
-            finish(
-                "pr_failed",
-                f"创建或查询 PR 结果未确认：{type(exc).__name__}；恢复时先查询已有 PR",
-                6,
-            )
         result.notification_error = f"label {type(exc).__name__}"
     finish("pr_created", result.pr_url, 0)
 

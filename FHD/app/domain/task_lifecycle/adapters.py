@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from app.domain.task_lifecycle.machine import STATES, transition_allowed
+from app.domain.task_lifecycle.machine import STATES, TERMINAL, transition_allowed
+
+AGENT_TERMINAL_STATES = TERMINAL | {"completed"}
 
 # Values are canonical states. Unknown legacy tokens are rejected.
 _LEGACY: dict[str, dict[str, str]] = {
     "agent": {
         "created": "created",
         "queued": "queued",
-        "planning": "queued",
-        "retrying": "queued",
+        # Planning and repair consume the current execution attempt; neither
+        # creates a new scheduler admission or resets an unresolved effect.
+        "planning": "running",
+        "retrying": "running",
         "claimed": "running",
         "running": "running",
         "waiting_user": "waiting_approval",
@@ -108,7 +112,7 @@ def canonical_execution_state(state: str) -> str:
     return _EXECUTION.get(str(state or "").strip().lower(), str(state or "").strip().lower())
 
 
-_EXECUTION = {
+_EXECUTION: dict[str, str] = {
     **{state: state for state in STATES},
     "claimed": "running",
     "running": "running",

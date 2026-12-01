@@ -406,9 +406,9 @@ def test_format_retry_is_shared_across_three_turns_and_sql_restart(
     assert saved.metadata["xiaox_runtime"]["goal_format_retry_used"] is True
     assert saved.metadata["runtime_goal_contract"] == contract
     # An unavailable review cannot reopen execution after a worker restart.
-    # Its consumed format budget and frozen candidate stay on the original task.
-    saved.status = "waiting_user"
-    repository.save(saved)
+    # Reopen its actual blocked checkpoint, retaining the consumed format
+    # budget and frozen candidate on the original task.
+    assert saved.status == "blocked"
     reopened = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     resumed = CandidateTransport(trace)
     verifier.replies = [response({}, text="{"), positive]
@@ -499,7 +499,7 @@ async def test_unavailable_plan_delivers_safe_observation_without_model_review(
     from app.infrastructure.xiaox.tools import XiaoxToolBridge
 
     # Restore the real early verdict, which must never call a second model on this branch.
-    from tests.test_application.test_xiaox_goal_verifier import verify_runtime_goal as actual_review
+    from tests.fixtures.xiaox_goal_review import verify_runtime_goal as actual_review
 
     assert verify_runtime_goal is not actual_review
     monkeypatch.setattr(

@@ -45,16 +45,15 @@ def _iter_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             for platform in sku.values():
                 if isinstance(platform, dict) and "url" in platform:
-                    entries.append(platform)  # Windows / Android
+                    entries.append(platform)
                 elif isinstance(platform, list):
-                    entries.extend(item for item in platform if isinstance(item, dict))  # macOS
+                    entries.extend(item for item in platform if isinstance(item, dict))
     return entries
 
 
 def _trusted(url: str, base_url: str) -> bool:
     target = urllib.parse.urlsplit(url)
     base = urllib.parse.urlsplit(base_url)
-    # Only explicit loopback fixtures may use HTTP. Production remains HTTPS-only.
     if base.scheme == "http" and base.hostname in {"127.0.0.1", "localhost", "::1"}:
         return (
             target.scheme == "http"
@@ -89,7 +88,7 @@ def _identity(base_url: str, version: str) -> tuple[str, str, str | None]:
         or not VERSION.fullmatch(current) or not SHA.fullmatch(sha)
         or pointer.get("version_lock") != current
         or pointer.get("release_id") != f"xcagi-{current}-{sha}"
-        or manifest_url != f"{base_url}/xcagi-v{current}/manifest.json"
+        or manifest_url != f"{base_url}/releases/builds/{current}/{sha}/manifest.json"
     ):
         raise ValueError("public_release_pointer_identity_invalid")
     return current, manifest_url, sha
@@ -121,12 +120,13 @@ def main() -> int:
             manifest.get("schema") != "xcagi.download_manifest/v1"
             or not SHA.fullmatch(sha)
             or manifest.get("release_id") != f"xcagi-{version}-{sha}"
-            or (expected_sha is not None and expected_sha != sha)
+            or (expected_sha and (expected_sha != sha or manifest.get("release_ready") is not True))
         ):
             raise ValueError("manifest_release_identity_mismatch")
         entries = _iter_entries(manifest)
         if not entries:
             raise ValueError("manifest_has_no_artifacts")
+        artifact_root = manifest_url.rsplit("/", 1)[0] if expected_sha else ""
         for item in entries:
             report["entries_checked"] += 1
             url = str(item.get("url") or "")
@@ -137,6 +137,7 @@ def main() -> int:
             sha256 = str(item.get("sha256") or "").lower()
             if (
                 not name or not _trusted(url, args.base_url)
+                or (artifact_root and url != f"{artifact_root}/enterprise/{name}")
                 or not isinstance(size, int) or size <= 0
                 or not DIGEST.fullmatch(sha256) or url.rsplit("/", 1)[-1] != name
             ):
