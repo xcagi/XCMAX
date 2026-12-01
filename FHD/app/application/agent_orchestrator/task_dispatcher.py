@@ -649,7 +649,7 @@ class AgentTaskDispatcher:
             bus = get_neuro_bus()
             if bus.is_running:
                 status["sources"] = register_enterprise_subscriptions(bus)
-                from app.application.local_file_access.paths import (
+                from app.application.local_file_access.observations import (
                     register_file_observation_consumer,
                 )
 

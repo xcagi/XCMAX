@@ -259,11 +259,16 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
         parent = agent_run_from_dict(_load_payload(raw))
         original = parent.metadata.get("runtime_context") or {}
         receipt = (parent.metadata.get("child_results") or {}).get(child.run_id)
+        # 合同冻结会为子任务补写 root_run_id；根父任务的原始上下文没有该字段，
+        # 因此按父任务自身的根身份归一比较，仍拒绝指向其他根的伪造值。
+        expected_root = str(original.get("root_run_id") or parent.run_id)
+        child_root = str(context.get("root_run_id") or "")
         if (
             scope != _result_scope(parent)
             or task_context_of(parent).get("task_id") != task.task_id
             or not isinstance(receipt, dict)
             or not context.get("employee_id")
+            or child_root not in {"", expected_root}
             or any(
                 receipt.get(key) != value
                 for key, value in {
@@ -283,7 +288,6 @@ def _owns_current_task(db: Any, repository: Any, run: AgentRun) -> bool:
                     "_credential_authorization",
                     "workspace_id",
                     "workspace_path",
-                    "root_run_id",
                     "user_id",
                 )
             )
