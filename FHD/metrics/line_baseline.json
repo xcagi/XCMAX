@@ -1,5 +1,5 @@
 {
-  "lines": 2933718,
+  "lines": 2933720,
   "updated": "2026-12-01",
-  "note": "fix(xiaox): 避免对非 xiaox_runtime 浏览器回执重复探针读取 (#3809)"
+  "note": "fix(xiaox): 非浏览器子任务保留 _independently_verified_child 核验 (#3809)"
 }
