@@ -1,5 +1,5 @@
 {
-  "lines": 2882099,
+  "lines": 2887648,
   "updated": "2026-12-01",
-  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
+  "note": "合并 origin/main 到 PR #3819（005 观察与反馈稳定性），保留主干更新及本 PR 原 SQL 观察、回执补采、持久学习窗口和回归测试，净增 5549 行，待主序列评审确认。"
 }
