@@ -159,7 +159,7 @@ def _input_matches(run: Any, contract: SubtaskContract) -> bool:
                 target = target[key]
             target[path[-1]] = value
         expected["params"] = resolved
-    return original == current
+    return bool(original == current)
 
 
 def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
