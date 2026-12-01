@@ -564,13 +564,14 @@ def read_call_receipt(
         readback_failure: dict[str, Any] = {}
         try:
             validate_contract_output(child.metadata["subtask_contract"], child.final_output)
-            verified = _independently_verified_child(
-                copy.deepcopy(child),
-                store.repository.get,
-                contracted=True,
-                require_business_completion=False,
-                readback_failure=readback_failure,
-            )
+            if isinstance(child.metadata.get("xiaox_runtime"), dict):
+                verified = _independently_verified_child(
+                    copy.deepcopy(child),
+                    store.repository.get,
+                    contracted=True,
+                    require_business_completion=False,
+                    readback_failure=readback_failure,
+                )
         except ValueError:
             verified = False
         if not verified and readback_failure.get("code") in {
