@@ -1,5 +1,5 @@
 {
-  "lines": 2889168,
+  "lines": 2894353,
   "updated": "2026-12-01",
-  "note": "PR #3850 移除 type: ignore 并在测试中屏蔽 sys.modules ortools"
+  "note": "同步 origin/main 后按实测并账，来源为主干既有变更 (#3850)"
 }
