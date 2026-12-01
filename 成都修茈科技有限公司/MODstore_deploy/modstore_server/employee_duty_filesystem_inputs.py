@@ -71,11 +71,10 @@ def quality_validator_input(
     employee_id, manifest, _contract = _reviewed_candidate(
         now, exclude=frozenset({"quality-validator"})
     )
-    from modstore_server.duty_workforce_contracts import resolve_work_contracts_path
+    from modstore_server.duty_workforce_contracts import resolve_reviewed_duty_employee_root
 
-    fhd_root = resolve_work_contracts_path().parent.parent
-    pack_root = (fhd_root / "mods" / "_employees" / employee_id).resolve()
-    employee_root = (fhd_root / "mods" / "_employees").resolve()
+    pack_root = resolve_reviewed_duty_employee_root(employee_id).resolve()
+    employee_root = pack_root.parent.resolve()
     try:
         pack_root.relative_to(employee_root)
     except ValueError as exc:

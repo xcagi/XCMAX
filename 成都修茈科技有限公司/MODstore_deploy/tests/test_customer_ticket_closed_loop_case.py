@@ -19,7 +19,7 @@ pytestmark = pytest.mark.usefixtures("approved_support_assessment")
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods" / "_employees"
+EMPLOYEE_ROOT = REPO_ROOT / "FHD" / "mods_admin" / "_employees"
 
 
 def _load_intake():
