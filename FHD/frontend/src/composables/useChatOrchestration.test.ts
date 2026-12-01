@@ -276,4 +276,11 @@ describe('useChatOrchestration', () => {
     await expect(api.recallUserMessage(0)).resolves.toEqual({ ok: true, text: '本机草稿' })
     expect(recallMessage).not.toHaveBeenCalled()
   })
+
+  it('exposes retryModelOnly and confirmDestructive helpers', async () => {
+    const api = useChatOrchestration({ sessionId: ref('helper-session') })
+    await api.retryModelOnly('重试消息', 'turn-1')
+    await api.confirmDestructive('确认写入', 'turn-2')
+    expect(api.messages.value.length).toBeGreaterThanOrEqual(0)
+  })
 })
