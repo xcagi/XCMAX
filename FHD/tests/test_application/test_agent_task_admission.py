@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import threading
 import uuid
-import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
@@ -24,7 +23,7 @@ def admission_sessions(request, tmp_path):
     with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
         # Retained failure tracebacks can keep queues alive after their schema is
         # dropped. Restore discovery before disposing this test's database.
-        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_task_execution_repository", None)
         registry.setattr(task_queues, "_task_execution_repository", None)
         if request.param == "postgres":
             url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")

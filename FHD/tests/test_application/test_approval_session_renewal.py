@@ -2,7 +2,6 @@
 
 import os
 import uuid
-import weakref
 from contextlib import ExitStack
 
 import pytest
@@ -28,7 +27,7 @@ def renewal_engine(tmp_path):
     from app.application.agent_orchestrator import task_execution_repository as task_queues
 
     with ExitStack() as resources, pytest.MonkeyPatch.context() as registry:
-        registry.setattr(task_queues, "_OPEN_REPOSITORIES", weakref.WeakSet())
+        registry.setattr(task_queues, "_task_execution_repository", None)
         registry.setattr(task_queues, "_task_execution_repository", None)
         postgres_url = os.environ.get("XCAGI_TEST_AGENT_POSTGRES_URL")
         if postgres_url:
