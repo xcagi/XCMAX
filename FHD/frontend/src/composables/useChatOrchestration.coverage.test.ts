@@ -1724,7 +1724,6 @@ describe('useChatOrchestration coverage – remaining helpers', () => {
     api.setTtsEnabled(false)
     api.toggleTaskExpanded('t1')
     api.setTaskFilter('all')
-    api.removeTask('t1')
     api.jumpToTaskMessage('t1')
     api.openAssistantFloatFromTaskPanel()
     await api.retryMessagesCache()
