@@ -1,0 +1,27 @@
+diff --cc FHD/app/infrastructure/xiaox/receipts.py
+index 04774ab39,677ee1971..000000000
+--- a/FHD/app/infrastructure/xiaox/receipts.py
++++ b/FHD/app/infrastructure/xiaox/receipts.py
+@@@ -584,14 -584,10 +584,22 @@@ def read_call_receipt
+          from app.application.agent_orchestrator.redecomposition import build_redecomposition_context
+  
+          recovery = {"recovery": _safe_output(build_redecomposition_context(child))}
+++<<<<<<< ours
+ +    from app.infrastructure.xiaox.plan_selection import selection_receipt
+ +
+ +    selection = selection_receipt(binding, child)
+++||||||| base
+++=======
+++>>>>>>> theirs
+      return {
+          "success": verified,
+          "verified": verified,
+          **recovery,
+++<<<<<<< ours
+ +        **({"candidate_selection": selection} if selection is not None else {}),
+++||||||| base
+++=======
+++>>>>>>> theirs
+          **(
+              {
+                  "plan_revision": {

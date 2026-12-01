@@ -1,0 +1,22 @@
+diff --cc FHD/app/application/agent_orchestrator/run_sql_repository.py
+index 1c3e83fd6,095a3a0a8..000000000
+--- a/FHD/app/application/agent_orchestrator/run_sql_repository.py
++++ b/FHD/app/application/agent_orchestrator/run_sql_repository.py
+@@@ -834,10 -850,12 +850,16 @@@ class SQLAlchemyAgentRunRepository
+          allow_verified_xiaox_recovery: bool = False,
+          checkpoint_recovery_at: str | None = None,
+          allow_plan_revision: bool = False,
+++<<<<<<< ours
+++||||||| base
+++=======
++         skip_unchanged: bool = False,
+++>>>>>>> theirs
+      ) -> bool:
++         from app.application.agent_orchestrator.budget import fence_time_observations
+          from app.db.models.agent import AgentRunRecord
+  
+-         if run.run_id != previous.run_id:
++         if run.run_id != previous.run_id or not fence_time_observations(db, run):
+              return False
+          record = db.get(AgentRunRecord, previous.run_id)
+          if record is None:
