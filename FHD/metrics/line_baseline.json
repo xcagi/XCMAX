@@ -1,5 +1,5 @@
 {
-  "lines": 2887268,
+  "lines": 2887273,
   "updated": "2026-12-01",
-  "note": "fix(tests): 隔离桌面数据库环境测试的 DATABASE_URL/VECTOR_DB_URL/DATABASE_PATH 环境变量，避免跨用例污染 (#3854)"
+  "note": "chore: sync origin/main (#3906) into #3854"
 }
