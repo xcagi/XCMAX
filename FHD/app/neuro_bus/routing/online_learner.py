@@ -180,7 +180,7 @@ class OnlineLearner:
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            policy.eval()
+            policy.train(False)
             artifact_sha = _save_candidate(policy, scope)
             self.last_candidate = {
                 "version": version,

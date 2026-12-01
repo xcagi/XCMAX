@@ -147,7 +147,7 @@ def load_learned_policy(scope: str, candidate: dict[str, Any]) -> RoutingMLP | N
         return _learned_policies[key]
     model = RoutingMLP()
     model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
-    model.eval()
+    model.train(False)
     model.policy_identity = {"policy_version": version, "weights_sha256": expected}
     _learned_policies[key] = model
     while len(_learned_policies) > 32:

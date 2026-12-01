@@ -317,7 +317,7 @@ def test_explicitly_accepted_manifest_and_authorized_override_still_load(
         def load_state_dict(self, state):
             assert state == {"weights": "fixture"}
 
-        def eval(self):
+        def train(self, mode=True):
             pass
 
         def to(self, device):
