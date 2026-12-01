@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
-      EXPECTED_PROBE_HEAD: 20b99a6d27207f50db8b4261f1e7071656a7aba4
+      EXPECTED_REPAIR_PARENT: f1ea4e5b0a040aa3970f0357121ee3faaccee60b
       EXPECTED_MAIN: ca5ced929be614d03e900a34f6df993e15f8eb0a
       BRANCH: dependabot/npm_and_yarn/FHD/frontend/multi-2af2088394
     steps:
@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = "$EXPECTED_PROBE_HEAD"
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_REPAIR_PARENT"
           git fetch --no-tags origin "$EXPECTED_MAIN:refs/remotes/origin/pr3731-main"
           test "$(git rev-parse refs/remotes/origin/pr3731-main)" = "$EXPECTED_MAIN"
 
@@ -74,7 +74,22 @@ jobs:
           cd FHD
           python3 scripts/dev/check_net_deletion.py --update --force \
             --reason 'Merge PR #3731 XSender migration with current main while preserving both validated change sets'
-          python3 scripts/dev/push_preflight.py --fix --base "$EXPECTED_MAIN"
+
+          set +e
+          python3 scripts/dev/push_preflight.py --fix --base "$EXPECTED_MAIN" 2>&1 | tee /tmp/pr3731-preflight-first.log
+          preflight_rc=${PIPESTATUS[0]}
+          set -e
+          test "$preflight_rc" -ne 0
+          python3 - <<'PY'
+          from pathlib import Path
+
+          lines = Path('/tmp/pr3731-preflight-first.log').read_text(encoding='utf-8').splitlines()
+          failures = [line for line in lines if line.startswith('[preflight]') and ' FAIL ' in line]
+          if len(failures) != 1 or 'capability-center' not in failures[0]:
+              raise SystemExit(f'unexpected first-pass preflight failures: {failures!r}')
+          if '[preflight] 未过：capability-center' not in lines:
+              raise SystemExit('first-pass preflight did not report the expected capability-center regeneration contract')
+          PY
           cd ..
 
           python3 -m py_compile FHD/frontend/scripts/vendor_x_sender.py
@@ -92,4 +107,11 @@ jobs:
           git commit -m 'merge: resolve current main for PR #3731'
           test "$(git rev-parse HEAD^1)" = "${{ github.sha }}"
           test "$(git rev-parse HEAD^2)" = "$EXPECTED_MAIN"
+
+          cd FHD
+          python3 scripts/dev/push_preflight.py --fix --base "$EXPECTED_MAIN"
+          cd ..
+          git diff --exit-code
+          git diff --cached --exit-code
+
           git push origin "HEAD:refs/heads/$BRANCH"
