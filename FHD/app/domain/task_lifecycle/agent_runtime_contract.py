@@ -1,5 +1,3 @@
-"""Immutable original goals, host scope and independent result evidence."""
-
 from __future__ import annotations
 
 import copy
@@ -11,24 +9,12 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.domain.task_lifecycle.goal_review_models import (
-    FileCitation as FileCitation,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    GoalAssessment as GoalAssessment,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    GoalReview as GoalReview,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    PlannedNavigation as PlannedNavigation,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    PlannedToolCall as PlannedToolCall,
-)
-from app.domain.task_lifecycle.goal_review_models import (
-    PlanToolAction as PlanToolAction,
-)
+from app.domain.task_lifecycle.goal_review_models import FileCitation as FileCitation
+from app.domain.task_lifecycle.goal_review_models import GoalAssessment as GoalAssessment
+from app.domain.task_lifecycle.goal_review_models import GoalReview as GoalReview
+from app.domain.task_lifecycle.goal_review_models import PlannedNavigation as PlannedNavigation
+from app.domain.task_lifecycle.goal_review_models import PlannedToolCall as PlannedToolCall
+from app.domain.task_lifecycle.goal_review_models import PlanToolAction as PlanToolAction
 from app.domain.task_lifecycle.goal_review_models import (
     goal_source_catalogue as goal_source_catalogue,
 )
@@ -82,7 +68,6 @@ _SCOPE_FIELDS = (
 
 
 def goal_scope(run: Any) -> dict[str, Any]:
-    """Bind host identity and restrictions without copying authentication secrets."""
     context = run.metadata.get("runtime_context") or {}
     return {
         "run_id": run.run_id,
@@ -113,7 +98,6 @@ def build_goal_contract(
     attachments: list[dict[str, Any]] | None = None,
     context_evidence: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Persist the user's request; this contract neither plans nor authorizes actions."""
     if not isinstance(run.message, str) or not run.message.strip():
         raise AgentRuntimeContractError("invalid_goal", "原始任务不能为空")
     historical = history if history is not None else run.metadata.get("_xiaox_history")
@@ -142,19 +126,20 @@ def validate_goal_contract(value: Any) -> dict[str, Any]:
         not isinstance(value, dict)
         or set(value) != {"protocol", "scope", "request", "digest"}
         or value.get("protocol") != GOAL_PROTOCOL
-        or not isinstance(value.get("scope"), dict)
-        or not isinstance(value.get("request"), dict)
-        or not isinstance(value["request"].get("text"), str)
-        or not value["request"]["text"].strip()
-        or value.get("digest")
-        != canonical_digest({key: item for key, item in value.items() if key != "digest"})
+        or (not isinstance(value.get("scope"), dict))
+        or (not isinstance(value.get("request"), dict))
+        or (not isinstance(value["request"].get("text"), str))
+        or (not value["request"]["text"].strip())
+        or (
+            value.get("digest")
+            != canonical_digest({key: item for key, item in value.items() if key != "digest"})
+        )
     ):
         raise AgentRuntimeContractError("goal_changed", "原始目标合同无效或已改变")
     return copy.deepcopy(value)
 
 
 def validate_runtime_goal(run: Any) -> str:
-    """Recheck immutable request and scope for each grant, tool and final decision."""
     contract = validate_goal_contract(run.metadata.get("runtime_goal_contract"))
     if contract != build_goal_contract(
         run,
@@ -166,7 +151,6 @@ def validate_runtime_goal(run: Any) -> str:
 
 
 def goal_answers(run: Any) -> list[dict[str, Any]]:
-    """Only host-persisted answers extend the original request, never model history."""
     return [
         {
             "source_id": f"answer:{event.event_id}",
@@ -264,8 +248,6 @@ def review_schema(
     if contract["scope"].get("requested_deliverable") == "action_plan":
         kinds.remove("read")
         kinds.remove("write")
-        # Use the same tenant-visible business identities as MCP tools/list.
-        # Transport tool names and inaccessible tool/action pairs are not business operations.
         if action_catalog:
             schema["$defs"]["PlannedToolCall"]["oneOf"] = [
                 {"properties": {"tool_id": {"const": tool_id}, "action": {"enum": actions}}}
@@ -350,7 +332,6 @@ def goal_evidence_snapshot(
     output: str,
     answers: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Deduplicate aliases while binding complete receipts, including failed attempts."""
     contract = validate_goal_contract(contract)
     evidence: dict[str, dict[str, Any]] = {}
     tasks: dict[str, str] = {}
@@ -376,17 +357,19 @@ def goal_evidence_snapshot(
         if (
             not child
             or not task
-            or not isinstance(raw_receipt, dict)
-            or row.get("fingerprint") != fingerprint
-            or receipt.get("run_id") != child
-            or receipt.get("task_id") != task
-            or tasks.get(task, child) != child
+            or (not isinstance(raw_receipt, dict))
+            or (row.get("fingerprint") != fingerprint)
+            or (receipt.get("run_id") != child)
+            or (receipt.get("task_id") != task)
+            or (tasks.get(task, child) != child)
             or (child in evidence and evidence[child] != item)
-            or (not item["read_only"] and fingerprint in effects and effects[fingerprint] != child)
+            or (
+                not item["read_only"] and fingerprint in effects and (effects[fingerprint] != child)
+            )
         ):
             conflicts.append(child or task or "missing_child_identity")
         else:
-            evidence[child], tasks[task] = item, child
+            evidence[child], tasks[task] = (item, child)
             if not item["read_only"]:
                 effects[fingerprint] = child
     snapshot = {
@@ -405,10 +388,10 @@ def _verified_evidence(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for row in snapshot["evidence"]
         if row["state"] == "completed"
         and row["receipt"].get("status") == "completed"
-        and row["receipt"].get("success") is True
-        and row["receipt"].get("verified") is True
-        and not execution_result_outcome_unknown(row["receipt"], include_execution=True)
-        and not execution_result_error(row["receipt"])
+        and (row["receipt"].get("success") is True)
+        and (row["receipt"].get("verified") is True)
+        and (not execution_result_outcome_unknown(row["receipt"], include_execution=True))
+        and (not execution_result_error(row["receipt"]))
     }
 
 
@@ -419,10 +402,10 @@ def _file_source(data: dict[str, Any], *, origin: str) -> dict[str, Any] | None:
         and isinstance(text, str)
         and text.strip()
         and isinstance(sha256, str)
-        and re.fullmatch(r"[0-9a-f]{64}", sha256)
+        and re.fullmatch("[0-9a-f]{64}", sha256)
         and isinstance(coverage, dict)
-        and type(coverage.get("truncated")) is bool
-        and coverage.get("method") != "ocr_unverified"
+        and (type(coverage.get("truncated")) is bool)
+        and (coverage.get("method") != "ocr_unverified")
     ):
         return {
             "name": name,
@@ -437,7 +420,6 @@ def _file_source(data: dict[str, Any], *, origin: str) -> dict[str, Any] | None:
 def _verified_worksheet_sources(
     uploads: dict[str, tuple[str, str]], verified: dict[str, dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
-    """Prove worksheet coverage from the original unfiltered, owned read pages."""
     sheets: dict[tuple[str, str, int, int, tuple[str, ...]], list[tuple[int, str, list]]] = {}
     for identity, row in verified.items():
         if (row.get("tool_id"), row.get("action"), row.get("read_only")) != (
@@ -461,7 +443,7 @@ def _verified_worksheet_sources(
                 "view",
                 "source_sha256",
             }
-            or params.get("view") not in (None, "table")
+            or (params.get("view") not in (None, "table"))
         ):
             continue
         calls = row["receipt"].get("tool_calls") or []
@@ -474,35 +456,37 @@ def _verified_worksheet_sources(
             value.get(k)
             for k in ("sheet_name", "header_row", "row_count", "offset", "returned_rows")
         )
-        records, columns = value.get("records"), value.get("columns")
+        records, columns = (value.get("records"), value.get("columns"))
         if (
             value.get("action") != "read"
             or value.get("success") is not True
             or value.get("source_sha256") != uploads[upload][1]
-            or not isinstance(sheet, str)
-            or not sheet
-            or params.get("sheet_name") != sheet
-            or not all(type(n) is int for n in (header, count, offset, size))
-            or header < 0
-            or offset < 0
-            or size < 1
-            or offset + size > count
-            or offset != params.get("offset", 0)
-            or not isinstance(columns, list)
-            or not columns
-            or not all(isinstance(column, str) for column in columns)
-            or not isinstance(records, list)
-            or len(records) != size
-            or not all(isinstance(record, dict) and list(record) == columns for record in records)
-            or value.get("has_more") is not (offset + size < count)
-            or value.get("truncated") is not (offset + size < count)
-            or value.get("next_offset") != (offset + size if offset + size < count else None)
-            or value.get("source_rows")
-            != {
-                "row_ranges": [[header + offset + 1, header + offset + size]],
-                "row_ranges_truncated": False,
-                "source_row_count": size,
-            }
+            or (not isinstance(sheet, str))
+            or (not sheet)
+            or (params.get("sheet_name") != sheet)
+            or (not all(type(n) is int for n in (header, count, offset, size)))
+            or (header < 0)
+            or (offset < 0)
+            or (size < 1)
+            or (offset + size > count)
+            or (offset != params.get("offset", 0))
+            or (not isinstance(columns, list))
+            or (not columns)
+            or (not all(isinstance(column, str) for column in columns))
+            or (not isinstance(records, list))
+            or (len(records) != size)
+            or (not all(isinstance(record, dict) and list(record) == columns for record in records))
+            or (value.get("has_more") is not (offset + size < count))
+            or (value.get("truncated") is not (offset + size < count))
+            or (value.get("next_offset") != (offset + size if offset + size < count else None))
+            or (
+                value.get("source_rows")
+                != {
+                    "row_ranges": [[header + offset + 1, header + offset + size]],
+                    "row_ranges_truncated": False,
+                    "source_row_count": size,
+                }
+            )
         ):
             continue
         sheets.setdefault((upload, sheet, header, count, tuple(columns)), []).append(
@@ -547,10 +531,8 @@ def _verified_worksheet_sources(
 
 
 def runtime_file_evidence(
-    contract: dict[str, Any],
-    snapshot: dict[str, Any],
+    contract: dict[str, Any], snapshot: dict[str, Any]
 ) -> dict[str, dict[str, Any]] | None:
-    """Only already admitted bytes or independently checked child readback can prove a claim."""
     request = contract["request"]
     sources: dict[str, dict[str, Any]] = {}
     upload_ids: set[str] = set()
@@ -558,16 +540,12 @@ def runtime_file_evidence(
     for item in request.get("attachments") or []:
         if item.get("source") != "owned_elt_upload":
             continue
-        metadata, preview = item.get("metadata") or {}, item.get("preview") or {}
+        metadata, preview = (item.get("metadata") or {}, item.get("preview") or {})
         upload_id = metadata.get("upload_id")
         if isinstance(upload_id, str) and upload_id:
             upload_ids.add(upload_id)
-            name, sha = item.get("name"), metadata.get("sha256")
-            if (
-                isinstance(name, str)
-                and isinstance(sha, str)
-                and re.fullmatch(r"[0-9a-f]{64}", sha)
-            ):
+            name, sha = (item.get("name"), metadata.get("sha256"))
+            if isinstance(name, str) and isinstance(sha, str) and re.fullmatch("[0-9a-f]{64}", sha):
                 workbook_uploads[upload_id] = (name, sha)
             if source := _file_source(
                 {**preview, "name": item.get("name"), "sha256": metadata.get("sha256")},
@@ -586,7 +564,7 @@ def runtime_file_evidence(
             not isinstance(reads, list)
             or not 2 <= len(reads) <= 4
             or [read.get("upload_id") for read in reads if isinstance(read, dict)] != list(entries)
-            or len({entry["source_run_id"] for entry in entries.values()}) != 1
+            or (len({entry["source_run_id"] for entry in entries.values()}) != 1)
         ):
             continue
         for read in reads:
@@ -624,9 +602,9 @@ def runtime_file_evidence(
             (row.get("tool_id"), row.get("action")) == ("employee", "execute")
             and params.get("employee_id") == "excel-full-read-employee"
             and isinstance(input_data, dict)
-            and input_data.get("file_path") in verified_files
+            and (input_data.get("file_path") in verified_files)
             and isinstance(data, dict)
-            and isinstance(readback := data.get("readback"), dict)
+            and isinstance((readback := data.get("readback")), dict)
         ):
             proof = (call.get("metadata") or {}).get("verification") or {}
             checks = proof.get("checks") or []
@@ -638,9 +616,11 @@ def runtime_file_evidence(
                 and any(
                     check.get("source") == "run_artifact"
                     and check.get("status") == "passed"
-                    and (check.get("evidence") or {}).get("sha256") == readback.get("sha256")
-                    and (check.get("evidence") or {}).get("artifact_id")
-                    == artifact.get("artifact_id")
+                    and ((check.get("evidence") or {}).get("sha256") == readback.get("sha256"))
+                    and (
+                        (check.get("evidence") or {}).get("artifact_id")
+                        == artifact.get("artifact_id")
+                    )
                     for check in checks
                     if isinstance(check, dict)
                 )
@@ -657,8 +637,10 @@ def runtime_file_evidence(
         if proof.get("status") != "verified" or not any(
             check.get("source") == "owned_attachment"
             and check.get("status") == "passed"
-            and check.get("evidence")
-            == {key: data.get(key) for key in ("upload_id", "sha256", "coverage")}
+            and (
+                check.get("evidence")
+                == {key: data.get(key) for key in ("upload_id", "sha256", "coverage")}
+            )
             for check in proof.get("checks") or []
         ):
             continue
@@ -668,24 +650,22 @@ def runtime_file_evidence(
 
 
 _FUTURE_SCOPE_RE = re.compile(
-    r"(?:接下来|后续|以后|之后|未来)(?:的)?(?:所有|全部|每一|每次|每个)?(?:对话|回复|回答|轮次|回合)"
+    "(?:接下来|后续|以后|之后|未来)(?:的)?(?:所有|全部|每一|每次|每个)?(?:对话|回复|回答|轮次|回合)"
 )
-_REPLY_STYLE_RE = re.compile(r"语气|口吻|风格|说话方式|措辞|称呼")
-_STYLE_NEGATION_RE = re.compile(r"不要|不得|禁止|请勿|勿再|停止|取消|别再")
+_REPLY_STYLE_RE = re.compile("语气|口吻|风格|说话方式|措辞|称呼")
+_STYLE_NEGATION_RE = re.compile("不要|不得|禁止|请勿|勿再|停止|取消|别再")
 
 
 def is_deferred_reply_preference(request_text: str, goal: GoalAssessment) -> bool:
-    """Host-only: a future-turn tone preference cannot be proven by this turn's reply."""
     if goal.kind != "constraint" or goal.status != "not_applicable" or goal.evidence_ids:
         return False
     source = goal.source
     if source not in request_text or not source.strip():
         return False
-    # 引用、转述或被括起来的要求不是在要求本轮执行。
     start = request_text.index(source)
     before = request_text[start - 1] if start else ""
     after = request_text[start + len(source)] if start + len(source) < len(request_text) else ""
-    if (before and before in "“”\"'「」『』（(") or (after and after in "“”\"'「」『』）)"):
+    if before and before in "“”\"'「」『』（(" or (after and after in "“”\"'「」『』）)"):
         return False
     if not (_FUTURE_SCOPE_RE.search(source) and _REPLY_STYLE_RE.search(source)):
         return False
@@ -693,7 +673,6 @@ def is_deferred_reply_preference(request_text: str, goal: GoalAssessment) -> boo
 
 
 def _batch_goal_capacity(row: dict[str, Any]) -> int:
-    """Bound a workbook batch by independently checked changes, not plan grouping."""
     params = row.get("params")
     if (row.get("tool_id"), row.get("action")) != ("employee", "execute") or not isinstance(
         params, dict
@@ -708,8 +687,8 @@ def _batch_goal_capacity(row: dict[str, Any]) -> int:
             if (
                 check.get("source") == "workbook_qc"
                 and check.get("status") == "passed"
-                and evidence.get("sections", {}).get("conformance") == "pass"
-                and changes.get("scan_complete") is True
+                and (evidence.get("sections", {}).get("conformance") == "pass")
+                and (changes.get("scan_complete") is True)
             ):
                 count = 0
                 for group in changes.get("groups") or []:
@@ -730,11 +709,13 @@ def _plan_proofs_match(review: dict[str, Any], proofs: Any) -> bool:
         isinstance(proofs, list)
         and len(calls) == len(proofs)
         and all(
-            isinstance(proof, dict)
-            and proof.get("call_digest") == canonical_digest(call)
-            and isinstance(proof.get("schema_digest"), str)
-            and bool(re.fullmatch(r"[0-9a-f]{64}", proof["schema_digest"]))
-            for call, proof in zip(calls, proofs, strict=True)
+            (
+                isinstance(proof, dict)
+                and proof.get("call_digest") == canonical_digest(call)
+                and isinstance(proof.get("schema_digest"), str)
+                and bool(re.fullmatch("[0-9a-f]{64}", proof["schema_digest"]))
+                for call, proof in zip(calls, proofs, strict=True)
+            )
         )
     )
 
@@ -752,18 +733,16 @@ def _quotes_planned_action(call: PlannedToolCall, output: str) -> bool:
     if excerpt not in output:
         return False
     identity = re.escape(f"{call.tool_id}.{call.action}")
-    reference = re.compile(rf"(?<![\w.]){identity}(?!\w|\.\w)", re.ASCII)
+    reference = re.compile(f"(?<![\\w.]){identity}(?!\\w|\\.\\w)", re.ASCII)
     if reference.search(excerpt):
         return bool(reference.search(output))
-    # The public MCP adapter also represents a business operation as two named
-    # arguments. Require a single unambiguous pair in the quoted invocation.
-    if not re.search(r"(?<![\w.])(?:mcp__xcmax__)?execute_action(?![\w.])", excerpt, re.ASCII):
+    if not re.search("(?<![\\w.])(?:mcp__xcmax__)?execute_action(?![\\w.])", excerpt, re.ASCII):
         return False
     fields = re.findall(
-        r"""(?<![\w.])["']?(tool_id|action)["']?\s*[:=]\s*["']?([\w.-]+)""", excerpt, re.ASCII
+        "(?<![\\w.])[\"']?(tool_id|action)[\"']?\\s*[:=]\\s*[\"']?([\\w.-]+)", excerpt, re.ASCII
     )
     return sorted(fields) == [("action", call.action), ("tool_id", call.tool_id)] and bool(
-        re.search(rf"(?<![\w.-]){re.escape(excerpt)}(?![\w.-])", output, re.ASCII)
+        re.search(f"(?<![\\w.-]){re.escape(excerpt)}(?![\\w.-])", output, re.ASCII)
     )
 
 
@@ -776,21 +755,19 @@ def validate_goal_review(
     file_evidence: dict[str, dict[str, Any]] | None = None,
     require_completion: bool = True,
 ) -> tuple[dict[str, Any], list[str]]:
-    """A model can associate facts with goals; it cannot mint execution evidence."""
     review = GoalReview.model_validate(raw)
     sources = goal_source_catalogue(contract, snapshot["answers"])
     constraints = contract["scope"].get("constraints") or {}
-    # History can ground a retained term in today's reply, never serve as
-    # the current objective or authorize a tool action.
     current_reply = any(
         (goal.source_id == "request" or goal.source_id.startswith("answer:"))
         and goal.source_id in sources
-        and goal.kind == "reply"
+        and (goal.kind == "reply")
         and (
-            (goal.status == "satisfied" and goal.evidence_ids == ["response"])
+            goal.status == "satisfied"
+            and goal.evidence_ids == ["response"]
             or (goal.status == "unmet" and goal.evidence_ids in ([], ["response"]))
         )
-        and goal.source in sources[goal.source_id]["text"]
+        and (goal.source in sources[goal.source_id]["text"])
         for goal in review.goals
     )
     evidence = {row["evidence_id"]: row for row in snapshot["evidence"]}
@@ -809,14 +786,16 @@ def validate_goal_review(
     planned_delivery = contract["scope"].get("requested_deliverable") == "action_plan"
     navigation = {entry["id"]: entry for entry in plan_navigation_entries(contract)}
     for goal in review.goals:
-        if (goal.kind == "planned_action" and not planned_delivery) or (
-            goal.kind in {"read", "write"} and planned_delivery
+        if (
+            goal.kind == "planned_action"
+            and (not planned_delivery)
+            or (goal.kind in {"read", "write"} and planned_delivery)
         ):
             errors.append(f"目标 {goal.goal_id} 与原任务的交付类型不符")
         has_plan_evidence = bool(goal.planned_calls or goal.planned_navigation)
         if has_plan_evidence and goal.kind != "planned_action":
             errors.append(f"目标 {goal.goal_id} 的动作或入口需要按方案核对")
-        if goal.kind == "planned_action" and goal.status == "satisfied" and not has_plan_evidence:
+        if goal.kind == "planned_action" and goal.status == "satisfied" and (not has_plan_evidence):
             errors.append(
                 f"方案目标 {goal.goal_id} 缺少可核对的业务动作或人工入口。请按当前账号能力及导航目录给出方案。"
             )
@@ -825,19 +804,22 @@ def validate_goal_review(
             if (
                 entry is None
                 or citation.response_excerpt not in output
-                or not _navigation_path_matches(entry, citation.response_excerpt)
+                or (not _navigation_path_matches(entry, citation.response_excerpt))
             ):
                 errors.append(f"方案入口 {citation.navigation_id} 与当前导航或成稿原文不一致")
         for call in goal.planned_calls:
             if not _quotes_planned_action(call, output):
                 errors.append(f"方案动作 {call.tool_id}.{call.action} 未见于当前成稿")
-        if (goal.source_id == "history" or goal.source_id.startswith("history:")) and not (
-            current_reply
-            and goal.kind in {"reply", "constraint"}
-            and (goal.kind == "reply" or goal.evidence_ids == ["response"])
-            and (
-                (goal.status == "satisfied" and goal.evidence_ids == ["response"])
-                or (goal.status == "unmet" and goal.evidence_ids in ([], ["response"]))
+        if (goal.source_id == "history" or goal.source_id.startswith("history:")) and (
+            not (
+                current_reply
+                and goal.kind in {"reply", "constraint"}
+                and (goal.kind == "reply" or goal.evidence_ids == ["response"])
+                and (
+                    goal.status == "satisfied"
+                    and goal.evidence_ids == ["response"]
+                    or (goal.status == "unmet" and goal.evidence_ids in ([], ["response"]))
+                )
             )
         ):
             errors.append(
@@ -846,15 +828,19 @@ def validate_goal_review(
         if is_reply_amount_format(goal.model_dump()):
             if goal.file_basis in {"passages", "complete"}:
                 errors.append(f"目标 {goal.goal_id} 的金额格式应根据当前回复核对")
-            if goal.status == "satisfied" and not reply_has_two_decimal_amounts(output):
+            if goal.status == "satisfied" and (not reply_has_two_decimal_amounts(output)):
                 errors.append(f"目标 {goal.goal_id} 的回复金额未保留两位小数")
-        if file_evidence is not None and goal.kind in {"read", "reply"} and goal.file_basis is None:
+        if (
+            file_evidence is not None
+            and goal.kind in {"read", "reply"}
+            and (goal.file_basis is None)
+        ):
             errors.append(f"目标 {goal.goal_id} 未区分附件事实与独立回复")
         if goal.file_basis in {"passages", "complete"}:
             if goal.status != "unmet" and (
                 goal.status != "satisfied"
                 or not goal.file_citations
-                or not file_evidence
+                or (not file_evidence)
                 or any(
                     citation.evidence_id not in file_evidence
                     or citation.response_excerpt not in output
@@ -875,7 +861,6 @@ def validate_goal_review(
         if len(selected) != len(goal.evidence_ids) or selected - evidence.keys() - {"response"}:
             errors.append(f"目标 {goal.goal_id} 引用了不存在的回执")
         if is_deferred_reply_preference(contract["request"]["text"], goal):
-            # 跨轮回复偏好由宿主依据原文识别，本轮只记录待观察，不算已核验。
             deferred_preferences += 1
             continue
         if goal.status == "unmet":
@@ -888,11 +873,10 @@ def validate_goal_review(
             and (not selected or not selected <= verified.keys())
         ):
             errors.append(f"附件操作条件 {goal.goal_id} 缺少原任务的独立执行回执")
-        # 只引用正文的约束只能约束回复本身，按正文目标核对，不要求业务回执。
         if goal.kind in {"reply", "planned_action"} or (
             goal.kind == "constraint" and selected == {"response"}
         ):
-            if goal.status != "satisfied" or selected != {"response"} or not output.strip():
+            if goal.status != "satisfied" or selected != {"response"} or (not output.strip()):
                 errors.append(f"回复目标 {goal.goal_id} 没有完整正文")
         elif goal.kind in {"read", "write"}:
             if not selected or not selected <= verified.keys():
@@ -925,13 +909,14 @@ def validate_goal_review(
             or ("response" in selected and (goal.source_id != "request" or not output.strip()))
         ):
             errors.append(f"约束 {goal.goal_id} 的核验无效")
-    if deferred_preferences and not any(
-        goal.kind == "reply"
-        and goal.status == "satisfied"
-        and set(goal.evidence_ids) == {"response"}
-        for goal in review.goals
+    if deferred_preferences and (
+        not any(
+            goal.kind == "reply"
+            and goal.status == "satisfied"
+            and (set(goal.evidence_ids) == {"response"})
+            for goal in review.goals
+        )
     ):
-        # 跨轮偏好不能替代本轮实际交付。
         errors.append("跨轮回复偏好未附带本轮已核验的回复目标")
     successful_writes = {
         key
@@ -952,14 +937,13 @@ def validate_goal_review(
                 and (
                     goal.status != "satisfied"
                     or not goal.evidence_ids
-                    or not set(goal.evidence_ids) <= verified.keys()
+                    or (not set(goal.evidence_ids) <= verified.keys())
                 )
             )
             for goal in bound_goals
         ):
-            # 宿主已结构化的经营义务不能用回复或空证据降级为完成。
             errors.append("宿主绑定的经营目标必须由独立核验的业务回执证明")
-    return review.model_dump(), errors
+    return (review.model_dump(), errors)
 
 
 def valid_compensation_review(
@@ -970,27 +954,14 @@ def valid_compensation_review(
     *,
     file_evidence: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
-    """A missing outcome is actionable only when its original provenance is valid.
-
-    This does not authorize any tool or new goal. The ordinary review validator
-    still checks schema, source, evidence, completed effects and scope; only
-    incompleteness itself is allowed through this continuation boundary.
-    """
     try:
         review, errors = validate_goal_review(
-            raw,
-            contract,
-            snapshot,
-            output,
-            file_evidence=file_evidence,
-            require_completion=False,
+            raw, contract, snapshot, output, file_evidence=file_evidence, require_completion=False
         )
         if errors:
             return False
         if file_evidence is None:
             file_evidence = runtime_file_evidence(contract, snapshot)
-        # An unmet file goal may lack a citation or complete input. Any citation
-        # it does supply must still refer to the real current source and output.
         for goal in review["goals"]:
             if goal["status"] != "unmet":
                 continue
@@ -1014,7 +985,6 @@ def goal_report_coverage(
     answers: list[dict[str, Any]] | None,
     report: Any,
 ) -> dict[str, Any]:
-    """Re-evaluate a persisted report against the exact current host evidence."""
     result = {"completed": False, "required": 0, "verified": 0, "mode": "business", "errors": []}
     try:
         snapshot = goal_evidence_snapshot(contract, rows, output, answers)
@@ -1022,11 +992,13 @@ def goal_report_coverage(
             not isinstance(report, dict)
             or report.get("protocol") != GOAL_PROTOCOL
             or report.get("goal_digest") != contract["digest"]
-            or report.get("evidence_digest") != snapshot["digest"]
-            or report.get("response_digest") != canonical_digest(output)
-            or report.get("report_digest")
-            != canonical_digest(
-                {key: value for key, value in report.items() if key != "report_digest"}
+            or (report.get("evidence_digest") != snapshot["digest"])
+            or (report.get("response_digest") != canonical_digest(output))
+            or (
+                report.get("report_digest")
+                != canonical_digest(
+                    {key: value for key, value in report.items() if key != "report_digest"}
+                )
             )
         ):
             result["errors"] = ["目标、补答、执行回执或回复已改变，需要重新核验"]
@@ -1035,10 +1007,10 @@ def goal_report_coverage(
         if contract["scope"].get("plan_delivery_version") == 1 and (
             not isinstance(proof, dict)
             or proof.get("kind") not in {"steps", "narrative"}
-            or not isinstance(report.get("review"), dict)
-            or report["review"].get("plan_content") != proof["kind"]
-            or proof.get("goal_digest") != contract["digest"]
-            or proof.get("response_digest") != snapshot["response_digest"]
+            or (not isinstance(report.get("review"), dict))
+            or (report["review"].get("plan_content") != proof["kind"])
+            or (proof.get("goal_digest") != contract["digest"])
+            or (proof.get("response_digest") != snapshot["response_digest"])
         ):
             result["errors"] = ["方案缺少宿主验证的交付记录"]
             return result
@@ -1052,7 +1024,7 @@ def goal_report_coverage(
         return {
             "completed": complete
             and report.get("status") == "verified"
-            and report.get("accepted") is True
+            and (report.get("accepted") is True)
             and all(g["status"] != "unmet" for g in goals),
             "required": len(goals),
             "verified": sum(

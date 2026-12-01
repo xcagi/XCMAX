@@ -1,9 +1,3 @@
-"""Qualify the existing account or deployment model route for the fixed runtime.
-
-The platform remains the model/credential source. Only public route identity and
-local qualification evidence are durable; account and route tokens stay in memory.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -40,7 +34,6 @@ from app.infrastructure.xiaox.transport import _write_private
 from app.utils.path_io.path_utils import get_desktop_state_dir
 
 _ROUTE_READ_ATTEMPTS = 3
-
 _QUALIFICATION_ERRORS = {
     "runtime_qualification_required": "当前路由的运行验收尚未完成。",
     "runtime_qualification_failed": "当前模型尚未通过独立运行验收。",
@@ -97,25 +90,18 @@ def _qualification_failure(result: dict, *, retry_hint: str | None = None) -> Ru
         ""
         if code
         in {"runtime_qualification_receipt_pending", "runtime_qualification_receipt_unknown"}
-        else (
-            retry_hint
-            or "修复后可在模型设置中重新运行验收，或使用 xcagi-brain --timeout 600 runtime-check --retry。"
-        )
+        else retry_hint
+        or "修复后可在模型设置中重新运行验收，或使用 xcagi-brain --timeout 600 runtime-check --retry。"
     )
-    return RuntimeSetupError(
-        code,
-        _QUALIFICATION_ERRORS[code] + hint,
-        checks=checks,
-    )
+    return RuntimeSetupError(code, _QUALIFICATION_ERRORS[code] + hint, checks=checks)
 
 
 def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
-    """Refresh an unresolved setup attempt only through its original receipt key."""
     key = previous.get("pending_request_id")
     if (
         route.gateway_kind != "market"
         or not isinstance(key, str)
-        or not re.fullmatch(r"[a-f0-9]{32}", key)
+        or (not re.fullmatch("[a-f0-9]{32}", key))
     ):
         return previous
     url = httpx.URL(route.base_url)
@@ -135,7 +121,6 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
         return pending
     if not isinstance(payload, dict) or payload.get("client_request_id") != key:
         return pending
-    # A status label alone (including a legacy age-derived failure) is not a receipt.
     if payload.get("state") != "completed":
         return pending
     rejection = payload.get("rejection")
@@ -144,15 +129,17 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
             "CODEX_UPSTREAM_QUOTA_EXHAUSTED",
             "CODEX_UPSTREAM_CONTEXT_LIMIT",
         ) or any(
-            rejection.get(field) != value
-            for field, value in {
-                "provider": route.provider_id,
-                "model": route.model.removeprefix(route.provider_id + "/"),
-                "response_model": route.response_model,
-                "config_revision": route.config_revision,
-                "key_source": route.key_source,
-                "billing_status": "byok" if route.key_source == "user_override" else "released",
-            }.items()
+            (
+                rejection.get(field) != value
+                for field, value in {
+                    "provider": route.provider_id,
+                    "model": route.model.removeprefix(route.provider_id + "/"),
+                    "response_model": route.response_model,
+                    "config_revision": route.config_revision,
+                    "key_source": route.key_source,
+                    "billing_status": "byok" if route.key_source == "user_override" else "released",
+                }.items()
+            )
         ):
             return pending
     else:
@@ -164,7 +151,7 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
             not isinstance(terminal, dict)
             or terminal.get("status") not in ("completed", "failed", "incomplete")
             or terminal.get("model") != route.response_model
-            or response_usage(terminal) is None
+            or (response_usage(terminal) is None)
         ):
             return pending
         try:
@@ -182,7 +169,6 @@ def _check_qualification_receipt(route: ModelRoute, previous: dict) -> dict:
 
 
 def _account_connection(owner: str) -> Connection:
-    """Use a real login scope, never the conversation ID or an unscoped token."""
     from app.domain.context.current_request import get_current_request
     from app.domain.shared_services.conversation.modstore_adapter import (
         ModstorePlatformAdapter,
@@ -201,8 +187,6 @@ def _account_connection(owner: str) -> Connection:
             )
         client = create_modstore_openai_client_from_request(request)
     else:
-        # A scoped client alone does not prove which local owner owns its token.
-        # Background workers refresh credentials only through the verified owner.
         from app.fastapi_routes.market_account import latest_session_market_token
 
         token = latest_session_market_token(user_id=int(owner))
@@ -231,20 +215,19 @@ def _model_route(prepared: PreparedChatRoute) -> ModelRoute:
     capacities = snapshot.get("model_capabilities") or {}
     if (
         not isinstance(runtime, dict)
-        # 平台模型快照仍可能下发历史 schema 标识，两者都表示同一 Responses 路由。
         or runtime.get("schema") not in {"xcmax.xiaox-route.v1", "xcmax.codex-route.v1"}
         or runtime.get("codex_version") != CODEX_VERSION
-        or runtime.get("gateway_kind") != "market"
-        or runtime.get("failover_policy") != "disabled"
+        or (runtime.get("gateway_kind") != "market")
+        or (runtime.get("failover_policy") != "disabled")
         or any(
             key not in runtime
             for key in ("upstream_vendor", "response_model", "max_model_calls", "max_request_bytes")
         )
-        or not isinstance(snapshot.get("route_token"), str)
-        or not snapshot["route_token"]
-        or not snapshot.get("config_revision")
-        or snapshot.get("key_source") not in {"platform", "user_override"}
-        or not isinstance(capacities, dict)
+        or (not isinstance(snapshot.get("route_token"), str))
+        or (not snapshot["route_token"])
+        or (not snapshot.get("config_revision"))
+        or (snapshot.get("key_source") not in {"platform", "user_override"})
+        or (not isinstance(capacities, dict))
         or any(
             type(capacities.get(key)) is not int for key in ("context_window", "max_output_tokens")
         )
@@ -256,8 +239,6 @@ def _model_route(prepared: PreparedChatRoute) -> ModelRoute:
     if "request_timeout_seconds" in runtime:
         request_timeout_seconds = runtime["request_timeout_seconds"]
     else:
-        # Legacy snapshots do not advertise a ceiling. Use the existing host
-        # request budget until the platform publishes its signed limit.
         from app.infrastructure.xiaox.model_gateway import model_request_timeout_seconds
 
         request_timeout_seconds = model_request_timeout_seconds()
@@ -293,8 +274,8 @@ def _private_directory(path: Path) -> Path:
             raise RuntimeSetupError(
                 "runtime_storage_invalid", "运行状态目录不是独立私有目录，请检查本机数据目录。"
             )
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path.chmod(0o700)
+        path.mkdir(mode=448, parents=True, exist_ok=True)
+        path.chmod(448)
     except OSError as exc:
         raise RuntimeSetupError(
             "runtime_storage_invalid", "运行状态目录无法写入，请检查本机数据目录权限。"
@@ -310,7 +291,6 @@ def _qualified_settings(
     retry: bool = False,
     retry_hint: str | None = None,
 ) -> tuple[RuntimeSettings, bool]:
-    """One bounded attempt per exact owner/route, serialized with existing filelock."""
     from app.infrastructure.xiaox.qualification import qualify_runtime
 
     qualification = settings.qualification_file
@@ -323,18 +303,18 @@ def _qualified_settings(
             raise RuntimeSetupError(
                 "runtime_storage_invalid", "运行验收目录无效，请检查本机数据目录。"
             )
-        with FileLock(lock, timeout=0, mode=0o600):
+        with FileLock(lock, timeout=0, mode=384):
             upgrade = False
             try:
                 settings.require_qualified()
-                return settings, False
+                return (settings, False)
             except QualificationUpgradeRequired:
                 upgrade = True
             except RuntimePolicyError:
-                pass  # Only the real runner may produce the missing qualification.
+                pass
             previous = _read_setup_attempt(attempt, qualification)
-            if previous.get("pending_request_id") and not _attempt_binding_changed(
-                previous, settings
+            if previous.get("pending_request_id") and (
+                not _attempt_binding_changed(previous, settings)
             ):
                 current = _check_qualification_receipt(route, previous)
                 if current != previous:
@@ -342,17 +322,18 @@ def _qualified_settings(
                 raise _qualification_failure(current, retry_hint=retry_hint)
             if (
                 previous
-                and not retry
-                and previous.get("model_attempted") is not False
-                and not _attempt_binding_changed(previous, settings)
-                and not (
-                    upgrade
-                    and previous.get("state") == "passed"
-                    and previous.get("route_identity") == route.identity
+                and (not retry)
+                and (previous.get("model_attempted") is not False)
+                and (not _attempt_binding_changed(previous, settings))
+                and (
+                    not (
+                        upgrade
+                        and previous.get("state") == "passed"
+                        and (previous.get("route_identity") == route.identity)
+                    )
                 )
             ):
                 raise _qualification_failure(previous, retry_hint=retry_hint)
-            # Write before any model call, including process interruption or crash.
             binding = {
                 "route_identity": route.identity,
                 "host_identity": qualification_host_identity(),
@@ -390,7 +371,7 @@ def _qualified_settings(
             )
             if result.get("ok") is not True:
                 raise failure
-            return settings, True
+            return (settings, True)
     except Timeout as exc:
         raise RuntimeSetupError(
             "runtime_qualification_in_progress", "当前模型正在完成运行验收，请稍后继续。"
@@ -402,14 +383,13 @@ def _qualified_settings(
 
 
 def _deployment_runtime_settings(*, retry: bool = False) -> RuntimeSettings:
-    """Local operator entry only; never resolves an account or starts a business task."""
     try:
         settings = runtime_settings()
     except RuntimePolicyError as exc:
         raise RuntimeSetupError(
             "runtime_configuration_required", "部署运行目录或模型配置无效，请核对本机配置。"
         ) from exc
-    route, root, destination = settings.route, settings.runtime_root, settings.qualification_file
+    route, root, destination = (settings.route, settings.runtime_root, settings.qualification_file)
     if route is None or root is None or destination is None:
         raise RuntimeSetupError(
             "runtime_configuration_required",
@@ -418,38 +398,34 @@ def _deployment_runtime_settings(*, retry: bool = False) -> RuntimeSettings:
     if (
         not root.is_absolute()
         or root.parent == root
-        or not destination.is_absolute()
-        or not destination.is_relative_to(root)
-        or not destination.relative_to(root).parts
-        or ".." in destination.relative_to(root).parts
-        or destination.exists()
-        and not destination.is_file()
+        or (not destination.is_absolute())
+        or (not destination.is_relative_to(root))
+        or (not destination.relative_to(root).parts)
+        or (".." in destination.relative_to(root).parts)
+        or (destination.exists() and (not destination.is_file()))
         or any(
-            path.is_symlink() or (path != destination and path.exists() and not path.is_dir())
+            path.is_symlink() or (path != destination and path.exists() and (not path.is_dir()))
             for path in (root, destination, *destination.parents)
             if path.is_relative_to(root)
         )
-        or not destination.resolve().is_relative_to(root.resolve())
+        or (not destination.resolve().is_relative_to(root.resolve()))
     ):
         raise RuntimeSetupError(
             "runtime_storage_invalid",
             "部署资格文件必须位于私有运行目录内，且不能通过符号链接访问。",
         )
     _validate_storage(settings)
-    # Validate credentials and paths before any lock/attempt creation. Existing
-    # deployment roots are verified, never chmod'ed (they may be shared /tmp).
     route.token()
-    root, destination = root.resolve(), destination.resolve()
+    root, destination = (root.resolve(), destination.resolve())
     if root.exists() and (
         not root.is_dir()
-        or os.name == "posix"
-        and (root.stat().st_uid != os.geteuid() or root.stat().st_mode & 0o077)
+        or (os.name == "posix" and (root.stat().st_uid != os.geteuid() or root.stat().st_mode & 63))
     ):
         raise RuntimeSetupError(
             "runtime_storage_invalid", "部署运行目录必须由当前用户拥有且仅该用户可访问。"
         )
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.mkdir(mode=448, parents=True, exist_ok=True)
+    destination.parent.mkdir(mode=448, parents=True, exist_ok=True)
     settings = replace(settings, runtime_root=root, qualification_file=destination)
     _qualified_settings(
         settings,
@@ -488,9 +464,6 @@ def get_deployment_runtime_settings(*, retry: bool = False) -> RuntimeSettings:
 
 
 def _prepared_route(connection: Connection, selected: tuple[str, str] | None) -> PreparedChatRoute:
-    # The route read is a plain GET with no model usage, so a connection-level
-    # failure means nothing was sent or spent; retry a transient DNS/proxy miss
-    # instead of failing the whole turn once.
     for attempt in range(_ROUTE_READ_ATTEMPTS):
         try:
             snapshot = resolve_account_route(
@@ -514,21 +487,19 @@ def _prepared_route(connection: Connection, selected: tuple[str, str] | None) ->
                     "runtime_platform_unavailable", "平台模型配置暂时无法读取，请检查网络后重试。"
                 ) from exc
             time.sleep(0.4 * (attempt + 1))
-    resolved = snapshot["provider"], snapshot["model"]
+    resolved = (snapshot["provider"], snapshot["model"])
     if selected is not None and resolved != selected:
         raise RuntimeSetupError("runtime_changed", "平台未返回所选模型的精确路由。")
     return PreparedChatRoute(connection, resolved, snapshot)
 
 
 def validate_account_model_choice(owner: str, selected: tuple[str, str]) -> str:
-    """Validate signed route metadata and return the credential class without model usage."""
     connection = _account_connection(owner)
     validate_demo_destination(connection)
     return _model_route(_prepared_route(connection, selected)).key_source
 
 
 def _turn_timeout_seconds() -> int:
-    """单轮预算；默认 540 秒，保留对话总预算的收尾时间。"""
     raw = os.environ.get("XCAGI_RUNTIME_TURN_TIMEOUT_SEC", "540").strip()
     try:
         value = int(float(raw))
@@ -543,24 +514,23 @@ def _account_runtime_inputs(
     *,
     selected_candidate: tuple[str, str] | None = None,
 ) -> tuple[RuntimeSettings, str, PreparedChatRoute]:
-    """Resolve the authoritative account route without writing local state."""
     connection = _account_connection(owner)
     validate_demo_destination(connection)
     preference = None if previous or selected_candidate else enterprise_model_for_actor(owner)
     selected = selected_candidate
     if previous:
-        provider, model = previous.get("provider_id"), previous.get("model")
+        provider, model = (previous.get("provider_id"), previous.get("model"))
         if (
             previous.get("gateway_kind") != "market"
             or not isinstance(provider, str)
-            or not isinstance(model, str)
+            or (not isinstance(model, str))
         ):
             raise RuntimeSetupError(
                 "runtime_changed", "原任务的模型路由不能改变，请恢复原部署配置。"
             )
-        selected = provider, model.removeprefix(provider + "/")
+        selected = (provider, model.removeprefix(provider + "/"))
     elif preference:
-        selected = preference[0], preference[1]
+        selected = (preference[0], preference[1])
     prepared = _prepared_route(connection, selected)
     route = _model_route(prepared)
     if preference and route.key_source != preference[2]:
@@ -571,7 +541,7 @@ def _account_runtime_inputs(
         raise RuntimeSetupError(
             "runtime_changed", "原任务的模型配置已变化，请恢复原路由后继续；任务和回执已保留。"
         )
-    scope = hashlib.sha256((connection.platform_url + "\0" + owner).encode()).hexdigest()
+    scope = hashlib.sha256((connection.platform_url + "\x00" + owner).encode()).hexdigest()
     try:
         host = qualification_host_identity()
     except RuntimePolicyError as exc:
@@ -581,13 +551,10 @@ def _account_runtime_inputs(
     host_key = hashlib.sha256(json.dumps(host, sort_keys=True).encode()).hexdigest()
     try:
         state = Path(get_desktop_state_dir(create=False)).expanduser().resolve()
-        # Keep the legacy on-disk namespace for new and upgraded accounts.
-        # Existing Xiaox-only state must also remain in place: moving it would
-        # invalidate absolute evidence references and risk duplicate paid calls.
         legacy, renamed = (state / name / scope for name in ("codex-runtime", "xiaox-runtime"))
         for candidate in (legacy, renamed):
             for directory in (candidate.parent, candidate):
-                if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+                if directory.is_symlink() or (directory.exists() and (not directory.is_dir())):
                     raise RuntimeSetupError(
                         "runtime_storage_invalid", "运行状态目录无效，请检查本机数据目录。"
                     )
@@ -608,7 +575,7 @@ def _account_runtime_inputs(
         qualification_file=evidence_root / "qualification.json",
         turn_timeout_seconds=_turn_timeout_seconds(),
     )
-    return settings, scope, prepared
+    return (settings, scope, prepared)
 
 
 def _account_task_routes(
@@ -617,7 +584,6 @@ def _account_task_routes(
     prepared: PreparedChatRoute,
     previous: dict[str, Any] | None,
 ) -> RuntimeSettings:
-    """Freeze exact same-account candidates before business execution."""
     route = settings.route
     assert route is not None and settings.qualification_file is not None
     if route.key_source != "platform":
@@ -636,7 +602,6 @@ def _account_task_routes(
             candidate.require_qualified()
             fallbacks.append(candidate)
         return replace(settings, authorized_fallbacks=tuple(fallbacks))
-
     discovery = FailoverDiscovery(
         prepared.connection,
         None,
@@ -662,19 +627,19 @@ def _account_task_routes(
         if (
             attempt.get("state") == "failed"
             and attempt.get("route_identity") == route.identity
-            and attempt.get("host_identity") == qualification_host_identity()
-            and attempt.get("error_code")
-            in {
-                "runtime_model_request_conflict",
-                "runtime_model_rate_limited",
-                "runtime_model_gateway_unavailable",
-            }
+            and (attempt.get("host_identity") == qualification_host_identity())
+            and (
+                attempt.get("error_code")
+                in {
+                    "runtime_model_request_conflict",
+                    "runtime_model_rate_limited",
+                    "runtime_model_gateway_unavailable",
+                }
+            )
         ):
             try:
                 settings.require_qualified()
             except RuntimePolicyError:
-                # Only a new, not-yet-bound business task can choose a new primary.
-                # The failed qualification and its billing evidence stay on the original route.
                 selected, *remaining = fallbacks
                 compatible = []
                 for candidate in remaining:
@@ -695,7 +660,6 @@ def get_account_runtime_settings(
     qualify: bool = True,
     task_routing: bool = False,
 ) -> RuntimeSettings:
-    """Called only after the gateway verifies the actor and any existing task owner."""
     settings, scope, prepared = _account_runtime_inputs(owner, previous)
     if task_routing:
         selected = _account_task_routes(owner, settings, prepared, previous)
@@ -714,18 +678,16 @@ def get_account_runtime_settings(
                 )
             selected = replace(selected, route=refreshed)
         settings = selected
-    root, destination, route = settings.runtime_root, settings.qualification_file, settings.route
-    assert root is not None and destination is not None and route is not None
+    root, destination, route = (settings.runtime_root, settings.qualification_file, settings.route)
+    assert root is not None and destination is not None and (route is not None)
     _private_directory(root.parent)
     _validate_storage(settings, create=True)
     if not qualify:
-        return settings  # Staging freezes the route without paid model calls.
+        return settings
     settings, fresh = _qualified_settings(
         settings, owner_scope=scope, evidence=prepared.snapshot["runtime"], retry=retry
     )
     if fresh:
-        # Qualification can consume most of the short-lived route-token TTL.
-        # Refresh the same snapshot before business execution, never the default.
         refreshed = _model_route(_prepared_route(prepared.connection, prepared.route))
         if refreshed.identity != route.identity:
             raise RuntimeSetupError(
@@ -737,7 +699,7 @@ def get_account_runtime_settings(
 
 
 def _read_setup_attempt(path: Path, qualification: Path) -> dict:
-    if not path.exists() and not qualification.exists():
+    if not path.exists() and (not qualification.exists()):
         try:
             with os.scandir(path.parent) as entries:
                 if not any(entry.name.startswith("attempt-") for entry in entries):
@@ -746,32 +708,29 @@ def _read_setup_attempt(path: Path, qualification: Path) -> dict:
             return {}
     try:
         with path.open(encoding="utf-8") as stream:
-            result = json.loads(stream.read(65_537))
+            result = json.loads(stream.read(65537))
         if isinstance(result, dict) and result.get("state") in {"passed", "failed"}:
             return result
     except (OSError, ValueError):
         pass
-    # A missing journal beside prior probe evidence, truncation or a crash cannot
-    # prove that no paid request was sent. A valid current certificate is reused first.
     return {"state": "interrupted", "error_code": "runtime_qualification_interrupted"}
 
 
 def _attempt_binding_changed(attempt: dict, settings: RuntimeSettings) -> bool:
-    # An unidentified/interrupted legacy attempt is never proof that a retry is safe.
-    previous_host, previous_route = attempt.get("host_identity"), attempt.get("route_identity")
+    previous_host, previous_route = (attempt.get("host_identity"), attempt.get("route_identity"))
     return bool(
         isinstance(previous_host, dict)
         and set(previous_host) == {"git_sha", "system", "machine"}
         and isinstance(previous_host.get("git_sha"), str)
-        and re.fullmatch(r"[0-9a-f]{40}", previous_host["git_sha"])
+        and re.fullmatch("[0-9a-f]{40}", previous_host["git_sha"])
         and all(
             isinstance(previous_host.get(key), str) and previous_host[key].strip()
             for key in ("system", "machine")
         )
         and isinstance(previous_route, str)
-        and re.fullmatch(r"[0-9a-f]{64}", previous_route)
-        and attempt.get("state") in {"passed", "failed"}
-        and settings.route is not None
+        and re.fullmatch("[0-9a-f]{64}", previous_route)
+        and (attempt.get("state") in {"passed", "failed"})
+        and (settings.route is not None)
         and (
             previous_route != settings.route.identity
             or previous_host != qualification_host_identity()
@@ -780,7 +739,7 @@ def _attempt_binding_changed(attempt: dict, settings: RuntimeSettings) -> bool:
 
 
 def _validate_storage(settings: RuntimeSettings, *, create: bool = False) -> None:
-    root, destination = settings.runtime_root, settings.qualification_file
+    root, destination = (settings.runtime_root, settings.qualification_file)
     if root is None or not root.is_absolute():
         raise RuntimeSetupError(
             "runtime_configuration_required", "本机运行配置缺少有效的私有状态目录。"
@@ -798,7 +757,7 @@ def _validate_storage(settings: RuntimeSettings, *, create: bool = False) -> Non
         paths.extend(root.joinpath(*relative.parts[:i]) for i in range(1, len(relative.parts) + 1))
     try:
         for path in paths:
-            if path.is_symlink() or (path.exists() and not path.is_dir()):
+            if path.is_symlink() or (path.exists() and (not path.is_dir())):
                 raise RuntimeSetupError(
                     "runtime_storage_invalid", "运行验收目录无效，请检查本机数据目录。"
                 )
@@ -811,7 +770,6 @@ def _validate_storage(settings: RuntimeSettings, *, create: bool = False) -> Non
 
 
 def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
-    """Read original evidence and its lock; never run the model or produce a receipt."""
     _validate_storage(settings)
     if settings.route is not None:
         settings.route.token()
@@ -844,8 +802,8 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
             if _attempt_binding_changed(previous, settings) or (
                 isinstance(exc, QualificationUpgradeRequired)
                 and previous.get("state") == "passed"
-                and settings.route is not None
-                and previous.get("route_identity") == settings.route.identity
+                and (settings.route is not None)
+                and (previous.get("route_identity") == settings.route.identity)
             ):
                 return status
             if previous:
@@ -867,10 +825,8 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
                     error_code=failure.code,
                     message=str(failure),
                     checks=failure.checks,
-                    retry_required=(
-                        previous.get("model_attempted") is not False
-                        and not previous.get("pending_request_id")
-                    ),
+                    retry_required=previous.get("model_attempted") is not False
+                    and (not previous.get("pending_request_id")),
                 )
             return status
         status.update(
@@ -884,7 +840,7 @@ def _runtime_qualification_status(settings: RuntimeSettings) -> dict[str, Any]:
     if not lock.exists():
         return read()
     try:
-        with FileLock(lock, timeout=0, mode=0o600):
+        with FileLock(lock, timeout=0, mode=384):
             return read()
     except Timeout:
         status.update(

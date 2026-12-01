@@ -1,7 +1,3 @@
-"""Verification-only recovery after transport timeouts and process loss.
-
-The original business action and receipt must never be replayed by recovery."""
-
 from __future__ import annotations
 
 import asyncio
@@ -29,7 +25,6 @@ from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 @pytest.fixture
 def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, request):
-    """Commit one real customer, then fail only the independent model review."""
     from sqlalchemy import select
 
     from app.application.agent_orchestrator.approval_consumption_repository import (
@@ -82,8 +77,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
 
         monkeypatch.setattr(xiaox_runtime, "finish_verification", capture_before_finalize)
     monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session",
-        state.actor.factory,
+        "app.application.customer_app_service.get_customers_session", state.actor.factory
     )
     monkeypatch.setattr(
         "app.application.agent_orchestrator.approval_grant._consumption_repository",
@@ -96,8 +90,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
         return original_dispatch(tool, action, params)
 
     monkeypatch.setattr(
-        "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        dispatch,
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
 
     def names():
@@ -105,7 +98,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
             return list(
                 db.scalars(
                     select(PurchaseUnit.unit_name).where(
-                        PurchaseUnit.tenant_id == state.actor.tenant_id,
+                        PurchaseUnit.tenant_id == state.actor.tenant_id
                     )
                 )
             )
@@ -116,9 +109,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
         receipt = state.execute("customers", "create", {"unit_name": name}, "original-write")
         if receipt.get("pending_approval"):
             _approve_and_execute(
-                state.bridge.orchestrator,
-                state.repository.get(receipt["run_id"]),
-                state.actor,
+                state.bridge.orchestrator, state.repository.get(receipt["run_id"]), state.actor
             )
         receipt = state.bridge.invoke(state.token, "task_evidence", {"call_id": "original-write"})
         child = state.repository.get(receipt["run_id"])
@@ -132,10 +123,7 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     monkeypatch.setattr(
         goal_verifier,
         "time",
-        SimpleNamespace(
-            time=time.time,
-            monotonic=lambda: time.monotonic() + clock.offset,
-        ),
+        SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + clock.offset),
     )
 
     def review(prompt):
@@ -156,8 +144,6 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
                     "reason": "The original business purpose still needs explaining.",
                 }
             )
-        # Metering completes in the real gateway, but the local verifier sees
-        # its own deadline elapse before accepting the response. No wall sleep.
         if not after_commit or fault.endswith(("_after_pending", "_after_blocked")):
             clock.offset = 1000.0
         return value
@@ -197,25 +183,24 @@ def pending_business_review(dynamic_chat_runtime, local_tools, monkeypatch, requ
     if not reply_only:
         assert state.original_rows[0]["receipt"]["verified"] is True, state.original_rows[0]
     if not fault.endswith(("_after_verified", "_after_reply")):
-        assert not result["business_completed"] and not result["ok"], result
+        assert not result["business_completed"] and (not result["ok"]), result
     return state
 
 
 def _make_due(state):
     XiaoxBindingStore(state.repository).update(
-        state.parent_id,
-        lambda run, _metadata: run.metadata[JOB_KEY].update(next_attempt_at=0),
+        state.parent_id, lambda run, _metadata: run.metadata[JOB_KEY].update(next_attempt_at=0)
     )
 
 
 def _forbid_execution(monkeypatch):
+
     def forbidden(*_args, **_kwargs):
         pytest.fail("verification recovery must not create/resume an SDK thread or dispatch tools")
 
     monkeypatch.setattr("app.infrastructure.xiaox.XiaoxTransport", forbidden)
     monkeypatch.setattr(
-        "app.application.agent_orchestrator.tool_executor.AgentToolExecutor.execute",
-        forbidden,
+        "app.application.agent_orchestrator.tool_executor.AgentToolExecutor.execute", forbidden
     )
 
 
@@ -304,7 +289,7 @@ def test_settled_context_rejection_requeues_only_original_review(review_task, mo
         record.status = parent.status
         record.payload_json = json.dumps(parent.to_dict())
         row = db.get(AgentTaskExecutionRecord, parent.run_id)
-        row.state, row.last_error_code = "unknown", "needs_verification"
+        row.state, row.last_error_code = ("unknown", "needs_verification")
         if defect == "open_effect":
             book = SessionBook(db)
             body = book.get("agent", row.tenant_id, parent.run_id)
@@ -333,9 +318,7 @@ def test_settled_context_rejection_requeues_only_original_review(review_task, mo
 )
 @pytest.mark.parametrize("offline", [False, True])
 def test_settled_timeout_recovers_only_verification_and_original_business_receipt(
-    pending_business_review,
-    monkeypatch,
-    offline,
+    pending_business_review, monkeypatch, offline
 ):
     state = pending_business_review
     _forbid_execution(monkeypatch)
@@ -371,8 +354,7 @@ def test_settled_timeout_recovers_only_verification_and_original_business_receip
 
 
 def test_concurrent_recovery_scanners_publish_one_original_queue_request(
-    pending_business_review,
-    monkeypatch,
+    pending_business_review, monkeypatch
 ):
     from app.infrastructure.xiaox import queued_runtime
 
@@ -391,7 +373,7 @@ def test_concurrent_recovery_scanners_publish_one_original_queue_request(
 
         def scan():
             return checkpoint.enqueue_pending_goal_verifications(
-                repository=SQLAlchemyAgentRunRepository(session_factory=state.actor.factory),
+                repository=SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
             )
 
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -426,7 +408,7 @@ def test_scanner_cursor_reaches_a_due_review_after_an_incompatible_older_checkpo
 
     stale.store.update(stale.run_id, block)
     stale.store.close(stale.run_id, "goal_verification_timeout", generation=stale.generation)
-    _make_due(state)  # The recoverable row is deliberately later than the incompatible one.
+    _make_due(state)
     _forbid_execution(monkeypatch)
     cursor = {}
     assert (
@@ -458,8 +440,7 @@ def test_scanner_cursor_reaches_a_due_review_after_an_incompatible_older_checkpo
 
 @pytest.mark.parametrize("pending_business_review", ["unknown_transport"], indirect=True)
 def test_unknown_model_charge_does_not_schedule_another_review_or_business_action(
-    pending_business_review,
-    monkeypatch,
+    pending_business_review, monkeypatch
 ):
     state = pending_business_review
     _forbid_execution(monkeypatch)
@@ -474,7 +455,7 @@ def test_unknown_model_charge_does_not_schedule_another_review_or_business_actio
     for _ in range(2):
         assert (
             checkpoint.enqueue_pending_goal_verifications(
-                repository=SQLAlchemyAgentRunRepository(session_factory=state.actor.factory),
+                repository=SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
             )
             == 0
         )
@@ -498,9 +479,7 @@ def test_recovery_queue_rechecks_controls_without_dispatch(
     _make_due(state)
     if control in {"cancel", "pause"}:
         state.repository.request_task_control(
-            state.parent_id,
-            control,
-            requested_by=str(state.actor.user_id),
+            state.parent_id, control, requested_by=str(state.actor.user_id)
         )
     else:
         with state.actor.factory.begin() as db:
@@ -513,7 +492,6 @@ def test_recovery_queue_rechecks_controls_without_dispatch(
 
 
 def _restore_last_pre_crash_commit(state):
-    """Restore the actual SQL snapshot captured before any runtime finalization."""
     import json
     from datetime import UTC, datetime, timedelta
 
@@ -523,8 +501,6 @@ def _restore_last_pre_crash_commit(state):
     original = copy.deepcopy(state.crash_run)
     metadata = original.metadata["xiaox_runtime"]
     job = original.metadata[JOB_KEY]
-    # Move only the owner's clocks back to represent downtime. Frozen business
-    # receipts remain byte-for-byte identical to the actual committed operation.
     elapsed = 3600
     for key in ("active_started_at", "deadline_at", "execution_deadline_at", "expires_at"):
         if metadata.get(key) is not None:
@@ -647,8 +623,6 @@ def test_process_loss_recovery_rolls_back_or_rejects_competing_control_and_claim
 
     @contextmanager
     def compete_before_lock(*, read_only=False):
-        # The original receipt refresh has completed. Inject a real competing
-        # command/claim before the recovery transaction acquires either fence.
         if fault == "cancel":
             state.repository.request_task_control(
                 state.parent_id, "cancel", requested_by=str(state.actor.user_id)
@@ -743,8 +717,6 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
     from app.application.agent_orchestrator import stale_run_reconciler
 
     state = pending_business_review
-    # The same last pre-crash write is replayed with the already-consumed recovery
-    # count. No goal, response, ledger receipt or billing row is changed.
     if exhausted == "attempts":
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     else:
@@ -754,8 +726,6 @@ def test_process_loss_exhaustion_is_terminal_without_dispatching_another_review(
         runtime["task_time_unbounded"] = False
         limit = runtime["runtime_config"]["max_active_seconds"]
         stopped = time.time()
-        # Persist the exhausted interval, not only its derived scalar, in the
-        # pre-crash snapshot that the original recovery path will reopen.
         record_runtime_time(runtime, stopped - limit, stopped)
         assert runtime["active_seconds"] >= limit
     _restore_last_pre_crash_commit(state)
@@ -800,8 +770,6 @@ def test_crash_recovery_never_clears_a_child_effect_from_parent_verified_flags_a
             child.tool_calls[0].output["success"] = False
         else:
             child.metadata["runtime_context"]["parent_run_id"] = "another-original-parent"
-        # Ordinary saves reject changed verified receipts and parent identity.
-        # Inject storage corruption to exercise the original recovery reader.
         with state.actor.factory.begin() as db:
             db.get(AgentRunRecord, child.run_id).payload_json = json.dumps(
                 child.to_dict(), ensure_ascii=False
@@ -852,8 +820,6 @@ def test_committed_review_recovers_after_process_loss_before_runtime_finalizatio
     state = pending_business_review
     original_state = state.crash_run.metadata[JOB_KEY]["state"]
     if original_state == "verified":
-        # An already verified third attempt must only publish its committed
-        # verdict, never require a forbidden fourth attempt to acknowledge it.
         state.crash_run.metadata[JOB_KEY]["attempts"] = 3
     original = _restore_last_pre_crash_commit(state)
     _forbid_execution(monkeypatch)

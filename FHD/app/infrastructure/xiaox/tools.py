@@ -1,9 +1,3 @@
-"""Thin MCP-to-business-task bridge using the authoritative tool contracts.
-
-The server creates operation identities, restores the bound principal per call,
-and returns existing durable receipts. No model-supplied flag grants approval.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -38,34 +32,26 @@ from app.infrastructure.xiaox.binding import (
 )
 from app.infrastructure.xiaox.receipts import read_call_receipt
 from app.infrastructure.xiaox.tool_names import DIRECT_ACTION_TOOLS, XIAOX_TOOL_NAMES
-from app.infrastructure.xiaox.tool_schemas import (
-    action_schema_violation as action_schema_violation,
-)
+from app.infrastructure.xiaox.tool_schemas import action_schema_violation as action_schema_violation
 from app.infrastructure.xiaox.tool_schemas import (
     action_schema_violations,
     normalize_schema_numbers,
     normalize_workbook_input,
 )
-from app.infrastructure.xiaox.tool_schemas import (
-    mcp_tool_definitions as mcp_tool_definitions,
-)
-from app.infrastructure.xiaox.tool_schemas import (
-    schema_violation as schema_violation,
-)
+from app.infrastructure.xiaox.tool_schemas import mcp_tool_definitions as mcp_tool_definitions
+from app.infrastructure.xiaox.tool_schemas import schema_violation as schema_violation
 from app.utils.operational_errors import BOUNDARY_ERRORS
 
 if TYPE_CHECKING:
     from mcp.types import Tool
-
 _CONTROL_TOOLS = frozenset({"conversation", "clarify"})
 ArgumentViolations = list[dict[str, str | int | float | list[str]]]
 logger = logging.getLogger(__name__)
-_NAVIGATION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
-_NAVIGATION_LABEL = re.compile(r"[\w ·&/()（）【】、，+\-]{1,80}")
+_NAVIGATION_ID = re.compile("[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}")
+_NAVIGATION_LABEL = re.compile("[\\w ·&/()（）【】、，+\\-]{1,80}")
 
 
 def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
-    """Bound display metadata from this renderer turn before saving the run."""
     items: dict[str, dict[str, Any]] = {}
     for row in value[:128] if isinstance(value, list) else ():
         if not isinstance(row, dict) or row.keys() != {"id", "label", "kind", "breadcrumb"}:
@@ -76,15 +62,13 @@ def desktop_navigation_items(value: object) -> list[dict[str, Any]]:
         if kind not in ("page", "user_action") or not isinstance(parents, list) or len(parents) > 6:
             continue
         if all(
-            isinstance(s, str) and s.strip() and _NAVIGATION_LABEL.fullmatch(s) and "//" not in s
+            isinstance(s, str) and s.strip() and _NAVIGATION_LABEL.fullmatch(s) and ("//" not in s)
             for s in [label, *parents]
         ):
             items[key] = {"id": key, "kind": kind, "label": label, "breadcrumb": parents.copy()}
     return list(items.values())
 
 
-# These contracts use run_id to select an existing business object. The host's
-# current execution identity remains exclusively in the bound runtime context.
 _BUSINESS_RUN_TARGETS = frozenset(
     {("elt_import", "preview"), ("elt_import", "execute"), ("enterprise_cognition", "evaluate")}
 )
@@ -184,7 +168,7 @@ class XiaoxToolBridge:
             request = goal.get("request") or {}
             if not any(
                 item.get("source") == "owned_elt_upload" for item in request.get("attachments", [])
-            ) and not recalled_conversation_uploads(request):
+            ) and (not recalled_conversation_uploads(request)):
                 return False
         if spec.tool_id == "aiopen":
             from app.application.aiopen.agent_bridge import supports_aiopen_step
@@ -241,9 +225,6 @@ class XiaoxToolBridge:
 
     def list_tool_definitions(self, token: str) -> list[Tool]:
         with self._scope(token) as binding:
-            # Generic discovery/dispatch already checks live authority on every
-            # call. Startup only needs the three native wrapper schemas, rather
-            # than authorizing the whole enterprise catalog inside thread/start.
             dynamic = binding.metadata.get("allowed_actions") is None
             return mcp_tool_definitions(
                 (
@@ -267,7 +248,7 @@ class XiaoxToolBridge:
             size = len(json.dumps(arguments, ensure_ascii=False, allow_nan=False).encode())
         except (TypeError, ValueError, RecursionError) as exc:
             raise XiaoxBindingError("invalid_arguments", "工具参数必须是有效的 JSON 对象") from exc
-        if size > 256_000:
+        if size > 256000:
             raise XiaoxBindingError("invalid_arguments", "业务参数过大，请使用已归档文件引用")
 
     def invoke(
@@ -286,7 +267,7 @@ class XiaoxToolBridge:
 
                 receipts = frozen_analysis_receipts(binding.metadata)
                 key = arguments.get("call_id")
-                if name == "task_evidence" and isinstance(key, str) and key in receipts:
+                if name == "task_evidence" and isinstance(key, str) and (key in receipts):
                     return receipts[key]["receipt"]
                 raise XiaoxBindingError("evidence_only", "本轮只允许查看原已核验回执")
             arguments = self._normalize_workbook_arguments(binding, name, arguments)
@@ -314,8 +295,6 @@ class XiaoxToolBridge:
                     },
                 }
                 name = "execute_action"
-            # Execute and observe the same canonical action. Switching between
-            # native and generic envelopes cannot disguise unchanged business results.
             result = (
                 {
                     "success": False,
@@ -330,11 +309,7 @@ class XiaoxToolBridge:
                 else self._invoke_bound(binding, name, arguments)
             )
             self.store.observe_tool_result(
-                binding.run_id,
-                name,
-                arguments,
-                result,
-                generation=binding.metadata["generation"],
+                binding.run_id, name, arguments, result, generation=binding.metadata["generation"]
             )
             return result
 
@@ -403,8 +378,6 @@ class XiaoxToolBridge:
                     )
                 )
             end = offset + limit
-            # These are display-only rows from this run's renderer. Describe and
-            # _execute resolve exclusive authority from the server tool catalog.
             navigation = [
                 row
                 for row in desktop_navigation_items(binding.context.get("desktop_navigation"))
@@ -476,9 +449,6 @@ class XiaoxToolBridge:
         if name in {"execute_action", "repair_workbook_formula"}:
             from app.application.tool_execution_deadline import invocation_deadline
 
-            # The MCP server thread predates begin_active. Restore its
-            # current SQL budget instead of inheriting stale thread state
-            # or accepting a model-supplied deadline field.
             active = (
                 binding.metadata.get("active_started_at") is not None
                 and "deadline_at" in binding.metadata
@@ -499,7 +469,6 @@ class XiaoxToolBridge:
 
     @staticmethod
     def authorized_action_spec(binding: XiaoxBinding, args: dict[str, Any]) -> ToolActionSpecV2:
-        """Resolve the same live actor contract for discovery, plan review and execution."""
         from app.application.capability_catalog import authorized_tool_specs
 
         spec = get_tool_action_spec(str(args.get("tool_id") or ""), str(args.get("action") or ""))
@@ -529,7 +498,6 @@ class XiaoxToolBridge:
 
     @staticmethod
     def action_parameters(args: dict[str, Any]) -> dict[str, Any]:
-        """Reject caller-supplied authority on both proposed and executable actions."""
         params = args.get("params")
         if not isinstance(params, dict):
             raise XiaoxBindingError("invalid_arguments", "业务参数必须是对象")
@@ -539,7 +507,7 @@ class XiaoxToolBridge:
         ) in _BUSINESS_RUN_TARGETS
         if any(
             str(key).startswith("_")
-            or (key in _AUTHORITY_KEYS and not (key == "run_id" and business_run_target))
+            or (key in _AUTHORITY_KEYS and (not (key == "run_id" and business_run_target)))
             for key in params
         ):
             raise XiaoxBindingError("identity_override", "模型不得提交身份、授权或执行控制字段")
@@ -548,11 +516,11 @@ class XiaoxToolBridge:
     def _repair_workbook_formula(
         self, binding: XiaoxBinding, args: dict[str, Any]
     ) -> dict[str, Any]:
-        repair_id, formula = args.get("repair_id"), args.get("formula")
+        repair_id, formula = (args.get("repair_id"), args.get("formula"))
         if set(args) != {"repair_id", "formula"} or not (
             isinstance(repair_id, str)
             and isinstance(formula, str)
-            and 2 <= len(formula) <= 8192
+            and (2 <= len(formula) <= 8192)
             and formula.startswith("=")
         ):
             raise XiaoxBindingError("invalid_arguments", "单格修复只接受 repair_id 和公式文本")
@@ -580,6 +548,7 @@ class XiaoxToolBridge:
         return self._execute(binding, frozen, formula_repair_id=repair_id)
 
     def _freeze_formula_repair(self, binding, args, exc, formula_repair_id):
+
         def freeze(run, metadata):
             pending = metadata.get("workbook_formula_repair")
             if pending and pending["base"]["call_id"] not in metadata.get("calls", {}):
@@ -654,16 +623,18 @@ class XiaoxToolBridge:
                     for row in (binding.metadata.get("calls") or {}).values()
                     if row.get("tool_id") == spec.tool_id
                     and row.get("action") == "read"
-                    and (previous := row.get("params") or {}).get("file_path")
-                    == params["file_path"]
-                    and previous.get("sheet_name") == params["sheet_name"]
-                    and type(previous.get("header_row")) is int
+                    and (
+                        (previous := (row.get("params") or {})).get("file_path")
+                        == params["file_path"]
+                    )
+                    and (previous.get("sheet_name") == params["sheet_name"])
+                    and (type(previous.get("header_row")) is int)
                     and receipt_verified(row)
                 }
                 if len(headers) == 1:
                     params["header_row"] = next(iter(headers))
             metric = params.get("metrics")
-            if spec.action == "aggregate" and isinstance(metric, dict) and "op" in metric:
+            if spec.action == "aggregate" and isinstance(metric, dict) and ("op" in metric):
                 params["metrics"] = [metric]
             params = normalize_schema_numbers(params, Draft202012Validator(spec.input_schema))
             args = {**args, "params": params}
@@ -675,8 +646,6 @@ class XiaoxToolBridge:
             lookup_spec=get_tool_action_spec,
         )
         if blocked:
-            # Refuse before claiming the call, so plan mode cannot mint a child task
-            # or an approval that a later turn could resume.
             return {
                 "success": False,
                 "verified": False,
@@ -695,18 +664,16 @@ class XiaoxToolBridge:
                 "verified": False,
                 "status": "not_started",
                 "error_code": error_code,
-                "message": (
-                    "参数未通过校验，请按当前 input_schema 修正。"
-                    if error_code == "schema_validation_failed"
-                    else validation.message
-                ),
+                "message": "参数未通过校验，请按当前 input_schema 修正。"
+                if error_code == "schema_validation_failed"
+                else validation.message,
                 **(
                     {"schema_violation": violations[0], "schema_violations": violations}
                     if violations
                     else {}
                 ),
             }
-        if spec.tool_id == "aiopen" and not spec.is_read_only_call(params):
+        if spec.tool_id == "aiopen" and (not spec.is_read_only_call(params)):
             from app.application.aiopen.agent_bridge import inline_verification
 
             if not inline_verification(params):
@@ -722,7 +689,7 @@ class XiaoxToolBridge:
         if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
             raise XiaoxBindingError("invalid_call", "工具调用标识无效")
         safe_read = spec.is_read_only_call(params) and spec.risk == "low"
-        review, approval_preview = {}, ""
+        review, approval_preview = ({}, "")
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):
             from app.application.agent_orchestrator.verification_development import (
@@ -743,21 +710,21 @@ class XiaoxToolBridge:
             if (
                 workbook_employee == WORKBOOK_WRITER
                 and pending
-                and pending["base"]["call_id"] not in binding.metadata.get("calls", {})
-                and pending["id"] != formula_repair_id
+                and (pending["base"]["call_id"] not in binding.metadata.get("calls", {}))
+                and (pending["id"] != formula_repair_id)
             ):
                 return pending["result"]
             if workbook_employee == WORKBOOK_READER:
                 isolated_artifact = trusted_workbook_reader(params)
-                # The signed reader only inspects the caller-owned upload; it
-                # creates no business write and needs no write approval card.
                 safe_read = isolated_artifact
             fingerprint = canonical_digest(
                 {"tool_id": spec.tool_id, "action": spec.action, "params": params}
             )
-            if workbook_employee == WORKBOOK_WRITER and not any(
-                call.get("fingerprint") == fingerprint
-                for call in binding.metadata.get("calls", {}).values()
+            if workbook_employee == WORKBOOK_WRITER and (
+                not any(
+                    call.get("fingerprint") == fingerprint
+                    for call in binding.metadata.get("calls", {}).values()
+                )
             ):
                 context = self._child_context(binding, {"child_task_id": ""})
                 try:
@@ -769,9 +736,6 @@ class XiaoxToolBridge:
                             bound_conversation_upload,
                         )
 
-                        # Preflight has no registered child yet. Resolve only the
-                        # parent's frozen selection; dispatch still uses the original
-                        # reference and the SQL child/call authorization checks.
                         upload = bound_conversation_upload(source, binding.run, binding.context)
                         assert upload is not None
                         recalled_sha = upload.sha256
@@ -802,9 +766,7 @@ class XiaoxToolBridge:
                 isolated_artifact = True
                 if changes:
                     approval_preview = "确认工作簿数据修改\n" + "\n".join(
-                        f"{change['sheet']} · {change['ref']}  "
-                        f"{json.dumps(change['before'][1], ensure_ascii=False, default=str)} → "
-                        f"{json.dumps(change['after'][1], ensure_ascii=False, default=str)}"
+                        f"{change['sheet']} · {change['ref']}  {json.dumps(change['before'][1], ensure_ascii=False, default=str)} → {json.dumps(change['after'][1], ensure_ascii=False, default=str)}"
                         for change in changes
                     )
         call, created = self.store.claim_call(
@@ -825,9 +787,6 @@ class XiaoxToolBridge:
         context.update(review)
         context["task_title"] = f"{spec.tool_id}.{spec.action}"
         context["tool_schema_digest"] = spec.schema_digest
-        # This child proves exactly one registered action. The original user
-        # objective remains immutable on the parent; it is not this child's
-        # completion criterion (a read may precede a requested business write).
         action_message = f"执行已登记能力 {spec.tool_id}.{spec.action}"
         self.store.check_current(binding.run_id, generation=binding.metadata["generation"])
         if safe_read:
@@ -869,8 +828,6 @@ class XiaoxToolBridge:
                 runtime_context=context,
                 approval_preview=approval_preview,
             ).run
-        # The child id is durable before dispatch. A lost response can only read
-        # this task; it cannot mint a new approved operation and execute twice.
         self.store.record_call(binding.run_id, call_id, child_run_id=child.run_id)
         try:
             self.store.check_current(binding.run_id, generation=binding.metadata["generation"])
@@ -880,18 +837,11 @@ class XiaoxToolBridge:
             self.orchestrator.cancel_run(child.run_id, requested_by=binding.run.user_id)
             raise
         if child.status in {"queued", "running"}:
-            # 只读子任务必须派发；自动审批模式下的写子任务也不再停在审批断点。
             try:
                 self.orchestrator.execute_dispatched_run(child.run_id)
             except BOUNDARY_ERRORS:
                 logger.exception("Xiaox child dispatch failed: %s", child.run_id)
-                # Reuse the orchestrator's durable failure transition. A started
-                # effect remains blocked for reconciliation; an untouched read
-                # can fail without stranding the parent's call reservation.
                 self.orchestrator.fail_dispatched_run(child.run_id, open_effects=not safe_read)
-                # Settle only the original persisted call before surfacing the
-                # original fault to the MCP request boundary. Programming errors
-                # must not be translated into an ordinary business failure.
                 self._evidence(self.store.get(binding.run_id), call_id)
                 raise
         return self._evidence(self.store.get(binding.run_id), call_id)

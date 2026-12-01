@@ -13,14 +13,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStor
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
-def make_binding(
-    actor,
-    *,
-    runtime_config=None,
-    goal_bound=True,
-    completion_mode="auto",
-    **context,
-):
+def make_binding(actor, *, runtime_config=None, goal_bound=True, completion_mode="auto", **context):
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     run = AgentRun(user_id=str(actor.user_id), message="查询并生成报告", status="running")
     run.metadata["runtime_context"] = {**actor.context, **context}
@@ -34,7 +27,7 @@ def make_binding(
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)
     store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60))
-    return store, run, grant
+    return (store, run, grant)
 
 
 def test_grants_survive_repository_reopen_and_separate_audiences(trusted_actor):
@@ -86,7 +79,7 @@ def test_enterprise_intelligence_limits_new_business_calls(trusted_actor, level)
     artifact, created = store.claim_call(
         run.run_id, "isolated-file", tool_id="employee", isolated_artifact=True, **kwargs
     )
-    assert created and not artifact["read_only"] and artifact["isolated_artifact"]
+    assert created and (not artifact["read_only"]) and artifact["isolated_artifact"]
     store.record_call(
         run.run_id,
         "isolated-file",
@@ -198,9 +191,7 @@ def test_disabled_actor_and_cleared_conversation_invalidate_grants(trusted_actor
 
 
 def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_actor):
-    store, run, grant = make_binding(
-        trusted_actor(),
-    )
+    store, run, grant = make_binding(trusted_actor())
     kwargs = {
         "tool_id": "customers",
         "action": "create",
@@ -214,7 +205,7 @@ def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_a
         ]
         first, second = [future.result() for future in futures]
     assert first[0]["child_task_id"] == second[0]["child_task_id"]
-    assert sum(created for _, created in (first, second)) == 1
+    assert sum((created for _, created in (first, second))) == 1
     with pytest.raises(XiaoxBindingError) as error:
         store.claim_call(run.run_id, "a", **{**kwargs, "params": {"unit_name": "different"}})
     assert error.value.code == "call_conflict"
@@ -226,9 +217,7 @@ def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_a
 )
 def test_goal_cannot_change_after_grant_even_after_repository_reopen(trusted_actor, changed):
     actor = trusted_actor()
-    store, run, grant = make_binding(
-        actor,
-    )
+    store, run, grant = make_binding(actor)
     parent = store.repository.get(run.run_id)
     if changed is None:
         parent.metadata.pop("runtime_goal_contract")
@@ -289,14 +278,12 @@ def test_pending_cancel_blocks_new_actions_even_before_run_status_changes(truste
 
 
 def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_actor):
-    store, run, grant = make_binding(
-        trusted_actor(),
-    )
+    store, run, grant = make_binding(trusted_actor())
 
     def budget(parent, metadata):
         parent.metadata["ai_cost_budget_units"] = 10
         parent.metadata["ai_cost_units_total"] = 2
-        parent.metadata["reserved_cost_units"] = 3  # Concurrent model request's reservation.
+        parent.metadata["reserved_cost_units"] = 3
 
     store.update(run.run_id, budget)
     options = {
@@ -336,9 +323,7 @@ def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_ac
 
 
 def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
-    store, run, grant = make_binding(
-        trusted_actor(),
-    )
+    store, run, grant = make_binding(trusted_actor())
     store.update(
         run.run_id, lambda parent, metadata: parent.metadata.update(ai_cost_budget_units=10)
     )
@@ -389,10 +374,7 @@ def test_real_model_admission_and_child_claim_share_one_budget(
         context_window=1000,
         max_output_tokens=100,
     )
-    store, run, grant = make_binding(
-        trusted_actor(),
-        runtime_config=route.runtime_identity(),
-    )
+    store, run, grant = make_binding(trusted_actor(), runtime_config=route.runtime_identity())
     store.update(
         run.run_id, lambda parent, metadata: parent.metadata.update(ai_cost_budget_units=10)
     )
@@ -502,7 +484,7 @@ def test_child_identity_alias_reuses_original_reservation(trusted_actor, prefix)
     assert not created and duplicate == prior
     assert (
         store.get(run.run_id).run.metadata["reserved_cost_units"]
-        == (snapshot.run.metadata["reserved_cost_units"])
+        == snapshot.run.metadata["reserved_cost_units"]
     )
 
 
@@ -551,8 +533,6 @@ def test_unmigrated_binding_cannot_be_recreated_or_closed(trusted_actor, mixed):
         "token_hashes": {"mcp": hashlib.sha256(token.encode()).hexdigest()},
         "calls": {},
     }
-    # The row starts in the pre-migration representation. Removing a live
-    # binding from an already persisted current run is correctly forbidden.
     run.metadata["codex_runtime"] = copy.deepcopy(legacy)
     if mixed:
         run.metadata["xiaox_runtime"] = copy.deepcopy(legacy)
@@ -584,7 +564,6 @@ def test_unsupported_saved_binding_cannot_be_reissued_or_projected(trusted_actor
         with pytest.raises(XiaoxBindingError) as error:
             check()
         assert error.value.code == "runtime_contract_unsupported"
-    # Stopping and reading original history remain available across upgrades.
     reopened.close(run.run_id, "interrupted")
     with pytest.raises(XiaoxBindingError) as error:
         reopened.create(run.run_id)
@@ -626,7 +605,6 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
     store, run, grant = make_binding(actor, **context)
     assert store.authenticate(grant.mcp_token, "mcp").run_id == run.run_id
     assert store.authenticate(grant.model_token, "model").run_id == run.run_id
-
     if change == "revoke":
         assert issuer.revoke(issued["key"])
     elif change == "expire":
@@ -635,7 +613,6 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
         entries = json.loads(path.read_text(encoding="utf-8"))
         entries[issued["key"]]["scopes"] = ["capability.customers.create"]
         path.write_text(json.dumps(entries), encoding="utf-8")
-
     assert not verifier.execution_context_current(context)
     for token, audience in ((grant.mcp_token, "mcp"), (grant.model_token, "model")):
         with pytest.raises(XiaoxBindingError) as error:
@@ -648,7 +625,6 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
 
 
 def _binding_with_observed_time(actor, *, legacy=False):
-    """Use the original host callbacks; these records contain no business verdict."""
     from app.application.agent_orchestrator.budget import record_runtime_time
     from app.application.agent_runtime.verification_budget import initialize_verification_budget
 
@@ -657,21 +633,17 @@ def _binding_with_observed_time(actor, *, legacy=False):
     )
 
     def observed(parent, metadata):
-        # An original pre-interval binding first persisted its scalar budget;
-        # do not delete a newer time ledger to manufacture that historical shape.
         metadata["runtime_config"].setdefault("max_active_seconds", 40.0)
         initialize_verification_budget(
             parent, metadata, context_window=32000, max_model_calls=24, total_seconds=40.0
         )
         if legacy:
-            # This is the pre-upgrade representation written by the original
-            # runtime; its accumulated use must survive the first new fold.
             metadata["active_seconds"] = 7.0
         else:
             record_runtime_time(metadata, 100.0, 107.0)
 
     store.update(run.run_id, observed)
-    return store, run, grant
+    return (store, run, grant)
 
 
 @pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
@@ -757,13 +729,9 @@ def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
     with pytest.raises(ValueError):
         store.repository.save(changed)
     assert store.repository.get(run.run_id).to_dict() == original.to_dict()
-
-    # A read with no new activity preserves the historical snapshot. An explicit
-    # host fold can migrate the representation, never the balance.
     assert store.reconcile_active_time(run.run_id).run.to_dict() == original.to_dict()
     binding = store.update(
-        run.run_id,
-        lambda parent, metadata: fold_runtime_time(store.repository, parent, metadata),
+        run.run_id, lambda parent, metadata: fold_runtime_time(store.repository, parent, metadata)
     )
     assert binding.metadata["active_seconds"] == 7.0
     assert binding.metadata["active_budget"]["initial_seconds"] == 7.0
@@ -796,7 +764,7 @@ def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
         prepare_child_time(setup.store.repository, child)
         setup.store.repository.save(child)
     assert child.metadata["execution"]["active_time"]["segments"] == []
-    return setup, child
+    return (setup, child)
 
 
 @pytest.mark.parametrize("save_kind", ["save", "save_if_unchanged"])
@@ -820,7 +788,7 @@ def test_original_time_child_binding_cannot_be_removed_or_reassigned_by_sql_save
             calls["deferred-read"]["child_task_id"] = "another-original-task"
         assert (
             changed.metadata["xiaox_runtime"]["active_budget"]
-            == (original.metadata["xiaox_runtime"]["active_budget"])
+            == original.metadata["xiaox_runtime"]["active_budget"]
         )
     with pytest.raises(ValueError):
         if save_kind == "save":
@@ -881,14 +849,12 @@ def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
         else:
             assert store.repository.save_if_unchanged(candidate, expected)
 
-    # Namespace changes cannot discard the original call even before quarantine.
     damaged = copy.deepcopy(original)
     damaged.metadata["codex_runtime"] = damaged.metadata.pop("xiaox_runtime")
     damaged.metadata["codex_runtime"]["calls"].clear()
     with pytest.raises(ValueError):
         persist(damaged, original)
     assert store.repository.get(run.run_id).to_dict() == original.to_dict()
-
     saved = copy.deepcopy(original)
     if archive == "marker":
         saved.intent = "codex.runtime"
@@ -909,8 +875,6 @@ def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
     ledger_key = "xiaox_runtime" if "xiaox_runtime" in saved.metadata else "codex_runtime"
     assert saved.metadata[ledger_key] == original.metadata["xiaox_runtime"]
     assert saved.metadata[ledger_key]["active_seconds"] == 7.0
-
-    # Unrelated metadata may advance without altering either original ledger.
     saved.metadata["archive_note"] = "awaiting reconciliation"
     persist(saved, store.repository.get(run.run_id))
     before = store.repository.get(run.run_id)
@@ -936,7 +900,6 @@ def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
         with pytest.raises(ValueError):
             persist(changed, before)
         assert store.repository.get(run.run_id).to_dict() == before.to_dict()
-    # A host time transaction also cannot authorize a protocol migration.
     with time_budget_write(run.run_id), pytest.raises(ValueError):
         persist(changed, before)
     assert store.repository.get(run.run_id).to_dict() == before.to_dict()

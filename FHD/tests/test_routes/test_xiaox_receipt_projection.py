@@ -1,5 +1,3 @@
-"""Approval completion resumes its original thread; GET never executes or certifies goals."""
-
 from __future__ import annotations
 
 import copy
@@ -113,7 +111,7 @@ def test_late_model_receipt_recovers_only_the_original_unleased_task(
                     if scenario != "no_terminal"
                     else {}
                 ),
-            },
+            }
         }
         if scenario == "claimed_write":
             metadata["calls"]["old-write"] = {
@@ -143,12 +141,10 @@ def test_late_model_receipt_recovers_only_the_original_unleased_task(
         error_code="needs_verification",
     )
     reopened = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
-
     if scenario != "ready":
         assert resume_ready_xiaox_runs(repository=reopened) == 0
         assert state.queue.get(run.run_id).state == "unknown"
         return
-
     assert model_receipt_recovery(reopened.get(run.run_id))
     with ThreadPoolExecutor(max_workers=2) as workers:
         scans = [
@@ -159,7 +155,7 @@ def test_late_model_receipt_recovers_only_the_original_unleased_task(
     assert resume_ready_xiaox_runs(repository=reopened) == 0
     saved = reopened.get(run.run_id)
     assert saved.status == state.queue.get(run.run_id).state == "queued"
-    assert not saved.metadata.get("recovery") and not saved.metadata.get("non_retryable")
+    assert not saved.metadata.get("recovery") and (not saved.metadata.get("non_retryable"))
     assert resumed_model_output(saved) == {"model_request_id": request_id, "output": [proposal]}
     assert saved.metadata["xiaox_runtime"]["thread_id"] == "original-thread"
     assert saved.metadata["xiaox_runtime"]["react_progress"]["execution_turns"] == 0
@@ -200,7 +196,6 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
         "app.application.customer_app_service.get_customers_session", state.actor.factory
     )
     state.outcome = "completed"
-
     from app.application.facades.tools_facade import execute_registered_workflow_tool
 
     def dispatch(tool, action, params):
@@ -305,7 +300,7 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
             "waiting_approval",
             execution_count=claim.execution_count,
         )
-    state.parent_id, state.child_id, state.store = parent.run_id, receipt["run_id"], store
+    state.parent_id, state.child_id, state.store = (parent.run_id, receipt["run_id"], store)
 
     def complete_child():
         approval = state.client.get(f"/api/agent/runs/{state.child_id}").json()["approval"]["grant"]
@@ -314,7 +309,6 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
         )
         assert accepted.status_code == 202, accepted.text
         state.drain(state.child_id)
-        # Simulate a reopened process before the first result read.
         state.repository = SQLAlchemyAgentRunRepository(session_factory=state.actor.factory)
         set_agent_run_repository_for_tests(state.repository)
         state.store = XiaoxBindingStore(state.repository)
@@ -434,7 +428,7 @@ def receipt_task(runtime_entry, local_tools, monkeypatch, request):
 
     monkeypatch.setattr(gateway, "run_xiaox_agent", resumed_runtime)
     monkeypatch.setattr("app.application.agent_runtime.goal_verifier.verify_runtime_goal", review)
-    state.complete_child, state.effect_count = complete_child, effect_count
+    state.complete_child, state.effect_count = (complete_child, effect_count)
     return state
 
 
@@ -483,7 +477,7 @@ def test_approved_child_continues_original_parent_and_requires_independent_revie
         },
         ensure_ascii=False,
     )
-    assert state.resume_count == 0  # GET only projects receipts.
+    assert state.resume_count == 0
     assert not parent.final_output["xiaox_result"]["business_completed"]
     from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
@@ -517,7 +511,7 @@ def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent
     from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
 
     state = receipt_task
-    state.outcome, state.acknowledged_success = "pending", acknowledged_success
+    state.outcome, state.acknowledged_success = ("pending", acknowledged_success)
     readback = verification_readback.verify_independent_result
     source_available = False
 
@@ -558,12 +552,7 @@ def test_acknowledged_pending_effect_waits_then_resumes_only_its_original_parent
 
 @pytest.mark.parametrize(
     "receipt_task",
-    [
-        {
-            "request": "创建客户，并说明原客户的独立核验依据",
-            "reply_goal": "说明原客户的独立核验依据",
-        }
-    ],
+    [{"request": "创建客户，并说明原客户的独立核验依据", "reply_goal": "说明原客户的独立核验依据"}],
     indirect=True,
     ids=["missing_original_explanation"],
 )
@@ -594,9 +583,6 @@ def test_exhausted_candidate_keeps_diagnostics_without_reverifying_same_evidence
         )
         report.pop("report_digest")
         report.update(status="needs_work", accepted=False, feedback="原目标仍有一项条件待核对")
-        # Keep the completed write covered. Only the distinct, original reply
-        # obligation is missing; relabeling a successful write cannot authorize
-        # its compensation or manufacture a new goal.
         report["review"]["goals"][1]["status"] = "unmet"
         return {**report, "report_digest": canonical_digest(report)}
 
@@ -680,8 +666,6 @@ def test_unfinished_owner_or_model_cannot_be_closed_by_read(receipt_task, pendin
                 body = book.get("agent", str(state.actor.tenant_id), state.parent_id)
                 body["effects"] = ["unsettled-external-effect"]
                 book.put("agent", str(state.actor.tenant_id), state.parent_id, body)
-        # Snapshot settlement is legitimate; the queue guard must refuse the
-        # subsequent completion even when independently verified children exist.
         state.store.receipt_snapshot(state.parent_id)
     elif pending == "lease":
         state.queue.enqueue(state.repository.get(state.parent_id))
@@ -699,8 +683,6 @@ def test_unfinished_owner_or_model_cannot_be_closed_by_read(receipt_task, pendin
     assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
     after = state.repository.get(state.parent_id).to_dict()
     if pending in {"open_effect", "queue_unknown"}:
-        # The existing receipt cache may touch its timestamp; no state, result,
-        # event or queue promotion is allowed while the parent effect is unsettled.
         before.pop("updated_at")
         after.pop("updated_at")
         assert state.queue.get(state.parent_id).state == "waiting_approval"
@@ -718,8 +700,6 @@ def test_child_failure_and_unknown_are_never_promoted(receipt_task, outcome):
     parent = state.repository.get(state.parent_id)
     assert parent.status == "blocked", parent.to_dict()
     assert parent.final_output["xiaox_result"]["business_completed"] is False
-    # A failed tool without an original no-effect receipt is uncertain even
-    # when this fixture knows no row was written. Neither case may be replayed.
     assert parent.final_output["xiaox_result"]["execution_state"] == "unknown"
     assert parent.final_output["xiaox_result"]["reconciliation_required"] is True
     assert state.queue.get(parent.run_id).state == "unknown"
@@ -747,7 +727,7 @@ def test_foreign_child_receipt_cannot_complete_the_parent(receipt_task):
         record = db.get(AgentRunRecord, state.child_id)
         payload = json.loads(record.payload_json)
         payload["user_id"] = "other-owner"
-        record.user_id, record.payload_json = "other-owner", json.dumps(payload)
+        record.user_id, record.payload_json = ("other-owner", json.dumps(payload))
     assert state.client.get(f"/api/agent/runs/{state.parent_id}").status_code == 200
     assert state.repository.get(state.parent_id).status != "completed"
     assert state.queue.get(state.parent_id).state == "waiting_approval"
@@ -756,7 +736,6 @@ def test_foreign_child_receipt_cannot_complete_the_parent(receipt_task):
 def test_queue_reconciliation_cannot_shrink_goal_or_bypass_active_lease(receipt_task):
     state = receipt_task
     state.complete_child()
-
     state.store.receipt_snapshot(state.parent_id)
     original = state.repository.get(state.parent_id)
     forged = copy.deepcopy(original)
@@ -817,8 +796,6 @@ def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt
     state.complete_child()
     binding = state.store.get(state.parent_id)
     call = binding.metadata["calls"]["only-write"]
-    # The first reader observes a stopped, still unverified write, then stalls
-    # before publishing its observation. It has no authority to retry the write.
     older = read_call_receipt(state.store, binding, call)
     assert older["status"] == "unknown" and older["child_updated_at"]
     assert state.effect_count() == 1
@@ -830,9 +807,6 @@ def test_late_unknown_snapshot_cannot_erase_newer_verified_child_receipt(receipt
     current = state.store.receipt_snapshot(state.parent_id)[0]["receipt"]
     assert current["status"] == "completed" and current["verified"] is True
     assert older["child_updated_at"] < current["child_updated_at"]
-
-    # Another process has committed the newer receipt. The delayed reader must
-    # preserve it even though its own earlier observation was conservative.
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=state.actor.factory))
     reopened.record_call(state.parent_id, "only-write", receipt=older)
     parent = reopened.get(state.parent_id)
@@ -851,8 +825,6 @@ def test_durable_revocation_survives_a_missing_final_state_write(receipt_task, r
     )
 
     state = receipt_task
-    # Runtime cleanup revokes first and releases ownership even if the final run
-    # write fails. The older waiting status is not authority to undo that stop.
     state.complete_child()
     state.store.close(state.parent_id, reason)
     stopped = state.repository.get(state.parent_id)
@@ -912,7 +884,7 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert parent.status == "running"
     assert parent.final_output["xiaox_result"]["exit_status"] == "continuation_pending"
     assert execution.state == "waiting_approval"
-    assert not execution.lease_owner and not execution.lease_expires_at
+    assert not execution.lease_owner and (not execution.lease_expires_at)
     assert not parent.metadata["xiaox_runtime"]["coordinator_active"]
     assert state.effect_count() == 1 and state.resume_count == 0
     previous_events = {event.event_id for event in parent.events}
@@ -941,7 +913,6 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert queued.metadata["xiaox_runtime"]["calls"] == parent.metadata["xiaox_runtime"]["calls"]
     assert state.store.receipt_snapshot(state.parent_id) == rows
     assert state.effect_count() == 1 and state.resume_count == 0
-
     duplicate = state.client.post(url, json=body)
     if action == "resume":
         assert duplicate.status_code == 202, duplicate.text
@@ -950,8 +921,6 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
             state.repository.latest_task_control(state.parent_id).command_id == command.command_id
         )
     else:
-        # /retry has no request-body contract. Its new control request must
-        # leave the already admitted runtime request and queue untouched.
         assert duplicate.status_code == 409
         assert duplicate.json()["runtime_result"]["error_code"] == "binding_conflict"
     assert state.queue.get(state.parent_id).to_dict() == queued_execution.to_dict()
@@ -960,7 +929,6 @@ def test_explicit_control_requeues_yielded_parent_once_after_verified_child(rece
     assert unchanged.metadata["_xiaox_queued_request"] == queued.metadata["_xiaox_queued_request"]
     assert transitions(unchanged) == transitions(queued)
     assert state.effect_count() == 1 and state.resume_count == 0
-
     completed = state.drain(state.parent_id)
     assert completed.status == "completed", completed.final_output
     assert completed.final_output["xiaox_result"]["business_completed"] is True

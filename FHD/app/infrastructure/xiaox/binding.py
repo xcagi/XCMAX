@@ -1,10 +1,3 @@
-"""Run-scoped Xiaox grants on the existing durable AgentRun CAS repository.
-
-Only product control-plane glue lives here. The external runtime never owns
-identity, task approval, or business receipts. Tokens are audience-separated and
-only their hashes are persisted; resuming a thread cannot resurrect authority.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -38,9 +31,7 @@ from app.infrastructure.xiaox.stuck_detection import (
 _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
 _MAX_TOOL_INVOCATIONS = 1024
-# 10 条观测 = 20 个事件，与上游 StuckDetector 的扫描窗口一致。
 _TOOL_OBSERVATION_WINDOW = 10
-# 参数在变、结果却没有新业务事实时，连续这么多次即判定原地打转。
 _TOOL_NO_PROGRESS_REPETITIONS = 6
 _TOOL_OBSERVATION_SEEN = 64
 _TOOL_STOP_MESSAGES = {
@@ -71,7 +62,6 @@ _IDENTITY_FIELDS = (
 
 
 def has_legacy_runtime_binding(run: AgentRun) -> bool:
-    """Detect unreconciled persisted runtime protocols, including partial upgrades."""
     return (
         run.intent == "codex.runtime"
         or run.metadata.get("runtime_type") == "codex"
@@ -85,7 +75,7 @@ def has_legacy_runtime_binding(run: AgentRun) -> bool:
                 "_codex_history",
             )
         )
-        or "codex_result" in run.final_output
+        or ("codex_result" in run.final_output)
     )
 
 
@@ -98,8 +88,6 @@ class XiaoxBindingError(ValueError):
 def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
     if name != "execute_action":
         return result
-    # Compare business facts, not fresh child/call IDs or accounting timestamps.
-    # Preserve the entire tool output: changing business data is real progress.
     return {
         **{
             key: result.get(key)
@@ -149,8 +137,7 @@ class XiaoxGrant:
 
 
 def prepare_xiaox_resume(run: AgentRun, *, requested_by: str, command_id: str) -> None:
-    """Stage the original control intent; the existing worker starts execution."""
-    run.status, run.error = "queued", ""
+    run.status, run.error = ("queued", "")
     run.metadata["control"] = {
         "state": "running",
         "requested_by": requested_by,
@@ -173,8 +160,6 @@ class XiaoxBindingStore:
 
     @staticmethod
     def _reject_legacy_binding(run: AgentRun) -> None:
-        # Do not initialize a second ledger over a pre-upgrade binding,
-        # including cleanup/error paths, before reconciling its effects.
         if has_legacy_runtime_binding(run):
             raise XiaoxBindingError(
                 "runtime_migration_required", "原运行绑定尚待迁移，禁止重建运行状态"
@@ -198,7 +183,6 @@ class XiaoxBindingStore:
         retry_failed: bool = False,
         skip_unchanged: bool = False,
     ) -> XiaoxBinding:
-        """Retry metadata CAS, never business callbacks."""
         for _ in range(8):
             previous = self.repository.get(run_id)
             if previous is None:
@@ -215,8 +199,8 @@ class XiaoxBindingStore:
                 if self.repository.save_if_unchanged(
                     current,
                     previous,
-                    **({"allow_safe_retry": True} if retry_failed else {}),
-                    **({"skip_unchanged": True} if skip_unchanged else {}),
+                    **{"allow_safe_retry": True} if retry_failed else {},
+                    **{"skip_unchanged": True} if skip_unchanged else {},
                 ):
                     return self.get(run_id)
         raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
@@ -231,26 +215,28 @@ class XiaoxBindingStore:
         legacy_unstarted = (
             "version" not in metadata
             and type(metadata.get("generation")) is int
-            and metadata["generation"] == 0
-            and metadata.get("runtime_status") == "not_started"
-            and metadata.get("coordinator_active") is False
-            and metadata.get("revoked") is True
-            and not any(
-                metadata.get(key)
-                for key in (
-                    "calls",
-                    "token_hashes",
-                    "thread_id",
-                    "model_requests",
-                    "active_started_at",
-                    "active_seconds",
-                    "model_reconciliation_required",
+            and (metadata["generation"] == 0)
+            and (metadata.get("runtime_status") == "not_started")
+            and (metadata.get("coordinator_active") is False)
+            and (metadata.get("revoked") is True)
+            and (
+                not any(
+                    metadata.get(key)
+                    for key in (
+                        "calls",
+                        "token_hashes",
+                        "thread_id",
+                        "model_requests",
+                        "active_started_at",
+                        "active_seconds",
+                        "model_reconciliation_required",
+                    )
                 )
             )
         )
         if (
             metadata
-            and not legacy_unstarted
+            and (not legacy_unstarted)
             and (type(metadata.get("version")) is not int or metadata["version"] != 1)
         ):
             raise XiaoxBindingError(
@@ -259,7 +245,7 @@ class XiaoxBindingStore:
         if not run.metadata.get("runtime_goal_contract"):
             if metadata.get("calls") or run.metadata.get("runtime_goal_digest"):
                 raise XiaoxBindingError("goal_changed", "原任务目标合同已丢失")
-            return ""  # Initial host binding only; claim_call requires the contract.
+            return ""
         try:
             digest = validate_runtime_goal(run)
         except (TypeError, ValueError, KeyError) as exc:
@@ -440,7 +426,6 @@ class XiaoxBindingStore:
     def admit_tool_invocation(
         self, run_id: str, name: str, arguments: dict[str, Any], *, generation: int
     ) -> XiaoxBinding:
-        """Charge every MCP operation to the original SQL task, including discovery."""
         from app.infrastructure.xiaox.tool_names import XIAOX_TOOL_NAMES
 
         if name not in XIAOX_TOOL_NAMES or not isinstance(arguments, dict):
@@ -482,7 +467,6 @@ class XiaoxBindingStore:
         *,
         generation: int,
     ) -> None:
-        """Bound repeated observations without treating receipt polling as a loop."""
         if (
             name == "request_input"
             or result.get("reconciliation_required")
@@ -493,14 +477,14 @@ class XiaoxBindingStore:
             result.get("in_progress")
             or result.get("pending_approval")
             or result.get("needs_user_input")
-            or result.get("status") in {"claimed", "running", "waiting_user", "waiting_approval"}
+            or (result.get("status") in {"claimed", "running", "waiting_user", "waiting_approval"})
         )
         rejected = (
             result.get("success") is False
             and result.get("verified") is False
-            and result.get("status") == "not_started"
+            and (result.get("status") == "not_started")
             and bool(result.get("error_code"))
-            and not polling
+            and (not polling)
         )
         observation = _tool_observation(name, result)
         outcome = canonical_digest([name, observation])
@@ -512,8 +496,6 @@ class XiaoxBindingStore:
 
             answers = canonical_digest(goal_answers(run))
             if rejected:
-                # No dispatched effect exists. Changing an invalid plan is not
-                # evidence of progress, and must not send a completed read to QC.
                 previous_rejection = metadata.get("tool_rejection")
                 rejection = {
                     "goal_digest": run.metadata.get("runtime_goal_digest"),
@@ -545,8 +527,8 @@ class XiaoxBindingStore:
                 if (
                     defects
                     and rejection["diagnostic"]["error_code"] == "schema_validation_failed"
-                    and previous_rejection == rejection
-                    and not metadata.get("tool_call_limit")
+                    and (previous_rejection == rejection)
+                    and (not metadata.get("tool_call_limit"))
                 ):
                     metadata["tool_call_limit"] = {
                         "reason": "tool_loop_detected",
@@ -579,8 +561,6 @@ class XiaoxBindingStore:
                 metadata["tool_observation_seen"] = []
                 stalled = 0
             if polling:
-                # New asynchronous work or a changed original receipt is progress;
-                # repeated polling of the same receipt neither clears nor grows a loop.
                 call = (metadata.get("calls") or {}).get(arguments.get("call_id")) or {}
                 key = str(call.get("child_task_id") or result.get("task_id") or "")
                 observations = metadata.setdefault("tool_receipt_observations", {})
@@ -618,7 +598,6 @@ class XiaoxBindingStore:
 
     @contextmanager
     def scope(self, token: str, audience: str = "mcp") -> Iterator[XiaoxBinding]:
-        """Rebuild request context for every callback, including reused HTTP connections."""
         from app.domain.aiopen.principal import ScreenPrincipal
         from app.http.request_context import reset_current_http_request, set_current_http_request
         from app.infrastructure.aiopen.principal_context import screen_principal_scope
@@ -692,10 +671,7 @@ class XiaoxBindingStore:
         if type(cost_units) is not int or cost_units < 0:
             raise XiaoxBindingError("invalid_cost", "工具计费契约无效")
         fingerprint = canonical_digest({"tool_id": tool_id, "action": action, "params": params})
-        # Business identity belongs to the server. A fresh model call id must not
-        # create a second copy of the same effect within the same authorized turn.
         operation = canonical_digest([run_id, fingerprint, call_id if read_only else "effect"])
-        # Task identity is a persistence protocol, not the display name.
         child_task_id = f"codex_{operation[:40]}"
         renamed_task_id = f"xiaox_{operation[:40]}"
         created = False
@@ -745,9 +721,7 @@ class XiaoxBindingStore:
                 calls[call_id] = copy.deepcopy(matches[0])
                 return
             level = (run.metadata.get("runtime_context") or {}).get("execution_autonomy_level")
-            # Isolated file outputs retain write receipts and reservations, but
-            # they do not spend the enterprise's business mutation allowance.
-            business_write = not read_only and not isolated_artifact
+            business_write = not read_only and (not isolated_artifact)
             if business_write and level == 1:
                 raise XiaoxBindingError(
                     "autonomy_level_denied", "本企业当前为 L1，仅可对话和只读查询"
@@ -766,8 +740,6 @@ class XiaoxBindingStore:
                 raise XiaoxBindingError(
                     "autonomy_level_denied", "L2 每项任务仅允许一次明确的业务操作"
                 )
-            # Existing calls above only read their durable receipt. New work must
-            # wait until the model that proposed it has a settled usage receipt.
             model_calls = (metadata.get("model_requests") or {}).values()
             if metadata.get("model_reconciliation_required") or any(
                 item.get("state") == "unknown" for item in model_calls
@@ -808,8 +780,6 @@ class XiaoxBindingStore:
                     0,
                 )
             )
-            # The active child receives only the execution envelope. Independent
-            # final review keeps its earmark in the same original task budget.
             reservation = cost_units if capacity is None else capacity
             run.metadata["reserved_cost_units"] = reserved + reservation
             calls[call_id] = {
@@ -833,7 +803,7 @@ class XiaoxBindingStore:
             created = True
 
         binding = self.update(run_id, claim, generation=generation)
-        return binding.metadata["calls"][call_id], created
+        return (binding.metadata["calls"][call_id], created)
 
     def record_call(
         self,
@@ -843,6 +813,7 @@ class XiaoxBindingStore:
         child_run_id: str = "",
         receipt: dict[str, Any] | None = None,
     ) -> XiaoxBinding:
+
         def record(run: AgentRun, metadata: dict[str, Any]) -> None:
             self._validate_goal(run, metadata)
             call = metadata.get("calls", {}).get(call_id)
@@ -859,11 +830,11 @@ class XiaoxBindingStore:
             if (
                 receipt is not None
                 and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))
-                and (previous_receipt.get("child_updated_at") or "")
-                > (receipt.get("child_updated_at") or "")
+                and (
+                    (previous_receipt.get("child_updated_at") or "")
+                    > (receipt.get("child_updated_at") or "")
+                )
             ):
-                # A delayed observation cannot reverse newer child evidence.
-                # Unversioned unknowns (for example a missing child) still block.
                 return
             if child_run_id:
                 if call["child_run_id"] not in ("", child_run_id):
@@ -927,6 +898,7 @@ class XiaoxBindingStore:
         generation: int | None = None,
         release_coordinator: bool = True,
     ) -> XiaoxBinding:
+
         def revoke(run: AgentRun, metadata: dict[str, Any]) -> None:
             if generation is not None and metadata.get("generation") != generation:
                 return

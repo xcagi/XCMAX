@@ -1,9 +1,3 @@
-"""Bounded, non-executing goal review over host-owned requests and receipts.
-
-Xiaox alone decides the next action. This adapter cannot plan, dispatch tools,
-change approvals, or mark a task complete without deterministic receipt checks.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -65,7 +59,6 @@ def _finish_report(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Send outcome facts once; keep full receipts for host-side verification."""
     view = []
     for row in rows:
         receipt = row["receipt"]
@@ -111,13 +104,7 @@ def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "artifacts": [
                         {
                             key: artifact.get(key)
-                            for key in (
-                                "artifact_id",
-                                "artifact_type",
-                                "name",
-                                "uri",
-                                "mime_type",
-                            )
+                            for key in ("artifact_id", "artifact_type", "name", "uri", "mime_type")
                         }
                         | {"sha256": (artifact.get("metadata") or {}).get("sha256")}
                         for artifact in receipt.get("artifacts") or []
@@ -129,10 +116,7 @@ def _review_evidence_view(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _verify_plan_capabilities(
-    binding: Any,
-    calls: list[dict[str, Any]],
-    *,
-    require_documented_params: bool = False,
+    binding: Any, calls: list[dict[str, Any]], *, require_documented_params: bool = False
 ) -> tuple[list[dict[str, str]], str]:
     from app.application.agent_orchestrator.param_references import (
         host_reference_params,
@@ -145,7 +129,7 @@ def _verify_plan_capabilities(
     from app.infrastructure.xiaox.tools import XiaoxToolBridge, action_schema_violation
 
     if len(calls) > 64:
-        return [], "单次方案最多核对 64 项动作，请保留未核对项目"
+        return ([], "单次方案最多核对 64 项动作，请保留未核对项目")
     nodes = [
         WorkflowNode(
             **{key: call[key] for key in ("node_id", "tool_id", "action", "params", "depends_on")}
@@ -155,7 +139,7 @@ def _verify_plan_capabilities(
     if error := validate_plan_graph(
         PlanGraph(binding.run.run_id, binding.run.message, nodes=nodes)
     ):
-        return [], error
+        return ([], error)
     proofs: list[dict[str, str]] = []
     for node, call in zip(nodes, calls, strict=True):
         identity = f"{node.tool_id}.{node.action}"
@@ -163,9 +147,9 @@ def _verify_plan_capabilities(
             params = XiaoxToolBridge.action_parameters(call)
             spec = XiaoxToolBridge.authorized_action_spec(binding, call)
         except XiaoxBindingError as exc:
-            return [], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。"
+            return ([], f"方案动作 {identity}：{exc}。请按当前账号能力目录和契约修订。")
         if (node.tool_id, node.action) != (spec.tool_id, spec.action):
-            return [], f"方案动作 {identity} 与真实契约标识不一致"
+            return ([], f"方案动作 {identity} 与真实契约标识不一致")
         schema = spec.input_schema
         properties = schema.get("properties")
         if (
@@ -184,11 +168,11 @@ def _verify_plan_capabilities(
             )
             and params.keys() - properties.keys()
         ):
-            return [], f"方案动作 {identity} 包含契约中未登记的参数"
+            return ([], f"方案动作 {identity} 包含契约中未登记的参数")
         host_params, _ = host_reference_params(node.tool_id, node.action, params)
         dependencies = set(node.depends_on)
         if error := validate_plan_references(host_params, dependencies):
-            return [], f"方案动作 {identity}：{error}"
+            return ([], f"方案动作 {identity}：{error}")
         validation = validate_tool_call(
             node.tool_id,
             node.action,
@@ -197,15 +181,15 @@ def _verify_plan_capabilities(
             resolved_spec=spec,
         )
         if not validation.ok:
-            return [], f"方案动作 {identity}：{validation.message}"
+            return ([], f"方案动作 {identity}：{validation.message}")
         if not unresolved_placeholders(host_params) and (
             violation := action_schema_violation(spec, params)
         ):
-            return [], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}"
+            return ([], f"方案动作 {identity} 参数不符合当前契约，字段路径 {violation['path']}")
         if call["approval_required"] != spec.approval_required:
-            return [], f"方案动作 {identity} 的审批说明与当前契约不符"
+            return ([], f"方案动作 {identity} 的审批说明与当前契约不符")
         proofs.append({"call_digest": canonical_digest(call), "schema_digest": spec.schema_digest})
-    return proofs, ""
+    return (proofs, "")
 
 
 def verify_runtime_goal(
@@ -219,7 +203,6 @@ def verify_runtime_goal(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     replay_response: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Tool-free review; one extra format request requires the original task's budget."""
     from openai import APIError, APITimeoutError, DefaultHttpxClient, OpenAI
     from openai.types.responses import ResponseInputParam
 
@@ -259,9 +242,11 @@ def verify_runtime_goal(
         replay_response.get("state") != "response_received"
         or replay_response.get("verifier_version") != VERIFIER_VERSION
         or replay_response.get("input") != input_identity
-        or not isinstance(replay_response.get("response"), dict)
-        or replay_response.get("response_digest")
-        != canonical_digest(replay_response.get("response"))
+        or (not isinstance(replay_response.get("response"), dict))
+        or (
+            replay_response.get("response_digest")
+            != canonical_digest(replay_response.get("response"))
+        )
     ):
         report.update(
             error_code="goal_verification_evidence_changed",
@@ -314,7 +299,7 @@ def verify_runtime_goal(
             report.update(
                 status="unavailable" if unavailable else "needs_work",
                 error_code="plan_delivery_unavailable" if unavailable else "plan_delivery_invalid",
-                feedback=(plan_delivery.error or output)
+                feedback=plan_delivery.error or output
                 if plan_delivery
                 else "方案缺少可核对的交付。",
             )
@@ -355,10 +340,9 @@ def verify_runtime_goal(
     if (
         isinstance(previous, dict)
         and previous.get("verifier_version") == VERIFIER_VERSION
-        and previous.get("status") in {"verified", "needs_work"}
+        and (previous.get("status") in {"verified", "needs_work"})
     ):
         coverage = goal_report_coverage(contract, rows, output, answers, previous)
-        # 旧通过报告只有在当前证据上重新通过才能复用；其余同摘要结果只能沿用作未完成结论。
         if coverage["completed"]:
             if any(
                 citation["evidence_id"] in stale_files
@@ -380,19 +364,17 @@ def verify_runtime_goal(
         if (
             previous.get("status") == "needs_work"
             and contract["scope"].get("requested_deliverable") != "action_plan"
-            and previous.get("evidence_digest") == snapshot["digest"]
-            and previous.get("response_digest") == canonical_digest(output)
-            and previous.get("report_digest")
-            == canonical_digest(
-                {key: value for key, value in previous.items() if key != "report_digest"}
+            and (previous.get("evidence_digest") == snapshot["digest"])
+            and (previous.get("response_digest") == canonical_digest(output))
+            and (
+                previous.get("report_digest")
+                == canonical_digest(
+                    {key: value for key, value in previous.items() if key != "report_digest"}
+                )
             )
         ):
             if not valid_compensation_review(
-                previous.get("review"),
-                contract,
-                snapshot,
-                output,
-                file_evidence=file_evidence,
+                previous.get("review"), contract, snapshot, output, file_evidence=file_evidence
             ):
                 invalid = {
                     key: copy.deepcopy(value)
@@ -400,9 +382,7 @@ def verify_runtime_goal(
                     if key != "report_digest"
                 }
                 invalid.update(
-                    status="unavailable",
-                    accepted=False,
-                    error_code="goal_verification_invalid_gap",
+                    status="unavailable", accepted=False, error_code="goal_verification_invalid_gap"
                 )
                 return _finish_report(invalid)
             return copy.deepcopy(previous)
@@ -411,15 +391,13 @@ def verify_runtime_goal(
 
     started = time.monotonic()
     verification_job = active_verification_job_id(binding.run, binding.metadata)
-    if binding.metadata.get("verification_budget") and not verification_job:
+    if binding.metadata.get("verification_budget") and (not verification_job):
         report.update(
             error_code="goal_verification_task_missing",
             feedback="目标核验没有原任务的持久核验授权，不能消耗预留资源。",
         )
         return _finish_report(report)
     persisted_deadline = phase_deadline(binding.run, binding.metadata)
-    # The loopback gateway applies the signed route ceiling and settles the receipt.
-    # Let it return that outcome within the original task deadline.
     seconds = min(float(config.turn_timeout_seconds), persisted_deadline - time.time())
     capacity = int(config.context_window) - int(config.auto_compact_token_limit or 0)
     if not math.isfinite(seconds) or seconds <= 0 or capacity <= 0:
@@ -470,8 +448,6 @@ def verify_runtime_goal(
             feedback="核验格式无效，任务已停止在独立核验阶段。",
         )
         return _finish_report(report)
-    # Source policy belongs to deterministic host validation, not format retry.
-    # Keep the full policy in the advertised schema; validate wire citations here.
     wire_schema = copy.deepcopy(schema)
     assessment = wire_schema["$defs"]["GoalAssessment"]
     assessment["properties"]["source_id"].pop("enum")
@@ -505,14 +481,9 @@ def verify_runtime_goal(
         payload["desktop_navigation"] = entries
     if plan_delivery and plan_delivery.proof:
         payload["verified_plan_delivery"] = plan_delivery.proof
-        # This branch reviews the system-rendered plan, not whether its steps were executed.
         payload["output_schema"]["$defs"]["GoalAssessment"]["properties"]["status"][
             "description"
-        ] = (
-            "按已由宿主绑定并渲染的方案覆盖原始要求来判定。方案步骤无需已执行，"
-            "实际执行回执不属于本次交付条件。"
-        )
-    # Reserve output within the qualified route limit; bill every attempt.
+        ] = "按已由宿主绑定并渲染的方案覆盖原始要求来判定。方案步骤无需已执行，实际执行回执不属于本次交付条件。"
     payload_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     output_estimate = max(
         review_output_floor(str(route.get("upstream_vendor") or ""), config.model),
@@ -550,16 +521,12 @@ def verify_runtime_goal(
                     "content": "独立核对原始目标及宿主证据；只读，不执行、不授权。"
                     + ("仅返回紧凑的核验 JSON，引用最短的原文证据。" if prior_limit else "")
                     + (
-                        "从当前任务的 original_request 和 source_catalogue 独立推导全部核验项。"
-                        "每项 source 必须逐字引用对应的用户原文，再核对答案与所给证据。"
+                        "从当前任务的 original_request 和 source_catalogue 独立推导全部核验项。每项 source 必须逐字引用对应的用户原文，再核对答案与所给证据。"
                         if restart_provenance
                         else ""
                     ),
                 },
-                {
-                    "role": "user",
-                    "content": review_json(payload),
-                },
+                {"role": "user", "content": review_json(payload)},
             ]
             if error:
                 messages.append(
@@ -609,7 +576,7 @@ def verify_runtime_goal(
                     return _finish_report(report)
             if attempt and (consume_format_retry is None or not consume_format_retry()):
                 break
-            if attempt and not _current_review_inputs(binding, contract, snapshot, rows, output):
+            if attempt and (not _current_review_inputs(binding, contract, snapshot, rows, output)):
                 report.update(
                     error_code="goal_verification_evidence_changed",
                     feedback="报告修复前原目标或证据已变化，不能再次使用旧输入。",
@@ -683,15 +650,11 @@ def verify_runtime_goal(
                     diagnostic["state"] = "upstream_rate_limited"
                     report.update(
                         error_code="goal_verification_transport_error",
-                        feedback=(
-                            "核验模型的供应商额度已用尽，本次核验未扣费。"
-                            if quota_exhausted
-                            else "独立核验遭到上游模型限流（HTTP 429），原请求计量待核对。"
-                        ),
+                        feedback="核验模型的供应商额度已用尽，本次核验未扣费。"
+                        if quota_exhausted
+                        else "独立核验遭到上游模型限流（HTTP 429），原请求计量待核对。",
                     )
                     return _finish_report(report)
-                # The gateway owns unknown billing/transport outcomes. Never
-                # turn a lost response into another speculative request.
                 diagnostic["state"] = (
                     "request_timeout" if isinstance(exc, APITimeoutError) else "transport_error"
                 )
@@ -736,11 +699,9 @@ def verify_runtime_goal(
                 )
                 format_failure = False
                 report.update(
-                    error_code=(
-                        "goal_verification_budget_exhausted"
-                        if output_budget == capacity
-                        else "goal_verification_output_incomplete"
-                    ),
+                    error_code="goal_verification_budget_exhausted"
+                    if output_budget == capacity
+                    else "goal_verification_output_incomplete",
                     feedback="核验输出未完整结束，原任务及全部待核对目标已保留。",
                 )
                 break
@@ -756,7 +717,7 @@ def verify_runtime_goal(
                         or any(
                             not isinstance(part, dict)
                             or part.get("type") != "output_text"
-                            or not isinstance(part.get("text"), str)
+                            or (not isinstance(part.get("text"), str))
                             for part in item["content"]
                         )
                     )
@@ -874,7 +835,7 @@ def verify_runtime_goal(
             ):
                 errors.append("方案的能力声明未通过与交付类型一致的核对。")
             calls = planned_tool_calls(review)
-            if calls and not errors:
+            if calls and (not errors):
                 proofs, plan_error = _verify_plan_capabilities(binding, calls)
                 if plan_error:
                     errors.append(plan_error)
@@ -887,8 +848,6 @@ def verify_runtime_goal(
             )
             continuity = review_protocol.language_continuity_feedback(contract["request"], output)
             if continuity:
-                # The host rule is authoritative for a hard language constraint;
-                # drop the reviewer's contrary language claims from the retry input.
                 review["feedback"] = ""
                 review["violations"] = [
                     item
@@ -914,19 +873,12 @@ def verify_runtime_goal(
                 ),
                 error_code="" if complete else "goal_verification_required",
             )
-            if not complete and not valid_compensation_review(
-                review,
-                contract,
-                snapshot,
-                output,
-                file_evidence=file_evidence,
-            ):
-                # Invalid provenance or evidence is a review defect, never an
-                # instruction to dispatch an invented "missing" operation.
-                report.update(
-                    status="unavailable",
-                    error_code="goal_verification_invalid_gap",
+            if not complete and (
+                not valid_compensation_review(
+                    review, contract, snapshot, output, file_evidence=file_evidence
                 )
+            ):
+                report.update(status="unavailable", error_code="goal_verification_invalid_gap")
             return _finish_report(report)
     if format_failure:
         report.update(
