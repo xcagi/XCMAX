@@ -1,5 +1,5 @@
 {
-  "lines": 2882675,
+  "lines": 2882678,
   "updated": "2026-12-01",
-  "note": "补充 CI 测试范围映射：MODstore_deploy 路径此前未登记，导致 change_classifier 直接报 unmapped 使全部 CI 作业失败；新增 1 行映射（+1 行）。"
+  "note": "本分支相对合并后的远端基线净增 148 行：MCP 目录静态缓存与 3 个回归测试（83 行）、未知结果保留回答（23 行）、mods/routes 移出事件循环（5 行）、MODstore 路径映射（1 行）及合并带入的既有差异。"
 }
