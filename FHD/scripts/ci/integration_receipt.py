@@ -1,16 +1,18 @@
-"""Independent tested-source receipts for the READY_FOR_INTEGRATION gate.
+"""Independent tested-merge receipts for the READY_FOR_INTEGRATION gate.
 
-A trusted workflow dispatched from ``main`` computes the exact test scope,
-runs candidate backend and frontend tests in isolated read-only jobs, verifies
-an APPROVED semantic review on the exact source HEAD, and only then posts a
-machine-readable comment from ``github-actions[bot]``. The resolver re-reads
-that comment, the workflow run, all required jobs, the live PR and current
-main before accepting the receipt.
+A trusted workflow dispatched from ``main`` computes the exact PR merge
+candidate, selects tests from that same tree, runs candidate code only in
+read-only jobs, verifies an APPROVED semantic review on the exact source HEAD,
+and only then posts a machine-readable comment from ``github-actions[bot]``.
+The resolver re-reads the comment, trusted workflow run and jobs, immutable
+identity artifact, live PR, current main and current merge ref before accepting
+that receipt.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -40,12 +42,14 @@ RECEIPT_REQUIRED_JOBS = (
     "frontend-tests",
     "semantic-review",
 )
+IDENTITY_ARTIFACT_PREFIX = "independent-review-identity"
 RECEIPT_EVIDENCE_FIELDS = (
     "receipt_id",
     "snapshot_id",
     "source_head",
     "source_pr",
     "main_sha",
+    "identity_digest",
     "reason",
 )
 
@@ -56,19 +60,60 @@ def _full_sha(value, label="source"):
     return value
 
 
+def _identity_payload(
+    *,
+    repository,
+    source_pr,
+    source_head,
+    source_base,
+    main_sha,
+    snapshot_id,
+    reason,
+    semantic_reviewer,
+    semantic_safety,
+    merge_sha,
+):
+    return {
+        "repository": repository,
+        "source_pr": source_pr,
+        "source_head": source_head,
+        "source_base": source_base,
+        "main_sha": main_sha,
+        "snapshot_id": snapshot_id,
+        "reason": reason,
+        "semantic_reviewer": semantic_reviewer,
+        "semantic_safety": semantic_safety,
+        "merge_sha": merge_sha,
+    }
+
+
+def identity_digest(**identity):
+    encoded = json.dumps(
+        _identity_payload(**identity),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _artifact_name(run_id, attempt, digest):
+    if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+        raise CoordinationBlocked("workflow run identity required")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise CoordinationBlocked("independent review identity digest required")
+    return f"{IDENTITY_ARTIFACT_PREFIX}-{run_id}-{attempt}-{digest}"
+
+
 def receipt_body(payload):
-    """Return one marker-bound JSON comment."""
     if not isinstance(payload, dict):
         raise CoordinationBlocked("receipt payload must be an object")
-    return (
-        RECEIPT_MARKER
-        + json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        + " -->"
-    )
+    return RECEIPT_MARKER + json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ) + " -->"
 
 
 def parse_receipt_body(body):
-    """Return the marker-bound payload, or None for unrelated discussion."""
     if not isinstance(body, str) or not body.startswith(RECEIPT_MARKER):
         return None
     end = body.find(" -->", len(RECEIPT_MARKER))
@@ -114,14 +159,17 @@ def _receipts(read, number, receipt_id):
     return found
 
 
+def _reviews(read, number):
+    return _paged(read, f"pulls/{number}/reviews")
+
+
 def _require_semantic_approval(read, number, head, reviewer):
     login = str(reviewer or "").strip()
     if not login:
         raise CoordinationBlocked("independent semantic reviewer required")
-    reviews = _paged(read, f"pulls/{number}/reviews")
     matching = [
         row
-        for row in reviews
+        for row in _reviews(read, number)
         if isinstance(row, dict)
         and str((row.get("user") or {}).get("login") or "").casefold()
         == login.casefold()
@@ -131,7 +179,7 @@ def _require_semantic_approval(read, number, head, reviewer):
         raise CoordinationBlocked(
             "semantic reviewer has no current APPROVED review on the source HEAD"
         )
-    return str((matching[-1].get("user") or {}).get("login") or login)
+    return login
 
 
 def _run(read, run_id):
@@ -149,16 +197,36 @@ def _jobs(read, run_id):
     return rows
 
 
+def _artifacts(read, run_id):
+    rows, total = [], None
+    for page in range(1, 11):
+        response = read(f"actions/runs/{run_id}/artifacts?per_page=100&page={page}")
+        chunk = response.get("artifacts") if isinstance(response, dict) else None
+        count = response.get("total_count") if isinstance(response, dict) else None
+        if (
+            not isinstance(chunk, list)
+            or type(count) is not int
+            or count < 0
+            or total is not None
+            and count != total
+        ):
+            raise CoordinationBlocked("receipt workflow artifacts are unavailable")
+        total = count
+        rows.extend(chunk)
+        if len(chunk) < 100:
+            if len(rows) != total:
+                raise CoordinationBlocked("receipt artifact pagination is incomplete")
+            return rows
+    raise CoordinationBlocked("receipt artifact pagination limit exceeded")
+
+
 def _validate_run(
     run,
     *,
     run_id,
     attempt,
     repository,
-    source_pr,
-    source_head,
     main_sha,
-    snapshot_id,
     completed,
 ):
     if (
@@ -178,16 +246,6 @@ def _validate_run(
         "conclusion"
     ) not in {None, "success"}:
         raise CoordinationBlocked("receipt workflow is not a successful live run")
-    inputs = run.get("inputs") or {}
-    if (
-        str(inputs.get("pr")) != str(source_pr)
-        or str(inputs.get("head_sha") or "").lower() != source_head
-        or str(inputs.get("main_sha") or "").lower() != main_sha
-        or str(inputs.get("snapshot_id") or "") != snapshot_id
-    ):
-        raise CoordinationBlocked(
-            "receipt workflow inputs differ from the source identity"
-        )
 
 
 def _require_successful_jobs(rows, names, attempt, run_head):
@@ -202,6 +260,24 @@ def _require_successful_jobs(rows, names, attempt, run_head):
             raise CoordinationBlocked(
                 f"receipt workflow job {name!r} did not succeed at the bound attempt"
             )
+
+
+def _require_identity_artifact(read, run_id, attempt, digest, run_head):
+    name = _artifact_name(run_id, attempt, digest)
+    matched = [row for row in _artifacts(read, run_id) if row.get("name") == name]
+    if len(matched) != 1:
+        raise CoordinationBlocked("exactly one immutable identity artifact is required")
+    artifact = matched[0]
+    workflow_run = artifact.get("workflow_run") or {}
+    if (
+        artifact.get("expired") is not False
+        or type(artifact.get("size_in_bytes")) is not int
+        or artifact["size_in_bytes"] <= 0
+        or workflow_run.get("id") != run_id
+        or workflow_run.get("head_sha") != run_head
+    ):
+        raise CoordinationBlocked("independent review identity artifact is invalid")
+    return name
 
 
 def _require_live_source(read, number, source_head, main_sha):
@@ -227,6 +303,52 @@ def _require_live_source(read, number, source_head, main_sha):
         or (branch.get("commit") or {}).get("sha") != main_sha
     ):
         raise CoordinationBlocked("main changed after independent review")
+
+
+def _require_merge_candidate(read, number, merge_sha, main_sha, source_head):
+    ref = read(f"git/ref/pull/{number}/merge")
+    if (
+        not isinstance(ref, dict)
+        or (ref.get("object") or {}).get("type") != "commit"
+        or (ref.get("object") or {}).get("sha") != merge_sha
+    ):
+        raise CoordinationBlocked("current pull request merge ref changed")
+    commit = read(f"git/commits/{merge_sha}")
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    if (
+        commit.get("sha") != merge_sha
+        if isinstance(commit, dict)
+        else True
+    ) or not isinstance(parents, list) or [row.get("sha") for row in parents] != [
+        main_sha,
+        source_head,
+    ]:
+        raise CoordinationBlocked("tested merge candidate parents changed")
+
+
+def _expected_digest(
+    *,
+    repository,
+    source_pr,
+    source_head,
+    main_sha,
+    snapshot_id,
+    reason,
+    semantic_reviewer,
+    merge_sha,
+):
+    return identity_digest(
+        repository=repository,
+        source_pr=source_pr,
+        source_head=source_head,
+        source_base=main_sha,
+        main_sha=main_sha,
+        snapshot_id=snapshot_id,
+        reason=reason,
+        semantic_reviewer=semantic_reviewer,
+        semantic_safety="PASS",
+        merge_sha=merge_sha,
+    )
 
 
 def resolve_receipt(evidence, *, read=None, source_pr=None, repository=REPOSITORY):
@@ -257,31 +379,56 @@ def resolve_receipt(evidence, *, read=None, source_pr=None, repository=REPOSITOR
     if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
         raise CoordinationBlocked("receipt workflow identity is incomplete")
     main_sha = _full_sha(receipt.get("main_sha"), "main")
+    source_base = _full_sha(receipt.get("source_base"), "base")
+    tested_merge = receipt.get("tested_merge")
+    merge_sha = _full_sha(
+        tested_merge.get("sha") if isinstance(tested_merge, dict) else None,
+        "merge",
+    )
     reviewer = str(receipt.get("semantic_reviewer") or "").strip()
+    reason = str(receipt.get("reason") or "")
+    digest = _expected_digest(
+        repository=repository,
+        source_pr=number,
+        source_head=source_head,
+        main_sha=main_sha,
+        snapshot_id=snapshot_id,
+        reason=reason,
+        semantic_reviewer=reviewer,
+        merge_sha=merge_sha,
+    )
+    expected_tests = {
+        "status": "PASS",
+        "sha": source_head,
+        "tested_sha": merge_sha,
+        "base_sha": main_sha,
+    }
     if (
         receipt.get("verified") is not True
         or receipt.get("operation") != OPERATION
         or receipt.get("kind") != KIND
         or receipt.get("source_pr") != number
         or receipt.get("source_head") != source_head
+        or source_base != main_sha
         or receipt.get("snapshot_id") != snapshot_id
-        or receipt.get("required_tests")
-        != {"status": "PASS", "sha": source_head}
+        or receipt.get("identity_digest") != digest
+        or tested_merge
+        != {"sha": merge_sha, "base_sha": main_sha, "source_head": source_head}
+        or receipt.get("required_tests") != expected_tests
         or receipt.get("semantic_safety")
         != {"status": "PASS", "source_head": source_head}
         or not reviewer
     ):
         raise CoordinationBlocked("receipt claims differ from the ledger evidence")
+    if evidence.get("identity_digest") not in (None, digest):
+        raise CoordinationBlocked("ledger identity digest differs from the receipt")
     run = _run(read, run_id)
     _validate_run(
         run,
         run_id=run_id,
         attempt=attempt,
         repository=repository,
-        source_pr=number,
-        source_head=source_head,
         main_sha=main_sha,
-        snapshot_id=snapshot_id,
         completed=True,
     )
     _require_successful_jobs(
@@ -290,7 +437,9 @@ def resolve_receipt(evidence, *, read=None, source_pr=None, repository=REPOSITOR
         attempt,
         run.get("head_sha"),
     )
+    _require_identity_artifact(read, run_id, attempt, digest, run.get("head_sha"))
     _require_live_source(read, number, source_head, main_sha)
+    _require_merge_candidate(read, number, merge_sha, main_sha, source_head)
     _require_semantic_approval(read, number, source_head, reviewer)
     return {
         "receipt_id": receipt_id,
@@ -300,7 +449,9 @@ def resolve_receipt(evidence, *, read=None, source_pr=None, repository=REPOSITOR
         "source_head": source_head,
         "snapshot_id": snapshot_id,
         "main_sha": main_sha,
-        "required_tests": receipt["required_tests"],
+        "identity_digest": digest,
+        "tested_merge": tested_merge,
+        "required_tests": expected_tests,
         "semantic_safety": receipt["semantic_safety"],
         "verified": True,
         "run_id": run_id,
@@ -327,6 +478,8 @@ def publish_receipt(
     source_head,
     snapshot_id,
     main_sha,
+    merge_sha,
+    identity_digest_value,
     reason,
     tested_root,
     semantic_reviewer,
@@ -337,22 +490,36 @@ def publish_receipt(
     read=None,
     repository=REPOSITORY,
 ):
-    """Post one receipt only after trusted workflow and review verification."""
+    """Post one receipt only after trusted merge tests and review verification."""
     from scripts.ci.para_pr_integration import github
 
     read = github if read is None else read
     if type(source_pr) is not int or source_pr < 1:
         raise CoordinationBlocked("positive source PR identity required")
     head = _full_sha(source_head)
-    if _tested_head(tested_root) != head:
-        raise CoordinationBlocked("tested checkout does not match the source HEAD")
+    main = _full_sha(main_sha, "main")
+    merge = _full_sha(merge_sha, "merge")
+    if _tested_head(tested_root) != merge:
+        raise CoordinationBlocked("tested checkout does not match the merge candidate")
     if tests_status != "PASS":
-        raise CoordinationBlocked("required tests did not pass on the source HEAD")
+        raise CoordinationBlocked("required tests did not pass on the merge candidate")
     if semantic_safety != "PASS":
         raise CoordinationBlocked("independent semantic review attestation required")
     if not isinstance(snapshot_id, str) or not snapshot_id.strip():
         raise CoordinationBlocked("ledger snapshot identity required")
-    main = _full_sha(main_sha, "main")
+    reviewer = str(semantic_reviewer or "").strip()
+    expected_digest = _expected_digest(
+        repository=repository,
+        source_pr=source_pr,
+        source_head=head,
+        main_sha=main,
+        snapshot_id=snapshot_id,
+        reason=str(reason or ""),
+        semantic_reviewer=reviewer,
+        merge_sha=merge,
+    )
+    if identity_digest_value != expected_digest:
+        raise CoordinationBlocked("workflow identity artifact digest differs from inputs")
     if run_id is None:
         run_id = os.environ.get("GITHUB_RUN_ID")
     if run_attempt is None:
@@ -369,10 +536,7 @@ def publish_receipt(
         run_id=run_id,
         attempt=run_attempt,
         repository=repository,
-        source_pr=source_pr,
-        source_head=head,
         main_sha=main,
-        snapshot_id=snapshot_id,
         completed=False,
     )
     _require_successful_jobs(
@@ -381,21 +545,35 @@ def publish_receipt(
         run_attempt,
         run.get("head_sha"),
     )
+    _require_identity_artifact(
+        read, run_id, run_attempt, expected_digest, run.get("head_sha")
+    )
     _require_live_source(read, source_pr, head, main)
-    reviewer = _require_semantic_approval(read, source_pr, head, semantic_reviewer)
+    _require_merge_candidate(read, source_pr, merge, main, head)
+    _require_semantic_approval(read, source_pr, head, reviewer)
+    required_tests = {
+        "status": "PASS",
+        "sha": head,
+        "tested_sha": merge,
+        "base_sha": main,
+    }
+    tested_merge = {"sha": merge, "base_sha": main, "source_head": head}
     payload = {
         "receipt_id": f"independent-review:{uuid.uuid4()}",
         "operation": OPERATION,
         "kind": KIND,
         "source_pr": source_pr,
         "source_head": head,
+        "source_base": main,
         "snapshot_id": snapshot_id,
         "main_sha": main,
         "run_id": run_id,
         "run_attempt": run_attempt,
+        "identity_digest": expected_digest,
+        "tested_merge": tested_merge,
         "semantic_reviewer": reviewer,
-        "reason": str(reason or "").strip(),
-        "required_tests": {"status": "PASS", "sha": head},
+        "reason": str(reason or ""),
+        "required_tests": required_tests,
         "semantic_safety": {"status": "PASS", "source_head": head},
         "verified": True,
     }
@@ -412,6 +590,8 @@ def main(argv=None):
     parser.add_argument("--head", required=True)
     parser.add_argument("--snapshot-id", required=True)
     parser.add_argument("--main-sha", required=True)
+    parser.add_argument("--merge-sha", required=True)
+    parser.add_argument("--identity-digest", required=True)
     parser.add_argument("--reason", default="")
     parser.add_argument("--tested-root", required=True)
     parser.add_argument("--semantic-reviewer", required=True)
@@ -426,6 +606,8 @@ def main(argv=None):
             source_head=args.head,
             snapshot_id=args.snapshot_id,
             main_sha=args.main_sha,
+            merge_sha=args.merge_sha,
+            identity_digest_value=args.identity_digest,
             reason=args.reason,
             tested_root=args.tested_root,
             semantic_reviewer=args.semantic_reviewer,
