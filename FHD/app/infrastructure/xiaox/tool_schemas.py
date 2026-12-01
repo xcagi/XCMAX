@@ -191,12 +191,24 @@ def mcp_tool_definitions(
             ["call_id", "batch"],
         ),
         (
+            "evaluate_task_plans",
+            "独立评估原 propose_task_strategies 已登记候选的同一 ID、修订和 schema。"
+            "登记后重新读取 task_recovery_context.selection 中的 context_digest；"
+            "模型不得指定宿主权重或赢家。只读预演不执行业务动作，返回 selection_id 不代表已执行。",
+            {
+                "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "candidate_set": {"type": "object"},
+            },
+            ["call_id", "candidate_set"],
+        ),
+        (
             "revise_task_plan",
             "在原任务上提交局部替代子图。必须先读取 task_recovery_context 和当前能力契约；"
             "未知副作用须先对账，权限、审批、预算和目标保持原约束。提交成功不代表业务完成。",
             {
                 "call_id": {"type": "string", "minLength": 1, "maxLength": 160},
                 "attempt_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "selection_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                 "strategy_candidate_id": {"type": "string", "minLength": 1, "maxLength": 80},
                 "selection_reason": {"type": "string", "minLength": 1, "maxLength": 4000},
                 "revision": {"type": "object"},
@@ -205,7 +217,7 @@ def mcp_tool_definitions(
                     "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                 },
             },
-            ["call_id", "attempt_id", "revision", "schema_digests"],
+            ["call_id", "attempt_id"],
         ),
     ]
     definitions_by_name = {

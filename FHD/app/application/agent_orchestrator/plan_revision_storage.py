@@ -114,7 +114,9 @@ def settle_revision_no_effects(db: Any, previous: AgentRun, candidate: AgentRun)
     return settled
 
 
-def prepare_plan_revision(previous: AgentRun, revision: PlanRevision) -> AgentRun:
+def prepare_plan_revision(
+    previous: AgentRun, revision: PlanRevision, *, selection_id: str | None = None
+) -> AgentRun:
     """Build an immutable-evidence candidate; publication still requires CAS."""
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
     from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
@@ -242,6 +244,8 @@ def prepare_plan_revision(previous: AgentRun, revision: PlanRevision) -> AgentRu
             "superseded_step_ids": sorted(superseded),
         },
     )
+    if selection_id is not None:
+        bind_selected_activation(previous, run, revision, selection_id=selection_id)
     return run
 
 
@@ -271,7 +275,14 @@ def validate_revision_update(run: AgentRun, previous: AgentRun) -> None:
         for row in attempts
     ):
         raise ValueError("plan revision requires its original durable attempt reservation")
-    expected = prepare_plan_revision(previous, revision)
+    expected = prepare_plan_revision(
+        previous,
+        revision,
+        selection_id=(previous.metadata.get("plan_selection") or {}).get("decision_id")
+        if (previous.metadata.get("plan_selection") or {}).get("plan_version")
+        == revision.base_version
+        else None,
+    )
     graph = plan_from_dict(expected.metadata["plan"])
     assert graph is not None
     validate_redecomposition_candidate(
@@ -337,6 +348,164 @@ def _verified_input_progress(run: AgentRun, previous: AgentRun) -> bool:
     return expected == actual
 
 
+def _selection_record_valid(record: Any) -> bool:
+    from app.domain.task_lifecycle.plan_selection import selection_digest
+
+    if not isinstance(record, dict):
+        return False
+    history = record.get("history")
+    if (
+        record.get("schema") != "plan_selection.v1"
+        or record.get("phase") not in {"evaluating", "evaluated"}
+        or type(record.get("round")) is not int
+        or not 1 <= record["round"] <= 4
+        or not isinstance(history, list)
+        or len(history) != record["round"] - 1
+        or any(not isinstance(row, dict) for row in history)
+    ):
+        return False
+    return all(
+        row.get("round") == index + 1
+        and row.get("record_digest")
+        == selection_digest({key: value for key, value in row.items() if key != "record_digest"})
+        for index, row in enumerate(
+            [*({**row, "history": history[:index]} for index, row in enumerate(history)), record]
+        )
+    )
+
+
+def _validate_selection_transition(previous: AgentRun, before: Any, after: Any) -> None:
+    from app.domain.task_lifecycle.plan_selection import selection_digest
+
+    if not _selection_record_valid(after) or (
+        before is not None and not _selection_record_valid(before)
+    ):
+        raise ValueError("selection record or original history digest changed")
+    if after.get("activated_version") is not None or after.get("plan_version") != revision_version(
+        previous
+    ):
+        raise ValueError("selection activation requires original revision publication")
+    if (
+        after["candidate_set"]["context_digest"] != after["context_digest"]
+        or selection_digest(after["candidate_set"]) != after["candidate_set_digest"]
+    ):
+        raise ValueError("selection candidate set does not match its frozen context")
+    if after["phase"] == "evaluating":
+        history = (
+            [*before["history"], {key: value for key, value in before.items() if key != "history"}]
+            if before is not None
+            else []
+        )
+        if (
+            after["history"] != history
+            or after["round"] != (before["round"] + 1 if before is not None else 1)
+            or after.get("selected_candidate_id") is not None
+            or after.get("decision")
+            != {
+                "status": "UNKNOWN",
+                "reason": "evaluation_in_progress",
+                "selected_candidate_id": None,
+            }
+            or after.get("decision_id")
+            != selection_digest(
+                {
+                    "run_id": previous.run_id,
+                    "context_digest": after["context_digest"],
+                    "candidate_set_digest": after["candidate_set_digest"],
+                    "round": after["round"],
+                    "policy": after["policy"],
+                }
+            )
+        ):
+            raise ValueError("selection must reserve one next round with complete original history")
+        return
+    if (
+        before is None
+        or before["phase"] != "evaluating"
+        or any(
+            before.get(key) != after.get(key)
+            for key in (
+                "decision_id",
+                "round",
+                "context_digest",
+                "candidate_set_digest",
+                "candidate_set",
+                "plan_version",
+                "created_at",
+                "history",
+            )
+        )
+    ):
+        raise ValueError("selection may settle only its original pending round once")
+    dynamic = {"budget_units", "deadline_ms"}
+    if {key: value for key, value in after["policy"].items() if key not in dynamic} != {
+        key: value for key, value in before["policy"].items() if key not in dynamic
+    } or any(
+        type(after["policy"].get(key)) is not int
+        or not 0 <= after["policy"][key] <= before["policy"][key]
+        for key in dynamic
+    ):
+        raise ValueError("selection settlement cannot replace host policy or enlarge its budget")
+    decision, selected = after["decision"], after.get("selected_candidate_id")
+    if (
+        decision.get("status")
+        not in {"OPTIMAL", "FEASIBLE", "INFEASIBLE", "UNKNOWN", "MODEL_INVALID"}
+        or decision.get("selected_candidate_id") != selected
+    ):
+        raise ValueError("selection result does not match its recorded decision")
+    if (decision["status"] in {"OPTIMAL", "FEASIBLE"}) != bool(selected):
+        raise ValueError("unknown or rejected selection cannot record a winner")
+
+
+def _protect_selection_evidence(
+    run: AgentRun, previous: AgentRun, *, allow_cas: bool, allow_revision: bool
+) -> None:
+    """Retain same-version selection receipts; only their original CAS may advance them."""
+    key, kind = "plan_selection", "plan.candidates.evaluated"
+    before, after = previous.metadata.get(key), run.metadata.get(key)
+    old = {event.event_id: event for event in previous.events}
+    frozen = {identity: event for identity, event in old.items() if event.event_type == kind}
+    incoming = {event.event_id: event for event in run.events}
+    added = [
+        event for event in run.events if event.event_type == kind and event.event_id not in old
+    ]
+    if not allow_cas:
+        if (after is not None and before is None) or added:
+            raise ValueError("selection evidence requires the original snapshot CAS")
+        if before is not None:
+            run.metadata[key] = copy.deepcopy(before)
+        if frozen:
+            # The common event merge below retains all original events. Restore
+            # these first so an ordinary stale writer cannot replace their data.
+            incoming.update({identity: copy.deepcopy(event) for identity, event in frozen.items()})
+            run.events = list(incoming.values())
+        return
+    if any(
+        identity not in incoming or incoming[identity].to_dict() != event.to_dict()
+        for identity, event in frozen.items()
+    ):
+        raise ValueError("original selection events cannot be removed or rewritten")
+    if allow_revision or before == after:
+        if added:
+            raise ValueError("selection events must accompany a reserved or settled evaluation")
+        return  # The original SQL revision reconstruction validates activation exactly.
+    try:
+        _validate_selection_transition(previous, before, after)
+        assert after is not None
+        summary = {
+            "decision_id": after["decision_id"],
+            "candidate_set_digest": after["candidate_set_digest"],
+            "status": after["decision"]["status"],
+            "selected_candidate_id": after.get("selected_candidate_id"),
+        }
+        if len(added) != 1 or any(
+            added[0].data.get(key) != value for key, value in summary.items()
+        ):
+            raise ValueError("selection evidence requires its original evaluation event")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("invalid selection evidence transition") from exc
+
+
 def preserve_revision_evidence(
     run: AgentRun,
     previous: AgentRun,
@@ -348,6 +517,7 @@ def preserve_revision_evidence(
     from app.application.agent_orchestrator.strategy_candidates import protect_candidate_evidence
 
     protect_candidate_evidence(run, previous, allow_cas=allow_cas)
+    _protect_selection_evidence(run, previous, allow_cas=allow_cas, allow_revision=allow_revision)
     old_state = previous.metadata.get("plan_revision") or {}
     state = run.metadata.get("plan_revision") or {}
     old_version, version = revision_version(previous), revision_version(run)
@@ -565,3 +735,33 @@ __all__ = [
     "validate_revision_parent",
     "validate_revision_update",
 ]
+
+
+def bind_selected_activation(
+    previous: Any, candidate: Any, revision: PlanRevision, *, selection_id: str
+) -> None:
+    """Deterministic enrichment used by prepare *and* SQL reconstruction checks."""
+    from app.domain.task_lifecycle.plan_selection import selection_digest
+
+    record = previous.metadata.get("plan_selection") or {}
+    if (
+        not record
+        or record.get("plan_version") != revision.base_version
+        or record.get("decision_id") != selection_id
+    ):
+        raise ValueError("selected revision identity changed")
+    if record.get("record_digest") != selection_digest(
+        {key: value for key, value in record.items() if key != "record_digest"}
+    ) or record.get("selected_revision_digest") != selection_digest(
+        revision.model_dump(mode="json")
+    ):
+        raise ValueError("revision does not match frozen selected candidate")
+    current = copy.deepcopy(record)
+    current.update(activated_version=revision.base_version + 1)
+    # Reconstruction has no wall clock. The original revision event and SQL
+    # commit own activation time; an evaluation timestamp is not that time.
+    current["activated_at"] = None
+    current["activation_event"] = "plan.revision_committed"
+    current.pop("record_digest", None)
+    current["record_digest"] = selection_digest(current)
+    candidate.metadata["plan_selection"] = current

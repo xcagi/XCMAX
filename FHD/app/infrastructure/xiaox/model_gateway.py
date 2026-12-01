@@ -34,6 +34,7 @@ from app.application.agent_runtime.verification_budget import (
     phase_deadline,
     verification_reserve,
 )
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.infrastructure.llm.retry_policy import retry_after_seconds, retry_delay
 from app.infrastructure.xiaox.policy import ModelRoute
 
@@ -400,6 +401,7 @@ def _claim(
     expected_route_identity: str | None = None,
     observation: dict[str, Any] | None = None,
     verification_job: str = "",
+    request_digest: str = "",
 ) -> tuple[Any, int]:
     from app.application.agent_orchestrator.budget import budget_exceeded_payload
     from app.application.agent_orchestrator.task_context import ensure_run_trace
@@ -478,6 +480,7 @@ def _claim(
                 "route_identity": route.identity,
                 **({"observation": observation} if observation else {}),
                 "purpose": "verification" if verification_job else "execution",
+                **({"request_digest": request_digest} if request_digest else {}),
                 **(
                     {
                         "verification_job_id": verification_job,
@@ -730,6 +733,7 @@ async def forward_responses(request: Request):
             raise HTTPException(413, "Model request is too large")
     try:
         requested_body = json.loads(raw)
+        request_digest = canonical_digest(requested_body)
         logical_body = _prepare_body(requested_body, primary)  # Keep the SDK's original contract.
         requested_body["max_output_tokens"] = logical_body["max_output_tokens"]
         body = _prepare_body({**requested_body, "model": route.model}, route)
@@ -1016,6 +1020,8 @@ async def forward_responses(request: Request):
             def record(run: Any, metadata: dict[str, Any]) -> None:
                 call = metadata["model_requests"][request_id]
                 call.update(observed_model=observed, model_identity_verified=matches)
+                if response.get("status") in _TERMINAL_STATES:
+                    call["provider_response_digest"] = canonical_digest(response)
                 response_id = response.get("id")
                 if (
                     isinstance(response_id, str)
@@ -1091,6 +1097,7 @@ async def forward_responses(request: Request):
                     expected_route_identity=expected_active_route,
                     observation=observe("snapshot"),
                     verification_job=verification_job,
+                    request_digest=request_digest,
                 )
             )
             claimed = True

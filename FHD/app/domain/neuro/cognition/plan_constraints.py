@@ -34,6 +34,8 @@ class SoftConstraints:
     w_risk: float = 0.35
     w_cost: float = 0.10
     w_success: float = 0.10
+    # Same host policy store; this never grants permissions or a larger budget.
+    plan_selection: dict[str, Any] = field(default_factory=lambda: {"minimum_confidence": 0.5})
     # 各层先验风险 / 费用 / 成功率
     priors: dict[str, dict[str, float]] = field(
         default_factory=lambda: {
@@ -50,6 +52,7 @@ class SoftConstraints:
             "w_risk": self.w_risk,
             "w_cost": self.w_cost,
             "w_success": self.w_success,
+            "plan_selection": dict(self.plan_selection),
             "priors": {k: dict(v) for k, v in self.priors.items()},
         }
 
@@ -79,6 +82,13 @@ def load_soft_constraints(path: Path | None = None) -> SoftConstraints:
         return base
     if not isinstance(raw, dict):
         return base
+    if "plan_selection" in raw:
+        from app.domain.task_lifecycle.plan_selection import SelectionPolicy
+
+        # Invalid selection policy is a blocked configuration, not an implicit
+        # reset that could silently change the objective or confidence floor.
+        policy = SelectionPolicy.model_validate(raw["plan_selection"])
+        base.plan_selection = policy.model_dump(mode="json")
     if isinstance(raw.get("sla_ms"), dict):
         for k, v in raw["sla_ms"].items():
             try:

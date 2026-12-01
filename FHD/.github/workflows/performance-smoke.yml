@@ -66,10 +66,10 @@ jobs:
 
       - name: Install checksummed native k6 and Toxiproxy
         run: |
-          curl --fail --location --retry 3 --max-time 120 https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz -o "$RUNNER_TEMP/k6.tar.gz"
+          curl --fail --location --retry 6 --retry-delay 10 --retry-all-errors --max-time 180 https://github.com/grafana/k6/releases/download/v0.54.0/k6-v0.54.0-linux-amd64.tar.gz -o "$RUNNER_TEMP/k6.tar.gz"
           printf '%s  %s\n' c7f03434854f837b6790ee81572e4b0f955241974c79a43cbb9f8d0fef069589 "$RUNNER_TEMP/k6.tar.gz" | sha256sum --check -
           tar -xzf "$RUNNER_TEMP/k6.tar.gz" -C "$RUNNER_TEMP"
-          curl --fail --location --retry 3 --max-time 120 https://github.com/Shopify/toxiproxy/releases/download/v2.12.0/toxiproxy-server-linux-amd64 -o "$RUNNER_TEMP/toxiproxy-server"
+          curl --fail --location --retry 6 --retry-delay 10 --retry-all-errors --max-time 180 https://github.com/Shopify/toxiproxy/releases/download/v2.12.0/toxiproxy-server-linux-amd64 -o "$RUNNER_TEMP/toxiproxy-server"
           printf '%s  %s\n' 556d891134a3c582dc1e1a3f7335fd55142e5965769855a00b944e13e48302fc "$RUNNER_TEMP/toxiproxy-server" | sha256sum --check -
           sudo install -m 755 "$RUNNER_TEMP/k6-v0.54.0-linux-amd64/k6" "$RUNNER_TEMP/toxiproxy-server" /usr/local/bin/
           mkdir -p performance-results
