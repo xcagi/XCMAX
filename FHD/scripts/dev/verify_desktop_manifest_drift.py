@@ -83,13 +83,17 @@ def _identity(base_url: str, version: str) -> tuple[str, str, str | None]:
     current = str(pointer.get("download_version") or "")
     sha = str(pointer.get("git_sha") or "")
     manifest_url = str(pointer.get("manifest_url") or "")
+    expected_manifests = {
+        f"{base_url}/xcagi-v{current}/manifest.json",
+        f"{base_url}/releases/builds/{current}/{sha}/manifest.json",
+    }
     if (
         pointer.get("schema") != "xcagi.download_release.public/v1"
         or pointer.get("release_ready") is not True
         or not VERSION.fullmatch(current) or not SHA.fullmatch(sha)
         or pointer.get("version_lock") != current
         or pointer.get("release_id") != f"xcagi-{current}-{sha}"
-        or manifest_url != f"{base_url}/xcagi-v{current}/manifest.json"
+        or manifest_url not in expected_manifests
     ):
         raise ValueError("public_release_pointer_identity_invalid")
     return current, manifest_url, sha
