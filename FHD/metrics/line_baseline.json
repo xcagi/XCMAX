@@ -1,5 +1,5 @@
 {
-  "lines": 2886586,
+  "lines": 2886587,
   "updated": "2026-12-01",
-  "note": "fix(tests): sync origin/main (#3902) and align net-deletion baseline on #3829"
+  "note": "同步 origin/main 后并账净增 1 行（2886587 对 2886586），仅纳入已合入主干内容和换行差异"
 }
