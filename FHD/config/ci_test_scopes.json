@@ -1297,7 +1297,17 @@
         "FHD/tests/test_application/test_xiaox_workbook_write.py"
       ]
     },
-    {"name":"desktop-manifest-drift-verification","reason":"The scheduled verifier must retain the formal immutable release identity plus historical explicit-version, artifact size, digest and fail-closed reachability contracts.","paths":["FHD/scripts/dev/verify_desktop_manifest_drift.py"],"backend":["FHD/tests/release_gate/test_public_desktop_manifest_drift.py","FHD/tests/test_dev/test_desktop_manifest_drift.py"]}
+    {
+      "name": "desktop-manifest-drift-verification",
+      "reason": "The scheduled verifier must retain the formal immutable release identity plus historical explicit-version, artifact size, digest and fail-closed reachability contracts.",
+      "paths": [
+        "FHD/scripts/dev/verify_desktop_manifest_drift.py"
+      ],
+      "backend": [
+        "FHD/tests/release_gate/test_public_desktop_manifest_drift.py",
+        "FHD/tests/test_dev/test_desktop_manifest_drift.py"
+      ]
+    }
   ],
   "mandatory_controls": {
     "backend": [
@@ -1320,6 +1330,8 @@
       "FHD/tests/test_dev/test_push_preflight.py",
       "FHD/tests/test_ci/test_automation_workflow_contract.py"
     ],
-    "postgresql": ["FHD/tests/test_application/test_approval_persistence.py"]
+    "postgresql": [
+      "FHD/tests/test_application/test_approval_persistence.py"
+    ]
   }
 }
