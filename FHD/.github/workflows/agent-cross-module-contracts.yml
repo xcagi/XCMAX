@@ -1,0 +1,111 @@
+name: Agent Cross-module Contracts
+
+on:
+  pull_request:
+    paths:
+      - "FHD/app/application/agent_orchestrator/**"
+      - "FHD/app/application/agent_runtime/**"
+      - "FHD/app/application/ai_chat/**"
+      - "FHD/app/application/approval_workspace/**"
+      - "FHD/app/application/approval_workspace_app_service.py"
+      - "FHD/app/application/elt/**"
+      - "FHD/app/application/customer_app_service.py"
+      - "FHD/app/application/customer_crud_mixin.py"
+      - "FHD/app/application/facades/tools_facade.py"
+      - "FHD/app/application/ai_chat_app_service.py"
+      - "FHD/app/application/customer_creation_receipt.py"
+      - "FHD/app/application/chat_stream*.py"
+      - "FHD/app/application/task_conversation_store.py"
+      - "FHD/app/domain/task_lifecycle/**"
+      - "FHD/app/domain/conversation/**"
+      - "FHD/app/domain/shared_services/tools_workflow_dispatch.py"
+      - "FHD/app/domain/shared_services/tools_workflow_erp_master.py"
+      - "FHD/app/utils/operational_errors.py"
+      - "FHD/app/domain/shared_services/conversation_service.py"
+      - "FHD/app/infrastructure/auth/**"
+      - "FHD/app/infrastructure/xiaox/**"
+      - "FHD/app/infrastructure/tenant_scope.py"
+      - "FHD/app/fastapi_routes/domains/agent/**"
+      - "FHD/app/fastapi_routes/approval.py"
+      - "FHD/app/fastapi_routes/ai_intent.py"
+      - "FHD/app/fastapi_routes/voice_routes.py"
+      - "FHD/app/db/models/agent*.py"
+      - "FHD/app/db/models/ai.py"
+      - "FHD/app/db/models/approval.py"
+      - "FHD/app/db/models/elt.py"
+      - "FHD/app/db/models/permission.py"
+      - "FHD/app/db/models/product.py"
+      - "FHD/app/db/models/purchase_unit.py"
+      - "FHD/app/db/models/task_lifecycle.py"
+      - "FHD/app/db/models/user.py"
+      - "FHD/app/db/session.py"
+      - "FHD/tests/conftest.py"
+      - "FHD/tests/fixtures/**"
+      - "FHD/tests/test_application/test_cross_module_*.py"
+      - "FHD/tests/test_application/test_core_execution_reliability.py"
+      - "FHD/tests/test_application/test_approval_transaction.py"
+      - "FHD/tests/test_application/test_approval_session_renewal.py"
+      - "FHD/tests/test_application/test_native_task_recovery*.py"
+      - "FHD/tests/test_application/test_customer_uncertain_entrypoint_receipts.py"
+      - "FHD/tests/test_application/test_goal_verification*.py"
+      - "FHD/tests/test_application/test_verification_recovery.py"
+      - "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py"
+      - "FHD/tests/test_application/test_xiaox_chat_delivery.py"
+      - "FHD/tests/test_scripts/test_agent_fault_regression.py"
+      - "FHD/tests/test_scripts/test_task_benchmark_evidence.py"
+      - "FHD/scripts/dev/run_agent_fault_regression.py"
+      - "FHD/scripts/dev/benchmark_evidence.py"
+      - "FHD/scripts/dev/verify_task_benchmark_evidence.py"
+      - "FHD/packages/xcagi_langgraph_*/**"
+      - "FHD/pyproject.toml"
+      - "FHD/uv.lock"
+      - "FHD/.github/workflows/agent-cross-module-contracts.yml"
+      - ".github/workflows/fhd-agent-cross-module-contracts.yml"
+      - "scripts/dev/publish_ci_workflows_to_root.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-contracts-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cross-module-contracts:
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            FHD/uv.lock
+            FHD/pyproject.toml
+            FHD/packages/**/pyproject.toml
+      - name: Install frozen test dependencies
+        run: |
+          uv sync --frozen --extra server-api --extra dev
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Verify evidence rejection controls
+        run: |
+          python -m pytest tests/test_scripts/test_agent_fault_regression.py -q --no-cov \
+            --junitxml=test_reports/agent-cross-module-contracts/runner-junit.xml
+      - name: Verify cross-module contracts and injected faults
+        run: |
+          python scripts/dev/run_agent_fault_regression.py --contracts-only \
+            --output test_reports/agent-cross-module-contracts
+      - name: Preserve exact-source contract evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-cross-module-contracts-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: FHD/test_reports/agent-cross-module-contracts/
+          if-no-files-found: error
+          retention-days: 7

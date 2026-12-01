@@ -18,15 +18,31 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from app.application.agent_orchestrator.budget import (
+    fold_runtime_time,
+    reconcile_runtime_time,
+    runtime_time_exhausted,
+    time_budget_write,
+)
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest as canonical_digest
+from app.infrastructure.xiaox.stuck_detection import (
+    ToolStuckDetector,
+    build_observation_record,
+    events_from_history,
+    record_loop_stop,
+)
 
 _KEY = "xiaox_runtime"
 _AUDIENCES = frozenset({"mcp", "model"})
 _MAX_TOOL_INVOCATIONS = 1024
-_TOOL_LOOP_REPETITIONS = 8
-_TOOL_LOOP_MAX_PERIOD = 4
+# 10 条观测 = 20 个事件，与上游 StuckDetector 的扫描窗口一致。
+_TOOL_OBSERVATION_WINDOW = 10
+# 参数在变、结果却没有新业务事实时，连续这么多次即判定原地打转。
+_TOOL_NO_PROGRESS_REPETITIONS = 6
+_TOOL_OBSERVATION_SEEN = 64
 _TOOL_STOP_MESSAGES = {
     "tool_call_budget_exhausted": "原任务工具调用次数已达上限，已确认回执保留",
     "tool_loop_detected": "检测到重复工具调用且结果无进展，已确认回执保留",
@@ -132,6 +148,17 @@ class XiaoxGrant:
     model_token: str
 
 
+def prepare_xiaox_resume(run: AgentRun, *, requested_by: str, command_id: str) -> None:
+    """Stage the original control intent; the existing worker starts execution."""
+    run.status, run.error = "queued", ""
+    run.metadata["control"] = {
+        "state": "running",
+        "requested_by": requested_by,
+        "command_id": command_id,
+    }
+    run.add_event("run.resumed", "原 Xiaox 任务恢复", {"command_id": command_id})
+
+
 class XiaoxBindingStore:
     def __init__(self, repository: SQLAlchemyAgentRunRepository | None = None) -> None:
         if repository is None:
@@ -168,8 +195,10 @@ class XiaoxBindingStore:
         mutation: Callable[[AgentRun, dict[str, Any]], None],
         *,
         generation: int | None = None,
+        retry_failed: bool = False,
+        skip_unchanged: bool = False,
     ) -> XiaoxBinding:
-        """Retry only pure metadata changes, never replay a business callback."""
+        """Retry metadata CAS, never business callbacks."""
         for _ in range(8):
             previous = self.repository.get(run_id)
             if previous is None:
@@ -179,10 +208,21 @@ class XiaoxBindingStore:
             metadata = current.metadata.setdefault(_KEY, {})
             if generation is not None:
                 self._validate_current(current, metadata, generation)
-            mutation(current, metadata)
-            if self.repository.save_if_unchanged(current, previous):
-                return self.get(run_id)
+            if retry_failed:
+                self._validate_authority(previous, metadata)
+            with time_budget_write(run_id):
+                mutation(current, metadata)
+                if self.repository.save_if_unchanged(
+                    current,
+                    previous,
+                    **({"allow_safe_retry": True} if retry_failed else {}),
+                    **({"skip_unchanged": True} if skip_unchanged else {}),
+                ):
+                    return self.get(run_id)
         raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
+
+    def reconcile_active_time(self, run_id: str) -> XiaoxBinding:
+        return reconcile_runtime_time(self, run_id)
 
     @staticmethod
     def _validate_goal(run: AgentRun, metadata: dict[str, Any]) -> str:
@@ -303,6 +343,7 @@ class XiaoxBindingStore:
             )
             metadata.setdefault("calls", {})
             run.metadata["runtime_type"] = "xiaox"
+            fold_runtime_time(self.repository, run, metadata)
 
         binding = self.update(run_id, grant)
         return XiaoxGrant(binding, tokens["mcp"], tokens["model"])
@@ -346,28 +387,31 @@ class XiaoxBindingStore:
                 raise XiaoxBindingError(code, "任务已请求取消或暂停")
         if run.status in {"cancelled", "paused"}:
             raise XiaoxBindingError(run.status, "任务已取消或暂停")
-        if run.status in {"completed", "failed", "rejected", "blocked"}:
+        if run.status in AGENT_TERMINAL_STATES | {"blocked", "unknown"}:
             raise XiaoxBindingError("run_inactive", "任务当前状态不允许继续调用")
 
     def check_current(self, run_id: str, *, generation: int | None = None) -> XiaoxBinding:
         binding = self.get(run_id)
+        self._validate_current(binding.run, binding.metadata, generation, check_budget=False)
+        binding = self.reconcile_active_time(run_id)
         self._validate_current(binding.run, binding.metadata, generation)
         return binding
 
     def _validate_current(
-        self, run: AgentRun, metadata: dict[str, Any], generation: int | None
+        self,
+        run: AgentRun,
+        metadata: dict[str, Any],
+        generation: int | None,
+        *,
+        check_budget: bool = True,
     ) -> None:
-        from app.application.agent_runtime.verification_budget import phase_deadline
-
         self._validate_control(run)
         if metadata.get("revoked"):
             code = str(metadata.get("close_reason") or "token_invalid")
             raise XiaoxBindingError(code, "运行授权已结束")
         if float(metadata.get("expires_at", 0)) <= time.time():
             raise XiaoxBindingError("token_expired", "运行授权已过期")
-        if metadata.get("active_started_at") is not None and (
-            phase_deadline(run, metadata) <= time.time()
-        ):
+        if check_budget and runtime_time_exhausted(run, metadata):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         if generation is not None and metadata.get("generation") != generation:
             raise XiaoxBindingError("token_invalid", "运行授权已被更新")
@@ -458,15 +502,18 @@ class XiaoxBindingStore:
             and bool(result.get("error_code"))
             and not polling
         )
+        observation = _tool_observation(name, result)
         signature = canonical_digest(
             [
                 name,
                 {k: arguments[k] for k in ("tool_id", "action") if k in arguments}
                 if rejected
                 else {k: v for k, v in arguments.items() if k != "call_id"},
-                {"status": "not_started"} if rejected else _tool_observation(name, result),
+                {"status": "not_started"} if rejected else observation,
             ]
         )
+        outcome = canonical_digest([name, observation])
+        record = build_observation_record(name, arguments, result, observation)
 
         def observe(run: AgentRun, metadata: dict[str, Any]) -> None:
             from app.domain.task_lifecycle.agent_runtime_contract import goal_answers
@@ -535,8 +582,11 @@ class XiaoxBindingStore:
                         },
                     )
             history = list(metadata.get("tool_observation_history") or [])
+            stalled = int(metadata.get("tool_observation_stalled") or 0)
             if metadata.get("tool_observation_answers", answers) != answers:
                 history = []
+                metadata["tool_observation_seen"] = []
+                stalled = 0
             if polling:
                 # New asynchronous work or a changed original receipt is progress;
                 # repeated polling of the same receipt neither clears nor grows a loop.
@@ -547,29 +597,31 @@ class XiaoxBindingStore:
                 if key and observations.get(key) != receipt_digest:
                     observations[key] = receipt_digest
                     history = []
-                metadata.update(tool_observation_history=history, tool_observation_answers=answers)
+                    metadata["tool_observation_seen"] = []
+                    stalled = 0
+                metadata.update(
+                    tool_observation_history=history,
+                    tool_observation_answers=answers,
+                    tool_observation_stalled=stalled,
+                )
                 return
-            history = (history + [signature])[-(_TOOL_LOOP_MAX_PERIOD * _TOOL_LOOP_REPETITIONS) :]
-            metadata.update(tool_observation_history=history, tool_observation_answers=answers)
-            for period in range(1, _TOOL_LOOP_MAX_PERIOD + 1):
-                size = period * _TOOL_LOOP_REPETITIONS
-                if (
-                    len(history) >= size
-                    and history[-size:] == history[-period:] * _TOOL_LOOP_REPETITIONS
-                ):
-                    if not metadata.get("tool_call_limit"):
-                        metadata["tool_call_limit"] = {
-                            "reason": "tool_loop_detected",
-                            "period": period,
-                            "repetitions": _TOOL_LOOP_REPETITIONS,
-                            "used_tool_calls": metadata.get("tool_invocation_count", 0),
-                        }
-                        run.add_event(
-                            "runtime.tool.stopped",
-                            _TOOL_STOP_MESSAGES["tool_loop_detected"],
-                            {"reason": "tool_loop_detected", "period": period},
-                        )
-                    break
+            history = (history + [record])[-_TOOL_OBSERVATION_WINDOW:]
+            stop_msg = _TOOL_STOP_MESSAGES["tool_loop_detected"]
+            if pattern := ToolStuckDetector(events_from_history(history)).detect():
+                record_loop_stop(run, metadata, history, {"signal": pattern}, stop_msg)
+                return
+            seen = list(metadata.get("tool_observation_seen") or [])
+            stalled = stalled + 1 if outcome in seen else 0
+            if outcome not in seen:
+                seen.append(outcome)
+            metadata.update(
+                tool_observation_history=history,
+                tool_observation_answers=answers,
+                tool_observation_seen=seen[-_TOOL_OBSERVATION_SEEN:],
+                tool_observation_stalled=stalled,
+            )
+            if stalled >= _TOOL_NO_PROGRESS_REPETITIONS:
+                record_loop_stop(run, metadata, history, {"signal": "no_progress"}, stop_msg)
 
         self.update(run_id, observe, generation=generation)
 
@@ -858,6 +910,7 @@ class XiaoxBindingStore:
             for key, row in metadata["calls"].items():
                 if key != call_id and row["child_task_id"] == call["child_task_id"]:
                     metadata["calls"][key] = copy.deepcopy(call)
+            fold_runtime_time(self.repository, run, metadata)
 
         return self.update(run_id, record)
 

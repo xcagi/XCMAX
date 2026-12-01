@@ -169,7 +169,7 @@ def test_planning_after_rollback_accepts_same_candidate(tmp_path):
         waiting.metadata["plan"] = plan_to_dict(plan)
         previous = repo.save(waiting)
         replacement = copy.deepcopy(previous)
-        replacement.status = "running"
+        replacement.status = "queued"
         replacement.steps = [AgentStep("read", "print", "list", idempotent=True)]
         replacement.metadata["plan"] = plan_to_dict(
             PlanGraph(
@@ -190,6 +190,6 @@ def test_planning_after_rollback_accepts_same_candidate(tmp_path):
             db.rollback()
         assert repo.get(previous.run_id).status == "waiting_user"
         assert repo.save_if_unchanged(replacement, previous)
-        assert repo.get(previous.run_id).status == "running"
+        assert repo.get(previous.run_id).status == "queued"
     finally:
         engine.dispose()

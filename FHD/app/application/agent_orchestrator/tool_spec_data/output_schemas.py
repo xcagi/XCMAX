@@ -202,7 +202,7 @@ _SPECIAL_OUTPUT_SCHEMAS: dict[tuple[str, str], dict[str, Any]] = {
         data="object",
         employee_id="string",
     ),
-    ("excel_import", "execute_import"): _result(imported_count="integer", data="object"),
+    ("excel_import", "execute_import"): _result(imported_count="integer", data=_ELT_IMPORT_DATA),
     ("excel_import", "import_records"): _result(imported_count="integer", data="object"),
     ("unit_products_import", "execute_import"): _result(
         created_customers="integer",

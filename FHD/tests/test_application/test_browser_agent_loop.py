@@ -375,6 +375,7 @@ def test_terminal_browser_cleanup_survives_receipt_save_failure(
 ):
     h = harness
     service = AgentOrchestrator(repository=h.repo)
+    current = h.repo.get(h.parent.run_id)
     save, closed = h.repo.save, []
     primary_error, cleanup_error = OSError("original failure"), RuntimeError("close")
 
@@ -405,7 +406,7 @@ def test_terminal_browser_cleanup_survives_receipt_save_failure(
         raise LookupError("already handled by the caller")
     except LookupError:
         with pytest.raises(OSError if failure else RuntimeError) as error:
-            service._execute_with_durable_lease(h.parent, runtime_context=h.actor.context)
+            service._execute_with_durable_lease(current, runtime_context=h.actor.context)
     assert error.value is (primary_error if failure else cleanup_error)
     assert closed == [registry.mcp_session_scope({**h.actor.context, "run_id": h.parent.run_id})]
     stored = h.repo.get(h.parent.run_id)

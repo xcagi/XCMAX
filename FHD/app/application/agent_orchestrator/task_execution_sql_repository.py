@@ -24,6 +24,7 @@ from app.application.agent_orchestrator.task_models import tenant_id_of_run
 from app.domain.task_lifecycle.adapters import (
     APPROVAL_STATES,
     LEASED_STATES,
+    WAITING_STATES,
     canonical_execution_state,
 )
 from app.utils.operational_errors import RECOVERABLE_ERRORS
@@ -87,12 +88,17 @@ class SQLAlchemyTaskExecutionRepository:
         requested_by: str = "",
         priority: int = 100,
         retryable: bool = False,
+        require_new: bool = False,
     ) -> None:
         """Stage queue state in the caller's transaction; never publish it early."""
         now = utc_now_iso()
         from app.db.models.agent import AgentTaskExecutionRecord
 
         record = db.get(AgentTaskExecutionRecord, run.run_id)
+        if require_new and record is not None:
+            from app.domain.task_lifecycle.control import TaskLifecycleError
+
+            raise TaskLifecycleError("原任务已存在执行队列，不能作为首次入队")
         previous = str(record.state) if record is not None else "created"
         if record is None:
             record = AgentTaskExecutionRecord(
@@ -140,6 +146,10 @@ class SQLAlchemyTaskExecutionRepository:
                 actor=str(requested_by or ""),
             )
             book.put("agent", tenant, run.run_id, body)
+        if require_new:
+            # Arbitrate the absent row before the caller locks the parent run.
+            # A concurrent insert must fail this transaction, never become a requeue.
+            db.flush()
 
     def get(self, run_id: str) -> AgentTaskExecution | None:
         self._ensure_schema()
@@ -265,6 +275,7 @@ class SQLAlchemyTaskExecutionRepository:
                 from app.domain.task_lifecycle.machine import DEFAULT_MAX_ATTEMPTS
 
                 effects: list[Any] = []
+                ownership_mismatch = False
                 if recovered:
                     # Fence the expired observation before either settling receipts
                     # or failing the row. Another worker may already own a new lease.
@@ -284,6 +295,9 @@ class SQLAlchemyTaskExecutionRepository:
                     )
                     if fenced != 1:
                         continue
+                    from app.application.agent_orchestrator.budget import observe_queue_time
+
+                    ownership_mismatch = observe_queue_time(db, candidate, now=current)
                     effects = list(
                         book.get(
                             "agent", str(candidate.tenant_id or ""), str(candidate.run_id)
@@ -317,10 +331,11 @@ class SQLAlchemyTaskExecutionRepository:
                                 # Let only the exact native router reconcile. The
                                 # stored effect remains open until a final receipt.
                                 effects = []
+                needs_verification = bool(effects) or ownership_mismatch
                 exhausted = int(candidate.execution_count or 0) + 1 > DEFAULT_MAX_ATTEMPTS
-                if recovered and (effects or exhausted):
-                    target = "unknown" if effects else "failed"
-                    code = "needs_verification" if effects else "retries_exhausted"
+                if recovered and (needs_verification or exhausted):
+                    target = "unknown" if needs_verification else "failed"
+                    code = "needs_verification" if needs_verification else "retries_exhausted"
                     db.query(AgentTaskExecutionRecord).filter(
                         AgentTaskExecutionRecord.run_id == candidate.run_id,
                         AgentTaskExecutionRecord.state.in_(tuple(LEASED_STATES)),
@@ -331,7 +346,9 @@ class SQLAlchemyTaskExecutionRepository:
                             AgentTaskExecutionRecord.lease_expires_at: None,
                             AgentTaskExecutionRecord.heartbeat_at: None,
                             AgentTaskExecutionRecord.last_error_code: code,
-                            AgentTaskExecutionRecord.finished_at: None if effects else current,
+                            AgentTaskExecutionRecord.finished_at: (
+                                None if needs_verification else current
+                            ),
                             AgentTaskExecutionRecord.updated_at: current,
                         },
                         synchronize_session=False,
@@ -501,6 +518,14 @@ class SQLAlchemyTaskExecutionRepository:
 
             if existing is None:
                 return None
+            if require_claim and (
+                existing.state not in LEASED_STATES
+                or existing.lease_owner != owner_id
+                or existing.execution_count != execution_count
+                or not existing.lease_expires_at
+                or existing.lease_expires_at <= now
+            ):
+                return None
             book = SessionBook(db)
             body = book.get("agent", str(existing.tenant_id or ""), str(existing.run_id))
             if approval_actor is not None:
@@ -511,6 +536,47 @@ class SQLAlchemyTaskExecutionRepository:
             requested = canonical_execution_state(state)
             if not execution_transition_allowed(str(existing.state), requested):
                 return None
+            if canonical_execution_state(str(existing.state)) == requested:
+                return self._to_model(existing)
+            if require_claim and requested in WAITING_STATES and body.get("effects"):
+                from sqlalchemy import inspect
+
+                from app.application.agent_orchestrator.resume_transaction import (
+                    unresolved_effects,
+                )
+                from app.application.agent_orchestrator.run_record_mapping import (
+                    _record_to_run,
+                )
+                from app.application.agent_orchestrator.task_execution_models import (
+                    dispatched_run_state,
+                )
+                from app.db.models.agent import AgentRunRecord
+
+                # Keep the existing queue -> run lock order. Standalone queues
+                # may not have run storage, and their effects remain unresolved.
+                saved = (
+                    db.query(AgentRunRecord)
+                    .filter(AgentRunRecord.run_id == existing.run_id)
+                    .with_for_update()
+                    .one_or_none()
+                    if inspect(db.connection()).has_table(AgentRunRecord.__tablename__)
+                    else None
+                )
+                persisted = _record_to_run(saved) if saved is not None else None
+                if (
+                    saved is not None
+                    and persisted is not None
+                    and persisted.run_id == existing.run_id
+                    and persisted.user_id == saved.user_id == existing.user_id
+                    and persisted.status == saved.status
+                    and tenant_id_of_run(persisted) == str(existing.tenant_id or "")
+                    and persisted.metadata.get("runtime_type") != "xiaox"
+                    and dispatched_run_state(persisted)[0] == requested
+                ):
+                    # Read independently verified original SQL receipts only.
+                    # Do not acquire delegated child locks or publish this
+                    # reduction before the worker's queue CAS wins below.
+                    body["effects"] = unresolved_effects(db, persisted, clear_confirmed=False)
             visible, error_code = settle_target(
                 state,
                 error_code,
@@ -578,6 +644,10 @@ class SQLAlchemyTaskExecutionRepository:
             # a claim acquired by another process between those two operations.
             if query.update(values, synchronize_session=False) != 1:
                 return None
+            from app.application.agent_orchestrator.budget import observe_queue_time
+
+            if observe_queue_time(db, existing, now=now, finished=require_claim):
+                raise ValueError("queue activity child ownership changed")
             # The lifecycle and open-effect log belong to the winning transition.
             # A rejected/expired worker must not publish lifecycle history or
             # erase the replacement worker's unresolved business effects.

@@ -383,6 +383,7 @@ def test_interrupted_commit_rolls_back_and_recovery_inserts_once(tmp_path, monke
         created = _post_task(env, "task-rollback", _models("ROLL"))
         run = env["runs"].get(created["data"]["run_id"])
         run.metadata["cross_module_dispatch"] = "approved"
+        run.status = "queued"
         env["runs"].save(run)
         released = env["queue"].enqueue(run, requested_by="agent-task-queue", priority=1)
         assert released.state == "queued"
@@ -453,6 +454,9 @@ def test_crash_after_commit_replays_the_stored_body_without_a_second_insert(tmp_
     try:
         created = _post_task(env, "task-crash-after-commit", _models("CRASH"))
         run = env["runs"].get(created["data"]["run_id"])
+        run.metadata["cross_module_dispatch"] = "approved"
+        run.status = "queued"
+        env["runs"].save(run)
         released = env["queue"].enqueue(run, requested_by="agent-task-queue", priority=1)
         assert released.state == "queued"
         claimed = env["queue"].claim("worker-a", lease_seconds=60, run_id=run.run_id)
@@ -509,6 +513,49 @@ def test_crash_after_commit_replays_the_stored_body_without_a_second_insert(tmp_
     finally:
         monkeypatch.delenv("XCAGI_TX_FAULT", raising=False)
         env["engine"].dispose()
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_cross_module_start_cas_preserves_a_competing_control(tmp_path, monkeypatch, state):
+    from app.application.agent_orchestrator.cross_module_execution import (
+        execute_claimed_cross_module,
+    )
+    from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
+    from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
+    from tests.test_application.test_cross_module_execution_transactions import (
+        _business_lifecycle,
+        _execution_database,
+        _queue_for_execution,
+    )
+
+    with _execution_database(tmp_path, monkeypatch, "sqlite") as env:
+        run = _queue_for_execution(env, _post_task(env, "controlled-cross-module"))
+        run.status = state
+        env["runs"].save(run)
+        claim = env["queue"].claim("worker", lease_seconds=60, run_id=run.run_id)
+        assert claim is not None
+        current = env["runs"].get(run.run_id)
+        current.status = "paused"
+        current.add_event("run.paused", "control arrived before business execution")
+        env["runs"].save(current)
+        previous = env["runs"].get(run.run_id).to_dict()
+        execution = env["queue"].get(run.run_id).to_dict()
+        history = env["queue"].lifecycle(run.run_id)
+        with pytest.raises(WorkerLeaseLost, match="run changed before execution"):
+            execute_claimed_cross_module(
+                AgentOrchestrator(),
+                run,
+                owner="worker",
+                execution=claim,
+                queue=env["queue"],
+                request_id=str(run.metadata["approval_request_id"]),
+                finish=True,
+            )
+        assert _product_models(env) == []
+        assert _business_lifecycle(env) == ([], 0)
+        assert env["runs"].get(run.run_id).to_dict() == previous
+        assert env["queue"].get(run.run_id).to_dict() == execution
+        assert env["queue"].lifecycle(run.run_id) == history
 
 
 def test_two_workers_and_tenant_priority_claim_once(tmp_path, monkeypatch):

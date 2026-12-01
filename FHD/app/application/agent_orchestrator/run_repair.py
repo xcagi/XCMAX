@@ -269,6 +269,12 @@ class RunRepair:
         auto-approval mode may consult the shared autonomy policy, so hard
         boundaries, unregistered actions and vetoes keep blocking.
         """
+        from app.application.agent_orchestrator.verification_development import development_action
+
+        if (step.tool_id, step.action) == ("employee", "execute") and development_action(
+            step.params
+        )[1] in {"write_file", "run_pytest"}:
+            return None
         if str(step.risk or "").lower() == "low" and bool(step.idempotent):
             return {"decision": "allow", "reason": "low-risk idempotent step", "risk": "low"}
         context = runtime_context if isinstance(runtime_context, dict) else {}

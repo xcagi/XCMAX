@@ -152,7 +152,7 @@ def apply_plan_confirmation(run: AgentRun, *, step_id: str, confirmed: bool) -> 
         run.status = "cancelled"
         run.error = "用户取消确认"
     else:
-        run.status = "running"
+        run.status = "queued"
         run.error = ""
     run.final_output = {}
     run.add_event(

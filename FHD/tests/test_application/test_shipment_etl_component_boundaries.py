@@ -430,6 +430,32 @@ def test_product_import_failure_prevents_shipment_service_construction(import_po
     assert result["closed_loop"] is False
 
 
+def test_price_change_keeps_note_identity_but_syncs_product_price(import_ports, monkeypatch):
+    """改价重导仍是同一张发货单：跳过重复单据，但产品价格按最新值同步。"""
+    service, _recorded = import_ports
+    service.create_shipment.return_value = {"success": True, "shipment": {"id": 101}}
+    captured: list[list[dict]] = []
+    monkeypatch.setattr(
+        elt,
+        "_import_product_records",
+        lambda records: captured.append(records) or {"success": True},
+    )
+    original = _note("PRICE-1")
+    first = elt.execute_shipment_excel_elt("", notes=[deepcopy(original)], import_products=True)
+    assert first["shipment_created"] == 1
+    assert elt.note_fingerprint(original) == elt.note_fingerprint(
+        {**original, "items": [{**original["items"][0], "unit_price": 9, "amount": 90}]}
+    )
+
+    repriced = deepcopy(original)
+    repriced["items"][0]["unit_price"] = 9
+    repriced["items"][0]["amount"] = 90
+    second = elt.execute_shipment_excel_elt("", notes=[repriced], import_products=True)
+    assert second["shipment_created"] == 0
+    assert second["shipment_skipped"] == 1
+    assert captured[-1][0]["unit_price"] == 9
+
+
 def test_explicit_non_idempotent_import_keeps_repeated_notes(import_ports):
     service, recorded = import_ports
     service.create_shipment.side_effect = [

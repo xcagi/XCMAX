@@ -102,6 +102,17 @@ def _request(token, key=KEY):
     )
 
 
+async def _request_state(db, uid=7):
+    from modstore_server import llm_api
+
+    endpoint = next(
+        route.endpoint
+        for route in llm_api.router.routes
+        if getattr(route, "path", None) == "/api/llm/chat/requests/{client_request_id}"
+    )
+    return await endpoint(_request(""), KEY, db, SimpleNamespace(id=uid))
+
+
 async def _consume(response):
     if isinstance(response, responses.JSONResponse):
         return json.loads(response.body), []
@@ -614,6 +625,49 @@ async def test_upstream_429_halves_the_limit_and_keeps_the_attempt_unresolved(bi
     assert ledger.lookup(db, 7, KEY, 90) == "settling"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "counters",
+    [
+        pytest.param({}, id="missing-both"),
+        pytest.param({"x-litellm-attempted-retries": "0"}, id="missing-fallbacks"),
+        pytest.param({"x-litellm-attempted-fallbacks": "0"}, id="missing-retries"),
+        pytest.param({**COUNTERS, "x-litellm-attempted-retries": "1"}, id="proxy-retry"),
+        pytest.param({**COUNTERS, "x-litellm-attempted-fallbacks": "1"}, id="proxy-fallback"),
+        pytest.param({**COUNTERS, "x-litellm-attempted-retries": "unknown"}, id="malformed"),
+        pytest.param({**COUNTERS, "x-litellm-attempted-retries": "-1"}, id="negative"),
+        pytest.param([*COUNTERS.items(), ("X-LiteLLM-Attempted-Retries", "0")], id="duplicate"),
+    ],
+)
+async def test_proxy_quota_denial_requires_native_single_attempt_counters(
+    billed, db, counters, stream
+):
+    capabilities = {**CAPABILITIES, "upstream_vendor": "xiaomi_mimo"}
+    billed["contract"] = {
+        "runtime": codex_route_contract("litellm", "account-model", capabilities),
+        "model_capabilities": capabilities,
+    }
+    billed.update(status=429, error_message="quota exhausted", headers=counters)
+    for _ in range(2):
+        with pytest.raises(HTTPException) as error:
+            await billed["call"](body=_payload(stream=stream))
+        assert error.value.status_code == 409 and error.value.detail["state"] == "settling"
+        assert await _request_state(db) == {
+            "client_request_id": KEY,
+            "state": "settling",
+        }
+    assert await _request_state(db, uid=8) == {
+        "client_request_id": KEY,
+        "state": "not_found",
+    }
+    assert len(billed["requests"]) == 1 and db.query(LlmCallLog).count() == 0
+    assert recovery.response_receipt(db, 7, KEY) is None
+    billed["wallet"].preauthorize.assert_awaited_once()
+    billed["wallet"].settle.assert_not_awaited()
+    billed["wallet"].release.assert_not_awaited()
+    billed["wallet"].read_hold.assert_not_awaited()
+
+
 @pytest.mark.parametrize("wallet_response_lost", [False, True])
 @pytest.mark.parametrize(
     "vendor, status, code, message",
@@ -655,19 +709,29 @@ async def test_terminal_refusal_is_recoverable_by_request_id(
             await billed["call"]()
         assert unresolved.value.status_code == 409
         assert ledger.lookup(db, 7, KEY, 90) == "settling"
-        billed["wallet"].read_hold.return_value = {
+        assert (await _request_state(db, uid=8))["state"] == "not_found"
+        billed["wallet"].read_hold.assert_not_awaited()
+        for _ in range(2):
+            assert (await _request_state(db))["state"] == "settling"
+        hold_receipt = {
             "status": "released",
             "hold_no": "wallet-hold-7",
             "request_id": ledger.attempt_request_id(7, KEY, 1),
             "provider": "litellm",
             "model": "account-model",
         }
-        assert await recovery.recover_receipt(db, 7, KEY, "test-authorization")
+        for field in hold_receipt:
+            billed["wallet"].read_hold.return_value = {**hold_receipt, field: "other"}
+            assert (await _request_state(db))["state"] == "settling"
+        billed["wallet"].read_hold.return_value = hold_receipt
+        assert (await _request_state(db))["state"] == "completed"
     else:
         result = await billed["call"]()
         assert result.status_code == status
     assert (await billed["call"]()).status_code == status
-    assert recovery.response_request_state(db, 7, KEY, "completed")["rejection"] == {
+    terminal = await _request_state(db)
+    assert terminal["client_request_id"] == KEY and terminal["state"] == "completed"
+    assert terminal["rejection"] == {
         "code": code,
         "provider": "litellm",
         "model": "account-model",
@@ -676,8 +740,13 @@ async def test_terminal_refusal_is_recoverable_by_request_id(
         "config_revision": "revision-a",
         "billing_status": "released",
     }
+    assert await _request_state(db) == terminal
+    reads = billed["wallet"].read_hold.await_count
+    assert await _request_state(db, uid=8) == {"client_request_id": KEY, "state": "not_found"}
+    assert billed["wallet"].read_hold.await_count == reads
     assert recovery.response_receipt(db, 8, KEY) is None
     assert len(billed["requests"]) == 1 and db.query(LlmCallLog).count() == 0
+    billed["wallet"].preauthorize.assert_awaited_once()
     billed["wallet"].release.assert_awaited_once()
     billed["wallet"].settle.assert_not_awaited()
 
@@ -811,13 +880,16 @@ async def test_wallet_readback_recovers_the_original_response_without_another_mo
 
 
 def test_responses_route_requires_the_existing_account_authentication(monkeypatch):
+    from modstore_server import llm_api
     from modstore_server import openai_llm_gateway_api as gateway
 
     app = FastAPI()
     app.include_router(gateway.router)
+    app.include_router(llm_api.router)
     app.dependency_overrides[gateway.get_db] = lambda: object()
     with TestClient(app) as client:
         response = client.post("/v1/responses", json=_payload())
+        assert client.get(f"/api/llm/chat/requests/{KEY}").status_code == 401
     assert response.status_code == 401
 
 

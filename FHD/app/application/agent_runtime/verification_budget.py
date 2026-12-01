@@ -24,6 +24,11 @@ def review_output_floor(vendor: str, model: str) -> int:
     )
 
 
+def verification_time_seconds(total_seconds: float) -> float:
+    """The original time earmark, shared by foreground and approved child work."""
+    return min(90.0, float(total_seconds) / 4)
+
+
 def initialize_verification_budget(
     run: Any,
     metadata: dict[str, Any],
@@ -79,7 +84,7 @@ def initialize_verification_budget(
         "max_model_calls": call_limit,
         "per_call_cost_units": per_call,
         "cost_units": calls * per_call,
-        "seconds": float(total_seconds) / 4,
+        "seconds": verification_time_seconds(total_seconds),
     }
     metadata["verification_budget"] = budget
     return dict(budget)

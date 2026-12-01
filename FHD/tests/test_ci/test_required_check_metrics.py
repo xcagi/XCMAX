@@ -11,7 +11,10 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from scripts.ci.measure_required_checks import analyze_snapshot, collect_release_checks
+from scripts.ci.measure_required_checks import (
+    analyze_snapshot,
+    collect_release_checks,
+)
 
 CONTEXTS = [
     "guard-temp-scripts",

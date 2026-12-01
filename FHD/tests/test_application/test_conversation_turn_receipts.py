@@ -263,32 +263,50 @@ def test_history_does_not_turn_acceptance_or_nested_failure_into_success(
     ],
 )
 def test_history_rechecks_original_run_approval_and_business_outcome(
-    store, turn_history, monkeypatch, run_state, tool_id, result, expected
+    store, turn_history, dialogue_db, monkeypatch, run_state, tool_id, result, expected
 ):
     from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.ai_chat import dialogue_memory as memory
+    from app.db.models.agent import AgentRunRecord
     from app.infrastructure.tenant_scope import tenant_scope
 
     memory.prepare_chat_turn("原问题", turn_history)
-    repository = InMemoryAgentRunRepository()
-    original = repository.save(
-        AgentRun(
-            user_id="41",
-            message="原问题",
-            status=run_state,
-            steps=[
-                AgentStep(
-                    node_id="step",
-                    tool_id=tool_id,
-                    action="execute",
-                    status="waiting_user" if run_state == "waiting_user" else "completed",
-                )
-            ],
-            final_output={"business_result": {"protocol": "xcagi.business-harness.v1", **result}},
-            metadata={"runtime_context": dict(turn_history)},
-        )
+    repository = SQLAlchemyAgentRunRepository(session_factory=dialogue_db)
+    original = AgentRun(
+        user_id="41",
+        message="原问题",
+        status=run_state,
+        steps=[
+            AgentStep(
+                node_id="step",
+                tool_id=tool_id,
+                action="execute",
+                status="waiting_user" if run_state == "waiting_user" else "completed",
+            )
+        ],
+        final_output={"business_result": {"protocol": "xcagi.business-harness.v1", **result}},
+        metadata={"runtime_context": dict(turn_history)},
     )
+    if run_state == "future_state":
+        with pytest.raises(ValueError, match="状态未纳入统一状态机"):
+            repository.save(original)
+        # Seed a persisted historical row, then use the production reader. New
+        # writes cannot introduce an unknown status merely to build this fixture.
+        with dialogue_db.begin() as db:
+            db.add(
+                AgentRunRecord(
+                    run_id=original.run_id,
+                    user_id=original.user_id,
+                    status=original.status,
+                    message=original.message,
+                    payload_json=json.dumps(original.to_dict(), ensure_ascii=False),
+                    created_at=original.created_at,
+                    updated_at=original.updated_at,
+                )
+            )
+    else:
+        original = repository.save(original)
     monkeypatch.setattr(
         "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
         lambda: repository,

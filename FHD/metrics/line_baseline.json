@@ -1,5 +1,5 @@
 {
-  "lines": 2851076,
-  "updated": "2026-11-30",
-  "note": "按用户要求消除PR的Ruff格式阻断，仅格式化本PR已改动的33个Python文件，行数增加来自自动换行，功能未变。"
+  "lines": 2882099,
+  "updated": "2026-12-01",
+  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
 }

@@ -39,6 +39,7 @@ from app.application.agent_runtime.verification_budget import (
     verification_reserve,
 )
 from app.application.tool_execution_deadline import remaining_invocation_seconds
+from app.domain.task_lifecycle.adapters import canonicalize
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES as _ACTIVE,
 )
@@ -755,10 +756,14 @@ async def run_xiaox_agent(
                 )
 
             def finish(run: AgentRun, metadata: dict[str, Any]) -> None:
+                from app.application.agent_orchestrator.budget import (
+                    fold_runtime_time,
+                    record_runtime_time,
+                )
+
+                fold_runtime_time(store.repository, run, metadata)
                 if started_at := metadata.pop("active_started_at", None):
-                    metadata["active_seconds"] = float(metadata.get("active_seconds", 0)) + max(
-                        0.0, time.time() - float(started_at)
-                    )
+                    record_runtime_time(metadata, float(started_at), time.time())
                 interrupted_verification(
                     run,
                     metadata,
@@ -815,7 +820,12 @@ async def run_xiaox_agent(
                     else:
                         run.metadata.pop(key, None)
                 _project_child_calls(run, rows)
-                if run.status not in _TERMINAL and run.status != "paused":
+                if (
+                    run.status not in _TERMINAL
+                    and run.status != "paused"
+                    # The legacy input projection must not erase an explicit approval gate.
+                    and (run.status, status) != ("waiting_approval", "waiting_user")
+                ):
                     run.status = status
                 elif run.status != "completed" and result["ok"]:
                     withhold_runtime_output(result, status=run.status, error="业务结果未通过核验")
@@ -901,6 +911,12 @@ async def run_xiaox_agent(
         if previous is not None:
             result["artifacts"] = [artifact.to_dict() for artifact in previous.run.artifacts]
             if (
+                answer_to_waiting_input
+                and previous.metadata.get("waiting_input")
+                and previous.run.status in {"waiting_approval", "waiting_auth"}
+            ):
+                raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+            if (
                 previous.metadata.get("coordinator_active")
                 and float(previous.metadata.get("expires_at", float("inf"))) > time.time()
             ):
@@ -947,12 +963,24 @@ async def run_xiaox_agent(
         limit = float(config.turn_timeout_seconds)
         if not math.isfinite(limit) or not 0 < limit <= 3570:
             raise XiaoxBindingError("invalid_timeout", "运行时限必须大于零且不超过 3570 秒")
+        from app.application.agent_orchestrator.budget import (
+            fold_runtime_time,
+            runtime_time_remaining,
+        )
+
+        if previous is not None:
+            previous = store.reconcile_active_time(run_id)
         spent = float(previous.metadata.get("active_seconds", 0)) if previous else 0.0
         if previous and previous.metadata.get("active_started_at") is not None:
             spent += max(0.0, time.time() - float(previous.metadata["active_started_at"]))
+        available = (
+            runtime_time_remaining(previous.run, previous.metadata, verification=True)
+            if previous and previous.metadata.get("active_budget")
+            else limit - spent
+        )
         invocation_remaining = remaining_invocation_seconds(math.inf)
         task_has_deadline = config.enforce_turn_deadline or math.isfinite(invocation_remaining)
-        timeout = min(invocation_remaining, limit - spent) if task_has_deadline else limit
+        timeout = min(invocation_remaining, available) if task_has_deadline else available
         if not math.isfinite(spent) or spent < 0 or timeout <= 0:
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务运行时长预算已耗尽")
         grant = store.create(
@@ -968,7 +996,14 @@ async def run_xiaox_agent(
         if answer_to_waiting_input:
 
             def answer(run: AgentRun, metadata: dict[str, Any]) -> None:
-                if question := metadata.pop("waiting_input", None):
+                store._validate_current(run, metadata, generation)
+                if question := metadata.get("waiting_input"):
+                    if run.status in {"waiting_user", "waiting_input"}:
+                        # Consume this input wait before the original runtime starts again.
+                        run.status = "queued"
+                    elif canonicalize("agent", run.status) not in {"queued", "running"}:
+                        raise XiaoxBindingError("run_inactive", "原任务仍有独立审批或授权等待")
+                    metadata.pop("waiting_input")
                     run.add_event(
                         "runtime.input_answered",
                         "已收到原任务补充信息",
@@ -982,16 +1017,26 @@ async def run_xiaox_agent(
             mutate(answer)
 
         def begin_active(_run: AgentRun, metadata: dict[str, Any]) -> None:
+            nonlocal timeout
+            from app.infrastructure.xiaox.model_gateway import model_call_ceiling
+
             now = time.time()
+            fold_runtime_time(store.repository, _run, metadata, now=now)
+            timeout = min(
+                timeout, runtime_time_remaining(_run, metadata, now=now, verification=True)
+            )
+            if timeout <= 0:
+                raise XiaoxBindingError("runtime_budget_exhausted", "原任务活动预算已耗尽")
+            # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
             reserve = initialize_verification_budget(
                 _run,
                 metadata,
                 context_window=config.context_window,
-                max_model_calls=int(pinned.get("max_model_calls", 24)),
+                max_model_calls=min(int(pinned.get("max_model_calls", 24)), model_call_ceiling()),
                 total_seconds=limit,
             )
             ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
-            metadata.update(active_seconds=spent, active_started_at=now)
+            metadata.update(active_started_at=now)
             if task_has_deadline:
                 metadata["deadline_at"] = now + timeout
                 metadata["execution_deadline_at"] = now + max(0, timeout - reserve["seconds"])

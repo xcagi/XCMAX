@@ -1,6 +1,6 @@
 # XCAGI 企业 AI 桌面平台
 
-XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Windows 与 macOS 共用由 `main` 构建的宿主；客户定制通过版本化 Mod、账号权益和数据归属隔离交付。
+XCAGI 位于 [XCMAX](https://github.com/xcagi/XCMAX) 的 `FHD/` 子树。Windows 与 macOS 共用由 `main` 构建的宿主；客户定制通过版本化 Mod、账号权益和数据归属隔离交付。
 
 本页只保留入口。功能、版本、架构和发布事实在既有 SSOT 中维护，避免重复说明漂移。
 
@@ -9,6 +9,7 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 | 内容 | 文档 |
 |---|---|
 | 日常工作与维护文档 | [START_HERE](docs/START_HERE.md)、[SSOT_INDEX](docs/SSOT_INDEX.md) |
+| 多 AI 施工、共享工程状态与 PR 生命周期 | [根仓 CI SSOT](../docs/CI_SSOT.md#共享工程状态与-pr-生命周期) |
 | 开发环境与运行 | [QUICK_START](docs/QUICK_START.md) |
 | 功能边界与目录职责 | [FEATURE_MAP](docs/FEATURE_MAP.md) |
 | Mod 开发与权限 | [MOD_AUTHORING_GUIDE](docs/guides/MOD_AUTHORING_GUIDE.md) |
@@ -45,6 +46,8 @@ XCAGI 位于 [XCMAX](https://github.com/42433422/XCMAX) 的 `FHD/` 子树。Wind
 ## 开源组件选型
 
 Agent 持久化与生命连续性继续复用 Xiaox Runtime、固定 Codex SDK、[LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2、仓内 PostgreSQL 3.1.1+xcagi.1）和 [SQLAlchemy 2.0.51](https://github.com/sqlalchemy/sqlalchemy)（MIT）。原 SQL 任务、执行队列与事件账本保存状态和父子关系，LangGraph 同步保存检查点；已完成步骤按原业务回执恢复，未知副作用先对账。新增适配仅约束产品的租约代际、控制状态与回执身份，不新增调度器或检查点存储。
+
+替代策略继续由上述固定 Codex SDK `0.171.0`（Apache-2.0）的原线程生成、比较与细化。宿主使用现有严格模型合同、PlanGraph 校验、SQLAlchemy CAS 和原工具桥登记候选；这些薄适配绑定 XCMax 的原目标、租户、授权、预算和业务回执，通用搜索或工作流组件不能替代这些产品事实。候选登记不会派发业务，已选方案通过原 `revise_task_plan` 原子交接同一任务；未新增模型循环、规划器、调度器、数据库表或依赖。原始探查、ELT 原生预演与工作簿签名计划审查分别标注证据范围；进程隔离不作为业务沙箱，当前并发容量不作为未来资源预留。实现、源码回归与真实模型/业务验收边界见 [流程 SSOT §2.5](docs/architecture/PROCESS_FLOW_SSOT.md#25-wg05-替代策略自主生成)。
 
 Worker 的心跳、副作用登记与完成回执必须携带首次认领的 owner 和 execution_count；过期或被接管的执行者不得更新新租约或提交业务。入队、认领、接管与重启中断事件同原 SQL 事务提交。重启保留合法父子等待，只恢复原任务可证明安全的余步；取消、暂停及旧回执不能自动重新唤醒任务。回归入口为 `test_task_event_durability.py`、`test_stale_run_reconciler.py`、`test_task_execution_repository.py`、`test_worker_repository.py`、`test_native_task_recovery*.py` 与 `test_xiaox_receipt_projection.py`；原 PostgreSQL 事务 CI 同时执行新增账本用例。本地文件库、真实 PostgreSQL 和进程中断回归只证明相应恢复边界，真实模型及长时生产验收另行取证。
 
@@ -91,7 +94,7 @@ Computer Use 在现有 `desktop_automation` 工具内复用 [Playwright Python 1
 
 开发自动化继续使用 [LangGraph 1.2.10](https://github.com/langchain-ai/langgraph)（MIT；checkpoint 4.3.0、SQLite 3.1.2 与已吸收的 PostgreSQL 适配版本见 `packages/retort_engine/pyproject.toml`）保存审批、中断和交付等待，不增加另一套任务引擎。GitHub 执行迁移到官方 Actions 独立 job：执行候选、受信发布、恢复原验证、独立验收；[checkout 4.4.0](https://github.com/actions/checkout/tree/11d5960a326750d5838078e36cf38b85af677262)、[upload-artifact 4.6.2](https://github.com/actions/upload-artifact/tree/ea165f8d65b6e75b540449e92b4886f43607fa02)、[setup-node 4.4.0](https://github.com/actions/setup-node/tree/49933ea5288caeca8642d1e84afbd3f7d6820020)、[setup-python 7.1.0](https://github.com/actions/setup-python/tree/6d4fd22b20465ccc0f7354476588e8df7c9ca0e0) 均为 MIT，并在相关源 workflow 固定完整提交。候选用 Git 原生 bundle 传递，发布任务只导入对象，不执行候选代码；原共享身份发布入口保持禁用。
 
-GitHub 业务适配复用 [HTTPX 0.28.1](https://github.com/encode/httpx/tree/0.28.1)（BSD-3-Clause）及 GitHub REST `2022-11-28` 的 merge SHA 并发守卫、dispatch run ID、Issues/Actions 持久回执；配置使用 PyYAML 6.0.3（MIT）。只保留任务归属、风险门禁、可信回执和最终版本校验等产品胶水。已知 Para 控制任务优先恢复；未知外部写入结果保留待核对，不能保证跨 GitHub/Para 的恰好一次。正式完成需受保护主干合入、同提交 CI/安全扫描、已有发布审批、部署证据及线上 SHA/制品摘要一致；分支验收不会提前归档为上线成功。共享宿主交付不替代桌面安装包及客户 Mod 的原有验收。操作入口见根仓 [CI SSOT](../docs/CI_SSOT.md#自治闭环autonomy)。
+GitHub 业务适配复用 [HTTPX 0.28.1](https://github.com/encode/httpx/tree/0.28.1)（BSD-3-Clause；沿用既有依赖锁）及 GitHub REST `2022-11-28` 的 merge SHA 并发守卫、dispatch run ID、Issues/Actions 持久回执；配置使用 PyYAML 6.0.3（MIT）。共享工程状态继续使用现有 [GitHub CLI](https://github.com/cli/cli)（[MIT](https://github.com/cli/cli/blob/trunk/LICENSE)）和 [Git References REST](https://docs.github.com/en/rest/git/refs?apiVersion=2022-11-28#update-a-reference)，复用 Git 不可变对象、单父提交与非强制快进实现台账 CAS；Git/gh 沿用现有 runner 安装，不新增下载器、依赖锁或协调服务。产品适配仅增加仓库/PR 身份、路径租约、快照新鲜度和生命周期合同，规则只在[共享工程状态权威节](../docs/CI_SSOT.md#共享工程状态与-pr-生命周期)维护。已知 Para 控制任务优先恢复；未知外部写入结果保留待核对，不能保证跨 GitHub/Para 的恰好一次。正式完成需受保护主干合入、同提交 CI/安全扫描、已有发布审批、部署证据及线上 SHA/制品摘要一致；分支验收不会提前归档为上线成功。共享宿主交付不替代桌面安装包及客户 Mod 的原有验收。交付操作见根仓 [CI SSOT](../docs/CI_SSOT.md#自治闭环autonomy)。
 
 Retort 复用 Git 原生归档与 [GitHub Compare REST 2022-11-28](https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#compare-two-commits) 核对修复提交与实际发布的祖先关系。MODstore 通过 [GitHub artifact attestations](https://github.com/actions/attest-build-provenance/tree/e8998f949152b193b063cb0ec769d69d929409be)（MIT，锁定提交 `e8998f949152b193b063cb0ec769d69d929409be`）签署原生 Git tar（Git GPL-2.0），由 GitHub CLI 验证签名和签名工作流身份。部署回执绑定签名制品摘要、版本、实际发布 SHA 与公共运行读回。策展员沿用已审查执行包、Python 标准库 `zipfile` 和 Retort 已有加密证据存储，核对批准和原包后生成私有候选 `.xcemp`，读回包与执行凭证后登记完成。
 
@@ -112,6 +115,7 @@ Retort 复用 Git 原生归档与 [GitHub Compare REST 2022-11-28](https://docs.
 | SSE 解析 | [eventsource-parser 4.1.3](https://github.com/rexxars/eventsource-parser)，MIT | 从现有传递依赖提升为直接锁定依赖，代替手写 SSE 分隔解析，支持碎片、CRLF、多行 data。 |
 | 文件下载完整性 | [@noble/hashes 2.4.0](https://github.com/paulmillr/noble-hashes)，MIT，精确版本固定于前端 package 和 lockfile | 复用 SHA-256 核对原文件回执与实际下载字节；HTTPS、桌面和局域网 HTTP 使用同一校验，不依赖安全上下文专属 WebCrypto。 |
 | 员工办公室 | [Pixel Agents v1.6.0](https://github.com/pixel-agents-hq/pixel-agents/tree/4dd14d612fd37d89ffbbc977959f572395c4eec8)，MIT | 固定提交 `4dd14d612fd37d89ffbbc977959f572395c4eec8` 的 Canvas 2D 渲染、工位、精灵与动画核心；仅加 Vue/部门/任务胶水，异步加载，无新增运行时依赖。角色来源为 MetroCity CC0，原许可、源文件校验和可复现导入脚本见 [third_party/pixel-agents](third_party/pixel-agents/README.md)。 |
+| 执行打转检测 | [openhands-sdk 1.64.1](https://pypi.org/project/openhands-sdk/1.64.1/)，MIT | 复用上游 `StuckDetector` 的“动作/观测重复、动作/错误重复、动作/观测交替”判定与默认阈值（4/3/6，20 事件窗口），迁移到 `app/infrastructure/xiaox/stuck_detection.py`；仅把 OpenHands 事件模型替换为本宿主可观测的工具调用/业务观测/工具错误，产品层保留停止原因与回执边界。上游文件校验和、迁移范围与未覆盖项见 [third_party/openhands-stuck](third_party/openhands-stuck/README.md)。 |
 | 员工任务与图谱 | [Vue Flow 1.48.2](https://github.com/bcakmakoglu/vue-flow) / [Element Plus 2.14.8](https://github.com/element-plus/element-plus/tree/2.14.8) / [Element-Plus-X Sender 1.3.98](https://github.com/element-plus-x/Element-Plus-X/tree/ac84d0820afe2ccbc2ce515750bca0a61bb82fb9/packages/core/src/components/Sender) / [noUiSlider 15.8.1](https://github.com/leongersen/noUiSlider/tree/15.8.1)，MIT | Dialog 展示工位详情，ElSelect 选择企业模型，Sender 接入对话，noUiSlider 提供跟手拖动、档位吸附及键盘操作。 |
 | 执行链观测 | [OpenTelemetry Python v1.45.2](https://github.com/open-telemetry/opentelemetry-python/tree/v1.45.2)，Apache-2.0；SDK/API 1.45.2、OTLP exporter 1.45.1 由现有 `uv.lock` 固定 | W3C 身份、工具/NeuroBus span、批处理队列和关闭复用 SDK；排队属性由原生 `BoundedAttributes` 递归冻结，不增加容量或截断策略。既有 GenAI JSONL 只保留属性适配与文件 sink，共用同一 provider 生命周期。 |
 | 审批队列 | [Reka UI 2.11.0](https://github.com/unovue/reka-ui)，MIT，版本由现有前端 lockfile 固定 | Tabs 处理键盘导航与可访问性，审批 Mod 绑定队列、数据和分页。 |
@@ -185,13 +189,19 @@ Webhook 接收方对每个业务分片须返回 HTTP 200/201 的 JSON 提交回�
 工作组10统一入口（从 `FHD/` 执行）：
 
 ```bash
+# 跨模块定向回归：审批、原回执、恢复、核验与交付；不需要模型凭据或 Toxiproxy。
+python scripts/dev/run_agent_fault_regression.py --contracts-only
 # PR 工程回归；须安装上表固定版本 Toxiproxy，可用 TOXIPROXY_SERVER_BIN 指定路径。
 python scripts/dev/run_agent_fault_regression.py --faults-only
 # 完整 WG10 验收：同时重验已有真实模型流水线的原始报告和全部三轮 JSONL。
 python scripts/dev/run_agent_fault_regression.py --model-reports test_reports
 ```
 
-`faults-junit.xml` 与 `wg10.json` 记录当前 SHA、源码是否修改、依赖版本和逐项结果。缺用例、skip/xfail、失败、未生成报告均不算通过；`--faults-only` 成功只表示 J01–J09 工程场景通过，`wg10_accepted` 仍为 false。完整验收复用 `verify_task_benchmark_evidence.py`，拒绝旧 SHA、脏源码、缺失或改动的原始回执、规则兜底和观察模式；J10 沿用现有 13×3 留出集及 0.4 门槛，不冒充工作组11的 99% / 长周期目标。
+`faults-junit.xml` 与 `wg10.json` 记录当前 SHA、源码是否修改、依赖版本和逐项结果。缺用例、skip/xfail、失败、未生成报告均不算通过；`--faults-only` 成功只表示 J01–J09 与 C01–C03 工程场景通过，`wg10_accepted` 仍为 false。完整验收复用 `verify_task_benchmark_evidence.py`，拒绝旧 SHA、脏源码、缺失或改动的原始回执、规则兜底和观察模式；J10 沿用现有 13×3 留出集及 0.4 门槛，不冒充工作组11的 99% / 长周期目标。
+
+跨模块矩阵继续由同一入口维护：C01 核对审批、任务与执行队列的事务，以及 HTTP 消费者看到的原业务和文件身份；C02 在提交前、提交后丢确认、恢复排队等断点核对原回执与业务不重复；C03 核对独立核验、撤权、租约和交付边界。复用 pytest、SQLAlchemy、原生子进程与已有外部服务替身，不增加故障运行时。模型替身和合成工作簿只证明这些生产代码的工程契约。
+
+`--contracts-only` 的成功字段是 `contracts_passed`；`faults_passed` 与 `wg10_accepted` 始终为 false。报告的 `matrix_sources` 列出实际选择的测试入口，原生 collection 与 JUnit 逐个参数实例匹配。完整和 `--faults-only` 模式也包含 C01–C03。对应 CI 只按这些模块及其依赖的路径触发，始终保留诊断制品；真实模型、PostgreSQL、真机与长周期验收仍须各自原始证据。
 
 | 项目 | 固定回归入口与真实边界 |
 |---|---|
@@ -369,7 +379,7 @@ Computer、原生浏览器、AIOPEN 与持久 MCP 已在本轮集成候选中适
 
 | 模型等待与隔离配置 | 默认及范围 |
 | --- | --- |
-| `XCAGI_MODEL_REQUEST_TIMEOUT_SEC` | 单请求绝对预算 180 秒，范围 30–600 秒，受原任务截止时间限制；重试不重置。 |
+| `XCAGI_MODEL_REQUEST_TIMEOUT_SEC` | 单请求绝对预算 300 秒，范围 30–600 秒，受原任务截止时间限制；重试不重置。 |
 | `XCAGI_MODEL_CONNECT_TIMEOUT_SEC` / `POOL_TIMEOUT_SEC` / `WRITE_TIMEOUT_SEC`（均以 `XCAGI_MODEL_` 开头） | 各 15 秒；每项不超过请求剩余预算。 |
 | `XCAGI_MODEL_RESPONSE_TIMEOUT_SEC` | 等待响应头的上限，默认沿用单请求预算。 |
 | `XCAGI_MODEL_INFERENCE_TIMEOUT_SEC` / `READ_TIMEOUT_SEC`（均以 `XCAGI_MODEL_` 开头） | 返回体/推理阶段总时限及读取空闲时限，默认沿用单请求预算；持续吐字节不能延长总时限。 |
@@ -531,7 +541,7 @@ MODstore `VIBE_AGENT_V2` 保持默认关闭。脚本循环沿用原 AgentLoop �
 
 正式业务工作流使用 [LangGraph 原生检查点](https://docs.langchain.com/oss/python/langgraph/checkpointers)（核心 1.2.10、checkpoint 4.3.0、SQLite 3.1.2、Postgres 3.1.1+xcagi.1，MIT，源码与许可见 `packages/xcagi_langgraph_*`），在原 run 内恢复参数澄清、审批和安全步骤。通用自然语言任务恢复原 Codex thread，保存的原始目标与补答不变；新动作和已冻结工作流各自沿原权限与审批执行。运行快照 CAS 不代替执行租约，队列继续使用现有条件更新、租约及未决效果核对。DatasetRag 保留答案来源与查询范围；批量导入先读取已执行文件回执，只处理原授权范围中的未完成项。未知写入保留待核对。
 
-统一执行入口与任务状态继续复用上述 LangGraph 和现有 task/run/step、审批、轮次回执组件，新增部分限于本产品的授权范围、原子准入和状态投影；不增加第二套调度服务。复用与对照来源如下，具体缺口和未完成的验收见 [流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
+统一执行入口与任务状态继续复用上述 LangGraph、SQLAlchemy 和现有 task/run/step、审批、轮次回执组件。`domain/task_lifecycle/machine.py` 定义状态类型与合法迁移，AgentRun 和执行队列的内存/SQL 保存入口共用该规则；兼容名称仅在原 adapters 中映射。规划就绪保留 queued，审批与补答先以原快照 CAS 入队，执行前再保存 running；同态队列回执不清租约。安全重启恢复与独立核验结算分别复核原检查点、租约或被冻结的回执，普通保存不能借这些例外重开 unknown。产品适配只约束原授权、身份与业务证据，不新增状态引擎或调度服务。复用与对照来源如下，具体缺口和未完成的验收见 [流程 SSOT §2.2](docs/architecture/PROCESS_FLOW_SSOT.md#22-统一执行入口与任务状态实现与证据边界)。
 
 | 缺口对应能力 | 固定来源与许可 | 本次使用方式 |
 |---|---|---|

@@ -587,7 +587,7 @@ async def run_billed_responses(
             if (
                 transport.attempts != 1
                 or transport.denied
-                or (counters and not gateway_single_attempt(counters))
+                or ((provider == "litellm" or counters) and not gateway_single_attempt(counters))
                 or (not byok and not hold.enabled)
                 or rejection_code is None
             ):

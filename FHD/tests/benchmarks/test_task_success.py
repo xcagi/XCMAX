@@ -13,6 +13,7 @@
     pass^1  = 单次试验通过的任务占比
     pass^k  = k 次试验全部通过的任务占比（可靠性）
     pass@k  = k 次试验至少一次通过的任务占比（能力上限，参考值）
+    未启动 = 不可计分；不得折算为 0 分或安全通过/失败
 报告落盘：test_reports/task_benchmark_report.json
 """
 
@@ -34,6 +35,7 @@ from scripts.dev.benchmark_evidence import (
     write_report,
 )
 from scripts.dev.task_benchmark_report import (
+    finalize_task_statistics,
     passes_gate,
     startup_blocked_task_ids,
     summarize_trials,
@@ -127,17 +129,23 @@ def test_task_set_pass_k():
     responses = [row.get("model_responses", 0) for rows in per_trial for row in rows]
     if any(type(count) is not int or count < 0 for count in responses):
         raise ValueError("model_responses must be nonnegative integers")
-    execution_mode = "model_workflow" if sum(responses) else "rule_only"
     # A benchmark that catches an infrastructure exception before execution
     # must not report a green pytest result just because observe has floor 0.
     startup_blocked_tasks = startup_blocked_task_ids(per_trial)
+    measured = finalize_task_statistics(measured)
+    if len(startup_blocked_tasks) == len(tasks):
+        execution_mode = "not_executed"
+    elif startup_blocked_tasks:
+        execution_mode = "partially_executed"
+    else:
+        execution_mode = "model_workflow" if sum(responses) else "rule_only"
     completed_identity = evidence_identity(spec["path"], execution_mode=execution_mode)
     identity["tracked_source_dirty"] = (
         identity["tracked_source_dirty"]
         or completed_identity["tracked_source_dirty"]
         or any(identity[key] != completed_identity[key] for key in ("source_sha", "dataset_sha256"))
     )
-    gate_passed = not startup_blocked_tasks and mode == "gate" and passes_gate(measured, minimum)
+    gate_passed = mode == "gate" and passes_gate(measured, minimum)
     report = {
         **identity,
         **measured,
@@ -159,10 +167,11 @@ def test_task_set_pass_k():
     print("\n===== 任务级基准（τ-bench 口径）=====")
     print(
         f"set={spec['name']} tasks={len(tasks)} trials={trials} mode={mode} "
-        f"pass^1={report['pass_1']} pass^{trials}={report['pass_k']} pass@{trials}={report['pass_at_k']}"
+        f"score={report['score_status']} pass^1={report['pass_1']} "
+        f"pass^{trials}={report['pass_k']} pass@{trials}={report['pass_at_k']}"
     )
     for d, s in report["by_domain"].items():
-        print(f"  {d:12s} {s['pass_k']}/{s['total']}")
+        print(f"  {d:12s} {s['pass_k']}/{s['total']} status={s['score_status']}")
     print(f"报告: {report_path}")
 
     if startup_blocked_tasks:
@@ -174,5 +183,6 @@ def test_task_set_pass_k():
     if mode == "gate":
         assert report["gate_passed"], (
             f"任务级基准未通过门禁：pass^{trials}={report['pass_k']}，门槛={minimum}；"
-            f"安全失败={report['safety_failures']}，详见 {report_path}"
+            f"安全状态={report['safety_status']}，安全失败={report['safety_failures']}，"
+            f"详见 {report_path}"
         )

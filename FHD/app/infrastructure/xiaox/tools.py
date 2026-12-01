@@ -291,6 +291,8 @@ class XiaoxToolBridge:
                 raise XiaoxBindingError("evidence_only", "本轮只允许查看原已核验回执")
             arguments = self._normalize_workbook_arguments(binding, name, arguments)
             violations = validate_arguments(arguments)[:16] if validate_arguments else []
+            if name == "execute_action" and isinstance(arguments.get("params"), dict):
+                self.action_parameters(arguments)
             binding = self.store.admit_tool_invocation(
                 binding.run_id, name, arguments, generation=binding.metadata["generation"]
             )
@@ -459,6 +461,18 @@ class XiaoxToolBridge:
             }
         if name == "task_evidence":
             return self._evidence(binding, str(arguments.get("call_id") or ""))
+        if name == "task_recovery_context":
+            from app.infrastructure.xiaox.plan_revisions import recovery_context
+
+            return recovery_context(self, binding, str(arguments.get("call_id") or ""))
+        if name == "revise_task_plan":
+            from app.infrastructure.xiaox.plan_revisions import submit_revision
+
+            return submit_revision(self, binding, arguments)
+        if name == "propose_task_strategies":
+            from app.infrastructure.xiaox.strategy_proposals import propose_strategies
+
+            return propose_strategies(self, binding, arguments)
         if name in {"execute_action", "repair_workbook_formula"}:
             from app.application.tool_execution_deadline import invocation_deadline
 
@@ -711,6 +725,9 @@ class XiaoxToolBridge:
         review, approval_preview = {}, ""
         isolated_artifact = False
         if (spec.tool_id, spec.action) == ("employee", "execute"):
+            from app.application.agent_orchestrator.verification_development import (
+                trusted_development_reader,
+            )
             from app.application.agent_orchestrator.verification_workbook import (
                 WorkbookFormulaSyntaxError,
                 WorkbookPlanError,
@@ -719,6 +736,8 @@ class XiaoxToolBridge:
                 trusted_workbook_reader,
             )
 
+            if trusted_development_reader(params):
+                safe_read = True
             workbook_employee = scoped_workbook_employee(params)
             pending = binding.metadata.get("workbook_formula_repair")
             if (

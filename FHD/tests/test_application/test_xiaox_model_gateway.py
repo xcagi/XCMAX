@@ -236,8 +236,10 @@ def test_redirect_never_follows_or_leaks_gateway_token(gateway):
     assert store.binding.metadata["model_reconciliation_required"]
 
 
-def test_model_call_budget_refusal_is_committed_as_a_readable_stop_reason(gateway):
+def test_model_call_budget_refusal_is_committed_as_a_readable_stop_reason(gateway, monkeypatch):
     client, store, calls, _, _ = gateway
+    # 宿主默认不再按平台的准入值限制轮次，这里显式收紧上限以验证停止原因仍可读。
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", str(store.route_max_model_calls))
     store.binding.metadata["model_requests"] = {
         f"call-{index}": {"state": "completed"} for index in range(store.route_max_model_calls)
     }

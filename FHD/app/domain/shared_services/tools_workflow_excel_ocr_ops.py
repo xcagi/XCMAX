@@ -148,6 +148,7 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
     if not records:
         return {"success": False, "message": "没有可导入的记录"}
     created_units = created_products = skipped_products = failed_rows = 0
+    updated_prices = 0
     touched_units: set[str] = set()
     customer_service = None
     write_in_flight = False
@@ -161,6 +162,7 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
             "error_code": code or None,
             "imported_count": created_products,
             "skipped_count": skipped_products,
+            "updated_price_count": updated_prices,
             "failed_count": failed_rows,
             "pending_count": max(0, len(records) - processed - failed_rows),
             "outcome_unknown": write_in_flight,
@@ -176,6 +178,7 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
                     "created_units": created_units,
                     "created_products": created_products,
                     "skipped_products": skipped_products,
+                    "updated_prices": updated_prices,
                     "unit_service_available": customer_service is not None,
                 }
             },
@@ -223,33 +226,61 @@ def _execute_excel_import_records(records: list[dict[str, Any]]) -> dict:
             if not isinstance(exists_result, dict) or exists_result.get("success") is not True:
                 failed_rows = 1
                 return receipt(False, "产品查重失败，已停止写入", "excel_import_lookup_failed")
-            existed = any(
+            matched_item = next(
                 (
-                    model_number
-                    and str(item.get("model_number") or "").strip().upper() == model_number
-                )
-                or (
-                    product_name
-                    and str(item.get("name") or item.get("product_name") or "").strip()
-                    == product_name
-                )
-                for item in exists_result.get("data") or []
+                    item
+                    for item in exists_result.get("data") or []
+                    if (
+                        model_number
+                        and str(item.get("model_number") or "").strip().upper() == model_number
+                    )
+                    or (
+                        product_name
+                        and str(item.get("name") or item.get("product_name") or "").strip()
+                        == product_name
+                    )
+                ),
+                None,
             )
-            if existed:
+            if matched_item is not None:
+                # 已存在产品保留原记录，仅同步新价格；改价重导不得新增重复行。
+                if unit_price > 0:
+                    existing_price = float(
+                        matched_item.get("price") or matched_item.get("unit_price") or 0.0
+                    )
+                    product_id = matched_item.get("id") or matched_item.get("product_id")
+                    if product_id is not None and abs(existing_price - unit_price) > 0.005:
+                        update_result = products_service.update_product(
+                            int(product_id), {"price": unit_price, "unit_price": unit_price}
+                        )
+                        if (
+                            not isinstance(update_result, dict)
+                            or update_result.get("success") is not True
+                        ):
+                            failed_rows = 1
+                            return receipt(
+                                False,
+                                "产品价格更新失败，已停止后续导入",
+                                "excel_import_product_update_failed",
+                            )
+                        updated_prices += 1
                 skipped_products += 1
                 continue
             write_in_flight = True
-            create_product = products_service.create_product(
-                {
-                    "name": product_name or model_number,
-                    "product_name": product_name or model_number,
-                    "product_code": model_number or None,
-                    "model_number": model_number or None,
-                    "unit_price": unit_price,
-                    "price": unit_price,
-                    "unit": unit_name,
-                }
-            )
+            product_payload = {
+                "name": product_name or model_number,
+                "product_name": product_name or model_number,
+                "product_code": model_number or None,
+                "model_number": model_number or None,
+                "unit_price": unit_price,
+                "price": unit_price,
+                "unit": unit_name,
+            }
+            for optional_field in ("specification", "category", "brand", "description"):
+                optional_value = row.get(optional_field)
+                if optional_value not in (None, ""):
+                    product_payload[optional_field] = optional_value
+            create_product = products_service.create_product(product_payload)
             write_in_flight = not isinstance(create_product, dict) or bool(
                 create_product.get("success") is not True
                 or create_product.get("outcome_unknown")
@@ -306,9 +337,26 @@ def _registered_router_excel_import(
         except RECOVERABLE_ERRORS as err:
             return {"success": False, "message": str(err)}
     if action == "execute_import":
+        from app.application.agent_orchestrator.tool_spec import execution_tool_identity
+
+        run_id = str(params.get("run_id") or "").strip()
+        if execution_tool_identity("excel_import", action, params) == ("elt_import", "execute"):
+            # 预演编号来自 elt_import.preview；直接走 ELT 的核对执行链路，
+            # 不再依赖从未被生产的进程内待导入缓存。
+            from app.domain.shared_services.tools_workflow_elt import (
+                _registered_router_elt_import,
+            )
+
+            return _registered_router_elt_import(
+                "execute", {**params, "run_id": run_id}, runtime_context, profile, user_message
+            )
         pending_import_id = str(params.get("pending_import_id") or "").strip()
         if not pending_import_id:
-            return {"success": False, "message": "缺少 pending_import_id 参数"}
+            return {
+                "success": False,
+                "error_code": "excel_import_execute_target_required",
+                "message": "缺少 run_id（elt_import.preview 返回的预演编号）或 pending_import_id 参数",
+            }
         from app.application import get_ai_chat_app_service
 
         ai_chat_service = get_ai_chat_app_service()
