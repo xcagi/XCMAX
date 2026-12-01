@@ -5,6 +5,9 @@ from __future__ import annotations
 import copy
 from typing import Any, NoReturn
 
+from app.application.agent_runtime.verification_budget import (
+    fold_runtime_time as fold_runtime_time,
+)
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
 PROTOCOL = "xiaox.lifecycle.v1"
