@@ -273,6 +273,7 @@ def _solve_schedule(
     import importlib
 
     try:
+        ortools = importlib.import_module("ortools")
         cp_model = importlib.import_module("ortools.sat.python.cp_model")
     except ImportError:
         return "UNKNOWN", None, {}, "ortools_unavailable", {}

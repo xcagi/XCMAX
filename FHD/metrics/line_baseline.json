@@ -1,5 +1,5 @@
 {
-  "lines": 2889151,
+  "lines": 2889152,
   "updated": "2026-12-01",
-  "note": "fix(ci): update line baseline on #3850"
+  "note": "fix(ruff): import ortools via importlib in plan_selection.py on #3850"
 }
