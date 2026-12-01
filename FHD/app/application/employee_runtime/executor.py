@@ -382,7 +382,24 @@ def _actions_fhd(
     if isinstance(raw_input, dict) and str(raw_input.get("handler") or "").strip() == "specialized":
         ws = str(workspace_root or os.getcwd())
         spec_ctx = _build_enriched_ctx(employee_id, ws)
-        spec_out = _run_maybe_async(handle_specialized, employee_id, raw_input, spec_ctx)
+        from app.application.agent_orchestrator.verification_development import (
+            specialized_development_context,
+        )
+
+        try:
+            bound = specialized_development_context(
+                employee_id, raw_input, dict(runtime_context or {})
+            )
+            spec_ctx.update(bound)
+            spec_ctx["employee_id"] = employee_id
+            spec_out = _run_maybe_async(handle_specialized, employee_id, raw_input, spec_ctx)
+        except PermissionError as exc:
+            spec_out = {
+                "ok": False,
+                "error": str(exc),
+                "retryable": False,
+                "execution": {"outcome": "not_executed", "committed": False},
+            }
         return {
             "task": task,
             "handlers": ["specialized"],
@@ -483,7 +500,32 @@ def execute_employee_task_local(
     )
     from app.domain.workbook_write_contract import WORKBOOK_READER, WORKBOOK_WRITER
 
-    context = runtime_context or {}
+    context = dict(runtime_context or {})
+    from app.application.agent_orchestrator.verification_development import (
+        development_action,
+        publish_development_result,
+        specialized_development_context,
+    )
+
+    development = bool(
+        not context_only
+        and development_action({"employee_id": employee_id, "input": input_data or {}})[1]
+        and any(
+            key in context for key in ("_actor_authorization", "_development_contract", "run_id")
+        )
+    )
+    if development:
+        try:
+            context = specialized_development_context(employee_id, input_data or {}, context)
+            workspace_root = context["workspace_root"]
+        except (OSError, ValueError, TypeError) as exc:
+            return {
+                "success": False,
+                "error_code": "development_execution_denied",
+                "error": str(exc),
+                "retryable": False,
+                "execution": {"outcome": "not_executed", "committed": False},
+            }
     candidates = candidate_pack_ids(employee_id) if "_actor_authorization" in context else []
     if denial := host_employee_denial(candidates, input_data or {}, context):
         return denial
@@ -546,9 +588,11 @@ def execute_employee_task_local(
                 if (reader or writer) and payload
                 else workspace_root,
                 session_id=session_id,
-                runtime_context=runtime_context,
+                runtime_context=context,
                 scoped_workbook=scoped_workbook,
             )
+            if development:
+                return publish_development_result(result, context)
             if (writer or scoped_workbook) and payload and result.get("success") is True:
                 return publish_workbook_output(
                     reader or WORKBOOK_WRITER,

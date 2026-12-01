@@ -184,6 +184,7 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     from app.application.agent_runtime.chat import runtime_chat_payload
     from app.application.ai_chat.conversation_history import persist_chat_turn
     from app.application.task_conversation_store import TaskConversationStore
+    from app.db.models.agent import AgentRunRecord
     from app.domain.shared_services.conversation_service import ConversationService
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
     from app.fastapi_routes.domains.agent.artifact_routes import router as artifacts
@@ -296,9 +297,20 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     forged = copy.deepcopy(parent_before)
     call = next(iter(forged.metadata["xiaox_runtime"]["calls"].values()))
     call["child_task_id"] += "-forged"
-    state.repository.save(forged)
-    assert assistant() == stale
-    state.repository.save(parent_before)
+    with pytest.raises(ValueError, match="original time budget child binding"):
+        state.repository.save(forged)
+    assert state.repository.get(parent.run_id).to_dict() == parent_before.to_dict()
+    # The normal write gate rejects rebinding. Inject storage corruption to
+    # retain the separate history-reader check against a damaged SQL snapshot.
+    with state.actor.factory.begin() as db:
+        record = db.get(AgentRunRecord, parent.run_id)
+        original_payload = record.payload_json
+        record.payload_json = json.dumps(forged.to_dict(), ensure_ascii=False)
+    try:
+        assert assistant() == stale
+    finally:
+        with state.actor.factory.begin() as db:
+            db.get(AgentRunRecord, parent.run_id).payload_json = original_payload
     assert assistant() == restored
 
     app = FastAPI()

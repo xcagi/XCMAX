@@ -10,6 +10,18 @@ vi.mock('@/utils/sidebarNavigation', () => ({
   navigateFromSidebarKey: vi.fn(async () => true),
 }))
 
+const chatHost = window as Window & { __VUE_CHAT_FILL__?: (text: string) => boolean }
+beforeEach(() => {
+  chatHost.__VUE_CHAT_FILL__ = vi.fn((text: string) => {
+    const input = document.getElementById('messageInput') as HTMLTextAreaElement | null
+    if (!input) return false
+    input.value = text
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  })
+})
+afterEach(() => { delete chatHost.__VUE_CHAT_FILL__ })
+
 function makeRouter() {
   return { push: vi.fn() } as unknown as import('vue-router').Router
 }
@@ -72,13 +84,41 @@ describe('navigateByDeepLink', () => {
     document.body.replaceChildren()
   })
 
-  it('chat 意图跳对话页并回填 q 参数', () => {
+  it('chat 意图跳对话页并回填 q 参数', async () => {
     const input = document.createElement('textarea')
     input.id = 'messageInput'
     document.body.appendChild(input)
     navigateByDeepLink(router, { raw: 'xcagi://chat?q=hi', host: 'chat', params: { q: 'hi' } })
     expect(navigateFromSidebarKey).toHaveBeenCalledWith(router, 'chat')
+    expect(chatHost.__VUE_CHAT_FILL__).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(chatHost.__VUE_CHAT_FILL__).toHaveBeenCalledExactlyOnceWith('hi')
     expect(input.value).toBe('hi')
+  })
+
+  it('contenteditable 深链复用原宿主填入并保留 500 字符限制与焦点', async () => {
+    const input = document.createElement('div')
+    input.contentEditable = 'true'
+    input.id = 'messageInput'
+    input.tabIndex = 0
+    document.body.appendChild(input)
+    chatHost.__VUE_CHAT_FILL__ = vi.fn(text => { input.textContent = text; return true })
+    navigateByDeepLink(router, { raw: 'xcagi://chat', host: 'chat', params: { q: '字'.repeat(600) } })
+    expect(chatHost.__VUE_CHAT_FILL__).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(chatHost.__VUE_CHAT_FILL__).toHaveBeenCalledWith('字'.repeat(500))
+    expect(input.textContent).toBe('字'.repeat(500))
+    expect(document.activeElement).toBe(input)
+    expect('value' in input).toBe(false)
+  })
+
+  it('chat 路由被拒绝时不回填隐藏会话', async () => {
+    vi.mocked(navigateFromSidebarKey).mockResolvedValueOnce(false)
+    const fill = vi.fn()
+    chatHost.__VUE_CHAT_FILL__ = fill
+    navigateByDeepLink(router, { raw: 'xcagi://chat?q=hi', host: 'chat', params: { q: 'hi' } })
+    await Promise.resolve()
+    expect(fill).not.toHaveBeenCalled()
   })
 
   it('未知 host 回退对话页', async () => {
@@ -103,8 +143,10 @@ describe('desktop and legacy event lifecycle', () => {
       onDeepLink: (cb) => { deepLink = cb; return stopLink }, onVoiceInvoke: (cb) => { voice = cb; return stopVoice } }
     bridge.installDesktopShellIntegrations()
     await Promise.resolve()
+    await Promise.resolve()
     expect(input.value).toBe('pending')
     deepLink(`xcagi://message?q=${'a'.repeat(600)}`)
+    await Promise.resolve()
     expect(input.value).toHaveLength(500)
     expect(change).toHaveBeenCalledTimes(2)
     deepLink('https://invalid.example'); input.blur(); voice(); await vi.runAllTimersAsync()

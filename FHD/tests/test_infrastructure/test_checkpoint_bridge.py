@@ -149,6 +149,200 @@ def test_preprovisioned_sqlite_saver_persists_without_schema_statements(tmp_path
         engine.dispose()
 
 
+@pytest.fixture
+def contended_native_checkpoints(tmp_path, monkeypatch):
+    import sqlite3
+    from threading import Event
+    from time import monotonic
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+
+    path = tmp_path / "cold-checkpoints.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    repository = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
+    with repository.transaction(read_only=True):
+        pass
+    connect = sqlite3.connect
+    writer = connect(path)
+    writer.execute("CREATE TABLE original_receipts (receipt TEXT NOT NULL)")
+    writer.execute("INSERT INTO original_receipts VALUES ('retain-original')")
+    writer.commit()
+    assert writer.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    state = SimpleNamespace(
+        repository=repository,
+        writer=writer,
+        busy=Event(),
+        release=Event(),
+        entered=Event(),
+        pause_on_busy=False,
+        query_only=False,
+        timeout=5.0,
+        attempts=[],
+        errors=[],
+        statements=[],
+        restored_timeouts=[],
+    )
+
+    class ObservedConnection(sqlite3.Connection):
+        def executescript(self, sql):
+            state.attempts.append(monotonic())
+            try:
+                return super().executescript(sql)
+            except sqlite3.Error as exc:
+                state.errors.append(exc)
+                if exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
+                    first_busy = not state.busy.is_set()
+                    state.busy.set()
+                    if first_busy and state.pause_on_busy:
+                        assert state.release.wait(10), "writer did not release its actual lock"
+                raise
+
+        def close(self):
+            state.restored_timeouts.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+            super().close()
+
+    def observed_connect(*args, **kwargs):
+        kwargs.setdefault("timeout", state.timeout)
+        connection = connect(*args, factory=ObservedConnection, **kwargs)
+        if state.query_only:
+            connection.execute("PRAGMA query_only=ON")
+        connection.set_trace_callback(state.statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", observed_connect)
+    try:
+        yield state
+    finally:
+        writer.rollback()
+        state.release.set()
+        writer.close()
+        engine.dispose()
+
+
+def test_native_sqlite_first_setup_recovers_after_a_real_reserved_lock(
+    contended_native_checkpoints,
+):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.infrastructure.workflow.checkpoint_bridge import open_run_checkpointer
+
+    state = contended_native_checkpoints
+    state.pause_on_busy = True
+    state.writer.execute("BEGIN IMMEDIATE")
+
+    def persist_checkpoint():
+        with open_run_checkpointer(state.repository) as saver:
+            state.entered.set()
+            bridge = LanggraphCheckpointBridge(saver, setup=False)
+            checkpoint_id = bridge.save("same-plan", 2, {"receipt": "preserved"}, ["done"])
+            return bridge.get("same-plan", checkpoint_id), bridge.latest("same-plan")
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        future = workers.submit(persist_checkpoint)
+        try:
+            assert state.busy.wait(10), "setup never observed the real SQLite RESERVED lock"
+            assert state.writer.in_transaction and not state.entered.is_set()
+        finally:
+            state.writer.rollback()
+            state.release.set()
+        checkpoint, latest = future.result(timeout=10)
+    assert state.entered.is_set() and len(state.attempts) >= 2
+    assert all(error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY for error in state.errors)
+    assert checkpoint == latest
+    assert checkpoint["runtime_context"] == {"receipt": "preserved"}
+    assert checkpoint["executed_nodes"] == ["done"]
+    assert state.restored_timeouts == [5000]
+    assert state.writer.execute("SELECT receipt FROM original_receipts").fetchall() == [
+        ("retain-original",)
+    ]
+    with open_run_checkpointer(state.repository) as saver:
+        assert LanggraphCheckpointBridge(saver, setup=False).latest("same-plan") == checkpoint
+
+
+@pytest.mark.parametrize("budget_source", ["connection", "invocation", "no-wait"])
+def test_native_sqlite_locked_setup_exhausts_one_budget_without_graph_execution(
+    contended_native_checkpoints, budget_source
+):
+    import sqlite3
+    from time import monotonic
+
+    from app.application.tool_execution_deadline import invocation_deadline
+    from app.infrastructure.workflow.checkpoint_bridge import open_run_checkpointer
+
+    state = contended_native_checkpoints
+    state.writer.execute("BEGIN IMMEDIATE")
+    budget = {"connection": 5.0, "invocation": 0.15, "no-wait": 0.0}[budget_source]
+    if budget_source == "no-wait":
+        state.timeout = 0.0
+    started = monotonic()
+    scope = (
+        invocation_deadline(started + budget) if budget_source == "invocation" else nullcontext()
+    )
+    with scope, pytest.raises((sqlite3.OperationalError, TimeoutError)):
+        with open_run_checkpointer(state.repository):
+            state.entered.set()
+            pytest.fail("Unavailable checkpoints must prevent graph execution")
+    elapsed = monotonic() - started
+    assert state.busy.is_set()
+    assert len(state.attempts) == 1 if budget_source == "no-wait" else len(state.attempts) > 1
+    assert all(error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY for error in state.errors)
+    assert budget - 0.03 <= elapsed < budget + 1.0
+    assert state.writer.in_transaction and not state.entered.is_set()
+    assert state.restored_timeouts == [int(state.timeout * 1000)]
+    assert (
+        state.writer.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('checkpoints', 'writes')"
+        ).fetchall()
+        == []
+    )
+
+
+@pytest.mark.parametrize("allow_setup", [True, False])
+def test_native_sqlite_setup_does_not_retry_nonbusy_or_repair_preprovisioned_storage(
+    contended_native_checkpoints, allow_setup
+):
+    import sqlite3
+
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+    from app.infrastructure.workflow.checkpoint_bridge import open_run_checkpointer
+
+    state = contended_native_checkpoints
+    state.query_only = True
+    repository = SQLAlchemyAgentRunRepository(
+        session_factory=state.repository._session_factory, auto_create=allow_setup
+    )
+    before = state.writer.execute(
+        "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+    ).fetchall()
+    expected = sqlite3.OperationalError if allow_setup else ValueError
+    with pytest.raises(expected), open_run_checkpointer(repository):
+        pytest.fail("A real schema failure must not admit graph execution")
+    assert len(state.attempts) == (1 if allow_setup else 0)
+    if allow_setup:
+        assert len(state.errors) == 1
+        assert state.errors[0].sqlite_errorcode & 0xFF == sqlite3.SQLITE_READONLY
+    else:
+        assert not state.errors
+        assert not any(
+            statement.lstrip().split(None, 1)[0].upper() in {"CREATE", "ALTER", "DROP"}
+            for statement in state.statements
+        )
+    assert state.restored_timeouts == [5000]
+    assert (
+        state.writer.execute(
+            "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+        ).fetchall()
+        == before
+    )
+    assert state.writer.execute("SELECT receipt FROM original_receipts").fetchall() == [
+        ("retain-original",)
+    ]
+
+
 @pytest.mark.parametrize("existing_file", [False, True])
 def test_preprovisioned_sqlite_saver_does_not_create_or_repair_storage(tmp_path, existing_file):
     import sqlite3

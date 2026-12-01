@@ -431,10 +431,15 @@ def runtime_file_evidence(
     }
     for identity, row in verified.items():
         calls = row["receipt"].get("tool_calls") or []
-        if row["read_only"] is not True or len(calls) != 1:
-            continue
         params = row.get("params") or {}
         input_data = params.get("input") if isinstance(params, dict) else None
+        revision = row["receipt"].get("plan_revision") or {}
+        if revision.get("version"):
+            from app.domain.task_lifecycle.agent_runtime_results import revised_reader_calls
+
+            calls = revised_reader_calls(row, calls, params, input_data, revision, verified_files)
+        if row["read_only"] is not True or len(calls) != 1:
+            continue
         call = calls[0]
         output = call.get("output") if isinstance(call, dict) else None
         data = output.get("data") if isinstance(output, dict) else None
@@ -446,22 +451,24 @@ def runtime_file_evidence(
             and isinstance(data, dict)
             and isinstance(readback := data.get("readback"), dict)
         ):
-            artifacts = row["receipt"].get("artifacts") or []
             proof = (call.get("metadata") or {}).get("verification") or {}
             checks = proof.get("checks") or []
-            if (
-                len(artifacts) == 1
+            artifacts = [
+                artifact
+                for artifact in row["receipt"].get("artifacts") or []
+                if isinstance(artifact, dict)
+                and artifact.get("metadata", {}).get("sha256") == readback.get("sha256")
                 and any(
                     check.get("source") == "run_artifact"
                     and check.get("status") == "passed"
                     and (check.get("evidence") or {}).get("sha256") == readback.get("sha256")
                     and (check.get("evidence") or {}).get("artifact_id")
-                    == artifacts[0].get("artifact_id")
+                    == artifact.get("artifact_id")
                     for check in checks
                     if isinstance(check, dict)
                 )
-                and artifacts[0].get("metadata", {}).get("sha256") == readback.get("sha256")
-            ):
+            ]
+            if len(artifacts) == 1:
                 if source := _file_source(readback, origin="verified_workbook_readback"):
                     sources[identity] = source
         upload_id = (row.get("params") or {}).get("upload_id")
