@@ -1,5 +1,5 @@
 {
-  "lines": 2883806,
+  "lines": 2883838,
   "updated": "2026-12-01",
-  "note": "棘轮下调"
+  "note": "fix(frontend): sync origin/main (#3906) and keep #3874 visual approval + coverage"
 }

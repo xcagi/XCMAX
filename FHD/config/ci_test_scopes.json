@@ -363,7 +363,11 @@
         "FHD/scripts/arch_fitness_baseline.txt",
         "FHD/scripts/dev/layer_ratchet_baseline.json",
         "config/source_growth_reviews.json",
-        "FHD/metrics/line_baseline.json"
+        "FHD/metrics/line_baseline.json",
+        "FHD/desktop/package-lock.json",
+        "成都修茈科技有限公司/package-lock.json",
+        "成都修茈科技有限公司/MODstore_deploy/desktop-shell/package-lock.json",
+        "成都修茈科技有限公司/MODstore_deploy/market/package-lock.json"
       ],
       "backend": [
         "FHD/tests/test_dev/test_dev_guards.py",
