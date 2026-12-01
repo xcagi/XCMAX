@@ -1,5 +1,5 @@
 {
-  "lines": 2886509,
+  "lines": 2886546,
   "updated": "2026-12-01",
-  "note": "fix(charter): sync origin/main (#3899) into #3854"
+  "note": "test(frontend): add SettingsView scroll spy and basic card coverage tests for #3854"
 }

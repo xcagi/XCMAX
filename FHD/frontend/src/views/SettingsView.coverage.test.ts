@@ -2877,6 +2877,43 @@ describe('SettingsView deployment and navigation controls', () => {
     await flushPromises()
     wrapper.unmount()
   })
+
+  it('handles hash navigation, scroll spy, and cleanup on unmount', async () => {
+    const rafCallbacks: FrameRequestCallback[] = []
+    const origRaf = window.requestAnimationFrame
+    const origCaf = window.cancelAnimationFrame
+    window.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    })
+    window.cancelAnimationFrame = vi.fn()
+    window.location.hash = '#settings-group-system'
+    try {
+      const wrapper = await mountSettings()
+      await flushPromises()
+      document.dispatchEvent(new Event('scroll'))
+      expect(window.requestAnimationFrame).toHaveBeenCalled()
+      rafCallbacks.forEach(cb => cb(0))
+      document.dispatchEvent(new Event('scroll'))
+      wrapper.unmount()
+      expect(window.cancelAnimationFrame).toHaveBeenCalled()
+    } finally {
+      window.location.hash = ''
+      window.requestAnimationFrame = origRaf
+      window.cancelAnimationFrame = origCaf
+    }
+  })
+
+  it('triggers basic card save and check-updates buttons', async () => {
+    const wrapper = await mountSettings()
+    await flushPromises()
+    const buttons = wrapper.findAll('.settings-card button')
+    for (const btn of buttons) {
+      if (!(btn.element as HTMLButtonElement).disabled) {
+        await btn.trigger('click')
+      }
+    }
+    await flushPromises()
+    wrapper.unmount()
+  })
 })
-
-
