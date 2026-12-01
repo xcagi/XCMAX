@@ -166,7 +166,13 @@ wait_http() {
   local pid="$3"
   local attempts="${4:-60}"
   for _ in $(seq 1 "${attempts}"); do
-    { kill -0 "${pid}" && kill -0 "${MARKET_GUARD_PID}"; } 2>/dev/null || fail "Owned service exited"
+    if ! { kill -0 "${pid}" && kill -0 "${MARKET_GUARD_PID}"; } 2>/dev/null; then
+      if [[ "${label}" == "FastAPI" && -f "${BACKEND_LOG}" ]]; then
+        log "FastAPI 在就绪前退出，启动日志尾部如下（最多 160 行）"
+        tail -n 160 "${BACKEND_LOG}" >&2 || true
+      fi
+      fail "Owned service exited"
+    fi
     if owns_listener "${pid}" "${url}" && curl --noproxy '*' --connect-timeout 2 --max-time 8 -sf "${url}" >/dev/null 2>&1; then
       { kill -0 "${pid}" && kill -0 "${MARKET_GUARD_PID}"; } 2>/dev/null || fail "Owned service exited"
       log "${label} 就绪: ${url}"
