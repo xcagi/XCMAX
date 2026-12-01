@@ -1,5 +1,5 @@
 {
-  "lines": 2882099,
+  "lines": 2891649,
   "updated": "2026-12-01",
-  "note": "chore(deps): 更新桌面端 cross-spawn 依赖锁文件与 CHANGELOG 说明 (#3903)"
+  "note": "合并 origin/main 到 PR #3737 (codex/react-progress-contract) 并同步 ReAct 进度契约与主干基线"
 }
