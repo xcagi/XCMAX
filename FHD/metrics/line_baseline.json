@@ -1,5 +1,5 @@
 {
-  "lines": 2886271,
+  "lines": 2886485,
   "updated": "2026-12-01",
-  "note": "fix(charter): add deployment axis model tests and refresh visual approval base_sha"
+  "note": "fix(charter): sync origin/main into #3854"
 }
