@@ -1,5 +1,5 @@
 {
-  "lines": 2882530,
+  "lines": 2882677,
   "updated": "2026-12-01",
-  "note": "feat(desktop): sync origin/main (#3899) into #3874"
+  "note": "fix(ci): update line baseline for #3874 ELT hardening and source_growth_reviews"
 }
