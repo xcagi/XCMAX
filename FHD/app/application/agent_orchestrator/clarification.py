@@ -499,7 +499,7 @@ def apply_clarification_answer(
         # event identity, then invokes this same observation projection.
         record_user_feedback(run, run.events[-1], step=step)
     if previous is not None and _prepare_contract_revision:
-        from app.application.agent_orchestrator.subtask_contract_revisions import (
+        from app.application.agent_orchestrator.subtask_contract_sql import (
             prepare_clarification_revision,
         )
 

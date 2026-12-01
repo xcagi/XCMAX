@@ -437,8 +437,8 @@ def build_diagnostic_evidence(
     stale_after_seconds=300.0,
     missing_child_refs=(),
 ):
-    from app.application.agent_orchestrator.run_trace_quality import grade_trace
     from app.application.agent_orchestrator.task_context import ensure_run_trace
+    from app.application.agent_orchestrator.trace_observation import grade_trace
 
     context = _dict(run.metadata.get("task_context"))
     source_event = next(

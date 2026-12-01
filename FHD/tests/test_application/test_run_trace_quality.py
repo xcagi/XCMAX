@@ -8,7 +8,7 @@ import json
 import pytest
 
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, LLMCall, ToolCall
-from app.application.agent_orchestrator.run_trace_quality import (
+from app.application.agent_orchestrator.trace_observation import (
     compare_trace_cohorts,
     freeze_trace_rules,
     grade_trace,

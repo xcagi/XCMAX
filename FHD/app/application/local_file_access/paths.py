@@ -170,3 +170,153 @@ def iter_candidate_files(root: Path, *, limit: int = MAX_FILES_PER_SCAN) -> Iter
                 size_bytes=int(stat.st_size),
                 mtime_ns=int(stat.st_mtime_ns),
             )
+
+
+import json
+
+from app.db.models.neuro_event_log import NeuroEventLog
+from app.db.session import get_host_db
+
+FILE_EVENT = "observation.file_changed"
+
+
+def _acknowledge(db, row: NeuroEventLog, payload: dict | None = None) -> bool:
+    if row.event_type != FILE_EVENT or row.source != "local_file_index":
+        return False
+    original = json.loads(row.payload)
+    if payload is not None and payload != {**original, "event_log_id": row.id}:
+        return False
+    # Atomic acknowledgement of the exact original evidence. Duplicate signals
+    # and competing startup consumers cannot modify source facts or run tools.
+    return bool(
+        db.query(NeuroEventLog)
+        .filter(
+            NeuroEventLog.id == row.id,
+            NeuroEventLog.payload == row.payload,
+            NeuroEventLog.side_effect == "observation_pending",
+        )
+        .update({"side_effect": "observation_consumed"}, synchronize_session=False)
+    )
+
+
+def consume_file_observation(event) -> bool:
+    payload = event.payload
+    if event.event_type != FILE_EVENT or not isinstance(payload, dict):
+        return False
+    identity = payload.get("event_log_id")
+    if type(identity) is not int or identity <= 0:
+        return False
+    with get_host_db() as db:
+        row = db.get(NeuroEventLog, identity)
+        return bool(row is not None and _acknowledge(db, row, payload))
+
+
+def reconcile_file_observations(*, limit: int = 100) -> int:
+    """A process restart or bus outage reads the same pending SQL receipts."""
+    with get_host_db() as db:
+        rows = (
+            db.query(NeuroEventLog)
+            .filter(
+                NeuroEventLog.event_type == FILE_EVENT,
+                NeuroEventLog.source == "local_file_index",
+                NeuroEventLog.side_effect == "observation_pending",
+            )
+            .order_by(NeuroEventLog.id)
+            .limit(max(1, min(int(limit), 200)))
+        )
+        return sum(_acknowledge(db, row) for row in rows)
+
+
+def register_file_observation_consumer(bus) -> None:
+    current = getattr(bus, "_local_file_observation_subscription", None)
+    if current is not None and bus.has_subscription(current):
+        return
+    bus._local_file_observation_subscription = bus.subscribe(
+        FILE_EVENT, consume_file_observation, is_async=False
+    )
+
+
+from typing import Any
+
+_TEXT_SUFFIXES = {".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".log"}
+_TABLE_SUFFIXES = {".xlsx", ".xls"}
+
+
+def _decode(raw: bytes) -> tuple[str, str]:
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8"
+
+
+def _legacy_text(path: Path) -> tuple[str, str, dict[str, Any]]:
+    suffix = path.suffix.lower()
+    if suffix in _TEXT_SUFFIXES:
+        text, encoding = _decode(path.read_bytes())
+        return text, "text_file", {"extension": suffix, "encoding": encoding}
+    if suffix in _TABLE_SUFFIXES:
+        return _read_excel(path), "excel", {"extension": suffix}
+    if suffix == ".pdf":
+        return _read_pdf(path), "pdf", {"extension": suffix}
+    if suffix == ".docx":
+        return _read_docx(path), "docx", {"extension": suffix}
+    if suffix == ".pptx":
+        return _read_pptx(path), "pptx", {"extension": suffix}
+    raise ValueError(f"unsupported document type: {suffix or '<none>'}")
+
+
+def _read_excel(path: Path) -> str:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    lines: list[str] = []
+    try:
+        for sheet in workbook.worksheets:
+            lines.append(f"# sheet:{sheet.title}")
+            for row in sheet.iter_rows(values_only=True):
+                cells = ["" if value is None else str(value) for value in row]
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    finally:
+        workbook.close()
+    return "\n".join(lines)
+
+
+def _read_pdf(path: Path) -> str:
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(path))
+    return "\n".join((page.extract_text() or "") for page in reader.pages)
+
+
+def _read_docx(path: Path) -> str:
+    from docx import Document
+
+    document = Document(str(path))
+    parts = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
+    for table in document.tables:
+        for row in table.rows:
+            parts.append(" | ".join(cell.text for cell in row.cells))
+    return "\n".join(parts)
+
+
+def _read_pptx(path: Path) -> str:
+    from pptx import Presentation
+
+    presentation = Presentation(str(path))
+    parts: list[str] = []
+    for slide in presentation.slides:
+        for shape in slide.shapes:
+            text = getattr(shape, "text", "")
+            if text and str(text).strip():
+                parts.append(str(text))
+    return "\n".join(parts)
+
+
+def extract_text(path: Path) -> tuple[str, str, dict[str, Any]]:
+    """返回 (文本, 解析器, 元数据)；复杂文档优先 Docling，失败回退轻量解析。"""
+    from app.infrastructure.document_parsing.router import parse_document
+
+    return parse_document(path, lambda: _legacy_text(path))

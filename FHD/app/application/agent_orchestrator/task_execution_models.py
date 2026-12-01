@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
@@ -259,10 +259,68 @@ class TaskExecutionRepository(Protocol):
     def clear(self) -> None: ...
 
 
+def record_to_execution(record: Any) -> AgentTaskExecution:
+    from app.domain.task_lifecycle.adapters import canonical_execution_state
+
+    return AgentTaskExecution(
+        run_id=str(record.run_id),
+        task_id=str(record.task_id),
+        user_id=str(record.user_id),
+        tenant_id=str(record.tenant_id or ""),
+        state=cast(ExecutionState, canonical_execution_state(str(record.state))),
+        priority=int(record.priority or 100),
+        available_at=str(record.available_at or ""),
+        lease_owner=str(record.lease_owner or ""),
+        lease_expires_at=str(record.lease_expires_at or ""),
+        heartbeat_at=str(record.heartbeat_at or ""),
+        execution_count=int(record.execution_count or 0),
+        recovery_count=int(record.recovery_count or 0),
+        requested_by=str(record.requested_by or ""),
+        last_error_code=str(record.last_error_code or ""),
+        created_at=str(record.created_at or ""),
+        updated_at=str(record.updated_at or ""),
+        finished_at=str(record.finished_at or ""),
+    )
+
+
+def ensure_execution_schema(repo: Any) -> None:
+    if not repo._auto_create:
+        return
+    with repo._schema_lock:
+        with repo._session_scope(read_only=True) as db:
+            from sqlalchemy import Engine, Table
+
+            from app.db.bootstrap.orm_tables import _serialized_schema_bind
+            from app.db.db_base import Base
+            from app.db.models.agent import AgentTaskExecutionRecord
+            from app.db.models.task_lifecycle import (
+                TaskLifecycleIdempotency,
+                TaskLifecycleRecord,
+            )
+
+            bind = db.get_bind()
+            if repo._schema_ready and repo._schema_bind is bind:
+                return
+            with _serialized_schema_bind(bind) as schema_bind:
+                Base.metadata.create_all(
+                    bind=schema_bind,
+                    tables=[
+                        cast("Table", AgentTaskExecutionRecord.__table__),
+                        cast("Table", TaskLifecycleRecord.__table__),
+                        cast("Table", TaskLifecycleIdempotency.__table__),
+                    ],
+                    checkfirst=True,
+                )
+            repo._schema_bind = bind
+        repo._schema_ready = isinstance(bind, Engine)
+
+
 __all__ = [
     "AgentTaskExecution",
     "ExecutionState",
     "TaskExecutionRepository",
     "dispatched_run_state",
+    "ensure_execution_schema",
+    "record_to_execution",
     "xiaox_queue_outcome",
 ]

@@ -546,7 +546,7 @@ async def run_runtime_task_async(
                     "runtime_changed", "原任务缺少模型路由绑定，请恢复原部署配置。"
                 )
             options = {"qualify": False} if deferred else {}
-            from app.application.agent_runtime.model_routing import RoutingScope
+            from app.application.agent_runtime.model_feedback import RoutingScope
             from app.infrastructure.llm.model_router import RoutingRequest
 
             mod_binding = context.get("_mod_authorization")

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from app.application.agent_runtime.goal_review_segments import (
+from app.application.agent_runtime.goal_admission import (
     merge_review_segments,
     restore_review_segments,
     review_input_identity,

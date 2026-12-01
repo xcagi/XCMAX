@@ -236,10 +236,13 @@ class XiaoxBindingStore:
                         self.repository.transaction() as db,
                     ):
                         db.query(AgentRunRecord).filter_by(run_id=run_id).update(
-                            {AgentRunRecord.status: AgentRunRecord.status}, synchronize_session=False
+                            {AgentRunRecord.status: AgentRunRecord.status},
+                            synchronize_session=False,
                         )
                         record = db.get(AgentRunRecord, run_id, populate_existing=True)
-                        locked = self.repository._record_to_run(record) if record is not None else None
+                        locked = (
+                            self.repository._record_to_run(record) if record is not None else None
+                        )
                         if locked is None:
                             raise XiaoxBindingError("binding_missing", "原任务不存在")
                         if locked.to_dict() != previous.to_dict():
@@ -474,13 +477,19 @@ class XiaoxBindingStore:
         check_budget: bool = True,
     ) -> None:
         self._validate_control(run)
-        self._validate_grant(run, metadata, generation)
+        self._validate_grant(run, metadata, generation, check_budget=check_budget)
         self._validate_authority(run, metadata)
 
     @staticmethod
-    def _validate_grant(run: AgentRun, metadata: dict[str, Any], generation: int | None) -> None:
+    def _validate_grant(
+        run: AgentRun,
+        metadata: dict[str, Any],
+        generation: int | None,
+        *,
+        check_budget: bool = True,
+    ) -> None:
         """Recheck the original grant inside an execution admission transaction."""
-        from app.application.agent_runtime.verification_budget import phase_deadline
+
         if metadata.get("revoked"):
             code = str(metadata.get("close_reason") or "token_invalid")
             raise XiaoxBindingError(code, "运行授权已结束")
@@ -762,9 +771,17 @@ class XiaoxBindingStore:
         from app.infrastructure.xiaox.lifecycle import claim_call_in_store
 
         return claim_call_in_store(
-            self, run_id, call_id, tool_id=tool_id, action=action, params=params,
-            read_only=read_only, generation=generation, cost_units=cost_units,
-            isolated_artifact=isolated_artifact, goal_node_id=goal_node_id,
+            self,
+            run_id,
+            call_id,
+            tool_id=tool_id,
+            action=action,
+            params=params,
+            read_only=read_only,
+            generation=generation,
+            cost_units=cost_units,
+            isolated_artifact=isolated_artifact,
+            goal_node_id=goal_node_id,
             schema_digest=schema_digest,
         )
 
@@ -776,84 +793,15 @@ class XiaoxBindingStore:
         child_run_id: str = "",
         receipt: dict[str, Any] | None = None,
     ) -> XiaoxBinding:
-        provided_receipt = receipt
+        from app.infrastructure.xiaox.qualification import apply_record_call
 
-        def record(run: AgentRun, metadata: dict[str, Any]) -> None:
-            receipt = provided_receipt
-            self._validate_goal(run, metadata)
-            call = metadata.get("calls", {}).get(call_id)
-            if call is None:
-                raise XiaoxBindingError("call_missing", "调用未持久登记")
-            original_run_id = call["child_run_id"] or child_run_id
-            if receipt is not None and call.get("goal_node_id"):
-                from app.infrastructure.xiaox.receipts import read_call_receipt
-
-                original = {**call, "child_run_id": original_run_id}
-                authoritative = read_call_receipt(self, XiaoxBinding(run), original)
-                if any(
-                    receipt.get(key) is True and authoritative.get(key) is not True
-                    for key in ("success", "verified")
-                ):
-                    raise XiaoxBindingError(
-                        "evidence_mismatch", "目标完成必须由原业务任务的独立回读证明"
-                    )
-                # Consume original readback, never a caller's completion flags.
-                receipt = authoritative
-            if receipt is not None and (
-                receipt.get("task_id") != call["child_task_id"]
-                or receipt.get("run_id") != original_run_id
-                or (not original_run_id and receipt.get("status") not in {"claimed", "unknown"})
-            ):
-                raise XiaoxBindingError("evidence_mismatch", "业务回执与原任务或执行标识不一致")
-            previous_receipt = call.get("receipt") or {}
-            if (
-                receipt is not None
-                and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))
-                and (previous_receipt.get("child_updated_at") or "")
-                > (receipt.get("child_updated_at") or "")
-            ):
-                # A delayed observation cannot reverse newer child evidence.
-                # Unversioned unknowns (for example a missing child) still block.
-                return
-            if child_run_id:
-                if call["child_run_id"] not in ("", child_run_id):
-                    raise XiaoxBindingError("call_conflict", "调用已绑定另一业务任务")
-                call["child_run_id"] = child_run_id
-                call["state"] = "submitted"
-            if receipt is not None:
-                call["receipt"] = copy.deepcopy(receipt)
-                call["state"] = str(receipt.get("status") or "unknown")
-                amount = receipt.get("ai_cost_units_total", 0)
-                if type(amount) is not int or amount < 0:
-                    raise XiaoxBindingError("evidence_mismatch", "业务任务计费回执无效")
-                delta = max(amount - int(call.get("accounted_cost_units") or 0), 0)
-                reserve = int(call.get("reservation_units") or 0)
-                release = min(reserve, delta)
-                if call["state"] in {"completed", "failed", "cancelled", "rejected", "blocked"}:
-                    release = reserve
-                    call["reservation_state"] = "settled"
-                call["reservation_units"] = reserve - release
-                call["accounted_cost_units"] = max(
-                    amount, int(call.get("accounted_cost_units") or 0)
-                )
-                run.metadata["reserved_cost_units"] = max(
-                    int(run.metadata.get("reserved_cost_units") or 0) - release, 0
-                )
-                run.metadata["ai_cost_units_total"] = (
-                    int(run.metadata.get("ai_cost_units_total") or 0) + delta
-                )
-                from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
-
-                refresh_ai_budget_metadata(run)
-                if call["state"] == "unknown":
-                    run.metadata["non_retryable"] = True
-                    run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
-            for key, row in metadata["calls"].items():
-                if key != call_id and row["child_task_id"] == call["child_task_id"]:
-                    metadata["calls"][key] = copy.deepcopy(call)
-            fold_runtime_time(self.repository, run, metadata)
-
-        return self.update(run_id, record, skip_unchanged=True)
+        return self.update(
+            run_id,
+            lambda run, metadata: apply_record_call(
+                self, run, metadata, call_id, child_run_id=child_run_id, receipt=receipt
+            ),
+            skip_unchanged=True,
+        )
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:
         """Refresh original receipts; denied readback cannot overwrite a saved call.

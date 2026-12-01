@@ -27,7 +27,7 @@ from app.application.agent_orchestrator.trace_observation import (
     record_runtime_progress,
     record_sdk_event,
 )
-from app.application.agent_runtime.goal_review_segments import review_input_identity
+from app.application.agent_runtime.goal_admission import review_input_identity
 from app.application.agent_runtime.goal_verification_task import (
     begin_verification,
     compensable_verification,
@@ -890,7 +890,7 @@ async def run_xiaox_agent(
                     run.metadata["loop_observation"]["integrity"]
                 )
                 run.final_output = {**run.final_output, "xiaox_result": copy.deepcopy(result)}
-                from app.application.agent_orchestrator.run_trace_quality import grade_trace
+                from app.application.agent_orchestrator.trace_observation import grade_trace
 
                 run.metadata["trace_quality"] = grade_trace(run)
 
@@ -1296,7 +1296,7 @@ async def run_xiaox_agent(
                         from app.application.agent_orchestrator.run_terminal_metrics import (
                             observed_source_sha,
                         )
-                        from app.application.agent_orchestrator.run_trace_quality import (
+                        from app.application.agent_orchestrator.trace_observation import (
                             freeze_trace_rules,
                         )
 

@@ -435,7 +435,6 @@ class AgentTaskDispatcher:
                         "agent recovery observer %s could not start (%s)", kind, type(exc).__name__
                     )
 
-<<<<<<< HEAD
     def _recover_outcome(
         self,
         kind: str,
@@ -447,21 +446,6 @@ class AgentTaskDispatcher:
     ) -> None:
         outcome, error_type = "stopped", ""
         deadline = observer.started_at + self._recovery_timeout_seconds
-=======
-        def recover() -> None:
-            from app.application.agent_orchestrator.recovery_learning import (
-                reconcile_recovery_learning,
-            )
-            from app.application.agent_orchestrator.verification_recovery import (
-                reconcile_pending_verifications,
-            )
-            from app.application.agent_runtime.goal_verification_task import (
-                enqueue_pending_goal_verifications,
-            )
-            from app.application.ai_chat.queued_chat_delivery import reconcile_pending_chat_replies
-            from app.application.enterprise_cognition.outcomes import reconcile_pending_outcomes
-            from app.infrastructure.xiaox.receipt_projection import resume_ready_xiaox_runs
->>>>>>> origin/main
 
         def cancelled() -> bool:
             return stopped.is_set() or time.monotonic() >= deadline
@@ -568,7 +552,7 @@ class AgentTaskDispatcher:
         self._feedback_started_at = time.time()
         status: dict[str, object] = {}
         try:
-            from app.application.agent_orchestrator.observation_recovery import (
+            from app.application.agent_orchestrator.observation_contract import (
                 reconcile_pending_observations,
             )
 
@@ -665,7 +649,7 @@ class AgentTaskDispatcher:
             bus = get_neuro_bus()
             if bus.is_running:
                 status["sources"] = register_enterprise_subscriptions(bus)
-                from app.application.local_file_access.observation import (
+                from app.application.local_file_access.paths import (
                     register_file_observation_consumer,
                 )
 
@@ -905,14 +889,8 @@ def get_agent_task_dispatcher() -> AgentTaskDispatcher:
 
 
 def reconcile_interrupted_runs() -> int:
-    """启动对账：收敛上一进程遗留的 running 任务（M15）。
-
-    在重新认领执行之前恢复可证明安全的余步，其余中断任务保护停机；
-    被动节点不启动 dispatcher，因此也不会误改运行状态。
-    """
-    from app.application.agent_orchestrator.stale_run_reconciler import (
-        reconcile_stale_running_runs,
-    )
+    """启动对账：收敛上一进程遗留的 running 任务（M15）。"""
+    from app.application.agent_orchestrator.stale_run_reconciler import reconcile_stale_running_runs
 
     try:
         return reconcile_stale_running_runs()
@@ -942,7 +920,6 @@ def notify_agent_task_dispatcher() -> None:
 
 
 def agent_feedback_status() -> dict[str, object]:
-    """Read health without starting a dispatcher, database, or consumer."""
     with _dispatcher_lock:
         dispatcher = _dispatcher
     return dispatcher.snapshot() if dispatcher is not None else {"running": False, "feedback": {}}

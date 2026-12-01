@@ -17,7 +17,6 @@ from app.application.agent_orchestrator.run_models import (
 )
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_orchestrator.tool_permission import redact
-from app.domain.task_lifecycle.adapters import AGENT_TERMINAL_STATES
 from app.domain.task_lifecycle.agent_runtime_results import (
     ACTIVE_STATES,
     WAITING_STATES,
@@ -31,9 +30,9 @@ from app.domain.task_lifecycle.results import (
     execution_result_error,
     execution_result_outcome_unknown,
     execution_result_proven_not_executed,
+    execution_result_states,
     verification_supports_business_completion,
     verification_supports_surface_completion,
-    execution_result_states,
 )
 from app.infrastructure.xiaox.binding import (
     XiaoxBinding,

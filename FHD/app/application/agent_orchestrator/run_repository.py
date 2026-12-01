@@ -5,7 +5,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from app.application.agent_orchestrator.run_events import events_after, sequence_run_events
 from app.application.agent_orchestrator.run_models import (

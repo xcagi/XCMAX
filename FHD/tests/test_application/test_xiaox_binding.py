@@ -839,6 +839,8 @@ def test_guarded_publication_rolls_back_after_sql_cas_write(trusted_actor, monke
             guard=guard,
         )
     assert store.get(run.run_id).run.to_dict() == before
+
+
 def _binding_with_observed_time(actor, *, legacy=False):
     """Use the original host callbacks; these records contain no business verdict."""
     from app.application.agent_orchestrator.budget import record_runtime_time

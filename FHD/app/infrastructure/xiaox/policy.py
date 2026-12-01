@@ -615,3 +615,117 @@ def runtime_settings() -> RuntimeSettings:
         if isinstance(exc, RuntimePolicyError):
             raise
         raise RuntimePolicyError("Agent runtime deployment configuration is invalid") from exc
+
+
+def resume_ready_xiaox_runs(
+    *,
+    repository: Any,
+    stopped: Any = lambda: False,
+    limit: int = 50,
+    cursor: dict[str, str] | None = None,
+) -> int:
+    """Queue original threads after approval/readback, independently of HTTP GETs."""
+    import copy
+    import logging
+    import time
+
+    from sqlalchemy import and_, or_
+
+    from app.application.agent_orchestrator.run_models import utc_now_iso
+    from app.application.agent_orchestrator.run_repository import SQLAlchemyAgentRunRepository
+    from app.db.models.agent import AgentRunRecord
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+    from app.infrastructure.xiaox.lifecycle import canonical_digest
+    from app.infrastructure.xiaox.queued_runtime import enqueue_resume, stage_queued_request
+    from app.infrastructure.xiaox.receipt_projection import (
+        _continuation_ready,
+        projection_allowed,
+        refresh_xiaox_receipts,
+        resume_error,
+    )
+    from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+    logger = logging.getLogger(__name__)
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        return 0
+    with repository.transaction(read_only=True) as db:
+        query = db.query(AgentRunRecord).filter(
+            AgentRunRecord.intent == "xiaox.runtime",
+            AgentRunRecord.status.in_(("waiting_user", "running", "unknown", "blocked")),
+        )
+        if cursor:
+            query = query.filter(
+                or_(
+                    AgentRunRecord.updated_at > cursor["updated_at"],
+                    and_(
+                        AgentRunRecord.updated_at == cursor["updated_at"],
+                        AgentRunRecord.run_id > cursor["run_id"],
+                    ),
+                )
+            )
+        records = (
+            query.order_by(AgentRunRecord.updated_at, AgentRunRecord.run_id)
+            .limit(max(0, min(limit, 200)))
+            .all()
+        )
+        candidates = [
+            (repository._record_to_run(record), record.updated_at, record.run_id)
+            for record in records
+        ]
+    if not candidates and cursor is not None:
+        cursor.clear()
+    count = 0
+    store = XiaoxBindingStore(repository)
+    scan_deadline = time.monotonic() + 6.0
+    for candidate, updated_at, candidate_id in candidates:
+        if stopped() or time.monotonic() >= scan_deadline:
+            break
+        if cursor is not None:
+            cursor.update(updated_at=updated_at, run_id=candidate_id)
+        if candidate is None:
+            continue
+        try:
+            current = refresh_xiaox_receipts(candidate, repository=repository)
+            binding = store.get(current.run_id)
+            metadata = binding.metadata
+            if not projection_allowed(current) or metadata.get("waiting_input"):
+                continue
+            rows = store.receipt_snapshot(current.run_id)
+            binding = store.get(current.run_id)
+            if not _continuation_ready(binding.run, rows) or resume_error(store, binding, rows):
+                continue
+            key = "receipt_" + canonical_digest(
+                {"goal": binding.run.metadata.get("runtime_goal_digest"), "receipts": rows}
+            )
+            if key in (binding.run.metadata.get("runtime_requests") or {}):
+                continue
+
+            def enqueue(parent: Any, current_metadata: dict[str, Any]) -> None:
+                if len(parent.metadata.get("runtime_requests") or {}) >= 256:
+                    raise XiaoxBindingError("request_limit", "原任务续跑次数已达到上限")
+                if current_metadata.get("waiting_input"):
+                    raise XiaoxBindingError("binding_conflict", "原任务仍等待用户补充")
+                parent.metadata.setdefault("runtime_requests", {})[key] = {
+                    "digest": canonical_digest(rows),
+                    "state": "admitted",
+                    "created_at": utc_now_iso(),
+                    "source": "verified_child_receipts",
+                }
+                stage_queued_request(
+                    parent,
+                    key,
+                    {
+                        "task": parent.message,
+                        "input_data": copy.deepcopy(parent.metadata.get("_xiaox_input_data")),
+                        "history": copy.deepcopy(parent.metadata.get("_xiaox_history")),
+                        "answer_to_waiting_input": False,
+                    },
+                )
+
+            enqueue_resume(store, binding.run, enqueue, receipt_continuation=True)
+            count += 1
+        except XiaoxBindingError:
+            continue
+        except RECOVERABLE_ERRORS:
+            logger.warning("原 Xiaox 任务续跑尚待核对", exc_info=True)
+    return count

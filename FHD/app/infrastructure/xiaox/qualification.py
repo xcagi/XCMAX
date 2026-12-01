@@ -696,3 +696,83 @@ def qualify_runtime(
     # Once a probe starts, even a lost response must never trigger silent retries.
     result["model_attempted"] = probe is not None
     return result
+
+
+def apply_record_call(
+    store: Any,
+    run: Any,
+    metadata: dict[str, Any],
+    call_id: str,
+    *,
+    child_run_id: str = "",
+    receipt: dict[str, Any] | None = None,
+) -> None:
+    import copy
+
+    from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
+    from app.infrastructure.xiaox.lifecycle import fold_runtime_time
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    store._validate_goal(run, metadata)
+    call = metadata.get("calls", {}).get(call_id)
+    if call is None:
+        raise XiaoxBindingError("call_missing", "调用未持久登记")
+    original_run_id = call["child_run_id"] or child_run_id
+    if receipt is not None and call.get("goal_node_id"):
+        original = {**call, "child_run_id": original_run_id}
+        authoritative = read_call_receipt(store, XiaoxBinding(run), original)
+        if any(
+            receipt.get(key) is True and authoritative.get(key) is not True
+            for key in ("success", "verified")
+        ):
+            raise XiaoxBindingError("evidence_mismatch", "目标完成必须由原业务任务的独立回读证明")
+        receipt = authoritative
+    if receipt is not None and (
+        receipt.get("task_id") != call["child_task_id"]
+        or receipt.get("run_id") != original_run_id
+        or (not original_run_id and receipt.get("status") not in {"claimed", "unknown"})
+    ):
+        raise XiaoxBindingError("evidence_mismatch", "业务回执与原任务或执行标识不一致")
+    previous_receipt = call.get("receipt") or {}
+    if (
+        receipt is not None
+        and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))
+        and (previous_receipt.get("child_updated_at") or "")
+        > (receipt.get("child_updated_at") or "")
+    ):
+        return
+    if child_run_id:
+        if call["child_run_id"] not in ("", child_run_id):
+            raise XiaoxBindingError("call_conflict", "调用已绑定另一业务任务")
+        call["child_run_id"] = child_run_id
+        call["state"] = "submitted"
+    if receipt is not None:
+        call["receipt"] = copy.deepcopy(receipt)
+        call["state"] = str(receipt.get("status") or "unknown")
+        amount = receipt.get("ai_cost_units_total", 0)
+        if type(amount) is not int or amount < 0:
+            raise XiaoxBindingError("evidence_mismatch", "业务任务计费回执无效")
+        delta = max(amount - int(call.get("accounted_cost_units") or 0), 0)
+        reserve = int(call.get("reservation_units") or 0)
+        release = min(reserve, delta)
+        if call["state"] in {"completed", "failed", "cancelled", "rejected", "blocked"}:
+            release = reserve
+            call["reservation_state"] = "settled"
+        call["reservation_units"] = reserve - release
+        call["accounted_cost_units"] = max(amount, int(call.get("accounted_cost_units") or 0))
+        run.metadata["reserved_cost_units"] = max(
+            int(run.metadata.get("reserved_cost_units") or 0) - release, 0
+        )
+        run.metadata["ai_cost_units_total"] = (
+            int(run.metadata.get("ai_cost_units_total") or 0) + delta
+        )
+        from app.domain.task_lifecycle.budget import refresh_ai_budget_metadata
+
+        refresh_ai_budget_metadata(run)
+        if call["state"] == "unknown":
+            run.metadata["non_retryable"] = True
+            run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
+    for key, row in metadata["calls"].items():
+        if key != call_id and row["child_task_id"] == call["child_task_id"]:
+            metadata["calls"][key] = copy.deepcopy(call)
+    fold_runtime_time(store.repository, run, metadata)

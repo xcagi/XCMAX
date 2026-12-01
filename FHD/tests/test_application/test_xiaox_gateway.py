@@ -14,7 +14,7 @@ import pytest
 from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import gateway
-from app.application.agent_runtime.model_routing import RoutingScope
+from app.application.agent_runtime.model_feedback import RoutingScope
 from app.infrastructure.llm.model_router import RoutingRequest
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,

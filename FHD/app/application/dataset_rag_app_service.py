@@ -720,7 +720,7 @@ class DatasetRagApplicationService:
         stopped: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """后台定时任务入口：刷新所有知识库中超过新鲜度阈值的来源。"""
-        from app.application.dataset_rag.source_sync import refresh_authorized_sources
+        from app.application.dataset_rag.source_authority import refresh_authorized_sources
 
         return refresh_authorized_sources(
             self,

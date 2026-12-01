@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 
 from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-from app.application.desktop_relay.authorization import VerifiedRelayExecution
+from app.application.desktop_relay.configuration import VerifiedRelayExecution
 
 
 def execute_native_worker(execute, task):

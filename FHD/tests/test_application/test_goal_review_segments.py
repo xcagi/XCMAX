@@ -6,7 +6,7 @@ import json
 import httpx
 import pytest
 
-from app.application.agent_runtime.goal_review_segments import review_segment_plan
+from app.application.agent_runtime.goal_admission import review_segment_plan
 from app.application.agent_runtime.goal_verifier import verify_runtime_goal
 from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
 from app.domain.task_lifecycle.agent_runtime_contract import (

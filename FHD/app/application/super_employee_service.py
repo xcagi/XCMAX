@@ -319,7 +319,7 @@ class SuperEmployeeService:
             raise ValueError("message 不能为空")
         ctx = dict(context) if isinstance(context, dict) else {}
         self._grant = CapabilityGrant.resolve(ctx)
-        from app.application.desktop_relay.authorization import trusted_native_context
+        from app.application.desktop_relay.configuration import trusted_native_context
 
         self._relay_cli_trusted = trusted_native_context(ctx)
         ctx.pop("_verified_relay_execution", None)
@@ -580,7 +580,7 @@ class SuperEmployeeService:
                 yield {"type": "done", "result": result}
                 return
         self._grant = CapabilityGrant.resolve(ctx)
-        from app.application.desktop_relay.authorization import trusted_native_context
+        from app.application.desktop_relay.configuration import trusted_native_context
 
         self._relay_cli_trusted = trusted_native_context(ctx)
         ctx.pop("_verified_relay_execution", None)

@@ -9,14 +9,12 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import Table, and_, or_
-from sqlalchemy.engine import Engine
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_execution_models import (
     AgentTaskExecution,
-    ExecutionState,
     _approval_timeout_run,
     _deadline,
     _same_execution_run,
@@ -906,56 +904,15 @@ class SQLAlchemyTaskExecutionRepository:
             db.close()
 
     def _ensure_schema(self) -> None:
-        if not self._auto_create:
-            return
-        with self._schema_lock:
-            with self._session_scope(read_only=True) as db:
-                from app.db.bootstrap.orm_tables import _serialized_schema_bind
-                from app.db.db_base import Base
-                from app.db.models.agent import AgentTaskExecutionRecord
-                from app.db.models.task_lifecycle import (
-                    TaskLifecycleIdempotency,
-                    TaskLifecycleRecord,
-                )
+        from app.application.agent_orchestrator.task_execution_models import ensure_execution_schema
 
-                bind = db.get_bind()
-                if self._schema_ready and self._schema_bind is bind:
-                    return
-                with _serialized_schema_bind(bind) as schema_bind:
-                    Base.metadata.create_all(
-                        bind=schema_bind,
-                        tables=[
-                            cast("Table", AgentTaskExecutionRecord.__table__),
-                            cast("Table", TaskLifecycleRecord.__table__),
-                            cast("Table", TaskLifecycleIdempotency.__table__),
-                        ],
-                        checkfirst=True,
-                    )
-                self._schema_bind = bind
-            # DDL on a caller-owned Connection can still be rolled back later.
-            self._schema_ready = isinstance(bind, Engine)
+        ensure_execution_schema(self)
 
     @staticmethod
     def _to_model(record) -> AgentTaskExecution:
-        return AgentTaskExecution(
-            run_id=str(record.run_id),
-            task_id=str(record.task_id),
-            user_id=str(record.user_id),
-            tenant_id=str(record.tenant_id or ""),
-            state=cast(ExecutionState, canonical_execution_state(str(record.state))),
-            priority=int(record.priority or 100),
-            available_at=str(record.available_at or ""),
-            lease_owner=str(record.lease_owner or ""),
-            lease_expires_at=str(record.lease_expires_at or ""),
-            heartbeat_at=str(record.heartbeat_at or ""),
-            execution_count=int(record.execution_count or 0),
-            recovery_count=int(record.recovery_count or 0),
-            requested_by=str(record.requested_by or ""),
-            last_error_code=str(record.last_error_code or ""),
-            created_at=str(record.created_at or ""),
-            updated_at=str(record.updated_at or ""),
-            finished_at=str(record.finished_at or ""),
-        )
+        from app.application.agent_orchestrator.task_execution_models import record_to_execution
+
+        return record_to_execution(record)
 
 
 __all__ = ["SQLAlchemyTaskExecutionRepository"]

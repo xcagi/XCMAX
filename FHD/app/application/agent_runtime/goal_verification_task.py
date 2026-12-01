@@ -12,10 +12,10 @@ import re
 import time
 from typing import Any
 
-from app.application.agent_runtime.goal_review_segments import (
+from app.application.agent_runtime.goal_admission import (
     review_input_identity as review_input_identity,
 )
-from app.application.agent_runtime.goal_review_segments import validate_saved_review_segments
+from app.application.agent_runtime.goal_admission import validate_saved_review_segments
 from app.application.agent_runtime.verification_budget import (
     JOB_KEY,
     VERIFIER_VERSION,

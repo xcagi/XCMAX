@@ -782,3 +782,73 @@ def verify_packaged_runtime() -> None:
 
         asyncio.run(initialize())
     print(f"[frozen-runtime-probe] Xiaox SDK/CLI {CODEX_RUNTIME_VERSION} initialize OK")
+
+
+def execute_queued_runtime(repository: Any, execution: Any, owner: str) -> dict[str, Any]:
+    import copy
+    import logging
+
+    from app.application.agent_orchestrator.run_models import AGENT_TERMINAL_STATES
+    from app.application.agent_runtime.gateway import _failure
+    from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
+    from app.infrastructure.xiaox.queued_runtime import (
+        _ClaimedRuntimeRepository,
+        _execute_queued_runtime,
+        _return_queue_result,
+    )
+    from app.utils.operational_errors import RECOVERABLE_ERRORS
+
+    logger = logging.getLogger(__name__)
+    try:
+        result = _execute_queued_runtime(repository, execution, owner)
+    except XiaoxBindingError as exc:
+        code, message = exc.code, str(exc)
+        result = _failure(code, message, run_id=execution.run_id)
+        result["execution_state"] = code if code in {"paused", "cancelled"} else "blocked"
+        if code == "reconciliation_required":
+            result.update(execution_state="unknown", reconciliation_required=True)
+
+        def blocked(run: Any, metadata: dict[str, Any]) -> None:
+            if run.status in AGENT_TERMINAL_STATES:
+                return
+            if run.status != "paused":
+                run.status = "blocked"
+                run.error = message
+                run.final_output["xiaox_result"] = copy.deepcopy(result)
+            key = (run.metadata.get("_xiaox_queued_request") or {}).get("request_key", "")
+            if key in (run.metadata.get("runtime_requests") or {}):
+                _return_queue_result(run, key, result)
+            if result.get("reconciliation_required"):
+                run.metadata.update(
+                    non_retryable=True, recovery={"state": "manual_reconciliation_required"}
+                )
+            metadata.update(revoked=True, coordinator_active=False, close_reason=code)
+
+        XiaoxBindingStore(_ClaimedRuntimeRepository(repository, execution, owner)).update(
+            execution.run_id, blocked
+        )
+    from app.application.agent_orchestrator.resume_transaction import unresolved_effects
+    from app.db.models.agent import AgentRunRecord
+
+    claimed = _ClaimedRuntimeRepository(repository, execution, owner)
+    with claimed.transaction() as db:
+        record = db.get(AgentRunRecord, execution.run_id)
+        current = claimed._record_to_run(record) if record is not None else None
+        if current is not None:
+            unresolved_effects(db, current, clear_confirmed=True)
+    try:
+        run = repository.get(execution.run_id)
+    except RECOVERABLE_ERRORS:
+        logger.warning("queued runtime receipt could not be read for chat history", exc_info=True)
+        return result
+    if run is not None:
+        context = run.metadata.get("runtime_context") or {}
+        pending = run.metadata.get("_xiaox_queued_request") or {}
+        original = (run.metadata.get("runtime_requests") or {}).get(pending.get("request_key"), {})
+        if context.get("session_id") or context.get("conversation_id"):
+            from app.application.ai_chat.conversation_history import reconcile_queued_chat_reply
+
+            reconcile_queued_chat_reply(
+                context, str(original.get("turn_id") or ""), run.run_id, run=run
+            )
+    return result

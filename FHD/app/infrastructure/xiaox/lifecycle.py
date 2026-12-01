@@ -526,10 +526,11 @@ def claim_call_in_store(
     schema_digest: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     import copy
+
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from app.domain.task_lifecycle.budget import budget_exceeded_payload
     from app.infrastructure.xiaox.binding import XiaoxBindingError
     from app.utils.time import utc_now_iso
-    from app.domain.task_lifecycle.budget import budget_exceeded_payload
 
     if not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 160:
         raise XiaoxBindingError("invalid_call", "工具调用标识无效")
@@ -546,7 +547,7 @@ def claim_call_in_store(
     renamed_task_id = f"xiaox_{operation[:40]}"
     created = False
 
-    def claim(run: AgentRun, metadata: dict[str, Any]) -> None:
+    def claim(run: Any, metadata: dict[str, Any]) -> None:
         nonlocal created
         created = False
         operation_task_id, legacy_task_id = child_task_id, renamed_task_id
@@ -583,6 +584,7 @@ def claim_call_in_store(
                 HierarchyError,
                 validate_hierarchy_call,
             )
+            from app.infrastructure.xiaox.binding import XiaoxBinding
             from app.infrastructure.xiaox.receipts import read_call_receipt
 
             issued = [row for row in calls.values() if row.get("goal_node_id") == goal_node_id]
@@ -598,7 +600,7 @@ def claim_call_in_store(
             evidence = copy.deepcopy(calls)
             for row in evidence.values():
                 if row.get("goal_node_id"):
-                    receipt = read_call_receipt(self, XiaoxBinding(run), row)
+                    receipt = read_call_receipt(store, XiaoxBinding(run), row)
                     row.update(receipt=receipt, state=receipt["status"])
             try:
                 node = validate_hierarchy_call(
@@ -629,9 +631,7 @@ def claim_call_in_store(
                 )
                 operation_task_id = legacy_task_id = f"codex_{repair[:40]}"
         matches = [
-            c
-            for c in calls.values()
-            if c["child_task_id"] in (operation_task_id, legacy_task_id)
+            c for c in calls.values() if c["child_task_id"] in (operation_task_id, legacy_task_id)
         ]
         if len({c["child_task_id"] for c in matches}) > 1 or any(
             c["fingerprint"] != fingerprint for c in matches
@@ -664,9 +664,7 @@ def claim_call_in_store(
         # they do not spend the enterprise's business mutation allowance.
         business_write = not read_only and not isolated_artifact
         if business_write and level == 1:
-            raise XiaoxBindingError(
-                "autonomy_level_denied", "本企业当前为 L1，仅可对话和只读查询"
-            )
+            raise XiaoxBindingError("autonomy_level_denied", "本企业当前为 L1，仅可对话和只读查询")
         if (
             business_write
             and level == 2
@@ -678,9 +676,7 @@ def claim_call_in_store(
                 )
             )
         ):
-            raise XiaoxBindingError(
-                "autonomy_level_denied", "L2 每项任务仅允许一次明确的业务操作"
-            )
+            raise XiaoxBindingError("autonomy_level_denied", "L2 每项任务仅允许一次明确的业务操作")
         # Existing calls above only read their durable receipt. New work must
         # wait until the model that proposed it has a settled usage receipt.
         model_calls = (metadata.get("model_requests") or {}).values()
@@ -691,9 +687,7 @@ def claim_call_in_store(
                 "reconciliation_required", "原模型计量结果尚待核对，未创建业务任务"
             )
         if any(item.get("state") == "reserved" for item in model_calls):
-            raise XiaoxBindingError(
-                "call_in_progress", "原模型请求尚未结束，请先等待其计量回执"
-            )
+            raise XiaoxBindingError("call_in_progress", "原模型请求尚未结束，请先等待其计量回执")
         if any((c.get("receipt") or {}).get("pending_approval") for c in calls.values()):
             raise XiaoxBindingError("waiting_user", "请先处理原业务任务的审批")
         if any(
@@ -708,7 +702,7 @@ def claim_call_in_store(
         from app.application.agent_runtime.verification_budget import verification_reserve
 
         _, verification_cost = verification_reserve(metadata)
-        child_commitments = unaccounted_child_budget(run, self.repository.get)
+        child_commitments = unaccounted_child_budget(run, store.repository.get)
         if budget_exceeded_payload(
             run,
             additional_cost_units=reserved + child_commitments + cost_units + verification_cost,

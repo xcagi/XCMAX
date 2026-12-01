@@ -19,7 +19,7 @@ import httpx
 from filelock import FileLock, Timeout
 
 if TYPE_CHECKING:
-    from app.application.agent_runtime.model_routing import RoutingScope
+    from app.application.agent_runtime.model_feedback import RoutingScope
 
 from app.application.agent_runtime.runtime_error_surface import (
     public_runtime_failure as public_runtime_failure,
@@ -631,7 +631,7 @@ def get_account_runtime_settings(
     """Called only after the gateway verifies the actor and any existing task owner."""
     settings, scope, prepared = _account_runtime_inputs(owner, previous)
     if task_routing:
-        from app.application.agent_runtime.model_routing import account_task_routes
+        from app.application.agent_runtime.model_feedback import account_task_routes
 
         selected = account_task_routes(
             owner, settings, prepared, previous, routing_request, routing_scope

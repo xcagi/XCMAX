@@ -275,7 +275,7 @@ def test_limited_completion_keeps_source_ack_without_a_business_label(ledger, mo
 
 @pytest.mark.parametrize("status", ["completed", "succeeded"])
 def test_native_trace_self_report_cannot_bypass_independent_readback(ledger, monkeypatch, status):
-    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+    from app.application.agent_orchestrator.trace_observation import grade_trace
 
     store, factory = ledger
     run = verified_run(monkeypatch)
@@ -293,7 +293,7 @@ def test_native_trace_self_report_cannot_bypass_independent_readback(ledger, mon
 def test_native_goal_and_original_routing_are_verified_on_the_same_sql_snapshot(
     ledger, verifier, status
 ):
-    from app.application.agent_orchestrator.run_trace_quality import freeze_trace_rules, grade_trace
+    from app.application.agent_orchestrator.trace_observation import freeze_trace_rules, grade_trace
 
     store, factory = ledger
     run = verifier.run

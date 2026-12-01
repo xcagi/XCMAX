@@ -13,7 +13,7 @@ from app.application.agent_orchestrator.run_models import AgentRun
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import goal_verification_task as checkpoint
-from app.application.agent_runtime.goal_review_segments import (
+from app.application.agent_runtime.goal_admission import (
     merge_review_segments,
     review_segment_plan,
     review_segment_progress,

@@ -201,3 +201,308 @@ def claim_allowed(task):
         )
     except RECOVERABLE_ERRORS:
         return False
+
+
+from typing import Any
+
+
+def report(status, code, **evidence) -> dict[str, Any]:
+    return {
+        "status": status,
+        "code": code,
+        "checks": [
+            {
+                "check_id": "external_receipt",
+                "source": "super_employee_outbox",
+                "status": "passed"
+                if status == "verified"
+                else "failed"
+                if status == "failed"
+                else "unavailable",
+                "evidence": evidence,
+            }
+        ],
+    }
+
+
+def observe_remote(service, *, run, step, call, original, receipt) -> dict[str, Any] | None:
+    dispatcher = receipt.get("dispatcher")
+    if dispatcher not in {"mobile_relay", "para_api"}:
+        return None
+    task_id = str(receipt.get("task_id") or "")
+    if not task_id or receipt.get("accepted") is not True:
+        return report(
+            "inconclusive", "external_result_pending", request_id=step.params["request_id"]
+        )
+    if dispatcher == "mobile_relay":
+        from app.application.super_employee.relay import ORIGIN_KEY, claim_allowed, result_matches
+        from app.domain.shared_services.mobile_relay_service import MobileRelayService
+
+        task = MobileRelayService().get_task(user_id=int(run.user_id), task_id=task_id)
+        origin = ((task or {}).get("payload") or {}).get(ORIGIN_KEY) or {}
+        if (
+            not task
+            or task.get("relay_id") != receipt.get("relay_id")
+            or (origin.get("run_id"), origin.get("step_id"), origin.get("call_id"))
+            != (run.run_id, step.step_id, call.call_id)
+            or not claim_allowed(task)
+        ):
+            return report("inconclusive", "external_relay_identity_unavailable")
+        state = str(task.get("status") or "unknown")
+        if state not in {"completed", "failed", "cancelled"}:
+            return report(
+                "inconclusive", "external_result_pending", task_id=task_id, external_status=state
+            )
+        result = task.get("result") or {}
+        if not result_matches(task, result, {"mobile_user_id": int(run.user_id)}):
+            return report("inconclusive", "external_relay_result_mismatch")
+        if state != "completed" or result.get("ok") is False or result.get("e2ee_error"):
+            return report("failed", "external_tool_failed", task_id=task_id, external_status=state)
+        if not task.get("completed_at"):
+            return report("inconclusive", "external_relay_result_unfinished")
+        return report(
+            "verified",
+            "external_relay_receipt_verified",
+            task_id=task_id,
+            result_sha256=canonical_hash(result),
+            origin_sha256=canonical_hash(origin),
+            completion_scope="external_tool_receipt",
+        )
+
+    from app.application.super_employee.dispatch import _digest
+
+    plan, devices = receipt.get("plan"), receipt.get("devices")
+    if (
+        not isinstance(plan, list)
+        or not plan
+        or receipt.get("plan_sha256") != _digest(plan)
+        or not isinstance(devices, list)
+        or len(plan) != len(devices)
+        or any(
+            not isinstance(item, dict)
+            or not isinstance(device, dict)
+            or not device.get("subtask_id")
+            or device.get("device_id") != (item.get("body") or {}).get("device_id")
+            or not item.get("client_request_id")
+            for item, device in zip(plan, devices, strict=True)
+        )
+    ):
+        return report("inconclusive", "external_para_plan_unavailable")
+    observed = service.read_dispatch_receipt(
+        user_id=int(run.user_id), request_id=step.params["request_id"], task_id=task_id
+    )
+    dispatch = (observed or {}).get("dispatch") or {}
+    if (
+        dispatch.get("request_id") != step.params["request_id"]
+        or dispatch.get("task_id") != task_id
+        or dispatch.get("dispatcher") != "para_api"
+        or dispatch.get("devices") != devices
+    ):
+        return report("inconclusive", "external_para_identity_unavailable")
+    state = str(dispatch.get("status") or "unknown")
+    if state in {"failed", "cancelled"}:
+        return report("failed", "external_tool_failed", task_id=task_id, external_status=state)
+    if state != "completed" or dispatch.get("reconciliation_required") is True:
+        return report(
+            "inconclusive", "external_result_pending", task_id=task_id, external_status=state
+        )
+    return report(
+        "verified",
+        "external_para_receipt_verified",
+        task_id=task_id,
+        plan_sha256=receipt["plan_sha256"],
+        devices_sha256=canonical_hash(devices),
+        receipt_sha256=canonical_hash(observed),
+        completion_scope="external_tool_receipt",
+    )
+
+
+import uuid
+
+from app.application.mobile_relay_ports import RelayTaskConflict
+from app.application.super_employee import canonical
+
+
+def project_existing(task: dict[str, Any] | None) -> dict[str, Any] | None:
+    """An owned original queue receipt remains readable after session renewal."""
+    from app.application.super_employee.relay import ORIGIN_KEY, is_bound_payload
+
+    if not task or not is_bound_payload(task.get("payload")):
+        return task
+    payload = dict(task["payload"])
+    origin = payload.pop(ORIGIN_KEY)
+    if (
+        str(task.get("created_by_user_id")) != origin.get("user_id")
+        or task.get("relay_id") != origin.get("relay_id")
+        or task.get("kind") != origin.get("kind")
+        or canonical_hash(payload) != origin.get("payload_sha256")
+    ):
+        return task
+    return {**task, "canonical": True, "agent_run_id": origin["run_id"]}
+
+
+def _repository():
+    from app.application.agent_orchestrator.run_repository import get_agent_run_repository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
+
+    repository = get_agent_run_repository()
+    if not isinstance(repository, SQLAlchemyAgentRunRepository):
+        raise CanonicalRelayRequired("外部工具需要持久执行内核")
+    return repository
+
+
+def _authorize(context, user_id):
+    if canonical.execution_denial(context) is not None or str(context.get("user_id")) != str(
+        user_id
+    ):
+        raise CanonicalRelayRequired("外部工具需要当前管理端可信登录会话")
+
+
+def _owned_run(repository, *, run_id, user_id, context, encrypted_only=True):
+    run = repository.get(run_id) if run_id else None
+    if (
+        run is None
+        or run.user_id != str(user_id)
+        or len(run.steps) != 1
+        or str(run.metadata.get("runtime_context", {}).get("tenant_id") or "")
+        != str(context.get("tenant_id") or "")
+        or (run.steps[0].tool_id, run.steps[0].action) != ("super_employee", "execute")
+        or (encrypted_only and run.steps[0].params.get("transport") != "encrypted_relay")
+    ):
+        return None
+    return run
+
+
+def project(run, *, relay_service) -> dict[str, Any]:
+    from app.application.agent_orchestrator.approval_grant import issue_approval_grant
+    from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+
+    step = run.steps[0]
+    relay = step.params["relay"]
+    receipt = (step.output.get("external_receipt") or {}).get("dispatch") or {}
+    original = (
+        relay_service.get_task(user_id=int(run.user_id), task_id=str(receipt.get("task_id") or ""))
+        if receipt.get("task_id")
+        else None
+    )
+    task = (
+        dict(original)
+        if original is not None
+        else {
+            "task_id": run.run_id,
+            "status": "waiting_approval" if run.status == "waiting_user" else run.status,
+            "payload": copy.deepcopy(relay["payload"]),
+            "result": {},
+            "created_by_user_id": int(run.user_id),
+            "created_at": run.created_at,
+            "message": str(run.error or "原加密任务等待审批，尚未派发至桌面。"),
+        }
+    )
+    task.update(
+        canonical=True,
+        agent_run_id=run.run_id,
+        client_request_id=relay["client_request_id"],
+        relay_id=relay["relay_id"],
+        kind=PROFILE_RELAY_KINDS[step.params["tool"]],
+        state_dimensions=run_state_dimensions(run),
+    )
+    if run.status == "waiting_user":
+        task.update(
+            requires_approval=True, approval=issue_approval_grant(run, principal_id=run.user_id)
+        )
+    return task
+
+
+def submit(
+    *, user_id, relay_id, kind, payload, client_request_id, context, relay_service
+) -> dict[str, Any] | None:
+    from app.application.desktop_relay.e2ee import is_envelope
+    from app.domain.shared_services.mobile_relay_tasks import _request_task_id
+
+    _authorize(context, user_id)
+    if not is_envelope(payload):
+        raise ValueError("relay payload must be end-to-end encrypted")
+    client_request_id = client_request_id or uuid.uuid4().hex
+    _request_task_id(user_id, relay_id, client_request_id)
+    if not any(
+        item.get("relay_id") == relay_id and item.get("status") == "paired"
+        for item in relay_service.list_desktops(user_id=user_id)
+    ):
+        return None
+    tool = next((tool for tool, wire in PROFILE_RELAY_KINDS.items() if wire == kind), None)
+    if tool is None:
+        raise ValueError("unsupported external relay kind")
+    relay = {
+        "relay_id": relay_id,
+        "client_request_id": client_request_id,
+        "payload": copy.deepcopy(payload),
+    }
+    response = canonical.submit(
+        canonical.external_service(tool),
+        user_id=user_id,
+        message=f"执行已加密的 {kind.removesuffix('.invoke')} 桌面任务",
+        context={
+            **context,
+            "request_id": canonical_hash([relay_id, client_request_id]),
+            "source": "mobile_encrypted_relay",
+            "mode": "task",
+        },
+        encrypted_relay=relay,
+    )
+    if response.get("error_code") == "execution_idempotency_conflict":
+        raise RelayTaskConflict("原请求已绑定其他加密任务")
+    if not response.get("run_id"):
+        raise CanonicalRelayRequired(str(response.get("message") or "原任务授权不可用"))
+    return project(_repository().get(response["run_id"]), relay_service=relay_service)
+
+
+def lookup(
+    *, user_id, context, relay_service, run_id="", relay_id="", client_request_id=""
+) -> dict[str, Any] | None:
+    _authorize(context, user_id)
+    repository = _repository()
+    if not run_id:
+        identity = {"relay_id": relay_id, "client_request_id": client_request_id}
+        task = repository.get_task(
+            user_id=str(user_id),
+            tenant_id=str(context.get("tenant_id") or ""),
+            task_id=canonical.external_task_id(user_id, "", "", identity),
+        )
+        run_id = task.active_run_id if task else ""
+    run = _owned_run(repository, run_id=run_id, user_id=user_id, context=context)
+    return project(run, relay_service=relay_service) if run is not None else None
+
+
+def cancel(*, user_id, task_id, context, relay_service) -> dict[str, Any] | None:
+    """Cancel the owned original core task and preserve relay's claimed/unknown contract."""
+    from app.application.agent_orchestrator import AgentOrchestrator
+
+    _authorize(context, user_id)
+    repository = _repository()
+    original = project_existing(relay_service.get_task(user_id=user_id, task_id=task_id))
+    if original is not None and original.get("canonical") is not True:
+        return None
+    run = _owned_run(
+        repository,
+        run_id=original["agent_run_id"] if original else task_id,
+        user_id=user_id,
+        context=context,
+        encrypted_only=original is None,
+    )
+    if run is None:
+        return None
+    receipt = (run.steps[0].output.get("external_receipt") or {}).get("dispatch") or {}
+    if original is not None and receipt.get("task_id") != original["task_id"]:
+        return None
+    controlled = AgentOrchestrator(repository=repository).cancel_run(
+        run.run_id, requested_by=str(user_id)
+    )
+    if controlled is None:
+        return None
+    # Re-read the canonical receipt after cancellation to include a dispatch that
+    # finished concurrently. Its existing queue preserves unknown once claimed.
+    receipt = (controlled.steps[0].output.get("external_receipt") or {}).get("dispatch") or {}
+    if receipt.get("task_id"):
+        task = relay_service.cancel_task(user_id=user_id, task_id=receipt["task_id"])
+        return project_existing(task)
+    return project(controlled, relay_service=relay_service)

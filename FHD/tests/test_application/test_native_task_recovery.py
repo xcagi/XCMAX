@@ -457,7 +457,7 @@ raise SystemExit(99)
 
     stored = _finish_with_startup(monkeypatch, repository, queue, execute, run.run_id)
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-    from app.application.agent_orchestrator.observation_recovery import (
+    from app.application.agent_orchestrator.observation_contract import (
         reconcile_pending_observations,
     )
 

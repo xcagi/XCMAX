@@ -267,7 +267,7 @@ def test_terminal_sdk_success_requires_closed_original_round():
 
 
 def test_loss_of_every_native_callback_cannot_certify_successful_execution():
-    from app.application.agent_orchestrator.run_trace_quality import grade_trace
+    from app.application.agent_orchestrator.trace_observation import grade_trace
 
     run = _run()
     run.add_event("runtime.xiaox.started", data={"thread_id": "thread-one"})

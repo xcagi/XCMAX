@@ -137,7 +137,7 @@ def _record_committed_run(store: LearningStore, db, record: AgentRunRecord) -> d
     completed = run.status in SUCCEEDED_STATES
     quality = None
     if run.intent == "xiaox.runtime":
-        from app.application.agent_orchestrator.run_trace_quality import grade_trace
+        from app.application.agent_orchestrator.trace_observation import grade_trace
 
         # Recompute 009's frozen goal/trace contract on this same original SQL
         # snapshot. A cached PASS, producer reward or inferred action is no proof.

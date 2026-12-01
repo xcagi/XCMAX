@@ -367,7 +367,7 @@ def _stub_feedback_sources(monkeypatch, observe):
 
     calls = []
     monkeypatch.setattr(
-        "app.application.agent_orchestrator.observation_recovery.reconcile_pending_observations",
+        "app.application.agent_orchestrator.observation_contract.reconcile_pending_observations",
         observe,
     )
     for name, path in (

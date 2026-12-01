@@ -211,7 +211,7 @@ class RelayRoutes:
                 payload = dict(body.payload or {})
                 kind = str(body.kind or "").strip() or "codex.invoke"
                 if kind in EXTERNAL_KINDS:
-                    from app.application.super_employee.relay_submission import submit
+                    from app.application.super_employee.relay import submit
                     from app.fastapi_routes.domains.agent.route_support import (
                         request_runtime_context,
                     )
@@ -293,7 +293,7 @@ class RelayRoutes:
                     user_id=uid, relay_id=relay_id, client_request_id=client_request_id
                 )
                 if not task:
-                    from app.application.super_employee.relay_submission import lookup
+                    from app.application.super_employee.relay import lookup
                     from app.fastapi_routes.domains.agent.route_support import (
                         request_runtime_context,
                     )
@@ -318,7 +318,7 @@ class RelayRoutes:
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            from app.application.super_employee.relay_submission import project_existing
+            from app.application.super_employee.relay import project_existing
 
             return format_mobile_response(data={"task": project_existing(task)})
 
@@ -336,7 +336,7 @@ class RelayRoutes:
                 )
             task = ports.mobile_relay_service().get_task(user_id=uid, task_id=task_id)
             if not task and task_id.startswith("run_"):
-                from app.application.super_employee.relay_submission import lookup
+                from app.application.super_employee.relay import lookup
                 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 
                 try:
@@ -353,7 +353,7 @@ class RelayRoutes:
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            from app.application.super_employee.relay_submission import project_existing
+            from app.application.super_employee.relay import project_existing
 
             return format_mobile_response(data={"task": project_existing(task)})
 
@@ -369,7 +369,7 @@ class RelayRoutes:
                     format_mobile_response(None, "未授权", success=False, code=401),
                     status_code=401,
                 )
-            from app.application.super_employee.relay_submission import cancel, project_existing
+            from app.application.super_employee.relay import cancel, project_existing
 
             service = ports.mobile_relay_service()
             original = project_existing(service.get_task(user_id=uid, task_id=task_id))

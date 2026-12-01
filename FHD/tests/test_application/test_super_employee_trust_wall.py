@@ -199,7 +199,7 @@ async def test_executed_claude_argv_obeys_current_scope(
         context.update(source="mobile_relay", force_cli_direct=True)
         if scope == "relay":
             from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-            from app.application.desktop_relay.authorization import VerifiedRelayExecution
+            from app.application.desktop_relay.configuration import VerifiedRelayExecution
 
             # Fixture for the already-verified desktop worker boundary; the real
             # server approval/poll chain is exercised in the canonical relay tests.
