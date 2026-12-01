@@ -9,10 +9,10 @@ from fastapi import Body, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from app.application.admin_control.employee_run import EmployeeWork
 from app.application.admin_control.protocols import ErrorPolicy, JsonObject
 
 from .employee_backend import EmployeePrincipal, trusted_tenant
-from .employee_run import EmployeeWork
 
 
 def _request_key(body: dict[str, Any], request: Request) -> str:
@@ -153,10 +153,9 @@ class EmployeeExecution:
             idempotency_key=request_key,
             runtime_context=_trusted_context(request, user_id, tenant_id),
         )
+        from app.application.admin_control.employee_run import execute_admitted_employee
         from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
         from app.infrastructure.tenant_scope import tenant_scope
-
-        from .employee_run import execute_admitted_employee
 
         def execute():
             with tenant_scope(tenant_id):
@@ -190,11 +189,10 @@ class EmployeeExecution:
         if not pid:
             return JSONResponse({"success": False, "message": "employee_id 必填"}, status_code=400)
         if idempotency_key:
+            from app.application.admin_control.employee_run import read_employee_receipt
             from app.application.agent_orchestrator.unified_task import UnifiedTaskConflictError
             from app.domain.app_pure.auth_permission_resolver import require_allowed
             from app.infrastructure.tenant_scope import tenant_scope
-
-            from .employee_run import read_employee_receipt
 
             require_allowed(
                 user=principal.user,
