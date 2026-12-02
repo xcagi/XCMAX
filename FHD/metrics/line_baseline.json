@@ -1,5 +1,5 @@
 {
-  "lines": 2898933,
+  "lines": 2898935,
   "updated": "2026-12-02",
-  "note": "CI：将 route_golden_essential.json 移入 ci_test_scopes.json paths（+1 行）"
+  "note": "chore(ci): map check_openapi_compat.py in ci_test_scopes.json"
 }

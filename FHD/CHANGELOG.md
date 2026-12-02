@@ -1,4 +1,5 @@
 ## Unreleased
+- Map `FHD/scripts/dev/check_openapi_compat.py` in `FHD/config/ci_test_scopes.json`.
 - CI：将 `FHD/tests/test_routes/route_golden_essential.json` 移入 `ci_test_scopes.json` 的 `paths` 匹配列表，保留既有测试套件与门禁逻辑。
 - CI：补齐 `FHD/tests/test_routes/route_golden_essential.json` 的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - CI：登记集成回执生产者、专用复核工作流及未来测试选测器的精确可信路径；新测试未进入 main 前不设为全局必测控制，不修改原有必测门禁。

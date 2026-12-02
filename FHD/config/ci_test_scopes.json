@@ -634,6 +634,7 @@
         "FHD/scripts/train_routing_policy.py",
         "FHD/scripts/dev/train_routing_policy.py",
         "FHD/scripts/dev/neuro_bus_events_ssot.py",
+        "FHD/scripts/dev/check_openapi_compat.py",
         "FHD/assets/contracts/openapi.json",
         "FHD/app/application/replanning_experience.py",
         "FHD/app/application/replanning_evolution.py",
