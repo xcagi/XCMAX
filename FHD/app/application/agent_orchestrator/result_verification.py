@@ -456,14 +456,16 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
         }
     if (
         evidence["status"] == "inconclusive"
+        and evidence.get("code") == "result_verifier_unavailable"
         and contract["read_only"]
         and not pending
         and contract.get("result_semantics") != "factual"
     ):
         # Specs that do not opt into factual readback are contract-only: a host
         # readback that cannot run (missing adapter/scope) must not block a read
-        # that already returned successfully. Explicitly factual specs still
-        # fail closed below.
+        # that already returned successfully. An inconclusive or mismatch
+        # verdict from a running verifier still fails closed. Explicitly
+        # factual specs still fail closed below.
         if _declared_files(call.output):
             return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
         return {
