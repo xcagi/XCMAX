@@ -1327,6 +1327,16 @@
         "FHD/tests/test_application/test_xiaox_workbook_receipt_recovery.py",
         "FHD/tests/test_application/test_xiaox_workbook_write.py"
       ]
+    },
+    {
+      "name": "fhd-api-production-image",
+      "reason": "The production API image definition is consumed by the existing maintenance runtime content check; retain that original consumer when the Dockerfile changes.",
+      "paths": [
+        "FHD/ops/docker/Dockerfile.fhd-api"
+      ],
+      "backend": [
+        "FHD/tests/test_docker/test_maintenance_runtime_contents.py"
+      ]
     }
   ],
   "mandatory_controls": {
