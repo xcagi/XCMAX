@@ -978,11 +978,13 @@ def test_full_plan_survives_restart_between_two_approvals(
     actor = trusted_actor(
         user_id=41,
         tenant_id=1,
+        role="admin",
         permissions=["business_db.read", "tool.business_db.read", "customer.view", "product.view"],
     )
     # Permission readback, durable snapshots and recreated repositories must
     # use the same test-owned database as the authenticated original actor.
     db = actor.factory
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", db)
     monkeypatch.setattr(
         "app.application.agent_orchestrator.orchestrator.AgentToolExecutor",
         lambda: SimpleNamespace(execute=AgentToolExecutor().execute),
@@ -1033,7 +1035,10 @@ def test_full_plan_survives_restart_between_two_approvals(
 
     def execute(_tool, _action, params):
         calls.append(params["_runtime_context"]["node_id"])
-        return {"success": True, "data": []}
+        raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+        if params.get("entity") == "customers":
+            return {"success": True, "data": [], "total": 0, "raw": raw}
+        return {"success": True, "data": [], "raw": raw}
 
     def bridge_for(service):
         return WorkflowApprovalBridge(

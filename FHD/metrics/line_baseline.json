@@ -1,5 +1,5 @@
 {
-  "lines": 2983616,
+  "lines": 2983621,
   "updated": "2026-12-02",
-  "note": "avoid logging SQL params in session rollback and grant business_db.read in test_approval_persistence"
+  "note": "修复 test_approval_persistence 中 test_full_plan_survives_restart_between_two_approvals 权限与客户会话隔离，净增5行"
 }
