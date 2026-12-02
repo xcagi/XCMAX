@@ -110,11 +110,11 @@ def selection_context(bridge: Any, binding: Any, call_id: str) -> dict[str, Any]
 
 
 def _budget(binding: Any, child: Any) -> int:
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import verification_reserve
+    from app.domain.task_lifecycle.budget import (
         budget_exceeded_payload,
         extract_ai_cost_budget_units,
     )
-    from app.application.agent_runtime.verification_budget import verification_reserve
 
     values = []
     for run, runtime in (

@@ -71,7 +71,9 @@ def _load_canary_state(
         state = get_learning_store().state(scope) if release is None else release
         # Scoped learned policy releases are exclusively governed by the SQL
         # independent evaluation record, never a stale JSON file or env ratio.
-        return _parse_canary_ratio(state.get("canary_ratio")), str(state.get("mode") or "shadow")
+        return _parse_canary_ratio(str(state.get("canary_ratio") or "")), str(
+            state.get("mode") or "shadow"
+        )
     now = time.monotonic()
     if _canary_cache is not None and (now - _canary_cache_ts) < _CANARY_CACHE_TTL:
         return _canary_cache.get("canary_ratio", 0.0), _canary_cache.get("mode", "shadow")

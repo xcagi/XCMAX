@@ -155,7 +155,11 @@ def _hierarchy_strategy_history(
 
     binding = bridge.store.check_current(binding.run_id, generation=binding.metadata["generation"])
     deadline_at = binding.metadata.get("deadline_at")
-    if type(deadline_at) not in (int, float) or not math.isfinite(deadline_at):
+    if (
+        not isinstance(deadline_at, (int, float))
+        or isinstance(deadline_at, bool)
+        or not math.isfinite(deadline_at)
+    ):
         return blocked("original_runtime_deadline_unavailable")
 
     def read(deadline: float) -> list[dict[str, Any]]:

@@ -460,7 +460,7 @@ def _grade_decomposition(
     last = history[-1] if history and history_valid else {}
     sdk = _sdk_plan_facts(run)
     refs = [last["sha256"]] if last else []
-    dimensions = {
+    dimensions: dict[str, dict[str, Any]] = {
         key: {
             "maximum": weight,
             "points": None,
@@ -618,9 +618,11 @@ def _grade_decomposition(
         "schedule_observation": _schedule_observation(run),
         "dimensions": dimensions,
         "vetoes": vetoes,
-        "score": sum(value["points"] for value in dimensions.values()) if complete else None,
+        "score": sum(float(value["points"] or 0) for value in dimensions.values())
+        if complete
+        else None,
         "confirmed_points": sum(
-            value["points"] or 0
+            float(value["points"] or 0)
             for value in dimensions.values()
             if value["evidence_level"] == "FACT"
         ),

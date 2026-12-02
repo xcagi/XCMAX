@@ -475,18 +475,21 @@ def _validate_run_reference(reference: Any) -> None:
 
 def run_checkpoint_thread(run: Any, plan: Any, *, parallel: bool) -> str:
     """Version accepted plan revisions within the immutable tenant/user/run identity."""
-    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-    from app.application.agent_orchestrator.task_models import tenant_id_of_run
-
     previous = run.metadata.get("checkpoint")
     if previous is not None:
         _validate_run_reference(previous)
+    tenant_id = str(
+        (run.metadata.get("task_context") or {}).get("tenant_id")
+        or (run.metadata.get("runtime_context") or {}).get("tenant_id")
+        or ""
+    )
     identity = {
         "schema_version": 1,
-        "tenant_id": tenant_id_of_run(run),
+        "tenant_id": tenant_id,
         "user_id": run.user_id,
         "run_id": run.run_id,
         "plan_sha256": plan_fingerprint(plan),
         "parallel": parallel,
     }
-    return "agent:" + canonical_hash(identity)
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return "agent:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
