@@ -1,5 +1,5 @@
 {
-  "lines": 2983242,
+  "lines": 2983253,
   "updated": "2026-12-02",
-  "note": "PR #3809 抽取 #3849 decomposition_quality.py（+758 行）修复 run_trace_quality 缺失引用，由用户授权全量集成合入"
+  "note": "PR #3809 修复 import-linter 与 mypy 类型注解（+11 行），由用户授权全量集成合入"
 }
