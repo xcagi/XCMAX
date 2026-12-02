@@ -978,7 +978,7 @@ def test_full_plan_survives_restart_between_two_approvals(
     actor = trusted_actor(
         user_id=41,
         tenant_id=1,
-        permissions=["tool.business_db.read", "customer.view", "product.view"],
+        permissions=["business_db.read", "tool.business_db.read", "customer.view", "product.view"],
     )
     # Permission readback, durable snapshots and recreated repositories must
     # use the same test-owned database as the authenticated original actor.

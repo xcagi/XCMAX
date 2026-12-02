@@ -116,7 +116,9 @@ def _unit_of_work(session_factory, *, label: str):
                     db.rollback()
                     failure = sys.exc_info()[1]
                     logger.error(
-                        "%s事务失败，已回滚: %r", label, failure, exc_info=failure is not None
+                        "%s事务失败，已回滚: %s",
+                        label,
+                        type(failure).__name__ if failure is not None else "unknown",
                     )
 
 

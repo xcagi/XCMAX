@@ -1,5 +1,5 @@
 {
-  "lines": 2983614,
+  "lines": 2983616,
   "updated": "2026-12-02",
-  "note": "accept goal_inventory_interrupted in test_xiaox_plan_migrations"
+  "note": "avoid logging SQL params in session rollback and grant business_db.read in test_approval_persistence"
 }
