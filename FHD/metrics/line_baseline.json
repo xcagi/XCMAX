@@ -1,5 +1,5 @@
 {
-  "lines": 2983583,
+  "lines": 2983726,
   "updated": "2026-12-02",
-  "note": "缩减 xiaox_http_runtime.py 至 40KB 以下通过 G11 门禁，并在 test_xiaox_control/test_xiaox_workflow_goal 补充独立读回桩"
+  "note": "收敛分支 CI 修复（用户 2026-12-02 授权合入）：只读结果合同核验降级与背景上下文早失败 +58、补偿准入事件恢复 +32、obligation-aware 测试夹具与绑定冻结 +41、结构与视觉门禁 +12，净增 143 行"
 }

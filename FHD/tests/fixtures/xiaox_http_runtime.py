@@ -346,16 +346,34 @@ def fixture_goal_review(
     prompt, *, kind, source=None, evidence_ids=None, status="satisfied", feedback=""
 ):
     """Explicit fixture judgement; the production host still checks every proof."""
+    verified = [
+        row["evidence_id"] for row in prompt["evidence"] if row["receipt"].get("verified") is True
+    ]
+
+    def goal_evidence(goal_kind):
+        if evidence_ids is not None:
+            return evidence_ids
+        return ["response"] if goal_kind == "reply" else verified
+
+    obligations = prompt.get("original_obligations") or []
+    if obligations:
+        # A frozen obligation inventory is authoritative: the review must answer
+        # every original obligation with its own stable identity and delivery kind.
+        goals = [
+            {
+                "goal_id": row["goal_id"],
+                "source_id": row["source_id"],
+                "source": row["source"],
+                "kind": row["kind"],
+                "status": status,
+                "evidence_ids": goal_evidence(row["kind"]),
+                "reason": "Explicit synthetic review of this test's frozen original obligation",
+            }
+            for row in obligations
+        ]
+        return {"goals": goals, "violations": [], "uncovered_sources": [], "feedback": feedback}
     if evidence_ids is None:
-        evidence_ids = (
-            ["response"]
-            if kind == "reply"
-            else [
-                row["evidence_id"]
-                for row in prompt["evidence"]
-                if row["receipt"].get("verified") is True
-            ]
-        )
+        evidence_ids = ["response"] if kind == "reply" else verified
     return {
         "goals": [
             {

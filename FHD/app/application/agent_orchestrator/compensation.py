@@ -621,7 +621,39 @@ def execute_authorized_compensation(
     )
     if budget is not None:
         return {"success": False, "error_code": "budget_exceeded", "outcome": "not_started"}
+    from app.application.agent_orchestrator.result_verification import _scope
+
+    run.add_event(
+        "compensation.admitted",
+        "宿主登记独立授权的补偿步骤",
+        {
+            "step_id": step.step_id,
+            "scope": _scope(run, context),
+            "input_sha256": canonical_hash(concrete),
+            "risk": step.risk,
+            "idempotent": step.idempotent,
+            "schema_digest": spec.schema_digest,
+            "execution_contract": {
+                "tool_version": str(spec.version),
+                "read_only": bool(spec.is_read_only_call(concrete)),
+                "output_schema": copy.deepcopy(spec.output_schema),
+            },
+            "source_calls": [
+                {
+                    "call_id": call.call_id,
+                    "contract_sha256": (call.metadata.get("verification_contract") or {}).get(
+                        "contract_sha256"
+                    ),
+                    "output_sha256": call.metadata.get("verification_output_sha256"),
+                }
+                for call in run.tool_calls
+            ],
+        },
+    )
     run.steps.append(step)
+    # The tool admission verifies its step against the persisted plan revision;
+    # publish the new compensation step before opening its effect.
+    orchestrator._repo.save(run)
     original_status, original_error = run.status, run.error
     lost_parent = False
     try:

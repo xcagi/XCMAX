@@ -297,15 +297,19 @@ def validated_complexity_level(assessment: Any) -> int | None:
 def _previous_level(previous: dict[str, Any] | None, contract: dict[str, Any]) -> int | None:
     if not previous:
         return None
+    level = previous.get("level") or previous.get("minimum_level")
+    if level not in tuple(f"C{index}" for index in range(6)):
+        raise ValueError("previous_assessment_level_invalid")
+    if previous.get("source") == "awaiting_sdk_semantics" and previous.get("level") is None:
+        # Goal inventory freezes further obligations after this placeholder was
+        # created, changing the contract digest. It is not an observed assessment.
+        return None
     if (
         previous.get("protocol") != TASK_COMPLEXITY_PROTOCOL
         or previous.get("goal_digest") != contract["digest"]
         or previous.get("run_id") != contract["scope"].get("run_id")
     ):
         raise ValueError("previous_assessment_identity_mismatch")
-    level = previous.get("level") or previous.get("minimum_level")
-    if level not in tuple(f"C{index}" for index in range(6)):
-        raise ValueError("previous_assessment_level_invalid")
     # An unknown report's conservative floor is not an observed prior level.
     return int(level[1]) if previous.get("level") is not None else None
 

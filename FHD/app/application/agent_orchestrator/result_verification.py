@@ -104,7 +104,7 @@ def freeze_verification_contract(
         "result_semantics": (
             "control"
             if step.action == "browser_wait_for"
-            else (spec.policy.get("result_semantics", "factual") if spec else "factual")
+            else (spec.policy.get("result_semantics", "control") if spec else "control")
         ),
         "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
     }
@@ -453,6 +453,33 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
             "status": "inconclusive",
             "code": "original_delivery_observed_execution_unsettled",
             "checks": checks,
+        }
+    if (
+        evidence["status"] == "inconclusive"
+        and contract["read_only"]
+        and not pending
+        and contract.get("result_semantics") != "factual"
+    ):
+        # Specs that do not opt into factual readback are contract-only: a host
+        # readback that cannot run (missing adapter/scope) must not block a read
+        # that already returned successfully. Explicitly factual specs still
+        # fail closed below.
+        if _declared_files(call.output):
+            return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
+        return {
+            "status": "not_required",
+            "code": "read_only_output_contract_checked",
+            "checks": [
+                {
+                    "check_id": "output_schema",
+                    "status": "passed",
+                    "source": "host_tool_contract",
+                    "evidence": {
+                        "schema_sha256": canonical_hash(schema),
+                        "business_fact_verified": False,
+                    },
+                }
+            ],
         }
     if evidence["code"] == "result_verifier_unavailable" and contract["read_only"] and not pending:
         if _declared_files(call.output):

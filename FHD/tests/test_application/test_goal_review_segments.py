@@ -60,6 +60,7 @@ def segmented(verifier):
         f"{index + 1}. 查询{name}" for index, name in enumerate(names)
     )
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze(*[{"source": f"查询{name}", "kind": "read"} for name in names])
     verifier.config.auto_compact_token_limit = verifier.config.context_window - 1600
     verifier.rows = [receipt(name) for name in names]
     verifier.output = "已分别查询first、second、third、fourth。"
@@ -399,7 +400,8 @@ def test_tampered_segment_response_cannot_be_used_as_a_new_verdict(segmented):
 )
 def test_segment_cache_requires_unique_authoritative_original_sql_calls(segmented, mutation):
     segmented.replies = copy.deepcopy(segmented.parts)
-    assert segmented.segmented_verify()["accepted"]
+    first_report = segmented.segmented_verify()
+    assert first_report["accepted"], first_report
     job = segmented.run.metadata["runtime_goal_verification_task"]
     saved = job["review_segments"]
     ledger = segmented.run.metadata["xiaox_runtime"]["model_requests"]

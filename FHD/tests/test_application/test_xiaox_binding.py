@@ -38,6 +38,11 @@ def make_binding(
     if goal_bound:
         contract = build_goal_contract(run)
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+        from tests.fixtures.xiaox_goal_review import freeze_inventory
+
+        # Tool execution now requires the original obligations frozen before the
+        # first action; bind the same host inventory the runtime would freeze.
+        freeze_inventory(run, [{"source": run.message, "kind": "write"}])
         repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)
