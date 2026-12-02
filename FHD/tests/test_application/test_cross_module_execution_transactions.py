@@ -1,9 +1,4 @@
-"""Real SQLite and PostgreSQL transactions for claimed cross-module execution.
-
-PostgreSQL runs only when XCAGI_TEST_AGENT_POSTGRES_URL is set. CI's Agent
-PostgreSQL transactions job sets that URL. A missing URL skips the PostgreSQL
-parameter; it does not replace these cases with an in-memory database.
-"""
+"""Real SQLite and PostgreSQL transactions for claimed cross-module execution."""
 
 from __future__ import annotations
 

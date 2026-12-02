@@ -1,5 +1,5 @@
 {
-  "lines": 2983606,
+  "lines": 2983607,
   "updated": "2026-12-02",
-  "note": "fix PG transaction, readback, and admission test fixtures on #3809"
+  "note": "isort blank lines in MODstore tests and trim test_cross_module_execution_transactions below 40KB"
 }
