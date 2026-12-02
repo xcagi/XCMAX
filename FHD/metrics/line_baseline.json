@@ -1,5 +1,5 @@
 {
-  "lines": 2983540,
+  "lines": 2983583,
   "updated": "2026-12-02",
-  "note": "更新 test_xiaox_mcp_tools 与 test_xiaox_tools 适配静态目录及独立读回桩"
+  "note": "缩减 xiaox_http_runtime.py 至 40KB 以下通过 G11 门禁，并在 test_xiaox_control/test_xiaox_workflow_goal 补充独立读回桩"
 }

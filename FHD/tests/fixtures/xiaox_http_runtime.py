@@ -512,32 +512,14 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                     "omissions": [],
                     "unresolved": [],
                 }
-        return httpx.Response(
-            200,
-            json={
-                "id": "resp_dynamic_fixture",
-                "object": "response",
-                "created_at": 1,
-                "model": body["model"],
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_dynamic_fixture",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [
-                            {
-                                "type": "output_text",
-                                "text": json.dumps(reviewed, ensure_ascii=False),
-                                "annotations": [],
-                            }
-                        ],
-                    }
-                ],
-                "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
-            },
+        reply = goal_review_response(reviewed)
+        reply.update(
+            id="resp_dynamic_fixture",
+            model=body["model"],
+            usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
         )
+        reply["output"][0]["id"] = "msg_dynamic_fixture"
+        return httpx.Response(200, json=reply)
 
     class Server:
         url = "http://127.0.0.1:19113"

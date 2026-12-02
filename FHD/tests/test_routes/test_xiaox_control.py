@@ -408,6 +408,22 @@ def _read_child_receipt(setup, monkeypatch, *, success):
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
+    if success:
+        monkeypatch.setattr(
+            "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+            lambda **_kwargs: {
+                "status": "verified",
+                "code": "result_verified",
+                "checks": [
+                    {
+                        "check_id": "business_read",
+                        "status": "passed",
+                        "source": "business_db",
+                        "evidence": {"scope": "independent_read"},
+                    }
+                ],
+            },
+        )
     bridge = XiaoxToolBridge(setup.store, AgentOrchestrator(repository=setup.store.repository))
     description = bridge.invoke(
         setup.grant.mcp_token, "capability_describe", {"tool_id": "products", "action": "query"}

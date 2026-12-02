@@ -136,6 +136,21 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "business_read",
+                    "status": "passed",
+                    "source": "business_db",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
+    )
     result = state.execute("read-with-budget", {})
     assert result["verified"] is True
     assert len(observed) == 1 and 0 < observed[0] <= 2
@@ -204,6 +219,21 @@ def test_known_invalid_parameters_can_be_corrected_after_schema_feedback(
         lambda tool, action, params: (
             calls.append(copy.deepcopy(params)) or {"success": True, "file_path": "owned.xlsx"}
         ),
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "file_read",
+                    "status": "passed",
+                    "source": "owned.xlsx",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
     )
     invalid = state.execute("read", {"file_path": 123}, "excel_analyzer", "analyze")
     assert (
@@ -297,6 +327,21 @@ def test_next_action_uses_observed_result_without_a_precompiled_graph(dynamic_ru
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "business_read",
+                    "status": "passed",
+                    "source": "business_db",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
     )
     observed = state.execute("observe", {"keyword": "first"})
     name = observed["tool_calls"][0]["output"]["data"][0]["model_number"]
