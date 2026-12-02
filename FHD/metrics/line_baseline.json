@@ -1,5 +1,5 @@
 {
-  "lines": 2983435,
+  "lines": 2983523,
   "updated": "2026-12-02",
-  "note": "合并 main(#3966) 与收敛 PR #3809 全量功能及门禁修复（含 goal_inventory、task_complexity 初始化顺序与 MODstore 测试隔离修复）"
+  "note": "ruff format 与 source-growth 审查记录对齐当前 binding blob，净增 2 行；用户指令『执行吧』批准"
 }

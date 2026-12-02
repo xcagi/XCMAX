@@ -988,7 +988,7 @@ def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
     from tests.fixtures.xiaox_goal_review import freeze_inventory
     from tests.test_application.test_xiaox_tools import _invoke
 
-    if not setup.store.get(setup.run.run_id).run.metadata.get("runtime_goal_inventory"):
+    if not setup.store.get(setup.run.run_id).run.metadata.get("runtime_goal_inventory_task"):
         setup.store.update(
             setup.run.run_id,
             lambda parent, _metadata: freeze_inventory(

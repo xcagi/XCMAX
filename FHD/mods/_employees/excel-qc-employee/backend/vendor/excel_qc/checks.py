@@ -247,7 +247,7 @@ def _check_original_content(wb, plan, template_wb, planned_targets, f, projectio
             expected_sheets = [
                 name for name in expected_sheets if (name in names) == (kind == "retain_sheets")
             ]
-        elif kind == "create_combo_chart":
+        elif kind in {"create_sheet", "create_combo_chart"}:
             expected_sheets.append(phase["sheet"])
     if wb.sheetnames != expected_sheets:
         f.fail("工作表清单或顺序发生未获批准的改变")
