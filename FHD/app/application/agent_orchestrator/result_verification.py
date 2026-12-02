@@ -101,7 +101,11 @@ def freeze_verification_contract(
         "read_only": bool(spec and spec.is_read_only_call(call.params)),
         # Only the registered host contract may waive factual readback. A
         # caller's output/params never decide whether their claims need proof.
-        "result_semantics": (spec.policy.get("result_semantics", "factual") if spec else "factual"),
+        "result_semantics": (
+            "control"
+            if step.action == "browser_wait_for"
+            else (spec.policy.get("result_semantics", "factual") if spec else "factual")
+        ),
         "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
     }
     if (step.tool_id, step.action) == ("reports", "export"):

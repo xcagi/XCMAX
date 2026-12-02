@@ -140,11 +140,6 @@ def _action_spec(info: McpToolInfo, config: McpServerConfig) -> dict[str, Any]:
         "availability": "shared",
         "description": description,
         "timeout_seconds": config.timeout_seconds,
-        **(
-            {"result_semantics": "control"}
-            if config.browser and info.name == "browser_wait_for"
-            else {}
-        ),
         **({} if read_only else {"requires_write_approval": True}),
     }
 

@@ -80,7 +80,9 @@ def verification_supports_business_completion(report: Any) -> bool:
             and check.get("status") == "passed"
             and check.get("source") == "host_tool_contract"
             and isinstance(schema_evidence, dict)
-            and set(schema_evidence) == {"schema_sha256"}
+            and set(schema_evidence) <= {"schema_sha256", "business_fact_verified"}
+            and "schema_sha256" in schema_evidence
+            and schema_evidence.get("business_fact_verified", False) is False
             and isinstance(digest, str)
             and len(digest) == 64
             and all(char in "0123456789abcdef" for char in digest)
