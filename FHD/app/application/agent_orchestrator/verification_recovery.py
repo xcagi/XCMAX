@@ -502,9 +502,12 @@ def checkpoint_readback_source(run: AgentRun) -> str:
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
     from app.application.agent_orchestrator.result_verification import _binding_valid
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.application.workflow.workflow_types import plan_from_dict, validate_plan_graph
+    from app.application.workflow.workflow_types import (
+        plan_from_dict,
+        run_checkpoint_thread,
+        validate_plan_graph,
+    )
     from app.domain.task_lifecycle.budget import AI_COST_BUDGET_KEYS, budget_exceeded_payload
-    from app.infrastructure.workflow.checkpoint_bridge import run_checkpoint_thread
 
     plan = plan_from_dict(run.metadata.get("plan"))
     completed = [step for step in run.steps if step.status == "completed"]

@@ -225,8 +225,8 @@ def revalidate_learning_sample(row: dict[str, Any], *, store: LearningStore) -> 
     and payload identity, then rebuild the inventory from its original model
     ledger and recompute independent result verification without any execution.
     """
-    from app.application.agent_orchestrator.run_trace_quality import grade_trace
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.application.agent_orchestrator.trace_observation import grade_trace
     from app.application.agent_runtime.goal_admission import require_goal_inventory
     from app.domain.task_lifecycle.agent_runtime_contract import AgentRuntimeContractError
     from app.domain.task_lifecycle.results import execution_result_error

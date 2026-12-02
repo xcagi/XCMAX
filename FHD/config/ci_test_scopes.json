@@ -1353,5 +1353,10 @@
     "postgresql": [
       "FHD/tests/test_application/test_approval_persistence.py"
     ]
+  },
+  "exact_paths": {
+    "FHD/app/application/agent_orchestrator/decomposition_quality.py": [
+      "tests/test_application/test_run_trace_quality.py"
+    ]
   }
 }

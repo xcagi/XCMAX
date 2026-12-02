@@ -220,7 +220,8 @@ class RunKnowledge:
             )
             current_task = run.metadata.get("task_context")
             if (
-                not task_valid
+                not isinstance(task, dict)
+                or not task_valid
                 or not isinstance(current_task, dict)
                 or any(current_task.get(key) != task[key] for key in identity_fields)
             ):

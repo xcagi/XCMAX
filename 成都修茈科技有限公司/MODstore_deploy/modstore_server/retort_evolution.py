@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import os
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
@@ -334,9 +334,7 @@ class ComponentPorts:
     def dispatch(self, state):
         from modstore_server.retort_customer_feedback import check_dispatch
         from modstore_server.retort_github_workspace import begin_dispatch
-        from modstore_server.xiaoc_life_evolution import (
-            check_dispatch as check_life_dispatch,
-        )
+        from modstore_server.xiaoc_life_evolution import check_dispatch as check_life_dispatch
 
         if (state.get("optimization") or {}).get("surface") == "replanning_strategy":
             from modstore_server.retort_github_workspace import _load

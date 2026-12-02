@@ -144,7 +144,7 @@ def record_state_transition(
     stamp_event(run, audit_event)
     run.events.append(audit_event)
     if run.status in AGENT_TERMINAL_STATES and "decomposition_quality_contract" in run.metadata:
-        from app.application.agent_orchestrator.run_trace_quality import observe_trace_quality
+        from app.application.agent_orchestrator.decomposition_quality import observe_trace_quality
 
         run.metadata["trace_quality"] = observe_trace_quality(run)
     if session is not None:

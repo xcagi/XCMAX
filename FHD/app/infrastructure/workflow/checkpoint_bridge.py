@@ -191,37 +191,9 @@ def open_run_checkpointer(repository: Any) -> Iterator[Any]:
         raise ValueError("任务数据库没有受支持的持久检查点后端")
 
 
-def _validate_run_reference(reference: Any) -> None:
-    if (
-        not isinstance(reference, dict)
-        or reference.get("backend") != "langgraph"
-        or type(reference.get("schema_version")) is not int
-        or reference["schema_version"] != 1
-    ):
-        raise ValueError("任务检查点版本不受支持，需要显式迁移后恢复")
-    thread_id = reference.get("thread_id")
-    if not isinstance(thread_id, str) or re.fullmatch(r"agent:[0-9a-f]{64}", thread_id) is None:
-        raise ValueError("任务检查点引用无效，需要显式迁移后恢复")
-
-
-def run_checkpoint_thread(run: Any, plan: Any, *, parallel: bool) -> str:
-    """Version accepted plan revisions within the immutable tenant/user/run identity."""
-    from app.application.agent_orchestrator.business_action_ledger import canonical_hash
-    from app.application.agent_orchestrator.task_models import tenant_id_of_run
-    from app.application.workflow.workflow_types import plan_fingerprint
-
-    previous = run.metadata.get("checkpoint")
-    if previous is not None:
-        _validate_run_reference(previous)
-    identity = {
-        "schema_version": 1,
-        "tenant_id": tenant_id_of_run(run),
-        "user_id": run.user_id,
-        "run_id": run.run_id,
-        "plan_sha256": plan_fingerprint(plan),
-        "parallel": parallel,
-    }
-    return "agent:" + canonical_hash(identity)
+from app.application.workflow.workflow_types import (
+    run_checkpoint_thread,
+)
 
 
 def _snapshot(

@@ -188,9 +188,8 @@ def _decomposition_experience_view(patterns: list[dict[str, Any]]) -> str:
         details = []
         for node in nodes[:4]:
             if isinstance(node, dict):
-                dependencies = (
-                    node.get("depends_on") if isinstance(node.get("depends_on"), list) else []
-                )
+                raw_deps = node.get("depends_on")
+                dependencies: list[Any] = raw_deps if isinstance(raw_deps, list) else []
                 details.append(
                     f"节点 {text(node.get('node_ref'), 16)}：{text(node.get('tool_id'), 48)}.{text(node.get('action'), 48)}；status={text(node.get('status'), 16)}；依赖={','.join(text(dep, 16) for dep in dependencies[:2]) or '无'}（共{len(dependencies)}条）"
                 )
@@ -474,7 +473,7 @@ def _compensation_feedback(binding: Any, rows: list[dict[str, Any]]) -> str | No
             raise XiaoxBindingError(
                 "goal_verification_invalid_gap", "已完成写入与待补缺口尚未形成可分离的原目标"
             )
-    from app.application.agent_orchestrator.trace_observation import decomposition_feedback
+    from app.application.agent_orchestrator.decomposition_quality import decomposition_feedback
 
     return json.dumps(
         {
@@ -722,7 +721,7 @@ async def run_xiaox_agent(
         feedback = None if new_facts or hierarchy else _compensation_feedback(current, rows)
         payload = hierarchy or (json.loads(feedback) if feedback else {})
         state = current.metadata[CONTROL_KEY]
-        from app.application.agent_orchestrator.run_trace_quality import decomposition_feedback
+        from app.application.agent_orchestrator.decomposition_quality import decomposition_feedback
 
         return json.dumps(
             {

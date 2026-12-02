@@ -957,10 +957,8 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
         run.intent = plan.intent
         plan_metadata = dict(plan.metadata or {})
         run.metadata["plan"] = plan_to_dict(plan)
-        from app.application.agent_orchestrator.trace_observation import (
-            freeze_trace_rules,
-            record_plan_quality,
-        )
+        from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
+        from app.application.agent_orchestrator.trace_observation import freeze_trace_rules
         from app.application.workflow.workflow_types import step_plan_nodes
 
         freeze_trace_rules(run)
@@ -1204,7 +1202,7 @@ class AgentOrchestrator(AgentOrchestratorTaskMixin):
                 self._repo.save(run)
                 return
         registry = _execution_registry(runtime_context, plan)
-        from app.application.agent_orchestrator.run_trace_quality import record_plan_quality
+        from app.application.agent_orchestrator.decomposition_quality import record_plan_quality
 
         # This observation does not grant authority. The original live preflight,
         # approval and side-effect ledger remain the only execution gates.
