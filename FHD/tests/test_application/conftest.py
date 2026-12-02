@@ -1,7 +1,8 @@
 """Shared real SQL history lifecycle for application tests."""
 
-import pytest
 from tests.fixtures.backend_ci_isolation import dialogue_db as dialogue_db
+
+pytest = __import__("pytest")
 
 
 _EMPLOYEE_LIST_QUERY_NODE = (
