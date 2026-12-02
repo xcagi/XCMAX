@@ -445,7 +445,7 @@ def test_runtime_recovers_pending_handoff_before_opening_model_transport(
     }
     from tests.fixtures.xiaox_goal_review import freeze_inventory
 
-    def _freeze_without_requests(current, _meta):
+    def _freeze_without_requests(current, meta):
         freeze_inventory(
             current,
             [
@@ -457,8 +457,8 @@ def test_runtime_recovers_pending_handoff_before_opening_model_transport(
                 }
             ],
         )
+        meta.pop("model_requests", None)
         current.metadata.pop("model_requests", None)
-        return current
 
     store, run, grant = make_binding(actor, runtime_config=pinned, completion_mode="business")
     store.update(
