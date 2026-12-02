@@ -1,5 +1,5 @@
 {
-  "lines": 2898932,
+  "lines": 2898933,
   "updated": "2026-12-02",
-  "note": "CI：补齐 route_golden_essential.json 可信测试范围映射（+2 行）"
+  "note": "CI：将 route_golden_essential.json 移入 ci_test_scopes.json paths（+1 行）"
 }
