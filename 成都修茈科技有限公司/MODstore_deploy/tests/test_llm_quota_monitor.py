@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import pytest
+
 from modstore_server import llm_quota_monitor
 from modstore_server.infrastructure import http_clients
 
@@ -12,9 +13,10 @@ def test_model_feedback_reads_sql_observations_without_byok_or_semantic_claims(
 ):
     from datetime import UTC, datetime, timedelta
 
-    from modstore_server import models
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+
+    from modstore_server import models
 
     engine = create_engine(f"sqlite:///{tmp_path / 'feedback.db'}")
     models.Base.metadata.create_all(engine)
@@ -87,8 +89,9 @@ def test_model_feedback_reads_sql_observations_without_byok_or_semantic_claims(
 
 
 def test_model_feedback_database_failure_cannot_claim_unused_models(monkeypatch):
-    from modstore_server import models
     from sqlalchemy.exc import OperationalError
+
+    from modstore_server import models
 
     def unavailable():
         raise OperationalError("select", {}, Exception("private database error"))
@@ -336,6 +339,7 @@ async def test_xiaomi_quota_does_not_send_key_to_custom_platform_url(monkeypatch
 @pytest.mark.asyncio
 async def test_environment_xiaomi_quota_uses_get_without_request_body(monkeypatch):
     import httpx
+
     from modstore_server import platform_model_transport
     from modstore_server.platform_model_config import PlatformApiKey
 
@@ -389,6 +393,7 @@ def litellm_budget_gateway(monkeypatch):
     from datetime import UTC, datetime, timedelta
 
     import httpx
+
     from modstore_server import llm_runtime_route, platform_model_transport
     from modstore_server.platform_model_config import PlatformApiKey
 
