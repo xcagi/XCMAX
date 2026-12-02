@@ -1,5 +1,5 @@
 {
-  "lines": 2983610,
+  "lines": 2983614,
   "updated": "2026-12-02",
-  "note": "棘轮下调"
+  "note": "accept goal_inventory_interrupted in test_xiaox_plan_migrations"
 }

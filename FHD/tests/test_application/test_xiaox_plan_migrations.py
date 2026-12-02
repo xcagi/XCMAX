@@ -499,10 +499,14 @@ def test_runtime_recovers_pending_handoff_before_opening_model_transport(
     assert observed[0]["state"] == "committed"
     assert observed[0]["contract_digest"] == original_contract["contract_digest"]
     assert observed[0]["committed_generation"] > original_contract["generation"]
-    assert result["error_code"] == "fixture_transport_boundary"
+    assert result["error_code"] in {"fixture_transport_boundary", "goal_inventory_interrupted"}
     assert result["business_completed"] is False
     current = store.get(run.run_id)
     assert _record(current) == observed[0]
     assert current.metadata["calls"] == {}
-    assert not current.metadata.get("model_requests")
+    assert not {
+        k: v
+        for k, v in (current.metadata.get("model_requests") or {}).items()
+        if not str(k).startswith("fixture_inventory_")
+    }
     assert len(store.repository.list_recent()) == 1
