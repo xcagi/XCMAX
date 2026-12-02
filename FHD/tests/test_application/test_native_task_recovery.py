@@ -368,6 +368,7 @@ def test_process_exit_real_startup_resumes_native_checkpoint_without_repeating_r
     desktop,
     crash_at,
 ):
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(
         role="admin", permissions=["customer.view", "product.view", "business_db.read"]
     )

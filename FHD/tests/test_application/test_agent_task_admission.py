@@ -664,6 +664,7 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["customer.view", "business_db.read"])
     monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
     engine = create_engine(f"sqlite:///{tmp_path / 'plan-race.sqlite'}")

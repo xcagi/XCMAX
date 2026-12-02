@@ -25,6 +25,7 @@ def actor(trusted_actor, monkeypatch):
 
     # Fault injections retain the real circuit within a test, without poisoning
     # an unrelated task in the next test's separate host database.
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
     principal = trusted_actor(permissions=["customer.view", "business_db.read"])
     monkeypatch.setattr(

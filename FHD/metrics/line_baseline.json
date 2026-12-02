@@ -1,5 +1,5 @@
 {
-  "lines": 2983607,
+  "lines": 2983611,
   "updated": "2026-12-02",
-  "note": "isort blank lines in MODstore tests and trim test_cross_module_execution_transactions below 40KB"
+  "note": "set XCAGI_PRODUCT_SKU=enterprise for owned business readback tests and fix freeze_inventory in test_xiaox_plan_migrations"
 }
