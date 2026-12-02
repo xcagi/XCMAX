@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,6 +13,8 @@ from sqlalchemy.pool import StaticPool
 
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.employee_runtime.task_continuity import (
+    _public_task,
+    _step_from,
     ledger_path,
     load_employee_task_ledger,
 )
@@ -124,25 +123,54 @@ def _start(workspace: Path) -> dict:
     """Seed the original employee admission that both handoff readers support."""
     state = load_employee_task_ledger(workspace)
     task_id = "task_" + uuid4().hex
+    step = _step_from(task_id, {"tool": "list_customers", "params": {}}, 0)
     parent = {
         "task_id": task_id,
         "root_task_id": task_id,
+        "parent_task_id": "",
+        "child_task_ids": [],
         "tenant_id": "11",
         "user_id": "11",
+        "session_id": "",
+        "conversation_id": f"conversation_{task_id}",
         "owner_employee": "employee-a",
         "holder_employee": "employee-a",
         "authorized_employees": ["employee-a"],
         "grants": {"employee-a": ["*"]},
         "goal": "查询客户并交接",
+        "conditions": {},
+        "constraints": [],
+        "business_data": {},
+        "requirements": [],
         "status": "running",
-        "child_task_ids": [],
+        "error_code": "",
+        "error_message": "",
+        "retry_count": 0,
+        "context_version": 1,
+        "context_snapshot": {},
+        "completed_steps": [],
+        "remaining_steps": [step["step_id"]],
+        "messages": [],
+        "confirmed_facts": {"goal": "查询客户并交接"},
+        "speculative": [],
+        "rejected_claims": [],
         "prior_results": [],
+        "result_payload": {},
+        "aggregate": {},
+        "completion_condition": "all_steps_success",
+        "handoff_ids": [],
+        "steps": [step],
+        "compression_strategy": "",
+        "compression_count": 0,
+        "compressed_summary": "",
+        "facts_after_first_compression": None,
     }
+    parent["created_at"] = parent["updated_at"] = "2026-11-01T00:00:00+00:00"
     state["tasks"][task_id] = parent
     path = ledger_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    return parent
+    return {"task_id": task_id, "task": _public_task(parent)}
 
 
 def _handoff(workspace: Path, task_id: str, *, runtime_context, **extra) -> dict:
@@ -187,36 +215,58 @@ def _assert_handoff_denied(workspace, task_id, actor, code, **request):
     assert _children(workspace, task_id) == []
 
 
-def test_employee_a_hands_off_to_employee_b(employee_workspace, signed_handoff_actor) -> None:
-    from app.application.employee_runtime.handoff_commit import get_agent_run_repository
+@pytest.fixture
+def registered_handoff(employee_workspace, signed_handoff_actor):
+    task_id = _start(employee_workspace)["task_id"]
+    receipt = _handoff(employee_workspace, task_id, runtime_context=signed_handoff_actor)
+    assert receipt["success"] is True, receipt
+    return task_id, receipt
 
-    started = _start(employee_workspace)
-    parent_id = started["task_id"]
-    handed = _handoff(employee_workspace, parent_id, runtime_context=signed_handoff_actor)
-    assert handed["success"] is True, handed
-    assert handed["execution_status"] == "completed"
-    assert handed["target_employee"] == "employee-b"
-    assert handed["parent_task_id"] == parent_id
-    child_id = handed["child_task_id"]
-    assert child_id == handed["child_run_id"] != handed["parent_run_id"]
-    result = handed["result"]
-    assert result["action"] == "read" and result["tool_id"] == "business_db"
-    assert result["params"] == CUSTOMER_QUERY
-    assert set(handed["delegated_tools"]) == {"business_db.read", "sales.query"}
-    parent = get_agent_run_repository().get(handed["parent_run_id"])
-    assert parent.message == started["goal"]
-    assert parent.status != "completed"
-    (child,) = _children(employee_workspace, parent_id)
-    assert child.run_id == child_id
-    assert child.status == "completed"
-    assert result["child_task_id"] == child_id and result["parent_task_id"] == parent_id
+
+def _read_handoff(db_url, workspace, task_id):
+    archive = load_employee_task_ledger(workspace)["tasks"][task_id]
+    repository = SQLAlchemyAgentRunRepository(
+        session_factory=sessionmaker(bind=create_engine(db_url)), auto_create=False
+    )
+    task = repository.get_task(user_id="11", tenant_id="11", task_id=task_id)
+    parent = repository.get(task.root_run_id)
+    (child,) = [
+        run
+        for run in repository.list_task_runs(user_id="11", task_id=task_id)
+        if run.metadata["runtime_context"].get("parent_run_id") == parent.run_id
+    ]
+    return archive, parent, child
+
+
+def _assert_stored_handoff(records, task_id, receipt):
+    archive, parent, child = records
+    assert task_id == archive["task_id"] == receipt["parent_task_id"]
+    assert archive["child_task_ids"] == [] and parent.status != "completed"
+    assert parent.message == archive["goal"]
+    assert parent.run_id == receipt["parent_run_id"]
+    assert child.run_id == receipt["child_task_id"] == receipt["child_run_id"] != parent.run_id
     context = child.metadata["runtime_context"]
-    assert context["employee_id"] == "employee-b"
-    assert context["parent_run_id"] == parent.run_id
-    assert parent.metadata["child_results"][child_id]["final_output"] == child.final_output
-    assert result["final_output"] == child.final_output
+    assert context["employee_id"] == receipt["target_employee"] == "employee-b"
+    assert context["parent_run_id"] == parent.run_id and context["parent_task_id"] == task_id
+    linked = parent.metadata["child_results"][child.run_id]
+    assert linked["status"] == child.status == receipt["execution_status"] == "completed"
+    result = receipt["result"]
+    assert result["child_task_id"] == child.run_id and result["parent_task_id"] == task_id
+    assert linked["final_output"] == result["final_output"] == child.final_output
+    assert (result["tool_id"], result["action"], result["params"]) == (
+        "business_db",
+        "read",
+        CUSTOMER_QUERY,
+    )
+    assert set(receipt["delegated_tools"]) == {"business_db.read", "sales.query"}
     (row,) = child.steps[0].output["data"]
     assert (row["id"], row["tenant_id"], row["unit_name"]) == (42, 11, CUSTOMER)
+
+
+def test_employee_a_hands_off_to_employee_b(customers_db, employee_workspace, registered_handoff):
+    task_id, receipt = registered_handoff
+    records = _read_handoff(str(customers_db.url), employee_workspace, task_id)
+    _assert_stored_handoff(records, task_id, receipt)
 
 
 def test_unknown_target_employee_is_rejected(tmp_path: Path, signed_handoff_actor) -> None:
@@ -272,13 +322,11 @@ def test_missing_handoff_context_is_rejected(tmp_path: Path) -> None:
 
 
 def test_repeated_handoff_does_not_create_a_second_child(
-    employee_workspace, signed_handoff_actor
+    employee_workspace, signed_handoff_actor, registered_handoff
 ) -> None:
-    started = _start(employee_workspace)
-    parent_id = started["task_id"]
-    first = _handoff(employee_workspace, parent_id, runtime_context=signed_handoff_actor)
+    parent_id, first = registered_handoff
     second = _handoff(employee_workspace, parent_id, runtime_context=signed_handoff_actor)
-    assert first["success"] is True and second["success"] is True
+    assert second["success"] is True
     child_id = first["child_run_id"]
     assert second["child_run_id"] == child_id
     assert second["parent_run_id"] == first["parent_run_id"]
@@ -289,54 +337,14 @@ def test_repeated_handoff_does_not_create_a_second_child(
 
 
 def test_handoff_record_survives_process_reentry(
-    customers_db, employee_workspace, signed_handoff_actor
-) -> None:
-    import app
-
-    task_id = _start(employee_workspace)["task_id"]
-    handed = _handoff(employee_workspace, task_id, runtime_context=signed_handoff_actor)
-    assert handed["success"] is True, handed
-    script = """
-import sys
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.employee_runtime.task_continuity import load_employee_task_ledger
-
-db_url, workspace, task_id, parent_id, child_id = sys.argv[1:]
-repo = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=create_engine(db_url)), auto_create=False)
-assert load_employee_task_ledger(workspace)["tasks"][task_id]["task_id"] == task_id
-task = repo.get_task(user_id="11", tenant_id="11", task_id=task_id)
-parent = repo.get(task.root_run_id)
-assert parent.run_id == parent_id
-child, = [run for run in repo.list_task_runs(user_id="11", task_id=task_id)
-          if run.metadata["runtime_context"].get("parent_run_id") == parent_id]
-assert child.run_id == child_id
-assert child.metadata["runtime_context"]["parent_task_id"] == task_id
-linked = parent.metadata["child_results"][child_id]
-assert linked["status"] == child.status == "completed"
-assert linked["final_output"] == child.final_output
-row, = child.steps[0].output["data"]
-assert (row["id"], row["tenant_id"], row["unit_name"]) == (42, 11, "交接客户甲")
-"""
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            script,
-            str(customers_db.url),
-            str(employee_workspace),
-            task_id,
-            handed["parent_run_id"],
-            handed["child_run_id"],
-        ],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONOPTIMIZE": "0"},
-        cwd=Path(app.__file__).resolve().parents[1],
-        timeout=30,
-    )
-    assert completed.returncode == 0, completed.stderr
+    customers_db, employee_workspace, registered_handoff, spawn_context
+):
+    task_id, receipt = registered_handoff
+    with spawn_context.Pool(1) as worker:
+        records = worker.apply_async(
+            _read_handoff, (str(customers_db.url), employee_workspace, task_id)
+        ).get(timeout=30)
+    _assert_stored_handoff(records, task_id, receipt)
 
 
 def test_empty_roster_and_unverifiable_employee_are_rejected(
@@ -348,7 +356,6 @@ def test_empty_roster_and_unverifiable_employee_are_rejected(
         ("unverified", {"identity": False}, "handoff_identity_unverified"),
     ):
         workspace = tmp_path / name
-        workspace.mkdir()
         if kwargs is not None:
             _card(workspace, "employee-a")
             _card(workspace, "employee-b", **kwargs)
@@ -392,7 +399,6 @@ def test_permission_order_does_not_change_the_delegated_call(
         ("reverse", ["sales.query", "business_db.read"]),
     ):
         workspace = tmp_path / name
-        workspace.mkdir()
         _card(workspace, "employee-a")
         _card(workspace, "employee-b")
         started = _start(workspace)
