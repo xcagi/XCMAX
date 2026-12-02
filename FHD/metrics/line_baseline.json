@@ -1,5 +1,5 @@
 {
-  "lines": 2904952,
+  "lines": 2898932,
   "updated": "2026-12-02",
-  "note": "独立登记 integration_receipt.py 与专用复核 workflow 的精确路径、未来测试选测器及一条 Unreleased 说明；仅增加 4 行目录映射和 1 行活文档，不修改产品源码、测试断言或门禁逻辑"
+  "note": "CI：补齐 route_golden_essential.json 可信测试范围映射（+2 行）"
 }
