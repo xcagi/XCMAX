@@ -407,9 +407,7 @@ def test_segment_cache_requires_unique_authoritative_original_sql_calls(segmente
     job = segmented.run.metadata["runtime_goal_verification_task"]
     saved = job["review_segments"]
     ledger = segmented.run.metadata["xiaox_runtime"]["model_requests"]
-    first_call = next(
-        row for row in ledger.values() if row.get("purpose") == "verification"
-    )
+    first_call = next(row for row in ledger.values() if row.get("purpose") == "verification")
     if mutation == "rehash_raw":
         saved["responses"][0]["response"]["model"] = "forged-model"
     elif mutation == "response_id":
