@@ -440,6 +440,11 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
     state = runtime_entry
     state.model_requests, state.admissions, state.transports, state.receipts = [], [], [], []
     state.assessments = []
+    # These are actual, separately metered HTTP requests before the SDK starts.
+    # model_requests continues to name final-result reviews for legacy assertions.
+    state.inventory_requests = []
+    state.inventory_kind = "read"
+    state.inventory_requirements = None
     state.on_turn = lambda binding: None
     state.actions = None
     state.reply = "本轮模型已结束。"
@@ -456,10 +461,15 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             execution_repository=state.queue, run_repository=state.repository
         )
         dispatcher._recover_outcomes()
-        worker = dispatcher._outcome_worker
-        assert worker is not None
-        worker.join(timeout=10)
-        assert not worker.is_alive(), "receipt recovery exceeded the fixture deadline"
+        for observer in dispatcher._outcome_workers.values():
+            assert observer.thread is not None
+            observer.thread.join(timeout=10)
+            assert not observer.thread.is_alive(), "receipt recovery exceeded the fixture deadline"
+        with dispatcher._active_lock:
+            readers = tuple(dispatcher._recovery_reads.values())
+        for reader in readers:
+            reader.join(timeout=10)
+            assert not reader.is_alive(), "original readback exceeded the fixture deadline"
         return drain_claim(run_id)
 
     state.drain = drain
@@ -469,23 +479,74 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         body = json.loads(request.content)
         assert body["tools"] == [] and body["store"] is False
         prompt = json.loads(body["input"][1]["content"])
-        assert prompt["task"] == "verify_runtime_goal"
-        state.model_requests.append(prompt)
-        reply = goal_review_response(state.review(prompt))
-        reply.update(
-            id="resp_dynamic_fixture",
-            model=body["model"],
-            usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
+        if prompt["task"] == "verify_runtime_goal":
+            state.model_requests.append(prompt)
+            reviewed = state.review(prompt)
+        else:
+            state.inventory_requests.append(prompt)
+            if prompt["task"] == "extract_original_goal_obligations":
+                requirements = state.inventory_requirements
+                if callable(requirements):
+                    requirements = requirements(prompt)
+                requirements = requirements or [
+                    {"source": prompt["original_request"]["text"], "kind": state.inventory_kind}
+                ]
+                reviewed = {
+                    "obligations": [
+                        {"source_id": "request", "acceptance": item["source"], **item}
+                        for item in requirements
+                    ],
+                    "unresolved": [],
+                }
+            else:
+                assert prompt["task"] == "review_original_goal_obligations"
+                reviewed = {
+                    "obligations": [
+                        {
+                            "goal_id": item["goal_id"],
+                            "verdict": "supported",
+                            "reason": "Declared test input",
+                        }
+                        for item in prompt["candidate_obligations"]
+                    ],
+                    "omissions": [],
+                    "unresolved": [],
+                }
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_dynamic_fixture",
+                "object": "response",
+                "created_at": 1,
+                "model": body["model"],
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_dynamic_fixture",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": json.dumps(reviewed, ensure_ascii=False),
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
+            },
         )
-        reply["output"][0]["id"] = "msg_dynamic_fixture"
-        return httpx.Response(200, json=reply)
 
     class Server:
         url = "http://127.0.0.1:19113"
 
         def __init__(self, app):
             state.servers.append(app)
-            use_model_transport(app, upstream)
+            app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream), **kwargs
+            )
 
         def __enter__(self):
             return self
@@ -511,10 +572,10 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             **kwargs, http_client=httpx.Client(transport=httpx.MockTransport(loopback))
         )
 
-    def prepare_goal(binding, *, history=None):
+    def prepare_goal(binding, *, history=None, repository=None):
         if not binding.run.metadata.get("runtime_goal_contract"):
             state.admissions.append(copy.deepcopy(binding.run))
-        return actual_prepare(binding, history=history)
+        return actual_prepare(binding, history=history, repository=repository)
 
     class Transport:
         def __init__(self, config):
@@ -541,6 +602,12 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
             bridge = state.servers[-1].state.xiaox_tool_bridge
             binding = bridge.store.authenticate(self.config.mcp_token)
             state.bridge, state.token = bridge, self.config.mcp_token
+            # Native SDK identities are fresh for each attempt, including after
+            # a SQL-only restart. Deliberately keep business callbacks before
+            # turn/started to exercise the persisted dispatch-intent race.
+            turn_number = len((binding.metadata.get("lifecycle") or {}).get("turns", {})) + 1
+            turn_id = f"dynamic-fixture-turn-{turn_number}"
+            item_id = f"dynamic-fixture-message-{turn_number}"
 
             def assess(report):
                 current = bridge.invoke(self.config.mcp_token, "assess_task", {})["complexity"]
@@ -612,15 +679,19 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                         break
                 reply = state.reply
             for method, payload in (
-                ("turn/started", {"turn": {"status": "inProgress"}}),
-                ("item/completed", {"item": {"type": "agentMessage", "text": reply}}),
-                ("turn/completed", {"turn": {"status": "completed"}}),
+                ("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}}),
+                (
+                    "item/completed",
+                    {"item": {"id": item_id, "type": "agentMessage", "text": reply}},
+                ),
+                ("turn/completed", {"turn": {"id": turn_id, "status": "completed"}}),
             ):
                 yield {
                     "method": method,
                     "payload": payload,
                     "thread_id": "dynamic-chat-fixture",
-                    "turn_id": "dynamic-fixture-turn",
+                    "turn_id": turn_id,
+                    "item_id": item_id if method.startswith("item/") else None,
                 }
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -641,9 +712,6 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         "app.application.agent_runtime.gateway.runtime_settings", lambda: state.settings
     )
     return state
-
-
-
 @pytest.fixture
 def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     from sqlalchemy import func, select

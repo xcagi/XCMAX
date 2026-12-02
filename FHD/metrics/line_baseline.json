@@ -1,5 +1,5 @@
 {
-  "lines": 2983131,
+  "lines": 2983521,
   "updated": "2026-12-02",
-  "note": "003 合同接入集成分支合并最新 main 后对账：相对 main 累计新增运行时/契约/测试约 8.4 万行，较分支上一基线 2983628 已净降 497 行至 2983131；用户指令『修复开放pr全部合入main』批准"
+  "note": "对齐 main 收敛后的 xiaox HTTP fixture（恢复 receipt_task、dynamic_chat_runtime 的 goal inventory/receipt 能力）并补独立读回断言，净增 390 行测试脚手架；用户指令『执行吧』批准"
 }
