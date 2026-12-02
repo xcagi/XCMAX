@@ -327,6 +327,7 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
     store.update(
         run.run_id, lambda parent, metadata: parent.metadata.update(ai_cost_budget_units=10)
     )
+    baseline = store.get(run.run_id).run.metadata["ai_cost_units_total"]
     call, _ = store.claim_call(run.run_id, "a", **customer_write_options(grant, {}, cost_units=2))
     store.record_call(
         run.run_id,
@@ -339,8 +340,8 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
         },
     )
     parent = store.get(run.run_id)
-    assert parent.run.metadata["ai_cost_units_total"] == 3
-    assert parent.run.metadata["reserved_cost_units"] == 7
+    assert parent.run.metadata["ai_cost_units_total"] == baseline + 3
+    assert parent.run.metadata["reserved_cost_units"] == 7 - baseline
     with binding_error("reconciliation_required"):
         store.check_current(run.run_id)
 
@@ -750,7 +751,7 @@ def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
         tmp_path,
         runtime_config={**inventory_route().runtime_identity(), "max_active_seconds": 40.0},
     )
-    settle_original_goal(setup.store, setup.grant, [{"source": setup.run.message, "kind": "read"}])
+    settle_original_goal(setup.store, setup.grant, [{"source": setup.run.message, "kind": "write"}])
     child = _admit_deferred_timed_child(setup, monkeypatch)
     with time_budget_write(child.run_id):
         prepare_child_time(setup.store.repository, child)
