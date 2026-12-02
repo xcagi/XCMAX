@@ -1,5 +1,5 @@
 {
-  "lines": 2983628,
+  "lines": 2898977,
   "updated": "2026-12-02",
-  "note": "修复 test_approval_persistence 中 products 独立读回 mock，净增7行"
+  "note": "test(employee): isolate trusted directory fixture from installed packs and process caches"
 }

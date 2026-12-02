@@ -635,13 +635,31 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
             clock[0] += 5.0
             return {"success": True, "data": [{"unit_name": params["keyword"]}]}
 
+        from app.application.agent_orchestrator import verification_readback
+
+        monkeypatch.setattr(
+            verification_readback,
+            "verify_independent_result",
+            lambda **_kwargs: {
+                "status": "verified",
+                "code": "result_verified",
+                "checks": [
+                    {
+                        "check_id": "business_read",
+                        "status": "passed",
+                        "source": "business_db",
+                        "evidence": {"scope": "independent_read"},
+                    }
+                ],
+            },
+        )
         monkeypatch.setattr(
             "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
         )
         completed = setup.bridge.orchestrator.execute_dispatched_run(child.run_id)
         assert completed.status == "completed", completed.to_dict()
         assert completed.tool_calls[0].status == "completed"
-        assert completed.tool_calls[0].metadata["verification"]["status"] == "not_required"
+        assert completed.tool_calls[0].metadata["verification"]["status"] == "verified"
     before = setup.store.repository.get(child.run_id)
     calls = [call.to_dict() for call in before.tool_calls]
     assert before.metadata["execution"]["active_time"]["segments"]

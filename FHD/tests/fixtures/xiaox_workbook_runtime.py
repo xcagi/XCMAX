@@ -5,6 +5,7 @@ Synthetic workbooks are not customer answer artifacts."""
 from __future__ import annotations
 
 import io
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +32,8 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import freeze_inventory, original_goal_runtime_config
+from tests.fixtures.xiaox_goal_review import original_goal_runtime_config
+from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
 
 
 @pytest.fixture
@@ -111,17 +113,27 @@ def workbook_runtime(trusted_actor, monkeypatch, tmp_path, request):
     attachments = resolve_attachment_inputs(
         {**actor.context, "attachment_upload_ids": [upload["upload_id"]]}
     )
-    repository.save(parent)
-    # Saving normalizes host task identity; freeze the goal from the persisted
-    # original request and settle the pre-execution obligation inventory.
-    parent = repository.get(parent.run_id)
     contract = build_goal_contract(parent, attachments=attachments)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    freeze_inventory(parent, [{"source": parent.message, "kind": "write"}])
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")
+    goal_runtime.runtime_config.update(inventory_route().runtime_identity())
     grant = store.create(parent.run_id, runtime_config=goal_runtime.runtime_config)
+    store.update(
+        parent.run_id,
+        lambda _parent, metadata: metadata.update(
+            deadline_at=time.time() + goal_runtime.config.turn_timeout_seconds
+        ),
+    )
+    settle_original_goal(
+        store,
+        grant,
+        [
+            {"source": "按原模板写入两格并保存公式", "kind": "write"},
+            {"source": "然后读回工作簿", "kind": "read"},
+        ],
+    )
 
     def forbid_model(*args, **kwargs):
         pytest.fail("the bundled writer/QC must not add a model planner")
