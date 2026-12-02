@@ -391,6 +391,7 @@ def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]
                 )
                 if (
                     artifact is None
+                    or original is None
                     or source.get("verification_status") != "verified"
                     or source.get("version") != original.updated_at
                     or reference["run_id"] != original.run_id

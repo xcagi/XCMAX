@@ -320,7 +320,10 @@ def verify_replanning_sources(
     store = store or get_learning_store()
     rows = store.refresh_samples(scope, [{"event_id": value} for value in event_ids])
     _check_deadline(deadline)
-    found, checked = [], {}
+    found: list[dict[str, Any]] = []
+    checked: dict[
+        Any, tuple[Any, list[tuple[dict[str, Any], dict[str, Any]]], dict[str, Any], str] | None
+    ] = {}
     with store.transaction() as db:
         for row in rows:
             _check_deadline(deadline)
@@ -370,9 +373,10 @@ def verify_replanning_sources(
                     _independent_run_outcome(run),
                     digest(json.loads(record.payload_json)),
                 )
-            if checked[run_id] is None:
+            cached = checked[run_id]
+            if cached is None:
                 continue
-            run, decisions, outcome, source_digest = checked[run_id]
+            run, decisions, outcome, source_digest = cached
             matched = next(
                 (
                     pair

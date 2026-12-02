@@ -25,7 +25,7 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     from app.utils.json_safe import json_safe
 
     params = dict(step.params)
-    entity = params.get("entity") if step.tool_id == "business_db" else step.tool_id
+    entity = str(params.get("entity") if step.tool_id == "business_db" else step.tool_id or "")
     permission = {
         "customers": "customer.view",
         "products": "product.view",
@@ -67,10 +67,12 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
 
             service = get_customer_app_service()
             if "id" in params or "customer_id" in params:
-                value = (
-                    params.get("id") if params.get("id") is not None else params.get("customer_id")
+                value = str(
+                    params.get("id")
+                    if params.get("id") is not None
+                    else params.get("customer_id") or ""
                 )
-                if not str(value).isdecimal() or int(value) <= 0:
+                if not value.isdecimal() or int(value) <= 0:
                     return _report("failed", "result_read_query_invalid", "business_readback")
                 raw = service.get_by_id(int(value))
                 expected = {

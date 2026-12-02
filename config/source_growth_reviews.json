@@ -1443,9 +1443,9 @@
     },
     "FHD/app/application/neuro_learning.py": {
       "base_blob": null,
-      "head_blob": "91602f816a01df0a2907492d4f88db7a19bc00f6",
+      "head_blob": "d362054badbbc25c391f65cf2881d95f3e696476",
       "before_lines": 0,
-      "after_lines": 1000,
+      "after_lines": 999,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": null,
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
@@ -1491,9 +1491,9 @@
     },
     "FHD/app/neuro_bus/routing/learning_consumer.py": {
       "base_blob": null,
-      "head_blob": "0b38c7dfdf205a2183f7aee91ed51be3f99f4978",
+      "head_blob": "ee859cb1f299bcdfb098f0801daf538c6d6449c4",
       "before_lines": 0,
-      "after_lines": 940,
+      "after_lines": 946,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": null,
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",

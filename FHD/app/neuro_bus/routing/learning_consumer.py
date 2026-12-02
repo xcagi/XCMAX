@@ -72,9 +72,13 @@ def _holdout(row: dict[str, Any]) -> bool:
 
 def _supported_propensities(row: dict[str, Any]) -> list[float] | None:
     probabilities = row["extra"].get("behavior_probabilities")
-    if logged_propensity(row) is None or any(value < 0.05 for value in probabilities):
+    if (
+        logged_propensity(row) is None
+        or not isinstance(probabilities, list)
+        or any(value < 0.05 for value in probabilities)
+    ):
         return None
-    return probabilities
+    return [float(value) for value in probabilities]
 
 
 def _metric(policy: Any, rows: list[dict[str, Any]]) -> list[float] | None:
@@ -120,7 +124,9 @@ def _ips_diagnostics(policy: Any, rows: list[dict[str, Any]]) -> dict[str, Any]:
             return {"available": False, "reason": "invalid_policy_predictions"}
         choices = logits.argmax(dim=1).tolist()
     weights = [
-        1.0 / logged_propensity(row) if choice == PROCESSORS[row["action"]] else 0.0
+        1.0 / propensity
+        if choice == PROCESSORS[row["action"]] and (propensity := logged_propensity(row))
+        else 0.0
         for choice, row in zip(choices, rows, strict=True)
     ]
     total, squares = sum(weights), sum(weight * weight for weight in weights)

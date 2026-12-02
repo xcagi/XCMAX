@@ -405,8 +405,8 @@ def _schedule_observation(run: Any) -> dict:
         return unknown
     lengths: dict[str, float] = {}
     for node in TopologicalSorter(graph).static_order():
-        start, end = intervals[node]
-        lengths[node] = end - start + max((lengths[dep] for dep in graph[node]), default=0)
+        start_ts, end_ts = intervals[node]
+        lengths[node] = end_ts - start_ts + max((lengths[dep] for dep in graph[node]), default=0.0)
     endpoints = sorted(
         point
         for start, end in intervals.values()

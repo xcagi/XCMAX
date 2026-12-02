@@ -149,7 +149,8 @@ def pin_routing_release(
         key = (ASSIGNMENT_MODULE, scope, root)
         pinned = db.get(TaskLifecycleRecord, key)
         if pinned is not None:
-            return json.loads(pinned.body_json)
+            loaded = json.loads(pinned.body_json)
+            return loaded if isinstance(loaded, dict) else None
         policy = release.get("pinned_policy")
         if (
             not isinstance(policy, dict)
@@ -343,11 +344,9 @@ def record_routing_decision_for_run(
 
 
 def _independent_run_outcome(run) -> dict[str, Any]:
+    from app.application.agent_orchestrator.decomposition_quality import grade_decomposition
     from app.application.agent_orchestrator.result_verification import summarize_verification
-    from app.application.agent_orchestrator.trace_observation import (
-        grade_decomposition,
-        grade_trace,
-    )
+    from app.application.agent_orchestrator.trace_observation import grade_trace
     from app.domain.task_lifecycle.results import (
         execution_result_error,
         verification_supports_business_completion,

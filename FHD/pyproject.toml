@@ -356,6 +356,7 @@ module = [
     "win32gui.*",
     "win32print.*",
     "xlrd.*",
+    "retort_engine.*",
 ]
 ignore_missing_imports = true
 
