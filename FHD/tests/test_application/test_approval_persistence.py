@@ -986,6 +986,12 @@ def test_full_plan_survives_restart_between_two_approvals(
     db = actor.factory
     monkeypatch.setattr("app.application.customer_app_service.get_customers_session", db)
     monkeypatch.setattr(
+        "app.services.get_products_service",
+        lambda: SimpleNamespace(
+            get_products=lambda **_kw: {"success": True, "data": [], "total": 0, "count": 0}
+        ),
+    )
+    monkeypatch.setattr(
         "app.application.agent_orchestrator.orchestrator.AgentToolExecutor",
         lambda: SimpleNamespace(execute=AgentToolExecutor().execute),
     )
@@ -1035,9 +1041,10 @@ def test_full_plan_survives_restart_between_two_approvals(
 
     def execute(_tool, _action, params):
         calls.append(params["_runtime_context"]["node_id"])
-        raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
         if params.get("entity") == "customers":
+            raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
             return {"success": True, "data": [], "total": 0, "raw": raw}
+        raw = {"success": True, "data": [], "total": 0, "count": 0}
         return {"success": True, "data": [], "raw": raw}
 
     def bridge_for(service):

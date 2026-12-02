@@ -1,5 +1,5 @@
 {
-  "lines": 2983621,
+  "lines": 2983628,
   "updated": "2026-12-02",
-  "note": "修复 test_approval_persistence 中 test_full_plan_survives_restart_between_two_approvals 权限与客户会话隔离，净增5行"
+  "note": "修复 test_approval_persistence 中 products 独立读回 mock，净增7行"
 }
