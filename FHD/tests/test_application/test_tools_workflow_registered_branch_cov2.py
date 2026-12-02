@@ -35,6 +35,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.mod_sdk import employee_directory
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+
 
 def _assert_shared_write_customers_unsupported_operation_0(
     self, _shared_literal_0, _shared_literal_1
@@ -954,14 +957,18 @@ class TestSettingsRouter:
 class TestEmployeeRouter:
     """_registered_router_employee 分支覆盖。"""
 
-    def test_list_query(self) -> None:
-        employees = [{"pack_id": f"employee-{index}"} for index in range(3)]
-        with patch(
-            "app.mod_sdk.employee_directory.build_employee_directory", return_value=employees
-        ):
-            result = _registered_router_employee("list", {}, _ctx(), "normal", "")
-            assert result["success"] is True
-            assert "3" in result["message"]
+    _local_executor_path = "app.application.employee_runtime.executor.execute_employee_task_local"
+
+    def test_list_query(self, trusted_actor) -> None:
+        actor = trusted_actor(permissions=["employee.list", "employee.execute"])
+        ids = {"csv-full-read-employee", "excel-full-read-employee", "pdf-full-read-employee"}
+        employees = [
+            row for row in employee_directory.build_employee_directory() if row["pack_id"] in ids
+        ]
+        with patch.object(employee_directory, "build_employee_directory", return_value=employees):
+            result = _registered_router_employee("list", {}, actor.context, "normal", "")
+        assert result["success"] is True and result["message"] == "已发现 3 个员工"
+        assert {row["employee_id"] for row in result["data"]} == ids
 
     def test_unknown_action(self) -> None:
         with patch("app.mod_sdk.employee_tool_registry.build_employee_tools_status"):
@@ -987,9 +994,7 @@ class TestEmployeeRouter:
     def test_execute_finds_employee_from_message(self) -> None:
         with (
             patch("app.mod_sdk.employee_tool_registry.build_employee_tools_status") as mock_fn,
-            patch(
-                "app.application.employee_runtime.executor.execute_employee_task_local"
-            ) as mock_exec,
+            patch(self._local_executor_path) as mock_exec,
         ):
             mock_fn.return_value = {
                 "employee_pack_tools": [{"pack_id": "emp1", "tool_name": "emp1"}]
@@ -1004,9 +1009,7 @@ class TestEmployeeRouter:
     def test_execute_success(self) -> None:
         with (
             patch("app.mod_sdk.employee_tool_registry.build_employee_tools_status") as mock_fn,
-            patch(
-                "app.application.employee_runtime.executor.execute_employee_task_local"
-            ) as mock_exec,
+            patch(self._local_executor_path) as mock_exec,
         ):
             mock_fn.return_value = {"employee_pack_tools": []}
             mock_exec.return_value = {"success": True}
@@ -1022,9 +1025,7 @@ class TestEmployeeRouter:
     def test_execute_blocked_by_risk_gate(self) -> None:
         with (
             patch("app.mod_sdk.employee_tool_registry.build_employee_tools_status") as mock_fn,
-            patch(
-                "app.application.employee_runtime.executor.execute_employee_task_local"
-            ) as mock_exec,
+            patch(self._local_executor_path) as mock_exec,
         ):
             mock_fn.return_value = {"employee_pack_tools": []}
             mock_exec.return_value = {"success": True, "blocked_by_risk_gate": True}
@@ -1040,9 +1041,7 @@ class TestEmployeeRouter:
     def test_execute_invalid_user_id(self) -> None:
         with (
             patch("app.mod_sdk.employee_tool_registry.build_employee_tools_status") as mock_fn,
-            patch(
-                "app.application.employee_runtime.executor.execute_employee_task_local"
-            ) as mock_exec,
+            patch(self._local_executor_path) as mock_exec,
         ):
             mock_fn.return_value = {"employee_pack_tools": []}
             mock_exec.return_value = {"success": True}

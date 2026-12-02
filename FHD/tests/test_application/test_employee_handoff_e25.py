@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine
@@ -14,19 +12,24 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
-from app.application.employee_runtime.executor import execute_employee_task_local
 from app.application.employee_runtime.task_continuity import (
-    TaskContinuityRuntime,
+    _public_task,
+    _step_from,
     ledger_path,
     load_employee_task_ledger,
 )
 from app.application.tools.workflow import execute_workflow_tool
-from app.db.models.customer import Customer
+from app.db.db_base import Base
 from app.db.models.purchase_unit import PurchaseUnit
-from app.db.models.sales import SalesOrder, SalesOrderItem
-from app.db.models.task_lifecycle import TaskLifecycleRecord
 
 CUSTOMER = "交接客户甲"
+CUSTOMER_QUERY = {
+    "entity": "customers",
+    "keyword": CUSTOMER,
+    "id": 42,
+    "date_from": "2026-11-01",
+    "date_to": "2026-11-30",
+}
 
 
 def test_handoff_identity_projects_only_ids_and_keeps_scope_checks():
@@ -61,15 +64,9 @@ def customers_db(tmp_path, monkeypatch):
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    PurchaseUnit.__table__.create(engine)
-    TaskLifecycleRecord.__table__.create(engine)
-    Customer.__table__.create(engine)
-    SalesOrder.__table__.create(engine)
-    SalesOrderItem.__table__.create(engine)
+    Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    monkeypatch.setattr(
-        "app.application.customer_app_service.get_customers_session", lambda: factory()
-    )
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", factory)
     monkeypatch.setattr(
         "app.application.employee_runtime.handoff_commit.get_agent_run_repository",
         lambda: SQLAlchemyAgentRunRepository(session_factory=factory),
@@ -77,10 +74,8 @@ def customers_db(tmp_path, monkeypatch):
     monkeypatch.setenv("AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
     monkeypatch.setenv("SECRET_KEY", "employee-handoff-test-secret-32bytes")
     monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "idempotency.sqlite"))
-    session = factory()
-    session.add(PurchaseUnit(id=42, unit_name=CUSTOMER, tenant_id=11, is_active=True))
-    session.commit()
-    session.close()
+    with factory.begin() as db:
+        db.add(PurchaseUnit(id=42, unit_name=CUSTOMER, tenant_id=11, is_active=True))
     return engine
 
 
@@ -117,177 +112,200 @@ def _card(
     (folder / f"{employee}.json").write_text(json.dumps(body), encoding="utf-8")
 
 
+@pytest.fixture
+def employee_workspace(tmp_path: Path) -> Path:
+    _card(tmp_path, "employee-a")
+    _card(tmp_path, "employee-b")
+    return tmp_path
+
+
 def _start(workspace: Path) -> dict:
-    return execute_employee_task_local(
-        "employee-a",
-        "查询客户",
-        {
-            "continuity_action": "start",
-            "workspace_root": str(workspace),
-            "tenant_id": "11",
-            "user_id": "11",
-            "goal": "查询客户并交接",
-            "steps": [{"tool": "list_customers", "params": {}}],
-        },
-        workspace_root=str(workspace),
-    )
-
-
-def _handoff(workspace: Path, task_id: str, *, runtime_context=None, **extra) -> dict:
-    payload = {
-        "continuity_action": "handoff",
-        "workspace_root": str(workspace),
+    """Seed the original employee admission that both handoff readers support."""
+    state = load_employee_task_ledger(workspace)
+    task_id = "task_" + uuid4().hex
+    step = _step_from(task_id, {"tool": "list_customers", "params": {}}, 0)
+    parent = {
+        "task_id": task_id,
+        "root_task_id": task_id,
+        "parent_task_id": "",
+        "child_task_ids": [],
         "tenant_id": "11",
         "user_id": "11",
-        "task_id": task_id,
-        "target_employee": "employee-b",
+        "session_id": "",
+        "conversation_id": f"conversation_{task_id}",
+        "owner_employee": "employee-a",
+        "holder_employee": "employee-a",
+        "authorized_employees": ["employee-a"],
+        "grants": {"employee-a": ["*"]},
+        "goal": "查询客户并交接",
+        "conditions": {},
+        "constraints": [],
+        "business_data": {},
+        "requirements": [],
+        "status": "running",
+        "error_code": "",
+        "error_message": "",
+        "retry_count": 0,
+        "context_version": 1,
+        "context_snapshot": {},
+        "completed_steps": [],
+        "remaining_steps": [step["step_id"]],
+        "messages": [],
+        "confirmed_facts": {"goal": "查询客户并交接"},
+        "speculative": [],
+        "rejected_claims": [],
+        "prior_results": [],
+        "result_payload": {},
+        "aggregate": {},
+        "completion_condition": "all_steps_success",
+        "handoff_ids": [],
+        "steps": [step],
+        "compression_strategy": "",
+        "compression_count": 0,
+        "compressed_summary": "",
+        "facts_after_first_compression": None,
+    }
+    parent["created_at"] = parent["updated_at"] = "2026-11-01T00:00:00+00:00"
+    state["tasks"][task_id] = parent
+    path = ledger_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    return {"task_id": task_id, "task": _public_task(parent)}
+
+
+def _handoff(workspace: Path, task_id: str, *, runtime_context, **extra) -> dict:
+    payload = {
+        "target": "employee-b",
         "permissions": ["business_db.read", "sales.query"],
         "delegated_tool": "business_db",
         "delegated_action": "read",
-        "delegated_params": {
-            "entity": "customers",
-            "keyword": CUSTOMER,
-            "id": 42,
-            "date_from": "2026-11-01",
-            "date_to": "2026-11-30",
-        },
-        "effect": {"keyword": CUSTOMER},
+        "task_id": task_id,
+        "delegated_params": dict(CUSTOMER_QUERY),
+        "idempotency_key": f"{task_id}-handoff",
+        **extra,
     }
-    payload.update(extra)
-    return execute_employee_task_local(
-        "employee-a",
-        "交给员工乙",
+    archive = ledger_path(workspace).read_bytes()
+    result = execute_workflow_tool(
+        "handoff_commit",
         payload,
-        user_id=11,
-        workspace_root=str(workspace),
-        runtime_context=runtime_context,
+        str(workspace),
+        runtime_context={"employee_id": "employee-a", "task_id": task_id, **runtime_context},
     )
+    assert ledger_path(workspace).read_bytes() == archive
+    return json.loads(result)
 
 
-def _children(workspace: Path, parent_id: str) -> list[dict]:
+def _children(workspace: Path, parent_id: str) -> list:
+    from app.application.employee_runtime.handoff_commit import get_agent_run_repository
+
     state = load_employee_task_ledger(workspace)
-    return [task for task in state["tasks"].values() if task.get("parent_task_id") == parent_id]
+    assert state["tasks"][parent_id]["child_task_ids"] == []
+    return [
+        run
+        for run in get_agent_run_repository().list_task_runs(user_id="11", task_id=parent_id)
+        if (run.metadata.get("runtime_context") or {}).get("parent_task_id") == parent_id
+    ]
 
 
-def test_employee_a_hands_off_to_employee_b(
-    customers_db, tmp_path: Path, signed_handoff_actor
-) -> None:
-    workspace = tmp_path / "handoff"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    _card(workspace, "employee-b")
-    started = _start(workspace)
-    parent_id = str(started["task_id"])
-    handed = _handoff(workspace, parent_id, runtime_context=signed_handoff_actor)
-    handoff = handed["handoff"]
-    assert handoff["status"] == "succeeded", (
-        handoff.get("error_code"),
-        handoff.get("error_message"),
+def _assert_handoff_denied(workspace, task_id, actor, code, **request):
+    result = _handoff(workspace, task_id, runtime_context=actor, **request)
+    assert result["success"] is False, result
+    assert result["error_code"] == code
+    assert not result.get("child_task_id") and not result.get("child_run_id")
+    assert _children(workspace, task_id) == []
+
+
+@pytest.fixture
+def registered_handoff(employee_workspace, signed_handoff_actor):
+    task_id = _start(employee_workspace)["task_id"]
+    receipt = _handoff(employee_workspace, task_id, runtime_context=signed_handoff_actor)
+    assert receipt["success"] is True, receipt
+    return task_id, receipt
+
+
+def _read_handoff(db_url, workspace, task_id):
+    archive = load_employee_task_ledger(workspace)["tasks"][task_id]
+    repository = SQLAlchemyAgentRunRepository(
+        session_factory=sessionmaker(bind=create_engine(db_url)), auto_create=False
     )
-    payload = handoff["result_payload"]
-    child_id = str(payload["child_task_id"])
-    assert handoff["status"] == "succeeded"
-    assert handoff["target_employee"] == "employee-b"
-    assert handoff["goal"]
-    assert payload["parent_task_id"] == parent_id
-    assert child_id and child_id != parent_id
-    assert payload["execution_status"] == "completed"
-    assert payload["result"]["tool_id"] == "business_db"
-    assert payload["result"]["action"] == "read"
-    assert payload["result"]["params"]["id"] == 42
-    assert payload["result"]["params"]["date_from"] == "2026-11-01"
-    assert payload["result"]["params"]["date_to"] == "2026-11-30"
-    assert CUSTOMER in json.dumps(payload["result"], ensure_ascii=False)
-    assert child_id in handed["task"]["child_task_ids"]
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] != "completed"
-    state = load_employee_task_ledger(workspace)
-    child = state["tasks"][child_id]
-    stored = state["handoffs"][handoff["handoff_id"]]
-    assert child["parent_task_id"] == parent_id
-    assert child["owner_employee"] == "employee-b"
-    assert child["result_payload"]["parent_task_id"] == parent_id
-    assert child["result_payload"]["child_task_id"] == child_id
-    assert stored["status"] == "completed"
-    assert stored["result_payload"]["result"]["parent_task_id"] == parent_id
-    assert "business_db.read" in payload["delegated_tools"]
-    assert "sales.query" in payload["delegated_tools"]
+    task = repository.get_task(user_id="11", tenant_id="11", task_id=task_id)
+    parent = repository.get(task.root_run_id)
+    (child,) = [
+        run
+        for run in repository.list_task_runs(user_id="11", task_id=task_id)
+        if run.metadata["runtime_context"].get("parent_run_id") == parent.run_id
+    ]
+    return archive, parent, child
 
 
-def test_unknown_target_employee_is_rejected(customers_db, tmp_path: Path) -> None:
-    workspace = tmp_path / "unknown"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    started = _start(workspace)
-    handed = _handoff(workspace, started["task_id"])
-    assert handed["handoff"]["status"] == "failed"
-    assert handed["handoff"]["error_code"] == "handoff_unknown_employee"
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] == "failed"
-    assert _children(workspace, started["task_id"]) == []
+def _assert_stored_handoff(records, task_id, receipt):
+    archive, parent, child = records
+    assert task_id == archive["task_id"] == receipt["parent_task_id"]
+    assert archive["child_task_ids"] == [] and parent.status != "completed"
+    assert parent.message == archive["goal"]
+    assert parent.run_id == receipt["parent_run_id"]
+    assert child.run_id == receipt["child_task_id"] == receipt["child_run_id"] != parent.run_id
+    context = child.metadata["runtime_context"]
+    assert context["employee_id"] == receipt["target_employee"] == "employee-b"
+    assert context["parent_run_id"] == parent.run_id and context["parent_task_id"] == task_id
+    linked = parent.metadata["child_results"][child.run_id]
+    assert linked["status"] == child.status == receipt["execution_status"] == "completed"
+    result = receipt["result"]
+    assert result["child_task_id"] == child.run_id and result["parent_task_id"] == task_id
+    assert linked["final_output"] == result["final_output"] == child.final_output
+    assert (result["tool_id"], result["action"], result["params"]) == (
+        "business_db",
+        "read",
+        CUSTOMER_QUERY,
+    )
+    assert set(receipt["delegated_tools"]) == {"business_db.read", "sales.query"}
+    (row,) = child.steps[0].output["data"]
+    assert (row["id"], row["tenant_id"], row["unit_name"]) == (42, 11, CUSTOMER)
 
 
-def test_unauthorized_handoff_is_rejected(customers_db, tmp_path: Path) -> None:
-    workspace = tmp_path / "denied"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    _card(workspace, "employee-b")
-    started = _start(workspace)
-    handed = _handoff(
-        workspace,
-        started["task_id"],
+def test_employee_a_hands_off_to_employee_b(customers_db, employee_workspace, registered_handoff):
+    task_id, receipt = registered_handoff
+    records = _read_handoff(str(customers_db.url), employee_workspace, task_id)
+    _assert_stored_handoff(records, task_id, receipt)
+
+
+def test_unknown_target_employee_is_rejected(tmp_path: Path, signed_handoff_actor) -> None:
+    _card(tmp_path, "employee-a")
+    parent_id = _start(tmp_path)["task_id"]
+    _assert_handoff_denied(tmp_path, parent_id, signed_handoff_actor, "handoff_unknown_employee")
+
+
+def test_unauthorized_handoff_is_rejected(employee_workspace, signed_handoff_actor) -> None:
+    parent_id = _start(employee_workspace)["task_id"]
+    _assert_handoff_denied(
+        employee_workspace,
+        parent_id,
+        signed_handoff_actor,
+        "tool_contract_unavailable",
         permissions=["not_a_tool.query"],
         delegated_tool="not_a_tool",
         delegated_action="query",
     )
-    assert handed["handoff"]["error_code"] == "tool_contract_unavailable"
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] == "failed"
-    assert _children(workspace, started["task_id"]) == []
-    state = load_employee_task_ledger(workspace)
-    state["tasks"][started["task_id"]]["grants"]["employee-a"] = ["sales.query"]
-    ledger_path(workspace).write_text(json.dumps(state), encoding="utf-8")
-    raw = json.loads(
-        execute_workflow_tool(
-            "handoff_commit",
-            {
-                "tenant_id": "11",
-                "user_id": "11",
-                "task_id": started["task_id"],
-                "source": "employee-a",
-                "target": "employee-b",
-                "permissions": ["business_db.read"],
-                "parent_grant": ["*"],
-                "delegated_tool": "business_db",
-                "delegated_action": "read",
-                "delegated_params": {},
-                "goal": "越权交接",
-            },
-            str(workspace),
-            runtime_context={
-                "tenant_id": "11",
-                "user_id": "11",
-                "employee_id": "employee-a",
-                "task_id": started["task_id"],
-            },
-        )
+    state = load_employee_task_ledger(employee_workspace)
+    state["tasks"][parent_id]["grants"]["employee-a"] = ["sales.query"]
+    ledger_path(employee_workspace).write_text(json.dumps(state), encoding="utf-8")
+    _assert_handoff_denied(
+        employee_workspace,
+        parent_id,
+        signed_handoff_actor,
+        "handoff_unauthorized",
+        permissions=["business_db.read"],
+        parent_grant=["*"],
     )
-    assert raw["success"] is False
-    assert raw["error_code"] == "handoff_unauthorized"
-    assert not raw.get("child_task_id")
 
 
-def test_cross_tenant_handoff_is_blocked(customers_db, tmp_path: Path) -> None:
-    workspace = tmp_path / "tenant"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    _card(workspace, "employee-b", tenant_id="22")
-    started = _start(workspace)
-    handed = _handoff(workspace, started["task_id"], target_tenant_id="11")
-    assert handed["handoff"]["error_code"] == "handoff_cross_tenant"
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] == "failed"
-    assert _children(workspace, started["task_id"]) == []
+def test_cross_tenant_handoff_is_blocked(tmp_path: Path, signed_handoff_actor) -> None:
+    _card(tmp_path, "employee-a")
+    _card(tmp_path, "employee-b", tenant_id="22")
+    parent_id = _start(tmp_path)["task_id"]
+    _assert_handoff_denied(
+        tmp_path, parent_id, signed_handoff_actor, "handoff_cross_tenant", target_tenant_id="11"
+    )
 
 
 def test_missing_handoff_context_is_rejected(tmp_path: Path) -> None:
@@ -304,191 +322,83 @@ def test_missing_handoff_context_is_rejected(tmp_path: Path) -> None:
 
 
 def test_repeated_handoff_does_not_create_a_second_child(
-    customers_db, tmp_path: Path, signed_handoff_actor
+    employee_workspace, signed_handoff_actor, registered_handoff
 ) -> None:
-    workspace = tmp_path / "repeat"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    _card(workspace, "employee-b")
-    started = _start(workspace)
-    parent_id = started["task_id"]
-    first = _handoff(workspace, parent_id, runtime_context=signed_handoff_actor)
-    second = _handoff(workspace, parent_id, runtime_context=signed_handoff_actor)
-    child_id = first["handoff"]["result_payload"]["child_task_id"]
-    assert second["handoff"]["duplicate_prevented"] is True
-    assert second["handoff"]["result_payload"]["child_task_id"] == child_id
-    assert len(_children(workspace, parent_id)) == 1
+    parent_id, first = registered_handoff
+    second = _handoff(employee_workspace, parent_id, runtime_context=signed_handoff_actor)
+    assert second["success"] is True
+    child_id = first["child_run_id"]
+    assert second["child_run_id"] == child_id
+    assert second["parent_run_id"] == first["parent_run_id"]
+    assert second["result"] == first["result"]
+    (child,) = _children(employee_workspace, parent_id)
+    assert child.run_id == child_id
+    assert len(child.tool_calls) == 1
 
 
 def test_handoff_record_survives_process_reentry(
-    customers_db, tmp_path: Path, signed_handoff_actor
+    customers_db, employee_workspace, registered_handoff, spawn_context
+):
+    task_id, receipt = registered_handoff
+    with spawn_context.Pool(1) as worker:
+        records = worker.apply_async(
+            _read_handoff, (str(customers_db.url), employee_workspace, task_id)
+        ).get(timeout=30)
+    _assert_stored_handoff(records, task_id, receipt)
+
+
+def test_empty_roster_and_unverifiable_employee_are_rejected(
+    tmp_path: Path, signed_handoff_actor
 ) -> None:
-    workspace = tmp_path / "restart"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    _card(workspace, "employee-b")
-    started = _start(workspace)
-    parent_id = started["task_id"]
-    handed = _handoff(workspace, parent_id, runtime_context=signed_handoff_actor)
-    child_id = handed["handoff"]["result_payload"]["child_task_id"]
-    reloaded = TaskContinuityRuntime(ledger_path(workspace), workspace=workspace)
-    reloaded._read()
-    assert reloaded.state["tasks"][child_id]["parent_task_id"] == parent_id
-    script = """
-import json, sys
-from pathlib import Path
-from app.application.employee_runtime.task_continuity import TaskContinuityRuntime, ledger_path
-workspace = Path(sys.argv[1])
-parent_id = sys.argv[2]
-runtime = TaskContinuityRuntime(ledger_path(workspace), workspace=workspace)
-runtime._read()
-parent = runtime.state["tasks"][parent_id]
-child_id = parent["child_task_ids"][0]
-child = runtime.state["tasks"][child_id]
-handoff = runtime.state["handoffs"][parent["handoff_ids"][-1]]
-print(json.dumps({
-    "parent_task_id": parent["task_id"],
-    "child_task_id": child["task_id"],
-    "link": child["parent_task_id"],
-    "handoff_status": handoff["status"],
-    "result_parent": handoff["result_payload"]["parent_task_id"],
-    "result_child": handoff["result_payload"]["child_task_id"],
-    "execution_status": handoff["result_payload"]["execution_status"],
-    "saw_customer": "交接客户甲" in json.dumps(handoff["result_payload"], ensure_ascii=False),
-}))
-"""
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(
-        filter(None, (str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH")))
+    for name, kwargs, code in (
+        ("empty", None, "handoff_identity_unverified"),
+        ("unavailable", {"available": False}, "handoff_unknown_employee"),
+        ("unverified", {"identity": False}, "handoff_identity_unverified"),
+    ):
+        workspace = tmp_path / name
+        if kwargs is not None:
+            _card(workspace, "employee-a")
+            _card(workspace, "employee-b", **kwargs)
+        task_id = _start(workspace)["task_id"]
+        _assert_handoff_denied(workspace, task_id, signed_handoff_actor, code)
+
+
+def test_forged_handoff_identity_is_rejected(employee_workspace, signed_handoff_actor) -> None:
+    first = _start(employee_workspace)["task_id"]
+    second = _start(employee_workspace)["task_id"]
+    _assert_handoff_denied(
+        employee_workspace,
+        second,
+        {**signed_handoff_actor, "task_id": first},
+        "handoff_unauthorized",
     )
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(workspace), parent_id],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
+    assert _children(employee_workspace, first) == []
+    _assert_handoff_denied(
+        employee_workspace,
+        first,
+        {**signed_handoff_actor, "employee_id": "employee-b"},
+        "handoff_unauthorized",
+        source="employee-b",
     )
-    assert completed.returncode == 0, completed.stderr
-    found = json.loads(completed.stdout)
-    assert found["parent_task_id"] == parent_id
-    assert found["child_task_id"] == child_id
-    assert found["link"] == parent_id
-    assert found["result_parent"] == parent_id
-    assert found["result_child"] == child_id
-    assert found["handoff_status"] == "completed"
-    assert found["execution_status"] == "completed"
-    assert found["saw_customer"] is True
-
-
-def test_empty_roster_and_unverifiable_employee_are_rejected(customers_db, tmp_path: Path) -> None:
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    started = _start(empty)
-    handed = _handoff(empty, started["task_id"])
-    assert handed["handoff"]["error_code"] == "handoff_identity_unverified"
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] == "failed"
-    assert _children(empty, started["task_id"]) == []
-
-    unavailable = tmp_path / "unavailable"
-    unavailable.mkdir()
-    _card(unavailable, "employee-a")
-    _card(unavailable, "employee-b", available=False)
-    started = _start(unavailable)
-    handed = _handoff(unavailable, started["task_id"])
-    assert handed["handoff"]["status"] == "failed"
-    assert handed["handoff"]["error_code"] in {"employee_unavailable", "handoff_unknown_employee"}
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] == "failed"
-
-    unverified = tmp_path / "unverified"
-    unverified.mkdir()
-    _card(unverified, "employee-a")
-    _card(unverified, "employee-b", identity=False)
-    started = _start(unverified)
-    handed = _handoff(unverified, started["task_id"])
-    assert handed["handoff"]["error_code"] == "handoff_identity_unverified"
-    assert handed["business_success"] is False
-    assert handed["task"]["status"] == "failed"
-    assert _children(unverified, started["task_id"]) == []
-
-
-def _direct(workspace: Path, task_id: str, **extra) -> dict:
-    args = {
-        "tenant_id": "11",
-        "user_id": "11",
-        "task_id": task_id,
-        "source": "employee-a",
-        "target": "employee-b",
-        "permissions": ["business_db.read"],
-        "delegated_tool": "business_db",
-        "delegated_action": "read",
-        "delegated_params": {"entity": "customers", "keyword": CUSTOMER, "id": 42},
-        "parent_grant": ["*"],
-        "target_tenant_id": "11",
-    }
-    args.update(extra)
-    context = {
-        "tenant_id": "11",
-        "user_id": "11",
-        "employee_id": str(extra.get("source") or "employee-a"),
-        "task_id": task_id,
-    }
-    if "context_task_id" in extra:
-        context["task_id"] = str(extra["context_task_id"])
-    if "context_employee_id" in extra:
-        context["employee_id"] = str(extra["context_employee_id"])
-    if "context_tenant_id" in extra:
-        context["tenant_id"] = str(extra["context_tenant_id"])
-    return json.loads(
-        execute_workflow_tool("handoff_commit", args, str(workspace), runtime_context=context)
+    _assert_handoff_denied(
+        employee_workspace,
+        first,
+        signed_handoff_actor,
+        "handoff_unauthorized",
+        tenant_id="22",
+        target_tenant_id="22",
     )
-
-
-def test_forged_handoff_identity_is_rejected(customers_db, tmp_path: Path) -> None:
-    workspace = tmp_path / "forged"
-    workspace.mkdir()
-    _card(workspace, "employee-a")
-    _card(workspace, "employee-b")
-    first = _start(workspace)
-    second = _start(workspace)
-    forged_task = _direct(workspace, second["task_id"], context_task_id=first["task_id"])
-    assert forged_task["success"] is False
-    assert forged_task["error_code"] == "handoff_unauthorized"
-    assert _children(workspace, first["task_id"]) == []
-    assert _children(workspace, second["task_id"]) == []
-
-    forged_employee = _direct(
-        workspace, first["task_id"], source="employee-b", context_employee_id="employee-b"
-    )
-    assert forged_employee["success"] is False
-    assert forged_employee["error_code"] == "handoff_unauthorized"
-    assert not forged_employee.get("child_task_id")
-
-    forged_tenant = _direct(workspace, first["task_id"], tenant_id="22", target_tenant_id="22")
-    assert forged_tenant["success"] is False
-    assert forged_tenant["error_code"] == "handoff_unauthorized"
-    assert _children(workspace, first["task_id"]) == []
 
 
 def test_permission_order_does_not_change_the_delegated_call(
-    customers_db, tmp_path: Path, signed_handoff_actor
+    tmp_path: Path, signed_handoff_actor
 ) -> None:
-    params = {
-        "entity": "customers",
-        "keyword": CUSTOMER,
-        "id": 42,
-        "date_from": "2026-11-01",
-        "date_to": "2026-11-30",
-    }
     executed = []
     for name, permissions in (
         ("forward", ["business_db.read", "sales.query"]),
         ("reverse", ["sales.query", "business_db.read"]),
     ):
         workspace = tmp_path / name
-        workspace.mkdir()
         _card(workspace, "employee-a")
         _card(workspace, "employee-b")
         started = _start(workspace)
@@ -497,10 +407,10 @@ def test_permission_order_does_not_change_the_delegated_call(
             started["task_id"],
             runtime_context=signed_handoff_actor,
             permissions=permissions,
-            delegated_params=params,
         )
-        payload = handed["handoff"]["result_payload"]["result"]
+        assert handed["success"] is True, handed
+        payload = handed["result"]
         assert payload["parent_task_id"] == started["task_id"]
         assert CUSTOMER in json.dumps(payload["final_output"], ensure_ascii=False)
         executed.append((payload["tool_id"], payload["action"], payload["params"]))
-    assert executed[0] == executed[1] == ("business_db", "read", params)
+    assert executed[0] == executed[1] == ("business_db", "read", CUSTOMER_QUERY)

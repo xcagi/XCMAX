@@ -4,6 +4,7 @@ import copy
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
@@ -37,6 +38,24 @@ def make_binding(
     return store, run, grant
 
 
+def customer_write_options(grant, params, **budget):
+    return {
+        "tool_id": "customers",
+        "action": "create",
+        "params": params,
+        "read_only": False,
+        "generation": grant.binding.metadata["generation"],
+        **budget,
+    }
+
+
+@contextmanager
+def binding_error(code):
+    with pytest.raises(XiaoxBindingError) as error:
+        yield
+    assert error.value.code == code
+
+
 def test_grants_survive_repository_reopen_and_separate_audiences(trusted_actor):
     actor = trusted_actor()
     store, run, grant = make_binding(actor)
@@ -59,12 +78,10 @@ def test_enterprise_intelligence_limits_new_business_calls(trusted_actor, level)
         "read_only": False,
         "generation": grant.binding.metadata["generation"],
     }
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("autonomy_level_denied"):
         store.claim_call(run.run_id, "workflow", tool_id="xcmax_workflow", **kwargs)
-    assert error.value.code == "autonomy_level_denied"
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("autonomy_level_denied"):
         store.claim_call(run.run_id, "arbitrary-employee", tool_id="employee", **kwargs)
-    assert error.value.code == "autonomy_level_denied"
     artifact, created = store.claim_call(
         run.run_id, "isolated-file", tool_id="employee", isolated_artifact=True, **kwargs
     )
@@ -84,21 +101,18 @@ def test_enterprise_intelligence_limits_new_business_calls(trusted_actor, level)
         assert created
         replay, created = store.claim_call(run.run_id, "retry", tool_id="customer", **kwargs)
         assert not created and replay == call
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("autonomy_level_denied"):
             store.claim_call(run.run_id, "second", tool_id="orders", **kwargs)
-        assert error.value.code == "autonomy_level_denied"
 
 
 def test_concurrent_coordinators_and_stale_cleanup_are_fenced(trusted_actor):
     store, run, grant = make_binding(trusted_actor())
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("binding_conflict"):
         store.create(run.run_id)
-    assert error.value.code == "binding_conflict"
     generation = grant.binding.metadata["generation"]
     store.close(run.run_id, "finalizing", generation=generation, release_coordinator=False)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("binding_conflict"):
         store.create(run.run_id)
-    assert error.value.code == "binding_conflict"
     store.close(run.run_id, "waiting_user", generation=generation)
     replacement = store.create(run.run_id)
     store.close(run.run_id, "cancelled", generation=generation)
@@ -115,17 +129,15 @@ def test_expiry_revocation_and_runtime_changes_fail_closed(trusted_actor, monkey
     monkeypatch.setattr(
         xiaox_binding.time, "time", lambda: grant.binding.metadata["expires_at"] + 1
     )
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("token_expired"):
         store.authenticate(grant.mcp_token)
-    assert error.value.code == "token_expired"
     store.close(run.run_id)
     with pytest.raises(XiaoxBindingError):
         store.authenticate(grant.mcp_token)
     next_grant = store.create(run.run_id)
     store.close(run.run_id, generation=next_grant.binding.metadata["generation"])
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("runtime_changed"):
         store.create(run.run_id, runtime_config={"model": "another-model"})
-    assert error.value.code == "runtime_changed"
 
 
 def test_scope_rebuilt_for_each_request_and_reset_after_exception(trusted_actor):
@@ -168,28 +180,20 @@ def test_disabled_actor_and_cleared_conversation_invalidate_grants(trusted_actor
         db.query(AIConversationSession).filter_by(session_id="original-chat").update(
             {"revision": 1}
         )
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("conversation_changed"):
         store.authenticate(grant.mcp_token)
-    assert error.value.code == "conversation_changed"
     other, _, other_grant = make_binding(actor)
     with actor.factory.begin() as db:
         db.get(User, actor.user_id).is_active = False
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("owner_changed"):
         other.authenticate(other_grant.mcp_token)
-    assert error.value.code == "owner_changed"
 
 
 def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_actor):
     store, run, grant = make_binding(
         trusted_actor(),
     )
-    kwargs = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "fixture"},
-        "read_only": False,
-        "generation": grant.binding.metadata["generation"],
-    }
+    kwargs = customer_write_options(grant, {"unit_name": "fixture"})
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
             pool.submit(store.claim_call, run.run_id, call_id, **kwargs) for call_id in ("a", "b")
@@ -197,9 +201,8 @@ def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_a
         first, second = [future.result() for future in futures]
     assert first[0]["child_task_id"] == second[0]["child_task_id"]
     assert sum(created for _, created in (first, second)) == 1
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("call_conflict"):
         store.claim_call(run.run_id, "a", **{**kwargs, "params": {"unit_name": "different"}})
-    assert error.value.code == "call_conflict"
 
 
 @pytest.mark.parametrize(
@@ -207,39 +210,42 @@ def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_a
     [None, [{"tool_id": "customers", "action": "create", "params": {"unit_name": "changed"}}]],
 )
 def test_goal_cannot_change_after_grant_even_after_repository_reopen(trusted_actor, changed):
+    from app.db.models.agent import AgentRunRecord
+
     actor = trusted_actor()
     store, run, grant = make_binding(
         actor,
     )
     parent = store.repository.get(run.run_id)
     if changed is None:
-        parent.metadata.pop("runtime_goal_contract")
+        # Erase the actual original beneath any stale-save preservation, then
+        # reopen the repository and check every protected entry point.
+        with actor.factory.begin() as db:
+            record = db.get(AgentRunRecord, run.run_id)
+            payload = json.loads(record.payload_json)
+            assert (
+                payload["metadata"].pop("runtime_goal_contract")["digest"]
+                == grant.binding.metadata["goal_digest"]
+            )
+            record.payload_json = json.dumps(payload, ensure_ascii=False)
     else:
         parent.message = "已被替换的原始目标"
-    store.repository.save(parent)
+        store.repository.save(parent)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
     for check in (
         lambda: reopened.authenticate(grant.mcp_token),
         lambda: reopened.receipt_snapshot(run.run_id),
         lambda: reopened.create(run.run_id),
     ):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("goal_changed"):
             check()
-        assert error.value.code == "goal_changed"
 
 
 def test_missing_goal_never_claims_an_effect(trusted_actor):
     store, run, grant = make_binding(trusted_actor(), goal_bound=False)
-    options = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "fixture"},
-        "read_only": False,
-        "generation": grant.binding.metadata["generation"],
-    }
-    with pytest.raises(XiaoxBindingError) as error:
+    options = customer_write_options(grant, {"unit_name": "fixture"})
+    with binding_error("goal_required"):
         store.claim_call(run.run_id, "unfrozen-effect", **options)
-    assert error.value.code == "goal_required"
     assert store.get(run.run_id).metadata["calls"] == {}
 
 
@@ -248,26 +254,20 @@ def test_missing_goal_or_reply_mode_cannot_authorize_writes(trusted_actor, goal_
     store, run, grant = make_binding(
         trusted_actor(), goal_bound=goal_mode is not None, completion_mode=goal_mode or "auto"
     )
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("goal_required" if goal_mode is None else "goal_mismatch"):
         store.claim_call(
             run.run_id,
             "unexpected-write",
-            tool_id="customers",
-            action="create",
-            params={"unit_name": "fixture"},
-            read_only=False,
-            generation=grant.binding.metadata["generation"],
+            **customer_write_options(grant, {"unit_name": "fixture"}),
         )
-    assert error.value.code == ("goal_required" if goal_mode is None else "goal_mismatch")
     assert store.get(run.run_id).metadata["calls"] == {}
 
 
 def test_pending_cancel_blocks_new_actions_even_before_run_status_changes(trusted_actor):
     store, run, grant = make_binding(trusted_actor())
     store.repository.request_task_control(run.run_id, "cancel", requested_by=run.user_id)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("cancelled"):
         store.authenticate(grant.mcp_token)
-    assert error.value.code == "cancelled"
 
 
 def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_actor):
@@ -281,20 +281,12 @@ def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_ac
         parent.metadata["reserved_cost_units"] = 3  # Concurrent model request's reservation.
 
     store.update(run.run_id, budget)
-    options = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "fixture"},
-        "read_only": False,
-        "generation": grant.binding.metadata["generation"],
-        "cost_units": 2,
-    }
+    options = customer_write_options(grant, {"unit_name": "fixture"}, cost_units=2)
     call, created = store.claim_call(run.run_id, "a", **options)
     assert created and call["budget_units"] == call["reservation_units"] == 5
     assert store.get(run.run_id).run.metadata["reserved_cost_units"] == 8
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("call_in_progress"):
         store.claim_call(run.run_id, "other", **{**options, "params": {"unit_name": "another"}})
-    assert error.value.code == "call_in_progress"
     store.record_call(run.run_id, "a", child_run_id="fixture-budget-child")
     receipt = {
         "task_id": call["child_task_id"],
@@ -310,11 +302,10 @@ def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_ac
     parent = store.get(run.run_id)
     assert parent.run.metadata["ai_cost_units_total"] == 6
     assert parent.run.metadata["reserved_cost_units"] == 3
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("budget_exceeded"):
         store.claim_call(
             run.run_id, "over-budget", **{**options, "params": {"unit_name": "another"}}
         )
-    assert error.value.code == "budget_exceeded"
 
 
 def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
@@ -324,16 +315,7 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
     store.update(
         run.run_id, lambda parent, metadata: parent.metadata.update(ai_cost_budget_units=10)
     )
-    call, _ = store.claim_call(
-        run.run_id,
-        "a",
-        tool_id="customers",
-        action="create",
-        params={},
-        read_only=False,
-        generation=grant.binding.metadata["generation"],
-        cost_units=2,
-    )
+    call, _ = store.claim_call(run.run_id, "a", **customer_write_options(grant, {}, cost_units=2))
     store.record_call(
         run.run_id,
         "a",
@@ -347,9 +329,8 @@ def test_unknown_child_cost_stays_reserved_and_forbids_replay(trusted_actor):
     parent = store.get(run.run_id)
     assert parent.run.metadata["ai_cost_units_total"] == 3
     assert parent.run.metadata["reserved_cost_units"] == 7
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("reconciliation_required"):
         store.check_current(run.run_id)
-    assert error.value.code == "reconciliation_required"
 
 
 def test_real_model_admission_and_child_claim_share_one_budget(
@@ -397,14 +378,7 @@ def test_real_model_admission_and_child_claim_share_one_budget(
     )
     spent = store.get(run.run_id).run.metadata["ai_cost_units_total"]
     child, _ = store.claim_call(
-        run.run_id,
-        "child",
-        tool_id="customers",
-        action="create",
-        params={},
-        read_only=False,
-        generation=grant.binding.metadata["generation"],
-        cost_units=2,
+        run.run_id, "child", **customer_write_options(grant, {}, cost_units=2)
     )
     assert child["budget_units"] == 10 - spent
     with pytest.raises(HTTPException) as error:
@@ -433,10 +407,9 @@ def test_unscoped_admin_does_not_inherit_other_tenant_context(trusted_actor):
     with store.scope(grant.mcp_token):
         assert current_tenant_id() is None
     with owned_tenant_scope(999):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("scope_conflict"):
             with store.scope(grant.mcp_token):
                 pytest.fail("ambient tenant inherited")
-        assert error.value.code == "scope_conflict"
 
 
 @pytest.mark.parametrize("action", ["cancel", "pause"])
@@ -448,28 +421,19 @@ def test_native_ancestor_controls_revoke_child_callback_authority(trusted_actor,
     repository.save(parent)
     store, _, grant = make_binding(actor, parent_run_id=parent.run_id)
     repository.request_task_control(parent.run_id, action, requested_by=parent.user_id)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("cancelled" if action == "cancel" else "paused"):
         store.authenticate(grant.mcp_token)
-    assert error.value.code == ("cancelled" if action == "cancel" else "paused")
 
 
 def test_missing_ancestor_cannot_create_a_runtime_grant(trusted_actor):
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("owner_changed"):
         make_binding(trusted_actor(), parent_run_id="missing-native-parent")
-    assert error.value.code == "owner_changed"
 
 
 @pytest.mark.parametrize("prefix", ["codex_", "xiaox_"])
 def test_child_identity_alias_reuses_original_reservation(trusted_actor, prefix):
     store, run, grant = make_binding(trusted_actor())
-    kwargs = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "legacy"},
-        "read_only": False,
-        "generation": grant.binding.metadata["generation"],
-        "cost_units": 5,
-    }
+    kwargs = customer_write_options(grant, {"unit_name": "legacy"}, cost_units=5)
     first, created = store.claim_call(run.run_id, "a", **kwargs)
     assert created and first["child_task_id"].startswith("codex_")
 
@@ -490,13 +454,7 @@ def test_child_identity_alias_reuses_original_reservation(trusted_actor, prefix)
 
 def test_split_child_identities_block_replay_without_mutation(trusted_actor):
     store, run, grant = make_binding(trusted_actor())
-    kwargs = {
-        "tool_id": "customers",
-        "action": "create",
-        "params": {"unit_name": "split"},
-        "read_only": False,
-        "generation": grant.binding.metadata["generation"],
-    }
+    kwargs = customer_write_options(grant, {"unit_name": "split"})
     first, _ = store.claim_call(run.run_id, "a", **kwargs)
 
     def split(_run, metadata):
@@ -507,9 +465,8 @@ def test_split_child_identities_block_replay_without_mutation(trusted_actor):
     store.update(run.run_id, split)
     before = store.repository.get(run.run_id).to_dict()
     for call_id in ("a", "c"):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("reconciliation_required"):
             store.claim_call(run.run_id, call_id, **kwargs)
-        assert error.value.code == "reconciliation_required"
         assert store.repository.get(run.run_id).to_dict() == before
 
 
@@ -547,9 +504,8 @@ def test_unmigrated_binding_cannot_be_recreated_or_closed(trusted_actor, mixed):
         lambda: store.create(run.run_id),
         lambda: store.close(run.run_id),
     ):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("runtime_migration_required"):
             operation()
-        assert error.value.code == "runtime_migration_required"
         assert store.repository.get(run.run_id).to_dict() == before
 
 
@@ -563,14 +519,12 @@ def test_unsupported_saved_binding_cannot_be_reissued_or_projected(trusted_actor
         lambda: reopened.authenticate(grant.mcp_token),
         lambda: reopened.receipt_snapshot(run.run_id),
     ):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("runtime_contract_unsupported"):
             check()
-        assert error.value.code == "runtime_contract_unsupported"
     # Stopping and reading original history remain available across upgrades.
     reopened.close(run.run_id, "interrupted")
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("runtime_contract_unsupported"):
         reopened.create(run.run_id)
-    assert error.value.code == "runtime_contract_unsupported"
     assert reopened.get(run.run_id).metadata["version"] == version
 
 
@@ -620,13 +574,11 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
 
     assert not verifier.execution_context_current(context)
     for token, audience in ((grant.mcp_token, "mcp"), (grant.model_token, "model")):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("owner_changed"):
             store.authenticate(token, audience)
-        assert error.value.code == "owner_changed"
     store.close(run.run_id, "waiting_user")
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("owner_changed"):
         store.create(run.run_id)
-    assert error.value.code == "owner_changed"
 
 
 def _binding_with_observed_time(actor, *, legacy=False):
@@ -759,9 +711,8 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
     narrowed.metadata["xiaox_runtime"]["runtime_config"]["max_active_seconds"] = 0.0
     store.repository.save(narrowed)
     before = store.repository.get(run.run_id)
-    with pytest.raises(XiaoxBindingError) as error:
+    with binding_error("runtime_budget_exhausted"):
         store.check_current(run.run_id, generation=grant.binding.metadata["generation"])
-    assert error.value.code == "runtime_budget_exhausted"
     assert store.repository.get(run.run_id).metadata["xiaox_runtime"]["active_seconds"] == 7.0
     assert store.repository.get(run.run_id).metadata["xiaox_runtime"]["calls"] == {}
     assert before.metadata["xiaox_runtime"]["verification_budget"]["seconds"] == 10.0
@@ -769,10 +720,17 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
 
 def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
     from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
+    from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
     from tests.test_application.test_task_dispatcher import _admit_deferred_timed_child
     from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge
 
-    setup = _time_budget_bridge(trusted_actor, monkeypatch, tmp_path)
+    setup = _time_budget_bridge(
+        trusted_actor,
+        monkeypatch,
+        tmp_path,
+        runtime_config={**inventory_route().runtime_identity(), "max_active_seconds": 40.0},
+    )
+    settle_original_goal(setup.store, setup.grant, [{"source": setup.run.message, "kind": "read"}])
     child = _admit_deferred_timed_child(setup, monkeypatch)
     with time_budget_write(child.run_id):
         prepare_child_time(setup.store.repository, child)
@@ -928,7 +886,6 @@ def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
         lambda: store.create(run.run_id),
         lambda: store.close(run.run_id),
     ):
-        with pytest.raises(XiaoxBindingError) as error:
+        with binding_error("runtime_migration_required"):
             operation()
-        assert error.value.code == "runtime_migration_required"
         assert store.repository.get(run.run_id).to_dict() == before.to_dict()
