@@ -1,5 +1,5 @@
 {
   "lines": 2983623,
   "updated": "2026-12-02",
-  "note": "fix(ci): map check_openapi_compat.py in ci_test_scopes.json on #3809"
+  "note": "merge(main): sync #3964 ci_test_scopes.json into #3809"
 }
