@@ -11,19 +11,19 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.application.admin_control import employee_run
+from app.application.admin_control.employee_run import EmployeeRunner
 from app.application.agent_orchestrator import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.approval_grant import authorization_scope_hash
 from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 from app.application.employee_runtime import run_ledger
 from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 from app.db.models.employee_run_log import EmployeeRunLog
-from app.fastapi_routes.admin_control import employee_run
 from app.fastapi_routes.admin_control.employee_backend import (
     CanonicalEmployeeBackend,
     employee_identity,
 )
 from app.fastapi_routes.admin_control.employee_execution import EmployeeExecution
-from app.fastapi_routes.admin_control.employee_run import EmployeeRunner
 from app.infrastructure.auth.agent_mod_scope import validate_actor_context
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
@@ -1253,7 +1253,7 @@ def test_admin_reads_current_exact_child_receipt_without_reexecution(
 def test_admin_abandoned_admission_becomes_unknown_only_after_original_budget(
     admin_employee, monkeypatch
 ):
-    from app.fastapi_routes.admin_control.employee_run import EmployeeWork
+    from app.application.admin_control.employee_run import EmployeeWork
 
     entry = admin_employee
     work = EmployeeWork(

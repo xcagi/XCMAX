@@ -26,7 +26,11 @@ def actor(trusted_actor, monkeypatch):
     # Fault injections retain the real circuit within a test, without poisoning
     # an unrelated task in the next test's separate host database.
     monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
-    return trusted_actor()
+    principal = trusted_actor(permissions=["customer.view", "business_db.read"])
+    monkeypatch.setattr(
+        "app.application.customer_app_service.get_customers_session", principal.factory
+    )
+    return principal
 
 
 def _queued_run(actor, task_id: str, *, idempotent: bool = True) -> AgentRun:
@@ -979,8 +983,16 @@ def _assert_time_ledger_dialect(setup, request):
 
 
 def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
     from tests.test_application.test_xiaox_tools import _invoke
 
+    if not setup.store.get(setup.run.run_id).run.metadata.get("runtime_goal_inventory"):
+        setup.store.update(
+            setup.run.run_id,
+            lambda parent, _metadata: freeze_inventory(
+                parent, [{"source": parent.message, "kind": "read"}]
+            ),
+        )
     # Defer the synchronous dispatch only. Admission, frozen plan, call identity
     # and queue are the original product paths; no business result is fabricated.
     with monkeypatch.context() as pending:

@@ -487,6 +487,7 @@ def verification_can_finalize(run: AgentRun) -> bool:
         and run.steps
         and run.metadata.get("verification_queue_state") != "unknown"
         and report.get("accepted") is True
+        and all(step.status in {"completed", "skipped"} for step in run.steps)
         and verified_execution_frontier(run)
         and all(
             not execution_result_error(verified_step_output(run, step))
@@ -540,10 +541,14 @@ def checkpoint_readback_source(run: AgentRun) -> str:
         or checkpoint.get("schema_version") != 1
     ):
         return ""
-    if checkpoint.get("thread_id") not in {
-        run_checkpoint_thread(run, plan, parallel=False),
-        run_checkpoint_thread(run, plan, parallel=True),
-    }:
+    try:
+        expected_threads = {
+            run_checkpoint_thread(run, plan, parallel=False),
+            run_checkpoint_thread(run, plan, parallel=True),
+        }
+    except ValueError:
+        return ""
+    if checkpoint.get("thread_id") not in expected_threads:
         return ""
     steps = {step.node_id: step for step in run.steps}
     if len(steps) != len(run.steps) or set(steps) != {node.node_id for node in plan.nodes}:

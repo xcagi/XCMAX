@@ -393,7 +393,7 @@ def execute(step, *, runtime_context):
         os._exit(23)
     with sqlite3.connect(sys.argv[1]) as db:
         db.execute("INSERT INTO recovery_effects VALUES (?,?)", (step.node_id, runtime_context["idempotency_key"]))
-    return {"success": True, "data": [{"id": 1}]}
+    return {"success": True, "data": []}
 def orchestrator(repository):
     service = AgentOrchestrator(repository=repository, tool_executor=SimpleNamespace(execute=execute))
     if sys.argv[2] == "receipt":

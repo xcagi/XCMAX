@@ -46,7 +46,7 @@ def pending_read_checkpoint(trusted_actor, monkeypatch):
     }
     step = run.steps[0]
     step.status, step.attempt_count = "completed", 1
-    step.output = {"success": True, "data": [{"id": 1}]}
+    step.output = {"success": True, "data": []}
     call = ToolCall(
         step_id=step.step_id,
         node_id=step.node_id,
