@@ -252,6 +252,7 @@ def _unverified_compensation() -> dict[str, Any]:
         "outcome": "unknown",
         "error_code": "compensation_verification_required",
         "retryable": False,
+        "independently_verified": False,
         "reconciliation_required": True,
     }
 
@@ -358,6 +359,7 @@ def _compensation_result(
         **result,
         "compensation_step_id": step.step_id,
         "retryable": False,
+        "independently_verified": verified_effect_receipt(run, step),
         "call_id": call.call_id if call else "",
         "verification": copy.deepcopy(call.metadata.get("verification") or {}) if call else {},
     }
@@ -500,6 +502,7 @@ def execute_authorized_compensation(
             "success": False,
             "error_code": "compensation_parent_not_failed",
             "retryable": False,
+            "independently_verified": False,
             "execution": {"outcome": "not_executed", "committed": False},
         }
     parent = orchestrator._repo.get(run.run_id)
@@ -523,6 +526,7 @@ def execute_authorized_compensation(
             "success": False,
             "outcome": "unknown",
             "reconciliation_required": True,
+            "independently_verified": False,
             "error_code": "compensation_receipt_missing",
             "compensation_step_id": saved_id,
         }
@@ -552,6 +556,7 @@ def execute_authorized_compensation(
             "success": False,
             "error_code": "compensation_contract_invalid",
             "outcome": "not_started",
+            "independently_verified": False,
         }
     spec = validation.spec
     context = dict(runtime_context)

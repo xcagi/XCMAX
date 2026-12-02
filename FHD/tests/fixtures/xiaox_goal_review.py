@@ -90,7 +90,9 @@ def goal(
         else source_id
     )
     identity = (
-        "goal_"
+        goal_id
+        if goal_id.startswith(("item", "global"))
+        else "goal_"
         + canonical_digest(
             {"source_id": original_source_id, "source": source, "kind": kind, "acceptance": source}
         )[:40]

@@ -184,9 +184,9 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "190cad8742b45f935be2fc26842b172420540a75",
+      "head_blob": "61d58d8f096bede0f839b964a75c4b8500f07477",
       "before_lines": 1577,
-      "after_lines": 2030,
+      "after_lines": 2031,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
       "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留，当前精确组合源码待正式范围CI与Smoke。",
@@ -1276,9 +1276,9 @@
     "FHD/app/application/agent_orchestrator/result_verification.py": {
       "base_file": "FHD/app/application/agent_orchestrator/result_verification.py",
       "base_blob": "e4a2b325cc63c3ab413e1c6b05028e34190624ce",
-      "head_blob": "b58383226d598e2992561c9e2ccdb254e23f2361",
+      "head_blob": "df042ace9e8efd4118503b6303fe52a1264428eb",
       "before_lines": 730,
-      "after_lines": 869,
+      "after_lines": 896,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
