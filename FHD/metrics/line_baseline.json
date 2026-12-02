@@ -1,5 +1,5 @@
 {
-  "lines": 2898977,
+  "lines": 2983131,
   "updated": "2026-12-02",
-  "note": "test(employee): isolate trusted directory fixture from installed packs and process caches"
+  "note": "003 合同接入集成分支合并最新 main 后对账：相对 main 累计新增运行时/契约/测试约 8.4 万行，较分支上一基线 2983628 已净降 497 行至 2983131；用户指令『修复开放pr全部合入main』批准"
 }
