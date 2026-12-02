@@ -1,5 +1,5 @@
 {
-  "lines": 2983285,
+  "lines": 2983287,
   "updated": "2026-12-02",
-  "note": "清零 #3809 剩余 7 处 mypy 标注、补 ai_review 对 model.eval() 的负控测试并回退未评审 OpenAPI 枚举；净增 24 行，批准：用户 2026-12-02 施工清单 V1.0 P0「修复工程自治阻塞、完成 #3809 总集成」"
+  "note": "补齐 ci_test_scopes 的两条新增路径映射（label_template_generator、ai_review），净增 2 行；批准：用户 2026-12-02 施工清单 V1.0 P0「修复工程自治阻塞、完成 #3809 总集成」"
 }
