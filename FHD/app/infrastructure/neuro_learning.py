@@ -368,7 +368,8 @@ class LearningStore:
             if row["extra"].get("source") == "agent_run_sql_readback"
             and isinstance(row["extra"].get("run_id"), str)
         } - {None, ""}
-        sources, revoked = {}, set()
+        sources: dict[str, AgentRunRecord] = {}
+        revoked: set[Any] = set()
         for start in range(0, len(rows), 500):
             batch = rows[start : start + 500]
             revoked.update(

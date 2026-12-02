@@ -154,6 +154,17 @@ class TestMatchRules:
     def test_eval_detected(self) -> None:
         return _assert_shared_eval_detected_0(self, "evil.py", "eval", "result = eval(user_input)")
 
+    def test_module_eval_method_is_not_flagged(self) -> None:
+        hunks = [
+            review.DiffHunk(
+                file_path="policy_nn.py",
+                start_line=370,
+                lines=[(370, "+", "    model.eval()")],
+                raw_header="@@ -370,1 +370,1 @@",
+            )
+        ]
+        assert review.match_high_risk_rules(hunks) == []
+
     def test_exec_detected(self) -> None:
         return _assert_shared_eval_detected_0(self, "evil.py", "exec", "exec(code)")
 

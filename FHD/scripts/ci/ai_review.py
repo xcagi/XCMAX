@@ -232,7 +232,7 @@ _RULES: list[tuple[str, str, str, str, str]] = [
     (
         "eval",
         "high",
-        re.compile(r"\beval\s*\("),
+        re.compile(r"(?<![\w.])eval\s*\("),
         "禁止使用 eval()，改用 ast.literal_eval 或显式解析器。",
         "eval() 代码注入风险",
     ),

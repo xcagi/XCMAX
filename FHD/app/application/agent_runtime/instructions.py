@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 REPLANNING_STRATEGY_PROMPT = (
     "新事实使原方案无法推进时，先读回现有目标、依赖、已验证回执和剩余资源。"
@@ -49,7 +49,7 @@ def parse_decomposition_policy(value: str | dict[str, Any]) -> dict[str, Any]:
     )
     if len(encoded.encode("utf-8")) > 65536:
         raise ValueError("Decomposition policy is too large")
-    return json.loads(encoded)
+    return cast("dict[str, Any]", json.loads(encoded))
 
 
 GOAL_REVIEW_RULES = (

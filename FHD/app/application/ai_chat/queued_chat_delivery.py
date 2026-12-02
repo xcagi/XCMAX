@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_orchestrator.run_repository import AgentRunRepository
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,7 @@ def _delivery_manifest(repository: AgentRunRepository, run: AgentRun) -> tuple[d
         or model_unsettled(native)
     ):
         raise XiaoxBindingError("delivery_not_ready", "原任务尚未完成独立验收")
-    store = XiaoxBindingStore(repository)
+    store = XiaoxBindingStore(cast("SQLAlchemyAgentRunRepository", repository))
     store._validate_authority(run, native)
     rows = [{"call_id": key, **value} for key, value in _mapping(native.get("calls")).items()]
     binding = store.get(run.run_id)
@@ -267,7 +268,11 @@ def decide_delivery(
     ):
         for source in snapshots.values():
             record = db.get(AgentRunRecord, source.run_id)
-            if record is None or repository._record_to_run(record).to_dict() != source.to_dict():
+            if (
+                record is None
+                or (current := repository._record_to_run(record)) is None
+                or current.to_dict() != source.to_dict()
+            ):
                 raise XiaoxBindingError("delivery_changed", "签收时原成果已变化")
             if (
                 db.query(AgentRunRecord)

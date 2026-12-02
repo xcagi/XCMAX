@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import math
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
@@ -375,7 +375,7 @@ def pin_planning_instructions(
     if POLICY_KEY in run.metadata:
         policy = run.metadata[POLICY_KEY]
         _validate_policy(policy)
-        return policy["instructions"]
+        return cast(str, policy["instructions"])
     if (run.metadata.get("xiaox_runtime") or {}).get("thread_id"):
         raise ValueError("legacy_inflight_planning_policy_unpinned")
     body = {

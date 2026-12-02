@@ -113,7 +113,7 @@ def test_metric_failure_cannot_turn_a_committed_task_into_execution_failure(
 def test_quality_projection_failure_preserves_original_sql_completion(
     tmp_path, monkeypatch, failure
 ):
-    from app.application.agent_orchestrator.run_trace_quality import freeze_trace_rules
+    from app.application.agent_orchestrator.trace_observation import freeze_trace_rules
 
     def broken(_run):
         raise failure("private diagnostic details")
@@ -128,7 +128,7 @@ def test_quality_projection_failure_preserves_original_sql_completion(
         run.status = "completed"
         run.final_output = {"output": "original committed result"}
         monkeypatch.setattr(
-            "app.application.agent_orchestrator.run_trace_quality.grade_trace", broken
+            "app.application.agent_orchestrator.decomposition_quality.grade_trace", broken
         )
         repo.save(run)
         reopened = SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
