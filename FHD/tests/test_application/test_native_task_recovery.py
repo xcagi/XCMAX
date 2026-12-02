@@ -75,12 +75,12 @@ class _ExitingCheckpointExecutor(AgentToolExecutor):
         return result
 
 
-def _run(actor, *, status="queued", completed_write=False):
+def _run(actor, *, status="queued", completed_write=False, with_id=True):
     first = WorkflowNode(
         node_id="first",
         tool_id="business_db",
         action="read",
-        params={"entity": "customers"},
+        params={"entity": "customers", "id": 1} if with_id else {"entity": "customers"},
         risk="low",
         idempotent=True,
     )
@@ -105,7 +105,7 @@ def _run(actor, *, status="queued", completed_write=False):
                 node_id="second",
                 tool_id="business_db",
                 action="read",
-                params={"entity": "customers"},
+                params={"entity": "customers", "id": 2} if with_id else {"entity": "customers"},
                 risk="low",
                 idempotent=True,
                 depends_on=["first"],
@@ -373,7 +373,7 @@ def test_process_exit_real_startup_resumes_native_checkpoint_without_repeating_r
     )
     monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
     repository, queue = _repositories(actor)
-    run = repository.save(_run(actor))
+    run = repository.save(_run(actor, with_id=False))
     queue.enqueue(run)
     path = os.environ["DATABASE_URL"].removeprefix("sqlite:///")
     with sqlite3.connect(path) as db:
@@ -398,7 +398,8 @@ def execute(step, *, runtime_context):
         os._exit(23)
     with sqlite3.connect(sys.argv[1]) as db:
         db.execute("INSERT INTO recovery_effects VALUES (?,?)", (step.node_id, runtime_context["idempotency_key"]))
-    return {"success": True, "data": []}
+    raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+    return {"success": True, "data": [], "total": 0, "raw": raw}
 def orchestrator(repository):
     service = AgentOrchestrator(repository=repository, tool_executor=SimpleNamespace(execute=execute))
     if sys.argv[2] == "receipt":
@@ -458,7 +459,8 @@ raise SystemExit(99)
                 "INSERT INTO recovery_effects VALUES (?,?)",
                 (step.node_id, runtime_context["idempotency_key"]),
             )
-        return {"success": True, "data": []}
+        raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+        return {"success": True, "data": [], "total": 0, "raw": raw}
 
     stored = _finish_with_startup(monkeypatch, repository, queue, execute, run.run_id)
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash

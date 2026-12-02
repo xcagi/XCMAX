@@ -656,12 +656,16 @@ def test_exact_run_admission_does_not_create_a_second_task_or_save_a_losing_snap
 
 
 @pytest.mark.parametrize("scope", ["standalone", "continuation", "child"])
-def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monkeypatch, scope):
+def test_legacy_plan_admission_executes_once_across_sql_sessions(
+    tmp_path, monkeypatch, trusted_actor, scope
+):
     from app.application.agent_orchestrator import AgentOrchestrator
     from app.application.agent_orchestrator.task_context import apply_task_context
     from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.db.models.agent import AgentRunRecord, AgentTaskRecord
 
+    actor = trusted_actor(permissions=["customer.view", "business_db.read"])
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
     engine = create_engine(f"sqlite:///{tmp_path / 'plan-race.sqlite'}")
     factory = sessionmaker(bind=engine)
     setup = SQLAlchemyAgentRunRepository(session_factory=factory)
@@ -672,11 +676,11 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
         pass
     with engine.begin() as connection:
         connection.exec_driver_sql("CREATE TABLE observed_effects (run_id TEXT NOT NULL)")
-    context = {"tenant_id": "12", "session_id": "same-session"}
+    context = dict(actor.context)
     parent = None
     if scope != "standalone":
         context["task_id"] = "existing-task"
-        parent = AgentRun(user_id="owner", message="parent", status="completed")
+        parent = AgentRun(user_id=str(actor.user_id), message="parent", status="completed")
         parent.metadata["runtime_context"] = dict(context)
         apply_task_context(parent, context)
         setup.save(parent)
@@ -690,7 +694,7 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
                 node_id="query",
                 tool_id="business_db",
                 action="read",
-                params={"entity": "products"},
+                params={"entity": "customers"},
                 risk="low",
                 idempotent=True,
             )
@@ -714,7 +718,8 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
                 if connection.exec_driver_sql("SELECT count(*) FROM observed_effects").scalar() > 1:
                     second_effect.set()
             second_effect.wait(timeout=2)
-            return {"success": True, "data": []}
+            raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+            return {"success": True, "data": [], "total": 0, "raw": raw}
 
     monkeypatch.setattr(AgentOrchestrator, "_apply_plan", prepare)
 
@@ -724,7 +729,7 @@ def test_legacy_plan_admission_executes_once_across_sql_sessions(tmp_path, monke
             tool_executor=ObservedTool(),
         )
         return service.start_run_from_plan(
-            user_id="owner", message="query", plan=plan, runtime_context=context
+            user_id=str(actor.user_id), message="query", plan=plan, runtime_context=context
         )
 
     try:

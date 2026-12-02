@@ -1,5 +1,5 @@
 {
-  "lines": 2983623,
+  "lines": 2983606,
   "updated": "2026-12-02",
-  "note": "merge(main): sync #3964 ci_test_scopes.json into #3809"
+  "note": "fix PG transaction, readback, and admission test fixtures on #3809"
 }

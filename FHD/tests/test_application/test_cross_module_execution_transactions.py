@@ -660,6 +660,10 @@ def test_drive_parks_when_dispatcher_already_owns_the_queue(tmp_path, monkeypatc
             poll_seconds=30,
             max_workers=1,
         )
+        monkeypatch.setattr(
+            "app.application.neuro_learning.maybe_trigger_online_learner",
+            lambda *a, **kw: {"status": "skipped"},
+        )
         set_agent_task_dispatcher_for_tests(dispatcher)
         dispatcher.start()
         try:

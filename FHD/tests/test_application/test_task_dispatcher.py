@@ -139,7 +139,8 @@ class _ConcurrentExecutor:
         self.release.wait(timeout=3)
         with self._lock:
             self.active -= 1
-        return {"success": True, "data": []}
+        raw = {"success": True, "data": [], "total": 0, "page": 1, "per_page": 20}
+        return {"success": True, "data": [], "total": 0, "raw": raw}
 
 
 def _wait_until(predicate, *, timeout: float = 3.0) -> bool:

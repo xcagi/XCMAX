@@ -88,11 +88,7 @@ def test_model_feedback_database_failure_cannot_claim_unused_models(monkeypatch)
 
     monkeypatch.setattr(models, "get_session_factory", unavailable)
     result = llm_quota_monitor._model_feedback(
-        {
-            "providers": [
-                {"provider": "openai", "configured": True, "runtime_models": ["model"]}
-            ]
-        }
+        {"providers": [{"provider": "openai", "configured": True, "runtime_models": ["model"]}]}
     )
     assert result["ok"] is False
     assert result["models"] == []
@@ -297,9 +293,7 @@ def test_xiaomi_token_plan_validates_period_and_exact_credits():
         "period": {"start_at": "2026-11-04 00:00:00", "end_at": "2026-12-04 00:00:00"},
         "quota": {"total_credits": 1000, "used_credits": 181, "remaining_credits": 819},
     }
-    result = parse_xiaomi_token_plan_quota(
-        payload, now=datetime(2026, 11, 20, tzinfo=UTC)
-    )
+    result = parse_xiaomi_token_plan_quota(payload, now=datetime(2026, 11, 20, tzinfo=UTC))
     assert result["resources"][0]["resource"] == "general"
     assert result["remaining_percent"] == 81
     with pytest.raises(ValueError, match="period"):
@@ -379,11 +373,7 @@ async def test_environment_xiaomi_quota_uses_get_without_request_body(monkeypatc
         key, base_url="https://token-plan-cn.xiaomimimo.com/v1"
     )
     assert result["remaining_percent"] == 90
-    assert (
-        len(captured) == 1
-        and captured[0].method == "GET"
-        and captured[0].content == b""
-    )
+    assert len(captured) == 1 and captured[0].method == "GET" and captured[0].content == b""
 
 
 @pytest.fixture
@@ -440,9 +430,7 @@ def litellm_budget_gateway(monkeypatch):
             assert dict(request.url.params) == {"user_id": "litellm-proxy-budget"}
             payload = state["user"]
         else:
-            pytest.fail(
-                f"budget lookup attempted an unexpected route: {request.url.path}"
-            )
+            pytest.fail(f"budget lookup attempted an unexpected route: {request.url.path}")
         return httpx.Response(
             state["statuses"].get(request.url.path, 200),
             content=json.dumps(payload).encode(),
@@ -464,9 +452,7 @@ def litellm_budget_gateway(monkeypatch):
         "platform_base_url",
         lambda _provider: "https://other.test/v1",
     )
-    monkeypatch.setattr(
-        llm_quota_monitor, "_local_usage_by_provider", lambda *_args: {}
-    )
+    monkeypatch.setattr(llm_quota_monitor, "_local_usage_by_provider", lambda *_args: {})
     monkeypatch.setattr(
         llm_runtime_route,
         "probe_runtime_route",
@@ -484,9 +470,7 @@ async def _litellm_snapshot_and_admission():
         isolated_http=True,
         catalog={"providers": [{"provider": "litellm", "configured": True}]},
     )
-    return snapshot["providers"][0], await planning_admission(
-        "litellm", "xcmax-kimi-code"
-    )
+    return snapshot["providers"][0], await planning_admission("litellm", "xcmax-kimi-code")
 
 
 @pytest.mark.parametrize(
