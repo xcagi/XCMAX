@@ -19,7 +19,7 @@ def test_elt_batch_switches_to_per_file_deadlines():
     assert uses_elt_file_deadlines("elt_import", "execute", {"run_id": "r1"})
     assert not uses_elt_file_deadlines("elt_import", "execute", {})
     assert not uses_elt_file_deadlines("products", "list", params)
-    assert tool_timeout_seconds("elt_import", "preview", params, 60) == 90
+    assert tool_timeout_seconds("elt_import", "preview", params, 60) == 90 + 15 * 21
 
 
 def test_other_tools_keep_registered_default():

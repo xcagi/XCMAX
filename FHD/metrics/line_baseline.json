@@ -1,5 +1,5 @@
 {
-  "lines": 2983816,
+  "lines": 2983822,
   "updated": "2026-12-03",
-  "note": "合并已入库的 #3968：登记 Dockerfile.fhd-api 可信测试范围（ci_test_scopes +10）并保留双方 Unreleased 说明（变更日志 +4）；与 #3809 原树合计净增 15 行，不修改产品源码或门禁逻辑。"
+  "note": "修复 #3809 CI：ruff 格式化回执测试、去掉 MODstore 质量校验测试中重复且无 exist_ok 的 mkdir，并将交叉合同 pytest 上限从 1200s 调整为 1800s、任务超时 35 分钟，避免上次绿跑 1182s 仅剩 18s 余量时被杀掉而写不出 junit。"
 }

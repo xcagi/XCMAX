@@ -218,7 +218,6 @@ def test_quality_validator_indexes_actual_pack_files(
     config_path.write_text('{"contracts": []}', encoding="utf-8")
     pack_root = fhd_root / "mods" / "_employees" / "real-role"
     (pack_root / "backend" / "employees").mkdir(parents=True)
-    config_path.parent.mkdir(parents=True)
     config_path.write_text(
         json.dumps({"contracts": [{"employee_id": "real-role", "trigger": {"cron": "0 9 * * *"}}]}),
         encoding="utf-8",

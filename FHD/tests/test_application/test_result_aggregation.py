@@ -36,7 +36,11 @@ def _result_fixture_capability(monkeypatch):
     fixture = ToolActionSpecV2(tool_id="result_fixture", action="read", risk="low", read_only=True)
 
     def resolve(tool_id, action):
-        return fixture if (tool_id, action) == ("result_fixture", "read") else original(tool_id, action)
+        return (
+            fixture
+            if (tool_id, action) == ("result_fixture", "read")
+            else original(tool_id, action)
+        )
 
     monkeypatch.setattr(tool_spec, "get_tool_action_spec", resolve)
 
@@ -112,7 +116,7 @@ def _source(
                         "action": step.action,
                         "params": step.params,
                     }
-                ]
+                ],
             },
         },
     )
