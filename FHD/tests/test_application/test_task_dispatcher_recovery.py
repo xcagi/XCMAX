@@ -165,8 +165,16 @@ def _assert_time_ledger_dialect(setup, request):
 
 
 def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
     from tests.test_application.test_xiaox_tools import _invoke
 
+    if not setup.store.get(setup.run.run_id).run.metadata.get("runtime_goal_inventory_task"):
+        setup.store.update(
+            setup.run.run_id,
+            lambda parent, _metadata: freeze_inventory(
+                parent, [{"source": parent.message, "kind": "read"}]
+            ),
+        )
     with monkeypatch.context() as pending:
         pending.setattr(
             setup.bridge.orchestrator, "execute_dispatched_run", setup.store.repository.get
@@ -191,7 +199,7 @@ def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
 def _start_original_timed_attempt(repository, queue, child, *, owner, lease_seconds=6.0):
     import copy
 
-    from app.application.agent_orchestrator.budget import start_child_time, time_budget_write
+    from app.application.agent_runtime.verification_budget import start_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
@@ -381,7 +389,7 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
 ):
     import copy
 
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import (
         finish_child_time,
         runtime_time_remaining,
         start_child_time,
@@ -483,7 +491,7 @@ def test_unrelated_live_worker_cannot_supply_child_time_authority(
 ):
     import copy
 
-    from app.application.agent_orchestrator.budget import start_child_time, time_budget_write
+    from app.application.agent_runtime.verification_budget import start_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
@@ -520,7 +528,7 @@ def test_unrelated_live_worker_cannot_supply_child_time_authority(
 def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):
-    from app.application.agent_orchestrator.budget import finish_child_time, time_budget_write
+    from app.application.agent_runtime.verification_budget import finish_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -589,7 +597,7 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
     import copy
     import json
 
-    from app.application.agent_orchestrator.budget import (
+    from app.application.agent_runtime.verification_budget import (
         record_runtime_time,
         runtime_time_remaining,
     )

@@ -31,7 +31,7 @@ from app.infrastructure.tenant_scope import tenant_scope
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import original_goal_runtime_config
+from tests.fixtures.xiaox_goal_review import freeze_inventory, original_goal_runtime_config
 
 
 @pytest.fixture
@@ -111,8 +111,13 @@ def workbook_runtime(trusted_actor, monkeypatch, tmp_path, request):
     attachments = resolve_attachment_inputs(
         {**actor.context, "attachment_upload_ids": [upload["upload_id"]]}
     )
+    repository.save(parent)
+    # Saving normalizes host task identity; freeze the goal from the persisted
+    # original request and settle the pre-execution obligation inventory.
+    parent = repository.get(parent.run_id)
     contract = build_goal_contract(parent, attachments=attachments)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(parent, [{"source": parent.message, "kind": "write"}])
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")

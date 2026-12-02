@@ -425,14 +425,12 @@ class XiaoxBindingStore:
         from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
         from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
-        try:
-            check_subtask_execution(run, self.repository.get)
-        except SubtaskContractError as exc:
-            raise XiaoxBindingError(exc.code, str(exc)) from exc
         root_parent = str((run.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
         if root_parent and self.repository.get(root_parent) is None:
             # 历史未冻结合同的读取可降级放行，但新绑定的父任务必须仍存在。
-            raise SubtaskContractError("subtask_parent_unavailable", "原父任务不存在")
+            raise XiaoxBindingError("owner_changed", "原父任务不存在")
+        # Original ancestor controls decide first, so callers keep observing the
+        # precise cancelled/paused reason before any subtask-contract verdict.
         original = run
         seen = set()
         for _ in range(16):
@@ -442,7 +440,7 @@ class XiaoxBindingStore:
             self._validate_run_control(run)
             parent_id = str((run.metadata.get("runtime_context") or {}).get("parent_run_id") or "")
             if not parent_id:
-                return
+                break
             parent = self.repository.get(parent_id)
             if (
                 parent is None
@@ -454,7 +452,12 @@ class XiaoxBindingStore:
             ):
                 raise XiaoxBindingError("owner_changed", "原父任务已丢失或归属发生变化")
             run = parent
-        raise XiaoxBindingError("owner_changed", "任务父子关联层级超限")
+        else:
+            raise XiaoxBindingError("owner_changed", "任务父子关联层级超限")
+        try:
+            check_subtask_execution(original, self.repository.get)
+        except SubtaskContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
 
     def _validate_run_control(self, run: AgentRun) -> None:
         if (
