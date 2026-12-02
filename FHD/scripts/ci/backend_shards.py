@@ -149,7 +149,7 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
         root.parent,
     )
     scope = read_scope(repo_root)
-    if scope is not None:
+    if scope is not None and root.resolve() == (repo_root / "FHD").resolve():
         from scripts.ci.trusted_backend_controls import execution_selection
 
         selected, required, controls = execution_selection(scope)

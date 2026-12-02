@@ -1,5 +1,5 @@
 {
   "lines": 2983334,
   "updated": "2026-12-02",
-  "note": "修复 CI 阻断项（route_golden_essential、MODstore repo_root、Windows frozen seed、browser_snapshot surface_verified 与 policy_nn.train(False)），净增 44 行"
+  "note": "修复 modstore-backend-test 作用域判定与 employee_run.py 状态/维度回执，净增 3 行"
 }
