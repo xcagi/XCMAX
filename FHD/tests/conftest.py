@@ -544,8 +544,7 @@ def local_tools(monkeypatch):
 
 
 _EMPLOYEE_LIST_QUERY_NODE = (
-    "test_tools_workflow_registered_branch_cov2.py::"
-    "TestEmployeeRouter::test_list_query"
+    "test_tools_workflow_registered_branch_cov2.py::TestEmployeeRouter::test_list_query"
 )
 
 
@@ -567,7 +566,7 @@ def _directory_employee(pack_id: str, label: str) -> dict:
 
 @pytest.fixture(autouse=True)
 def _isolate_employee_list_directory(request, monkeypatch):
-    """Keep the employee-list branch test independent of installed packs and process caches."""
+    """Isolate the employee-list branch test from installed packs and caches."""
     if not request.node.nodeid.endswith(_EMPLOYEE_LIST_QUERY_NODE):
         yield
         return
