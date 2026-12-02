@@ -1372,9 +1372,9 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "188e362613012a5883b5a6dab8763c64ae1fc3a8",
+      "head_blob": "a3028d852b33e61759b49297e0190dbbed5a3dc0",
       "before_lines": 741,
-      "after_lines": 938,
+      "after_lines": 965,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",

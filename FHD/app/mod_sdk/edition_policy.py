@@ -228,7 +228,9 @@ def _seed_bundled_employee_packs(bundle: Path, root: Path) -> list[dict[str, str
                 manifest = json.load(handle)
         except (OSError, json.JSONDecodeError):
             manifest = {}
-        if is_control_plane_employee(pack_id, manifest if isinstance(manifest, dict) else {}):
+        if pack_id != "user-customer-service-officer" and is_control_plane_employee(
+            pack_id, manifest if isinstance(manifest, dict) else {}
+        ):
             results.append(
                 {
                     "mod_id": result_id,
