@@ -1,5 +1,5 @@
 {
-  "lines": 2982606,
-  "updated": "2026-12-01",
-  "note": "PR #3809 恢复 test_learning_sql_recovery.py complete_native_source 辅助函数（+26 行），由用户授权全量集成合入"
+  "lines": 2983242,
+  "updated": "2026-12-02",
+  "note": "PR #3809 抽取 #3849 decomposition_quality.py（+758 行）修复 run_trace_quality 缺失引用，由用户授权全量集成合入"
 }
