@@ -1395,9 +1395,9 @@
     },
     "FHD/app/application/agent_orchestrator/verification_recovery.py": {
       "base_blob": "466c9b630150bd704e688a50b5f463a6f90dd2f1",
-      "head_blob": "c050717616fe53975b52f243a2f009982ed68be5",
+      "head_blob": "0405b30681ed142a10223328cc2108821a4c09b6",
       "before_lines": 701,
-      "after_lines": 913,
+      "after_lines": 918,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": "FHD/app/application/agent_orchestrator/verification_recovery.py",
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
