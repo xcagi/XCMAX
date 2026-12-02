@@ -1,5 +1,5 @@
 {
-  "lines": 2983521,
+  "lines": 2983523,
   "updated": "2026-12-02",
-  "note": "对齐 main 收敛后的 xiaox HTTP fixture（恢复 receipt_task、dynamic_chat_runtime 的 goal inventory/receipt 能力）并补独立读回断言，净增 390 行测试脚手架；用户指令『执行吧』批准"
+  "note": "ruff format 与 source-growth 审查记录对齐当前 binding blob，净增 2 行；用户指令『执行吧』批准"
 }

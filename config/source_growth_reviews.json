@@ -640,12 +640,12 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "a43e89b70659a4734079204f9b9962d98919bca5",
-      "head_blob": "530bec9402da1c0e414e4b908e8ba3a253f519e6",
+      "head_blob": "c19637560583d4acffd56b6dc0bc563dbab79747",
       "before_lines": 857,
-      "after_lines": 860,
-      "reason": "原可信创建冻结总预算；时间观察先校验原控制身份、再结算并完整检查预算，避免inactive查询写回以及未知占额阻止合法原事实结算。无变化查询仍经原CAS和完整读集。",
+      "after_lines": 863,
+      "reason": "原可信创建冻结总预算；时间观察先校验原控制身份、再结算并完整检查预算，避免 inactive 查询写回以及未知占额阻止合法原事实结算。本次仅恢复祖先取消/暂停的原始错误优先级，并把缺失父任务统一为 owner_changed。",
       "boundary": "沿原XiaoxBindingStore、原SQL仓储与现有generation/goal/control门禁；不引入新身份源或token范围，不提高40KB结构阈值。",
-      "validation": "原inactive完整快照断言保留，新增no-op及真实父/child进展SQL回归；原legacy前态从首次冻结构造，不删除新账。AST/Ruff和精确blob独立审查通过，旧829失败已定位，新head正式验收待执行。",
+      "validation": "保留原 inactive 完整快照断言；新增祖先 cancel/pause 回调撤销与缺失父任务的回归断言；Ruff、ruff format 与本地 xiaox binding/recovery 120 项通过。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },

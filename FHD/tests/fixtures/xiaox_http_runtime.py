@@ -712,6 +712,8 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         "app.application.agent_runtime.gateway.runtime_settings", lambda: state.settings
     )
     return state
+
+
 @pytest.fixture
 def receipt_task(runtime_entry, local_tools, monkeypatch, request):
     from sqlalchemy import func, select
