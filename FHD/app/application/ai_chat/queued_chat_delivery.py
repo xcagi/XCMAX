@@ -52,7 +52,9 @@ def _delivery_manifest(repository: AgentRunRepository, run: AgentRun) -> tuple[d
         or model_unsettled(native)
     ):
         raise XiaoxBindingError("delivery_not_ready", "原任务尚未完成独立验收")
-    store = XiaoxBindingStore(repository)
+    from typing import cast
+
+    store = XiaoxBindingStore(cast(Any, repository))
     store._validate_authority(run, native)
     rows = [{"call_id": key, **value} for key, value in _mapping(native.get("calls")).items()]
     binding = store.get(run.run_id)
@@ -267,7 +269,8 @@ def decide_delivery(
     ):
         for source in snapshots.values():
             record = db.get(AgentRunRecord, source.run_id)
-            if record is None or repository._record_to_run(record).to_dict() != source.to_dict():
+            reloaded = repository._record_to_run(record) if record is not None else None
+            if record is None or reloaded is None or reloaded.to_dict() != source.to_dict():
                 raise XiaoxBindingError("delivery_changed", "签收时原成果已变化")
             if (
                 db.query(AgentRunRecord)

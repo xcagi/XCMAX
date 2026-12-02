@@ -266,7 +266,7 @@ def _settled_model_call(run: Any, request_id: str, row: dict) -> dict:
         )
     ):
         raise ValueError("original verifier model or settlement differs from its gateway record")
-    return call.to_dict()
+    return dict(call.to_dict())
 
 
 def _model_source(
@@ -674,7 +674,7 @@ def preserve_local_outcomes(run: Any, previous: Any, *, cas: bool) -> None:
     if events != {incoming[key].get("event_id") for key in additions}:
         raise ValueError("local observations require their original append events")
     for key in additions:
-        decision = next(
+        decision: dict[str, Any] = next(
             (
                 row
                 for row in run.metadata.get("replanning_decisions") or []

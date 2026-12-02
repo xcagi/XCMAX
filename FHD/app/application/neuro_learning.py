@@ -220,12 +220,7 @@ def revoke_learning_evidence(
 
 
 def revalidate_learning_sample(row: dict[str, Any], *, store: LearningStore) -> bool:
-    """Re-read native rewards before using a persisted training/evaluation window.
-
-    A consumer checkpoint is not an attestation. Retain the original SQL event
-    and payload identity, then rebuild the inventory from its original model
-    ledger and recompute independent result verification without any execution.
-    """
+    """Re-read native SQL rewards and recompute independent verification without execution."""
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.application.agent_orchestrator.trace_observation import grade_trace
     from app.application.agent_runtime.goal_admission import require_goal_inventory

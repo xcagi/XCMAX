@@ -375,7 +375,7 @@ def pin_planning_instructions(
     if POLICY_KEY in run.metadata:
         policy = run.metadata[POLICY_KEY]
         _validate_policy(policy)
-        return policy["instructions"]
+        return str(policy["instructions"])
     if (run.metadata.get("xiaox_runtime") or {}).get("thread_id"):
         raise ValueError("legacy_inflight_planning_policy_unpinned")
     body = {

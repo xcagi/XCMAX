@@ -9165,7 +9165,7 @@ requires-dist = [
     { name = "opentelemetry-api", marker = "extra == 'server-api'", specifier = ">=1.45.2" },
     { name = "opentelemetry-exporter-otlp", marker = "extra == 'server-api'", specifier = ">=1.45.1" },
     { name = "opentelemetry-sdk", marker = "extra == 'server-api'", specifier = ">=1.45.2" },
-    { name = "ortools", marker = "extra == 'server-api'", specifier = "==9.15.6755" },
+    { name = "ortools", marker = "extra == 'server-api'", specifier = ">=9.11.4210" },
     { name = "pandas", marker = "extra == 'server-api'", specifier = ">=2.0.0" },
     { name = "passlib", extras = ["bcrypt"], marker = "extra == 'server-api'", specifier = ">=1.7.4" },
     { name = "pdfplumber", marker = "extra == 'server-api'", specifier = ">=0.11.0" },

@@ -49,7 +49,7 @@ def parse_decomposition_policy(value: str | dict[str, Any]) -> dict[str, Any]:
     )
     if len(encoded.encode("utf-8")) > 65536:
         raise ValueError("Decomposition policy is too large")
-    return json.loads(encoded)
+    return dict(json.loads(encoded))
 
 
 GOAL_REVIEW_RULES = (
