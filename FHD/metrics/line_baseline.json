@@ -1,5 +1,5 @@
 {
-  "lines": 2983611,
+  "lines": 2983610,
   "updated": "2026-12-02",
-  "note": "set XCAGI_PRODUCT_SKU=enterprise for owned business readback tests and fix freeze_inventory in test_xiaox_plan_migrations"
+  "note": "棘轮下调"
 }

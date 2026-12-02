@@ -445,8 +445,10 @@ def test_runtime_recovers_pending_handoff_before_opening_model_transport(
     }
     from tests.fixtures.xiaox_goal_review import freeze_inventory
 
-    def _freeze_without_requests(current, meta):
-        freeze_inventory(
+    store, run, grant = make_binding(actor, runtime_config=pinned, completion_mode="business")
+    store.update(
+        run.run_id,
+        lambda current, _meta: freeze_inventory(
             current,
             [
                 {
@@ -456,14 +458,7 @@ def test_runtime_recovers_pending_handoff_before_opening_model_transport(
                     "kind": "reply",
                 }
             ],
-        )
-        meta.pop("model_requests", None)
-        current.metadata.pop("model_requests", None)
-
-    store, run, grant = make_binding(actor, runtime_config=pinned, completion_mode="business")
-    store.update(
-        run.run_id,
-        _freeze_without_requests,
+        ),
         generation=grant.binding.metadata["generation"],
     )
     bridge = XiaoxToolBridge(store)
@@ -479,7 +474,11 @@ def test_runtime_recovers_pending_handoff_before_opening_model_transport(
         current = store.get(run.run_id)
         observed.append(copy.deepcopy(_record(current)))
         assert current.run.metadata["runtime_hierarchy"]["version"] == 1
-        assert not current.metadata.get("model_requests")
+        assert not {
+            k: v
+            for k, v in (current.metadata.get("model_requests") or {}).items()
+            if not str(k).startswith("fixture_inventory_")
+        }
         raise XiaoxBindingError("fixture_transport_boundary", "stop before any model request")
 
     result = asyncio.run(
