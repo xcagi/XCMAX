@@ -1,12 +1,7 @@
 {
   "base_sha": "c937299bf74ce4db028efc0b2da09d206ae1f280",
   "surfaces": {
-    "desktop": {
-      "shell-empty-1440.png": {
-        "baseline": "06bd323a117a34b6ecb1ea7d66f837c3c281ada4252f2ed18fc84b2dde8482a8",
-        "candidate": "5498070cb585ce2567a552405927d3d361b87a6a6bbc2e89b32dae41c26ca76d"
-      }
-    },
+    "desktop": {},
     "market": {},
     "flutter": {}
   }
