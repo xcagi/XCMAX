@@ -1,5 +1,5 @@
 {
-  "lines": 2898977,
-  "updated": "2026-12-02",
-  "note": "test(employee): isolate trusted directory fixture from installed packs and process caches"
+  "lines": 2898988,
+  "updated": "2026-12-03",
+  "note": "CI：登记生产镜像 Dockerfile.fhd-api 的精确可信测试范围并补充 Unreleased 说明，净增 11 行；不修改产品源码或门禁逻辑。"
 }
