@@ -1,5 +1,5 @@
 {
-  "lines": 2898935,
+  "lines": 2898977,
   "updated": "2026-12-02",
-  "note": "chore(ci): map check_openapi_compat.py in ci_test_scopes.json"
+  "note": "test(employee): isolate trusted directory fixture from installed packs and process caches"
 }
