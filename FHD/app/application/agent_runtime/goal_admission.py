@@ -1002,6 +1002,37 @@ def validate_review_segment(
         raise ValueError("Final segment omitted original global instructions")
 
 
+def attribute_segment_review(
+    review: dict[str, Any], contract: dict[str, Any], answers: Any = ()
+) -> dict[str, Any]:
+    """Re-key segment item judgments to the frozen pre-execution obligations.
+
+    Segment prompts identify goals by list item id, while completion is checked
+    against the obligations frozen before execution. A judgment maps only when
+    its source, kind and source id exactly match one frozen obligation; global
+    constraint goals and unknown identities are left for normal validation.
+    """
+    from app.domain.task_lifecycle.goal_review_models import review_obligations
+
+    try:
+        obligations = review_obligations(contract, answers)
+    except ValueError:
+        return review
+    known = {row["goal_id"] for row in obligations}
+    identities = {
+        (row["source_id"], row["source"], row["kind"]): row["goal_id"] for row in obligations
+    }
+    goals = []
+    for goal in review.get("goals") or []:
+        current = goal.get("goal_id")
+        if current in known or str(current).startswith("global:"):
+            goals.append(goal)
+            continue
+        identity = identities.get((goal.get("source_id"), goal.get("source"), goal.get("kind")))
+        goals.append({**goal, "goal_id": identity} if identity else goal)
+    return {**review, "goals": goals}
+
+
 def merge_review_segments(reviews: list[dict[str, Any]]) -> dict[str, Any]:
     """Union every judgment; negative findings cannot be overwritten by a later part."""
     plans = {review.get("plan_content") for review in reviews}
