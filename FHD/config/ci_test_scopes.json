@@ -67,7 +67,8 @@
         "FHD/tests/fixtures/xiaox_model_gateway.py",
         "FHD/app/application/chat_stream_replay.py",
         "FHD/app/domain/shared_services/conversation_service.py",
-        "FHD/app/application/local_duty_graph_health.py"
+        "FHD/app/application/local_duty_graph_health.py",
+        "FHD/tests/test_routes/route_golden_essential.json"
       ],
       "backend": [
         "FHD/tests/test_application/test_aiopen_service.py",
@@ -108,7 +109,6 @@
         "FHD/tests/test_domain/test_agent*.py",
         "FHD/tests/test_domain/test_failure*.py",
         "FHD/tests/test_routes/test_*agent*.py",
-        "FHD/tests/test_routes/route_golden_essential.json",
         "FHD/tests/test_routes/test_xiaox*.py",
         "FHD/tests/test_routes/test_admin_employee*.py",
         "FHD/tests/test_routes/test_trial_session_authorization.py",
