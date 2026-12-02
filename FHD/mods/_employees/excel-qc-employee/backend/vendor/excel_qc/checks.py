@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import hashlib
 import json
 import re
@@ -6,24 +7,24 @@ from datetime import date, datetime
 from itertools import chain
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
 from openpyxl.cell.cell import get_time_format
 from openpyxl.styles.numbers import is_date_format
-from openpyxl.utils.cell import column_index_from_string, range_boundaries
+from openpyxl.utils.cell import column_index_from_string, coordinate_to_tuple, range_boundaries
+
 from app.mod_sdk.workbook_controls import WORKBOOK_STRUCTURAL_PHASES
+
 from .chart_integrity import _chart_title_text as _chart_title_text
 from .chart_integrity import _check_native_chart, check_inserted_charts
 from .conditional_formats import check_inserted_conditionals
 from .geometry_preservation import check_preserved_geometry, check_printer_settings
-from .insertion_integrity import check_inserted_rows
+from .insertion_integrity import _check_validations, check_inserted_rows
 from .plan_coordinates import affected_reserved_names as _affected_reserved_names
-from .plan_coordinates import declared_ranges as _declared_ranges
 from .plan_coordinates import declared_validation_name as _declared_validation_name
 from .plan_coordinates import defined_names as _defined_names
-from .plan_coordinates import final_writes as _final_writes
 from .plan_coordinates import insertions as _insertions
 from .plan_coordinates import iter_writes as _iter_writes
 from .plan_coordinates import moved_row as _moved_row
-from .plan_coordinates import original_row as _original_row
 from .plan_coordinates import plan_phases as _plan_phases
 from .plan_coordinates import range_bounds as _range_bounds
 from .plan_coordinates import reference_sheet as _reference_sheet
@@ -34,7 +35,8 @@ from .plan_coordinates import unsafe_named_control_order as _unsafe_named_contro
 from .preservation import StyleProjection, check_preserved_cells, declared_merges
 from .styles import _check_cell_styles
 from .styles import style_signature as _style_signature
-from .table_integrity import _check_native_table
+from .table_integrity import _check_native_table, check_inserted_tables
+from .three_dimensional import check_three_dimensional_references
 
 _MAX_SAMPLES = 8
 _NUM_TOL = 1e-06
@@ -277,6 +279,7 @@ def _check_structural(wb, plan, template_wb, planned_targets, cleared, f) -> int
 
     checked = 0
     insertions: list[tuple[str, int, int]] = []
+    final_geometry: set[tuple[str, str, int]] = set()
     for index, ph in enumerate(_plan_phases(plan)):
         kind = str(ph.get("phase"))
         if kind not in WORKBOOK_STRUCTURAL_PHASES:
@@ -821,7 +824,7 @@ def _check_structure(wb, rules: Optional[Dict[str, Any]]) -> _Finding:
                     actual=actual,
                 )
     f.stats = {
-        "keyed_blocks": sum((1 for b in blocks if str(b.get("key") or "").strip())),
+        "keyed_blocks": sum(1 for b in blocks if str(b.get("key") or "").strip()),
         "drift": drift,
     }
     return f
@@ -841,9 +844,9 @@ _BLAME = {
 def merge_semantic_section(report: Dict[str, Any], semantic: Dict[str, Any]) -> Dict[str, Any]:
     report["sections"]["semantic"] = semantic
     statuses = {name: s.get("status") for name, s in report["sections"].items()}
-    if any((s == "fail" for s in statuses.values())):
+    if any(s == "fail" for s in statuses.values()):
         report["verdict"] = "FAIL"
-    elif any((s == "warn" for s in statuses.values())):
+    elif any(s == "warn" for s in statuses.values()):
         report["verdict"] = "WARN"
     else:
         report["verdict"] = "PASS"
@@ -932,9 +935,9 @@ def run_qc(
         if template_wb is not None:
             template_wb.close()
     statuses = {name: s.status for name, s in sections.items()}
-    if any((s == "fail" for s in statuses.values())):
+    if any(s == "fail" for s in statuses.values()):
         verdict = "FAIL"
-    elif any((s == "warn" for s in statuses.values())):
+    elif any(s == "warn" for s in statuses.values()):
         verdict = "WARN"
     else:
         verdict = "PASS"

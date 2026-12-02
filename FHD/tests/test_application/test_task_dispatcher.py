@@ -42,7 +42,7 @@ def _queued_run(actor, task_id: str, *, idempotent: bool = True) -> AgentRun:
             node_id="query",
             tool_id="business_db",
             action="read",
-            params={"entity": "customers", "id": 1},
+            params={"entity": "customers"},
             risk="low" if idempotent else "high",
             idempotent=idempotent,
         )
@@ -56,7 +56,7 @@ def _queued_run(actor, task_id: str, *, idempotent: bool = True) -> AgentRun:
                     node_id="query",
                     tool_id="business_db",
                     action="read",
-                    params={"entity": "customers", "id": 1},
+                    params={"entity": "customers"},
                     risk="low",
                     idempotent=True,
                 )

@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-
 from modstore_server import employee_duty_filesystem_inputs as filesystem_inputs
 from modstore_server import employee_duty_input_resolver as resolver
 from modstore_server.employee_duty_cron_runtime import (
@@ -14,7 +13,7 @@ from modstore_server.employee_duty_cron_runtime import (
     execute_employee_cron_duty,
 )
 
-NOW = datetime(2026, 8, 1, 9, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 8, 1, 9, 0, tzinfo=UTC)
 
 
 def _rows_for(statement: str, _parameters=None) -> list[dict]:
@@ -84,14 +83,18 @@ def test_knowledge_input_is_real_but_pseudonymous(receipts: Path) -> None:
     assert result is not None
     fact = result["input_data"]["facts"][0]
     assert fact["verified"] is True
-    assert fact["source"].startswith("database://knowledge_documents/knowledge-document-")
+    assert fact["source"].startswith(
+        "database://knowledge_documents/knowledge-document-"
+    )
     assert "private-doc-id" not in json.dumps(result, ensure_ascii=False)
     assert result["receipt"]["row_count"] == 1
     assert json.loads(receipts.read_text().splitlines()[-1])["status"] == "data"
 
 
 def test_authoritative_empty_delivery_is_audited_as_no_data(receipts: Path) -> None:
-    result = resolver.resolve_employee_duty_input("ecosystem-delivery-reporter", now=NOW)
+    result = resolver.resolve_employee_duty_input(
+        "ecosystem-delivery-reporter", now=NOW
+    )
 
     assert result is not None
     assert result["input_data"]["deliveries"] == []
@@ -126,7 +129,9 @@ def test_delivery_status_comes_from_receipt_evidence_not_a_default(
         ],
     )
 
-    result = resolver.resolve_employee_duty_input("ecosystem-delivery-reporter", now=NOW)
+    result = resolver.resolve_employee_duty_input(
+        "ecosystem-delivery-reporter", now=NOW
+    )
 
     assert result is not None
     deliveries = result["input_data"]["deliveries"]
@@ -137,7 +142,9 @@ def test_delivery_status_comes_from_receipt_evidence_not_a_default(
 
 
 def test_revenue_share_uses_recorded_author_ledger(receipts: Path) -> None:
-    result = resolver.resolve_employee_duty_input("ecosystem-revenue-share-reconciler", now=NOW)
+    result = resolver.resolve_employee_duty_input(
+        "ecosystem-revenue-share-reconciler", now=NOW
+    )
 
     assert result is not None
     entry = result["input_data"]["entries"][0]
@@ -149,7 +156,9 @@ def test_revenue_share_uses_recorded_author_ledger(receipts: Path) -> None:
 
 
 def test_enterprise_adoption_uses_activity_without_pii(receipts: Path) -> None:
-    result = resolver.resolve_employee_duty_input("enterprise-adoption-officer", now=NOW)
+    result = resolver.resolve_employee_duty_input(
+        "enterprise-adoption-officer", now=NOW
+    )
 
     assert result is not None
     tenant = result["input_data"]["tenants"][0]
@@ -192,7 +201,9 @@ def test_interview_input_uses_reviewed_role_contract(
         ),
     )
 
-    result = resolver.resolve_employee_duty_input("employee-interview-assistant", now=NOW)
+    result = resolver.resolve_employee_duty_input(
+        "employee-interview-assistant", now=NOW
+    )
 
     assert result is not None
     assert result["input_data"]["target_employee_id"] == "real-role"
@@ -231,7 +242,7 @@ def test_quality_validator_indexes_actual_pack_files(
     )
     monkeypatch.setattr(
         "modstore_server.duty_workforce_contracts.resolve_work_contracts_path",
-        lambda: config_path,
+        lambda *_args, **_kwargs: config_path,
     )
 
     result = resolver.resolve_employee_duty_input("quality-validator", now=NOW)
@@ -286,7 +297,9 @@ def test_architecture_input_extracts_real_python_dependency_graph(
     (package_root / "services").mkdir(parents=True)
     resolver_file = package_root / "employee_duty_filesystem_inputs.py"
     resolver_file.write_text("", encoding="utf-8")
-    (package_root / "services" / "orders.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package_root / "services" / "orders.py").write_text(
+        "VALUE = 1\n", encoding="utf-8"
+    )
     (package_root / "api" / "orders.py").write_text(
         "from modstore_server.services import orders\n", encoding="utf-8"
     )
@@ -345,7 +358,9 @@ def test_investor_portal_input_uses_public_scorecard_only(
     )
     monkeypatch.setenv("XCMAX_PUBLIC_SITE_STATE_DIR", str(tmp_path))
 
-    result = resolver.resolve_employee_duty_input("ecosystem-investor-portal-officer", now=NOW)
+    result = resolver.resolve_employee_duty_input(
+        "ecosystem-investor-portal-officer", now=NOW
+    )
 
     assert result is not None
     assert result["input_data"]["milestones"] == [
@@ -501,7 +516,9 @@ def test_cron_execution_injects_resolved_input_and_returns_receipt(
         )
         return {"ok": True, "status": "no_data"}
 
-    monkeypatch.setattr("modstore_server.employee_executor.execute_employee_task", fake_execute)
+    monkeypatch.setattr(
+        "modstore_server.employee_executor.execute_employee_task", fake_execute
+    )
 
     result = execute_employee_cron_duty(
         employee_id="payment-billing-reconciler",

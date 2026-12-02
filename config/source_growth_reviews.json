@@ -640,9 +640,9 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "a43e89b70659a4734079204f9b9962d98919bca5",
-      "head_blob": "e32c53dafdc1f31f872c0bdc895f3ea107b088dc",
+      "head_blob": "530bec9402da1c0e414e4b908e8ba3a253f519e6",
       "before_lines": 857,
-      "after_lines": 861,
+      "after_lines": 860,
       "reason": "原可信创建冻结总预算；时间观察先校验原控制身份、再结算并完整检查预算，避免inactive查询写回以及未知占额阻止合法原事实结算。无变化查询仍经原CAS和完整读集。",
       "boundary": "沿原XiaoxBindingStore、原SQL仓储与现有generation/goal/control门禁；不引入新身份源或token范围，不提高40KB结构阈值。",
       "validation": "原inactive完整快照断言保留，新增no-op及真实父/child进展SQL回归；原legacy前态从首次冻结构造，不删除新账。AST/Ruff和精确blob独立审查通过，旧829失败已定位，新head正式验收待执行。",

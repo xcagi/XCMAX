@@ -570,7 +570,7 @@ def execute_employee_task_local(
                 "context": "workbook_write",
                 "input_schema": WORKBOOK_WRITE_INPUT,
             }
-        reader, input_data = None, None
+        reader = None
     scoped_workbook = (
         context.get("source") == "xiaox_runtime"
         and employee_id in (WORKBOOK_READER, WORKBOOK_WRITER)

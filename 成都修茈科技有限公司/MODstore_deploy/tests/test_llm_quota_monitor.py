@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from modstore_server import llm_quota_monitor
 from modstore_server.infrastructure import http_clients
 
@@ -13,13 +12,12 @@ def test_model_feedback_reads_sql_observations_without_byok_or_semantic_claims(
 ):
     from datetime import UTC, datetime, timedelta
 
+    from modstore_server import models
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from modstore_server import models
-
     engine = create_engine(f"sqlite:///{tmp_path / 'feedback.db'}")
-    models.LlmCallLog.__table__.create(engine)
+    models.Base.metadata.create_all(engine)
     factory = sessionmaker(engine)
     monkeypatch.setattr(models, "get_session_factory", lambda: factory)
     with factory() as session:
@@ -82,16 +80,19 @@ def test_model_feedback_reads_sql_observations_without_byok_or_semantic_claims(
 
 
 def test_model_feedback_database_failure_cannot_claim_unused_models(monkeypatch):
-    from sqlalchemy.exc import OperationalError
-
     from modstore_server import models
+    from sqlalchemy.exc import OperationalError
 
     def unavailable():
         raise OperationalError("select", {}, Exception("private database error"))
 
     monkeypatch.setattr(models, "get_session_factory", unavailable)
     result = llm_quota_monitor._model_feedback(
-        {"providers": [{"provider": "openai", "configured": True, "runtime_models": ["model"]}]}
+        {
+            "providers": [
+                {"provider": "openai", "configured": True, "runtime_models": ["model"]}
+            ]
+        }
     )
     assert result["ok"] is False
     assert result["models"] == []
@@ -296,7 +297,9 @@ def test_xiaomi_token_plan_validates_period_and_exact_credits():
         "period": {"start_at": "2026-11-04 00:00:00", "end_at": "2026-12-04 00:00:00"},
         "quota": {"total_credits": 1000, "used_credits": 181, "remaining_credits": 819},
     }
-    result = parse_xiaomi_token_plan_quota(payload, now=datetime(2026, 11, 20, tzinfo=UTC))
+    result = parse_xiaomi_token_plan_quota(
+        payload, now=datetime(2026, 11, 20, tzinfo=UTC)
+    )
     assert result["resources"][0]["resource"] == "general"
     assert result["remaining_percent"] == 81
     with pytest.raises(ValueError, match="period"):
@@ -304,7 +307,11 @@ def test_xiaomi_token_plan_validates_period_and_exact_credits():
     payload["quota"]["remaining_credits"] = 999
     with pytest.raises(ValueError, match="inconsistent"):
         parse_xiaomi_token_plan_quota(payload, now=datetime(2026, 11, 20, tzinfo=UTC))
-    payload["quota"] = {"total_credits": True, "used_credits": 0, "remaining_credits": 1}
+    payload["quota"] = {
+        "total_credits": True,
+        "used_credits": 0,
+        "remaining_credits": 1,
+    }
     with pytest.raises(ValueError, match="inconsistent"):
         parse_xiaomi_token_plan_quota(payload, now=datetime(2026, 11, 20, tzinfo=UTC))
 
@@ -328,7 +335,6 @@ async def test_xiaomi_quota_does_not_send_key_to_custom_platform_url(monkeypatch
 @pytest.mark.asyncio
 async def test_environment_xiaomi_quota_uses_get_without_request_body(monkeypatch):
     import httpx
-
     from modstore_server import platform_model_transport
     from modstore_server.platform_model_config import PlatformApiKey
 
@@ -341,8 +347,15 @@ async def test_environment_xiaomi_quota_uses_get_without_request_body(monkeypatc
             200,
             json={
                 "object": "token_plan",
-                "period": {"start_at": "2000-01-01 00:00:00", "end_at": "2100-01-01 00:00:00"},
-                "quota": {"total_credits": 1000, "used_credits": 100, "remaining_credits": 900},
+                "period": {
+                    "start_at": "2000-01-01 00:00:00",
+                    "end_at": "2100-01-01 00:00:00",
+                },
+                "quota": {
+                    "total_credits": 1000,
+                    "used_credits": 100,
+                    "remaining_credits": 900,
+                },
             },
         )
 
@@ -366,7 +379,11 @@ async def test_environment_xiaomi_quota_uses_get_without_request_body(monkeypatc
         key, base_url="https://token-plan-cn.xiaomimimo.com/v1"
     )
     assert result["remaining_percent"] == 90
-    assert len(captured) == 1 and captured[0].method == "GET" and captured[0].content == b""
+    assert (
+        len(captured) == 1
+        and captured[0].method == "GET"
+        and captured[0].content == b""
+    )
 
 
 @pytest.fixture
@@ -375,7 +392,6 @@ def litellm_budget_gateway(monkeypatch):
     from datetime import UTC, datetime, timedelta
 
     import httpx
-
     from modstore_server import llm_runtime_route, platform_model_transport
     from modstore_server.platform_model_config import PlatformApiKey
 
@@ -424,11 +440,16 @@ def litellm_budget_gateway(monkeypatch):
             assert dict(request.url.params) == {"user_id": "litellm-proxy-budget"}
             payload = state["user"]
         else:
-            pytest.fail(f"budget lookup attempted an unexpected route: {request.url.path}")
+            pytest.fail(
+                f"budget lookup attempted an unexpected route: {request.url.path}"
+            )
         return httpx.Response(
             state["statuses"].get(request.url.path, 200),
             content=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Location": "https://other.test/"},
+            headers={
+                "Content-Type": "application/json",
+                "Location": "https://other.test/",
+            },
         )
 
     monkeypatch.setattr(
@@ -439,9 +460,13 @@ def litellm_budget_gateway(monkeypatch):
     monkeypatch.setattr(llm_quota_monitor, "platform_api_key", lambda _provider: key)
     # A rotation cannot pair the captured credential with a second endpoint read.
     monkeypatch.setattr(
-        llm_quota_monitor, "platform_base_url", lambda _provider: "https://other.test/v1"
+        llm_quota_monitor,
+        "platform_base_url",
+        lambda _provider: "https://other.test/v1",
     )
-    monkeypatch.setattr(llm_quota_monitor, "_local_usage_by_provider", lambda *_args: {})
+    monkeypatch.setattr(
+        llm_quota_monitor, "_local_usage_by_provider", lambda *_args: {}
+    )
     monkeypatch.setattr(
         llm_runtime_route,
         "probe_runtime_route",
@@ -459,7 +484,9 @@ async def _litellm_snapshot_and_admission():
         isolated_http=True,
         catalog={"providers": [{"provider": "litellm", "configured": True}]},
     )
-    return snapshot["providers"][0], await planning_admission("litellm", "xcmax-kimi-code")
+    return snapshot["providers"][0], await planning_admission(
+        "litellm", "xcmax-kimi-code"
+    )
 
 
 @pytest.mark.parametrize(
@@ -497,7 +524,9 @@ async def test_litellm_current_window_budget_controls_real_planning_admission(
     assert str(gateway["key"]) not in json.dumps([row, admission])
 
 
-async def test_litellm_budget_percentage_uses_exact_decimal_floor(litellm_budget_gateway):
+async def test_litellm_budget_percentage_uses_exact_decimal_floor(
+    litellm_budget_gateway,
+):
     gateway = litellm_budget_gateway
     gateway["global"]["max_budget"] = 0.3
     gateway["user"]["user_info"].update(max_budget=0.3, spend=0.24)

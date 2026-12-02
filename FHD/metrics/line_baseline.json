@@ -1,5 +1,5 @@
 {
-  "lines": 2983372,
+  "lines": 2983622,
   "updated": "2026-12-02",
-  "note": "修复 auto_sync_scheduler SQLAlchemyError 捕获与 recovery/dispatcher 测试权限及参数，净增 26 行"
+  "note": "fix(ci): resolve mypy, excel_qc, neuro_bus, recovery, and contract test blockers on #3809"
 }

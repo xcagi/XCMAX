@@ -108,19 +108,78 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     requests = []
     observed_parents = []
 
+    stream_count = 0
+    verify_count = 0
+
     @upstream.post("/v1/responses")
     async def respond(request: Request):
+        nonlocal stream_count, verify_count
         assert request.headers["authorization"] == "Bearer synthetic-upstream-key"
         body = await request.json()
         requests.append(body)
-        index = len(requests)
         if not body.get("stream"):
-            assert index in {4, 7} and body["tools"] == []
+            assert body["tools"] == []
             prompt = json.loads(body["input"][1]["content"])
+            if prompt.get("task") == "extract_original_goal_obligations":
+                content = {
+                    "obligations": [
+                        {
+                            "goal_id": keyword,
+                            "source_id": "request",
+                            "source": source,
+                            "kind": "read",
+                        }
+                        for keyword, source in (
+                            ("first", "先查询 first 产品"),
+                            ("second", "再查询 second 产品"),
+                        )
+                    ],
+                    "unresolved": [],
+                }
+                return JSONResponse(
+                    {
+                        "id": f"resp-goal-fixture-{len(requests)}",
+                        "object": "response",
+                        "created_at": 1,
+                        "model": body["model"],
+                        "status": "completed",
+                        "output": [
+                            _message(len(requests), json.dumps(content, ensure_ascii=False))
+                        ],
+                        "usage": {"input_tokens": 128, "output_tokens": 32, "total_tokens": 160},
+                    }
+                )
+            if prompt.get("task") == "review_original_goal_obligations":
+                content = {
+                    "obligations": [
+                        {
+                            "goal_id": item["goal_id"],
+                            "verdict": "supported",
+                            "reason": "Declared test input",
+                        }
+                        for item in prompt["candidate_obligations"]
+                    ],
+                    "omissions": [],
+                    "unresolved": [],
+                }
+                return JSONResponse(
+                    {
+                        "id": f"resp-goal-fixture-{len(requests)}",
+                        "object": "response",
+                        "created_at": 1,
+                        "model": body["model"],
+                        "status": "completed",
+                        "output": [
+                            _message(len(requests), json.dumps(content, ensure_ascii=False))
+                        ],
+                        "usage": {"input_tokens": 128, "output_tokens": 32, "total_tokens": 160},
+                    }
+                )
+            verify_count += 1
             assert prompt["task"] == "verify_runtime_goal"
             assert prompt["original_request"]["text"] == task
             by_keyword = {row["params"]["keyword"]: row for row in prompt["evidence"]}
-            assert set(by_keyword) == ({"first"} if index == 4 else {"first", "second"})
+            assert set(by_keyword) == ({"first"} if verify_count == 1 else {"first", "second"})
             goals = []
             for keyword, source in (
                 ("first", "先查询 first 产品"),
@@ -142,20 +201,24 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
                 "goals": goals,
                 "violations": [],
                 "uncovered_sources": [],
-                "feedback": "还缺少 second 产品查询" if index == 4 else "两个原始查询均有实际回执",
+                "feedback": "还缺少 second 产品查询"
+                if verify_count == 1
+                else "两个原始查询均有实际回执",
             }
             return JSONResponse(
                 {
-                    "id": f"resp-goal-fixture-{index}",
+                    "id": f"resp-goal-fixture-{len(requests)}",
                     "object": "response",
                     "created_at": 1,
                     "model": body["model"],
                     "status": "completed",
-                    "output": [_message(index, json.dumps(content, ensure_ascii=False))],
+                    "output": [_message(len(requests), json.dumps(content, ensure_ascii=False))],
                     "usage": {"input_tokens": 128, "output_tokens": 32, "total_tokens": 160},
                 }
             )
         assert body.get("stream") is True
+        stream_count += 1
+        index = stream_count
         if index == 1:
             parents = repository.list_recent()
             assert len(parents) == 1 and dispatched == []

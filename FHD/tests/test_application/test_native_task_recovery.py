@@ -80,7 +80,7 @@ def _run(actor, *, status="queued", completed_write=False):
         node_id="first",
         tool_id="business_db",
         action="read",
-        params={"entity": "customers", "id": 1},
+        params={"entity": "customers"},
         risk="low",
         idempotent=True,
     )
@@ -105,7 +105,7 @@ def _run(actor, *, status="queued", completed_write=False):
                 node_id="second",
                 tool_id="business_db",
                 action="read",
-                params={"entity": "customers", "id": 2},
+                params={"entity": "customers"},
                 risk="low",
                 idempotent=True,
                 depends_on=["first"],
@@ -368,7 +368,10 @@ def test_process_exit_real_startup_resumes_native_checkpoint_without_repeating_r
     desktop,
     crash_at,
 ):
-    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
+    actor = trusted_actor(
+        role="admin", permissions=["customer.view", "product.view", "business_db.read"]
+    )
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
     repository, queue = _repositories(actor)
     run = repository.save(_run(actor))
     queue.enqueue(run)
@@ -381,11 +384,13 @@ import os, sqlite3, sys, time
 from types import SimpleNamespace
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+import app.application.customer_app_service as _customer_app_service
 from app.application.agent_orchestrator import AgentOrchestrator, SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator import task_dispatcher
 from app.application.agent_orchestrator.run_repository import set_agent_run_repository_for_tests
 from app.application.agent_orchestrator.task_execution_sql_repository import SQLAlchemyTaskExecutionRepository
 factory = sessionmaker(bind=create_engine(os.environ["DATABASE_URL"]))
+_customer_app_service.get_customers_session = factory
 repo = SQLAlchemyAgentRunRepository(session_factory=factory)
 queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
 def execute(step, *, runtime_context):
@@ -453,7 +458,7 @@ raise SystemExit(99)
                 "INSERT INTO recovery_effects VALUES (?,?)",
                 (step.node_id, runtime_context["idempotency_key"]),
             )
-        return {"success": True, "data": [{"id": 2}]}
+        return {"success": True, "data": []}
 
     stored = _finish_with_startup(monkeypatch, repository, queue, execute, run.run_id)
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash

@@ -159,15 +159,46 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
 
     monkeypatch.setattr(model_gateway, "_prepare_body", prepare)
 
+    stream_count = 0
+
     @upstream.post("/v1/responses")
     async def respond(request: Request):
+        nonlocal stream_count
         body = await request.json()
         requests.append(body)
-        index = len(requests)
         if not body.get("stream"):
             from tests.test_application.test_xiaox_goal_verifier import response
 
             payload = json.loads(body["input"][1]["content"])
+            if payload.get("task") == "extract_original_goal_obligations":
+                return response(
+                    {
+                        "obligations": [
+                            {
+                                "goal_id": "reply",
+                                "source_id": "request",
+                                "source": payload["original_request"]["text"],
+                                "kind": "reply",
+                            }
+                        ],
+                        "unresolved": [],
+                    }
+                )
+            if payload.get("task") == "review_original_goal_obligations":
+                return response(
+                    {
+                        "obligations": [
+                            {
+                                "goal_id": item["goal_id"],
+                                "verdict": "supported",
+                                "reason": "Declared test input",
+                            }
+                            for item in payload["candidate_obligations"]
+                        ],
+                        "omissions": [],
+                        "unresolved": [],
+                    }
+                )
             assert payload["task"] == "verify_runtime_goal" and body["tools"] == []
             goals = [
                 {
@@ -195,6 +226,8 @@ def test_real_pinned_cli_private_gateway_clarification_resume_and_billing(
             return response(
                 {"goals": goals, "violations": [], "uncovered_sources": [], "feedback": ""}
             )
+        stream_count += 1
+        index = stream_count
         if index == 1:
             item = {
                 "type": "function_call",

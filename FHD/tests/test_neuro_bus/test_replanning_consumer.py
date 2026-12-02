@@ -24,7 +24,7 @@ from tests.test_neuro_bus.test_replanning_experience import (
 @pytest.fixture
 def approved_models(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
-    if not hasattr(torch, "Tensor"):
+    if not hasattr(torch, "Tensor") or policy_nn.torch is None or policy_nn.nn is None:
         pytest.skip("real PyTorch is required")
     monkeypatch.setenv("XCAGI_ROUTING_POLICIES_DIR", str(tmp_path))
     monkeypatch.delenv("XCAGI_ROUTING_POLICY_VERSION", raising=False)

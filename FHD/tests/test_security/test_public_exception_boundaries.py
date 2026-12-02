@@ -273,6 +273,19 @@ def _bind_runtime_test_receipt(row, name):
         {key: row.get(key) for key in ("tool_id", "action", "params")}
     )
     row["receipt"].update(run_id=row["child_run_id"], task_id=row["child_task_id"])
+    if row["receipt"].get("verified") is True and "verification" not in row["receipt"]:
+        row["receipt"]["verification"] = {
+            "status": "verified",
+            "accepted": True,
+            "checks": [
+                {
+                    "check_id": "business_readback",
+                    "status": "passed",
+                    "source": "business_readback",
+                    "evidence": {"business_fact_verified": True},
+                }
+            ],
+        }
     return row
 
 

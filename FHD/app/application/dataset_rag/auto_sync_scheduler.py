@@ -66,7 +66,10 @@ def run_due_source_sync_once(
                 stopped=stopped,
             )
         return get_dataset_rag_app_service().refresh_all_due_sources(max_age_hours=hours)
-    except (*RECOVERABLE_ERRORS, SQLAlchemyError) as exc:
+    except RECOVERABLE_ERRORS as exc:
+        logger.warning("知识库来源定时同步失败: %s", type(exc).__name__)
+        return {"success": False, "error": type(exc).__name__}
+    except SQLAlchemyError as exc:
         logger.warning("知识库来源定时同步失败: %s", type(exc).__name__)
         return {"success": False, "error": type(exc).__name__}
     finally:

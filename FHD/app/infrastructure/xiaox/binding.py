@@ -213,12 +213,11 @@ class XiaoxBindingStore:
             with time_budget_write(run_id):
                 if guard is None:
                     mutation(current, metadata)
-                    if skip_unchanged and current.to_dict() == previous.to_dict():
-                        # Re-observing identical receipts must not create a new SQL
-                        # version. The full mutation still validates and settles facts.
-                        return self.get(run_id)
                     accepted = self.repository.save_if_unchanged(
-                        current, previous, allow_safe_retry=retry_failed
+                        current,
+                        previous,
+                        allow_safe_retry=retry_failed,
+                        skip_unchanged=skip_unchanged,
                     )
                 else:
                     from app.application.aiopen.service import api_key_execution_publication_scope

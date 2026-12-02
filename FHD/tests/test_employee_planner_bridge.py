@@ -11,12 +11,13 @@ import pytest
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
-def test_employee_list_matches_the_declared_tool_result(employee_mods_root):
+def test_employee_list_matches_the_declared_tool_result(employee_mods_root, trusted_actor):
     from app.application.agent_orchestrator.tool_spec import validate_tool_result
     from app.domain.shared_services.tools_workflow_workspace import _registered_router_employee
 
     _write_csv_read_pack(employee_mods_root)
-    result = _registered_router_employee("list", {}, {}, "normal", "有哪些员工")
+    actor = trusted_actor(role="admin", tenant_id=None, tier="admin")
+    result = _registered_router_employee("list", {}, actor.context, "normal", "有哪些员工")
     assert validate_tool_result("employee", "list", result).ok
     assert any(item["employee_id"] == "csv-full-read-employee" for item in result["data"])
 

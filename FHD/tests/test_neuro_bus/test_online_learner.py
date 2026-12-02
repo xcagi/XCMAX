@@ -28,6 +28,7 @@ def test_record_decision_adds_to_window():
         action=0,
         sla_hit=True,
         success=True,
+        propensity=0.5,
     )
     stats = learner.get_stats()
     assert stats["window_size"] == initial_count + 1
@@ -38,13 +39,13 @@ def test_should_update_threshold():
     learner = OnlineLearner(update_threshold=3)
     assert learner.should_update() is False
 
-    learner.record_decision([0.1] * 16, action=0, sla_hit=True, success=True)
+    learner.record_decision([0.1] * 16, action=0, sla_hit=True, success=True, propensity=0.5)
     assert learner.should_update() is False
 
-    learner.record_decision([0.2] * 16, action=1, sla_hit=False, success=True)
+    learner.record_decision([0.2] * 16, action=1, sla_hit=False, success=True, propensity=0.5)
     assert learner.should_update() is False
 
-    learner.record_decision([0.3] * 16, action=2, sla_hit=True, success=False)
+    learner.record_decision([0.3] * 16, action=2, sla_hit=True, success=False, propensity=0.5)
     assert learner.should_update() is True
 
 
@@ -57,6 +58,7 @@ def test_reward_calculation():
         action=0,
         sla_hit=True,
         success=True,
+        propensity=0.5,
     )
     sample = list(learner._window)[-1]
     assert sample[2] == 1.0  # reward
@@ -67,6 +69,7 @@ def test_reward_calculation():
         action=1,
         sla_hit=True,
         success=False,
+        propensity=0.5,
     )
     sample = list(learner._window)[-1]
     assert sample[2] == 0.1
@@ -77,6 +80,7 @@ def test_reward_calculation():
         action=2,
         sla_hit=False,
         success=True,
+        propensity=0.5,
     )
     sample = list(learner._window)[-1]
     assert sample[2] == 0.9
@@ -87,6 +91,7 @@ def test_reward_calculation():
         action=0,
         sla_hit=False,
         success=False,
+        propensity=0.5,
     )
     sample = list(learner._window)[-1]
     assert sample[2] == 0.0
@@ -101,6 +106,7 @@ def test_window_sliding():
             action=i % 3,
             sla_hit=True,
             success=True,
+            propensity=0.5,
         )
     stats = learner.get_stats()
     assert stats["window_size"] == 3
@@ -120,9 +126,15 @@ def test_get_stats():
         update_threshold=50,
     )
     # 添加 3 条样本
-    learner.record_decision([0.1] * 16, action=0, sla_hit=True, success=True)  # reward=1.0
-    learner.record_decision([0.2] * 16, action=1, sla_hit=False, success=True)  # reward=0.9
-    learner.record_decision([0.3] * 16, action=2, sla_hit=True, success=False)  # reward=0.1
+    learner.record_decision(
+        [0.1] * 16, action=0, sla_hit=True, success=True, propensity=0.5
+    )  # reward=1.0
+    learner.record_decision(
+        [0.2] * 16, action=1, sla_hit=False, success=True, propensity=0.5
+    )  # reward=0.9
+    learner.record_decision(
+        [0.3] * 16, action=2, sla_hit=True, success=False, propensity=0.5
+    )  # reward=0.1
 
     stats = learner.get_stats()
     assert stats["window_size"] == 3
@@ -255,7 +267,7 @@ def test_candidate_training_never_mutates_live_singleton_on_failure(policy_files
     )
     monkeypatch.setattr(online_learner, "nn", object())
     learner = OnlineLearner()
-    learner.record_decision([0.1] * 16, action=2, reward=0.4)
+    learner.record_decision([0.1] * 16, action=2, reward=0.4, success=True, propensity=0.5)
     assert learner.update_policy(scope="b" * 64, version="c" * 64) is None
     assert active.training is False
     assert json.loads(policy_files.read_text())["active_version"] == "4"
@@ -314,6 +326,9 @@ def test_explicitly_accepted_manifest_and_authorized_override_still_load(
     policy_files, monkeypatch, override
 ):
     class Model:
+        def __init__(self, **_kwargs):
+            pass
+
         def load_state_dict(self, state):
             assert state == {"weights": "fixture"}
 
