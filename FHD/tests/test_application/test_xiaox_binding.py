@@ -590,8 +590,10 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
 
 def _binding_with_observed_time(actor, *, legacy=False):
     """Use the original host callbacks; these records contain no business verdict."""
-    from app.application.agent_runtime.verification_budget import record_runtime_time
-    from app.application.agent_runtime.verification_budget import initialize_verification_budget
+    from app.application.agent_runtime.verification_budget import (
+        initialize_verification_budget,
+        record_runtime_time,
+    )
 
     store, run, grant = make_binding(
         actor, runtime_config={} if legacy else {"max_active_seconds": 40.0}
@@ -678,7 +680,10 @@ def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
 def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
     trusted_actor, damage
 ):
-    from app.application.agent_runtime.verification_budget import fold_runtime_time, runtime_time_remaining
+    from app.application.agent_runtime.verification_budget import (
+        fold_runtime_time,
+        runtime_time_remaining,
+    )
 
     store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
     original = store.repository.get(run.run_id)
@@ -726,7 +731,10 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
 
 
 def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_runtime.verification_budget import prepare_child_time, time_budget_write
+    from app.application.agent_runtime.verification_budget import (
+        prepare_child_time,
+        time_budget_write,
+    )
     from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
     from tests.test_application.test_task_dispatcher import _admit_deferred_timed_child
     from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge

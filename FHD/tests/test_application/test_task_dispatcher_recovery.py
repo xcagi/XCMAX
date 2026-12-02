@@ -199,10 +199,13 @@ def _admit_deferred_timed_child(setup, monkeypatch, *, call_id="deferred-read"):
 def _start_original_timed_attempt(repository, queue, child, *, owner, lease_seconds=6.0):
     import copy
 
-    from app.application.agent_runtime.verification_budget import start_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from app.application.agent_runtime.verification_budget import (
+        start_child_time,
+        time_budget_write,
+    )
 
     queue.enqueue(child, requested_by=child.user_id)
     claim = queue.claim(owner, lease_seconds=lease_seconds, run_id=child.run_id)
@@ -389,12 +392,6 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
 ):
     import copy
 
-    from app.application.agent_runtime.verification_budget import (
-        finish_child_time,
-        runtime_time_remaining,
-        start_child_time,
-        time_budget_write,
-    )
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.task_execution_sql_repository import (
@@ -403,6 +400,12 @@ def test_restart_retains_measured_child_time_and_reserves_unconfirmed_lease_tail
     from app.application.agent_orchestrator.worker_repository import (
         ClaimedRunRepository,
         WorkerLeaseLost,
+    )
+    from app.application.agent_runtime.verification_budget import (
+        finish_child_time,
+        runtime_time_remaining,
+        start_child_time,
+        time_budget_write,
     )
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from tests.test_application.test_xiaox_plan_revisions import (
@@ -491,10 +494,13 @@ def test_unrelated_live_worker_cannot_supply_child_time_authority(
 ):
     import copy
 
-    from app.application.agent_runtime.verification_budget import start_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_runtime.verification_budget import (
+        start_child_time,
+        time_budget_write,
     )
     from app.infrastructure.xiaox.binding import XiaoxBindingError
     from tests.test_application.test_xiaox_plan_revisions import (
@@ -528,7 +534,6 @@ def test_unrelated_live_worker_cannot_supply_child_time_authority(
 def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read(
     trusted_actor, monkeypatch, tmp_path, admission_sessions, request
 ):
-    from app.application.agent_runtime.verification_budget import finish_child_time, time_budget_write
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.run_models import utc_now_iso
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -536,6 +541,10 @@ def test_parent_time_fold_retries_a_child_finish_between_snapshot_and_queue_read
         SQLAlchemyTaskExecutionRepository,
     )
     from app.application.agent_orchestrator.worker_repository import ClaimedRunRepository
+    from app.application.agent_runtime.verification_budget import (
+        finish_child_time,
+        time_budget_write,
+    )
     from tests.test_application.test_xiaox_plan_revisions import (
         _controlled_runtime_clock,
         _time_budget_bridge,
@@ -597,13 +606,13 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
     import copy
     import json
 
-    from app.application.agent_runtime.verification_budget import (
-        record_runtime_time,
-        runtime_time_remaining,
-    )
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
+    )
+    from app.application.agent_runtime.verification_budget import (
+        record_runtime_time,
+        runtime_time_remaining,
     )
     from app.db.models.agent import AgentRunRecord
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
