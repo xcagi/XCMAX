@@ -1276,9 +1276,9 @@
     "FHD/app/application/agent_orchestrator/result_verification.py": {
       "base_file": "FHD/app/application/agent_orchestrator/result_verification.py",
       "base_blob": "e4a2b325cc63c3ab413e1c6b05028e34190624ce",
-      "head_blob": "df042ace9e8efd4118503b6303fe52a1264428eb",
+      "head_blob": "b9b79bfdfe4f0ed046b97882af9988f5d9f94d18",
       "before_lines": 730,
-      "after_lines": 896,
+      "after_lines": 898,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",

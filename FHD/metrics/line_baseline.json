@@ -1,5 +1,5 @@
 {
-  "lines": 2983770,
+  "lines": 2983762,
   "updated": "2026-12-02",
-  "note": "恢复集成分段核验与冻结义务清单的缺失映射：goal_admission 新增 31 行 attribute_segment_review，goal_verifier 改 5 行（净 +4），goal_review_models 允许 global 段目标 2 行，分段测试夹具对齐 8 行（净 +6）；合计 +43/-3，净增 40 行。runtime-convergence #3809 CI 修复，维护者评审后接受"
+  "note": "叠在分段核验映射提交之上：按最新官方视觉对比只保留桌面 shell-empty-1440 审批并撤掉本次未再现的市场 1440 审批，同时把 result_verification.py 增长指纹对齐到 898 行；相对分段映射基线净删除 8 行，棘轮下调。"
 }
