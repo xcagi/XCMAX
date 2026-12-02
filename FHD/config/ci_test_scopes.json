@@ -108,6 +108,7 @@
         "FHD/tests/test_domain/test_agent*.py",
         "FHD/tests/test_domain/test_failure*.py",
         "FHD/tests/test_routes/test_*agent*.py",
+        "FHD/tests/test_routes/route_golden_essential.json",
         "FHD/tests/test_routes/test_xiaox*.py",
         "FHD/tests/test_routes/test_admin_employee*.py",
         "FHD/tests/test_routes/test_trial_session_authorization.py",
