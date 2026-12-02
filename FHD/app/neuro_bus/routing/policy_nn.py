@@ -367,7 +367,7 @@ def _load_model(payload: bytes, spec: dict[str, Any]) -> RoutingMLP:
         raise ValueError("routing policy artifact cannot be loaded") from exc
     if not policy_is_finite(model):
         raise ValueError("routing policy artifact contains non-finite parameters")
-    model.eval()
+    model.train(False)
     return model
 
 

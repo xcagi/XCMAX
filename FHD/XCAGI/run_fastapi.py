@@ -288,13 +288,26 @@ def _verify_frozen_critical_runtime() -> None:
             data_root = Path(os.environ["XCAGI_DATA_DIR"])
             configure_desktop_environment(data_root)
             print("[frozen-runtime-probe] desktop seed setup complete", file=sys.stderr, flush=True)
+            import json
+
+            from app.mod_sdk.product_plane import is_control_plane_employee
+
             bundled_root = Path(sys._MEIPASS) / "mods" / "_employees"  # type: ignore[attr-defined]
             installed_root = data_root / "mods" / "_employees"
-            bundled = {
-                path.name
-                for path in bundled_root.iterdir()
-                if path.is_dir() and (path / "manifest.json").is_file()
-            }
+            bundled = set()
+            for path in bundled_root.iterdir():
+                manifest_file = path / "manifest.json"
+                if not path.is_dir() or not manifest_file.is_file():
+                    continue
+                try:
+                    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    manifest = {}
+                if is_control_plane_employee(
+                    path.name, manifest if isinstance(manifest, dict) else {}
+                ):
+                    continue
+                bundled.add(path.name)
             installed = {
                 path.name
                 for path in installed_root.iterdir()

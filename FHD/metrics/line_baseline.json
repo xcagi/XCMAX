@@ -1,5 +1,5 @@
 {
-  "lines": 2983290,
+  "lines": 2983334,
   "updated": "2026-12-02",
-  "note": "PR #3809 修复 decomposition_quality KeyError（+29 行），由用户授权全量集成合入"
+  "note": "修复 CI 阻断项（route_golden_essential、MODstore repo_root、Windows frozen seed、browser_snapshot surface_verified 与 policy_nn.train(False)），净增 44 行"
 }

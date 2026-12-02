@@ -577,21 +577,48 @@ def read_call_receipt(
     if status == "completed" and not verified:
         status = "failed"
     business_verified = verified and verification_supports_business_completion(verification)
-    # The original page action has a narrower acceptance contract than a business
-    # transaction. Its stored report qualifies only after the fresh readback above.
+    from app.domain.autonomy.browser_policy import BROWSER_OBSERVATIONS
+
+    def _step_surface_verified(step: Any, record: Any) -> bool:
+        if record is None:
+            return False
+        if step.action in BROWSER_OBSERVATIONS:
+            report = record.metadata.get("verification")
+            checks = report.get("checks") if isinstance(report, dict) else None
+            check = checks[0] if isinstance(checks, list) and len(checks) == 1 else None
+            evidence = check.get("evidence") if isinstance(check, dict) else None
+            session_id = (
+                record.output.get("session_id") if isinstance(record.output, dict) else None
+            )
+            return bool(
+                isinstance(report, dict)
+                and report.get("protocol") == "xcagi.result-verification.v1"
+                and report.get("status") == "verified"
+                and report.get("accepted") is True
+                and report.get("code") == "result_verified"
+                and isinstance(check, dict)
+                and check.get("check_id") == "browser_session"
+                and check.get("source") == "browser_session"
+                and check.get("status") == "passed"
+                and isinstance(evidence, dict)
+                and evidence.get("verification_scope") == "visible_page_observation"
+                and evidence.get("current_state_verified") is True
+                and evidence.get("business_effect_verified") is False
+                and isinstance(session_id, str)
+                and bool(session_id)
+                and evidence.get("session_id") == session_id
+            )
+        return verification_supports_surface_completion(
+            record.metadata.get("verification"),
+            record.metadata.get("verification_contract"),
+            record.output,
+        )
+
     surface_verified = bool(
         verified
         and child.metadata.get("subtask_contract")
         and not business_verified
-        and all(
-            record is not None
-            and verification_supports_surface_completion(
-                record.metadata.get("verification"),
-                record.metadata.get("verification_contract"),
-                record.output,
-            )
-            for record in (latest.get(step.step_id) for step in completed_steps)
-        )
+        and all(_step_surface_verified(step, latest.get(step.step_id)) for step in completed_steps)
     )
     action_verified = business_verified or surface_verified
     target_step = completed_steps[-1] if completed_steps else None

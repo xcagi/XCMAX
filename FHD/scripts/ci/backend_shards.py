@@ -144,7 +144,11 @@ def source_inventory(root: Path) -> tuple[dict, dict[str, str]]:
     configuration["conftests"] = dict(sorted(conftests.items()))
     from scripts.ci.pr_test_scope import fingerprint, read_scope
 
-    scope = read_scope(root.parent)
+    repo_root = next(
+        (candidate for candidate in (root, *root.parents) if (candidate / ".git").exists()),
+        root.parent,
+    )
+    scope = read_scope(repo_root)
     if scope is not None:
         from scripts.ci.trusted_backend_controls import execution_selection
 
