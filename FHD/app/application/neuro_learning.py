@@ -377,7 +377,9 @@ def _independent_run_outcome(run) -> dict[str, Any]:
         and _failed_execution_receipt(run, run.steps[0], run.tool_calls[0]) is not None
     )
     decomposition = (
-        quality["decomposition_quality"] if quality is not None else grade_decomposition(run)
+        quality["decomposition_quality"]
+        if (quality is not None and "decomposition_quality" in quality)
+        else grade_decomposition(run)
     )
     evidence = {
         "status": run.status,

@@ -76,9 +76,11 @@ def _request_identity(run: Any) -> str:
 
 from app.application.agent_orchestrator.trace_observation import (
     _dict,
+    _goal_result,
     _plan_valid,
     _request_identity,
     grade_trace,
+    inspect_observation,
 )
 
 
@@ -672,7 +674,16 @@ def _grade_decomposition(
 
 
 def grade_decomposition(run: Any) -> dict:
-    return dict(grade_trace(run)["decomposition_quality"])
+    trace = grade_trace(run)
+    if "decomposition_quality" in trace:
+        return dict(trace["decomposition_quality"])
+    from app.application.agent_orchestrator.result_verification import summarize_verification
+
+    rows = [call.to_dict() for call in run.tool_calls]
+    goal = _goal_result(run, rows)
+    verification = summarize_verification(run)
+    observation = inspect_observation(run)
+    return _grade_decomposition(run, rows, goal, verification, observation, trace["metrics"])
 
 
 def observe_trace_quality(run: Any) -> dict:
@@ -683,7 +694,23 @@ def observe_trace_quality(run: Any) -> dict:
     action retryable or roll back its original SQL receipt.
     """
     try:
-        return grade_trace(run)
+        trace = grade_trace(run)
+        if "decomposition_quality" not in trace:
+            from app.application.agent_orchestrator.result_verification import (
+                summarize_verification,
+            )
+
+            rows = [call.to_dict() for call in run.tool_calls]
+            goal = _goal_result(run, rows)
+            verification = summarize_verification(run)
+            observation = inspect_observation(run)
+            trace = {
+                **trace,
+                "decomposition_quality": _grade_decomposition(
+                    run, rows, goal, verification, observation, trace["metrics"]
+                ),
+            }
+        return trace
     except BOUNDARY_ERRORS as exc:
         error_type = type(exc).__name__
         try:
