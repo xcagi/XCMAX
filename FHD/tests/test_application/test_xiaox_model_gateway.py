@@ -29,6 +29,7 @@ from app.infrastructure.xiaox.model_gateway import (
 )
 from app.infrastructure.xiaox.policy import ModelRoute
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import qualify_gateway_route, use_model_transport
 
 
 class Store:
@@ -121,10 +122,7 @@ def gateway(tmp_path, monkeypatch):
     app.state.xiaox_binding_store = store
     app.state.xiaox_model_route = route
     app.state.xiaox_run_id = store.run.run_id
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        **kwargs,
-    )
+    use_model_transport(app, handler)
     app.include_router(router)
     with TestClient(app) as client:
         yield client, store, calls, response, app
@@ -227,10 +225,7 @@ def test_redirect_never_follows_or_leaks_gateway_token(gateway):
         seen.append(str(request.url))
         return httpx.Response(302, headers={"location": "https://api.openai.com/v1/responses"})
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(redirect),
-        **kwargs,
-    )
+    use_model_transport(app, redirect)
     assert post(client).status_code == 502
     assert seen == ["http://127.0.0.1:9876/v1/responses"]
     assert store.binding.metadata["model_reconciliation_required"]
@@ -279,9 +274,7 @@ def test_rate_limited_model_retries_respect_budget_disconnect_and_billing(
             return httpx.Response(429, headers={"Retry-After": header} if header else None)
         return httpx.Response(200, json=response)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), **kwargs
-    )
+    use_model_transport(app, handler)
     result = post(client)
     assert result.status_code == status
     # Exercise the shared Tenacity policy: bounded jitter may vary, while the
@@ -463,10 +456,7 @@ def test_gateway_error_is_reported_to_existing_circuit_breaker(gateway, monkeypa
             raise
 
     monkeypatch.setattr("app.infrastructure.llm.model_admission.model_call_slot", slot)
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(503)),
-        **kwargs,
-    )
+    use_model_transport(app, lambda request: httpx.Response(503))
     assert post(client).status_code == 502
     assert failures == [503]
 
@@ -534,10 +524,11 @@ def test_concurrent_usage_replays_refund_local_wallet_only_once(gateway):
     assert ledger.get_model_wallet("71")["balance_units"] == 98
 
 
-def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway):
+def test_pinned_cli_helpers_are_not_advertised_to_the_model(gateway, tmp_path):
     import json
 
-    client, _, calls, _, _ = gateway
+    client, _, calls, _, app = gateway
+    qualify_gateway_route(app, app.state.xiaox_model_route, tmp_path)
     bridge = {
         "type": "namespace",
         "name": "mcp__xcmax",
@@ -598,7 +589,7 @@ def test_pinned_cli_trace_metadata_is_not_forwarded_as_a_provider_option(gateway
     assert b"host-only" not in calls[0].content
 
 
-def test_mimo_structured_output_uses_supported_object_format(gateway):
+def test_mimo_structured_output_uses_supported_object_format(gateway, tmp_path):
     client, store, calls, response, app = gateway
     route = replace(
         app.state.xiaox_model_route,
@@ -609,7 +600,21 @@ def test_mimo_structured_output_uses_supported_object_format(gateway):
     app.state.xiaox_model_route = route
     store.binding.metadata["runtime_config"] = route.runtime_identity()
     response["model"] = route.response_model
-    schema = {"type": "object", "required": ["action"], "additionalProperties": False}
+    schema = {
+        "type": "object",
+        "properties": {"action": {"type": "string"}},
+        "required": ["action"],
+        "additionalProperties": False,
+    }
+    output = {
+        "type": "message",
+        "id": "schema-message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": '{"action":"read"}', "annotations": []}],
+    }
+    response["output"] = [output]
+    qualify_gateway_route(app, route, tmp_path, schema=schema, output=output)
     result = post(
         client,
         model=route.model,
@@ -664,10 +669,7 @@ def test_litellm_controls_and_native_single_attempt_proof(gateway, stream, proof
             )
         return httpx.Response(200, headers=headers, json=response)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        **kwargs,
-    )
+    use_model_transport(app, handler)
     received = post(client, stream=stream)
     assert len(calls) == 1
     row = next(iter(store.binding.metadata["model_requests"].values()))
@@ -725,10 +727,7 @@ def test_stream_tool_frames_wait_for_final_model_and_usage_proof(gateway, first_
             content="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
         )
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        **kwargs,
-    )
+    use_model_transport(app, handler)
     received = post(client, stream=True)
     assert received.status_code == 200 and "requires reconciliation" in received.text
     assert "must-not-escape" not in received.text
@@ -790,9 +789,7 @@ def test_unsuccessful_terminal_settles_known_usage_and_never_releases_tools(
             content="".join("data: " + json.dumps(frame) + "\n\n" for frame in frames),
         )
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), **kwargs
-    )
+    use_model_transport(app, handler)
     received = post(client, stream=stream)
     assert received.status_code == (200 if stream or has_usage and not terminal_has_tool else 502)
     assert "failed-turn-proposal" not in received.text
@@ -889,9 +886,7 @@ def test_stream_failure_after_first_frame_records_internal_boundary(gateway, bad
         content = "".join(f"data: {json.dumps(event)}\n\n" for event in (created, bad_event))
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=content)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(broken_stream), **kwargs
-    )
+    use_model_transport(app, broken_stream)
     received = post(client, stream=True)
     assert received.status_code == 200
     assert '"type": "response.created"' in received.text

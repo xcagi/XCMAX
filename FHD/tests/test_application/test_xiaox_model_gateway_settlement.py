@@ -26,12 +26,9 @@ from app.infrastructure.xiaox.model_gateway import (
 )
 from app.infrastructure.xiaox.policy import ModelRoute
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.test_application.test_xiaox_model_gateway import (
-    gateway as gateway,
-)
-from tests.test_application.test_xiaox_model_gateway import (
-    post,
-)
+from tests.fixtures.xiaox_http_runtime import qualify_gateway_route, use_model_transport
+from tests.test_application.test_xiaox_model_gateway import gateway as gateway
+from tests.test_application.test_xiaox_model_gateway import post
 
 
 def test_connect_failure_retries_on_same_route_and_charges_each_attempt_once(gateway):
@@ -43,10 +40,7 @@ def test_connect_failure_retries_on_same_route_and_charges_each_attempt_once(gat
             raise httpx.ConnectError("no connection", request=request)
         return httpx.Response(200, json=response)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(flaky),
-        **kwargs,
-    )
+    use_model_transport(app, flaky)
     assert post(client).status_code == 200
     assert len(calls) == 3 and len({str(call.url) for call in calls}) == 1
     attempts = list(store.binding.metadata["model_requests"].values())
@@ -71,10 +65,7 @@ def test_429_rejection_retries_with_original_task_deadline(gateway):
             else httpx.Response(200, json=response)
         )
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(limited),
-        **kwargs,
-    )
+    use_model_transport(app, limited)
     assert post(client).status_code == 200 and len(calls) == 2
     assert store.binding.metadata["deadline_at"] == deadline
     first = next(iter(store.binding.metadata["model_requests"].values()))
@@ -94,10 +85,7 @@ def test_uncertain_provider_failure_never_replays_request(gateway, failure):
             raise httpx.ReadTimeout("receipt lost", request=request)
         return httpx.Response(503)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(uncertain),
-        **kwargs,
-    )
+    use_model_transport(app, uncertain)
     assert post(client).status_code == 502 and len(calls) == 1
     assert store.binding.metadata["model_reconciliation_required"] is True
     assert post(client).status_code == 409 and len(calls) == 1
@@ -131,10 +119,7 @@ def test_cancellation_between_retries_stops_before_second_provider_attempt(gatew
         return httpx.Response(429, headers={"retry-after": "0"})
 
     store.authenticate = authenticate
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(limited),
-        **kwargs,
-    )
+    use_model_transport(app, limited)
     assert post(client).status_code == 409 and len(calls) == 1
     assert ledger.get_model_wallet("71")["balance_units"] == 100
     assert not store.binding.metadata.get("model_reconciliation_required")
@@ -162,9 +147,7 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
         calls.append(request)
         return httpx.Response(200, json=response)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(successful), **kwargs
-    )
+    use_model_transport(app, successful)
 
     def invoke(token):
         return client.post(
@@ -263,10 +246,7 @@ def market_gateway(gateway, monkeypatch):
             return httpx.Response(200, headers=headers, content=f"data: {data}\n\n")
         return httpx.Response(200, headers=headers, json=payload)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(handler),
-        **kwargs,
-    )
+    use_model_transport(app, handler)
     return client, store, calls, response, app, control
 
 
@@ -406,9 +386,7 @@ def test_provider_retry_after_exceeding_task_budget_is_returned_without_replay(g
         calls.append(request)
         return httpx.Response(429, headers={"Retry-After": hint})
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(limited), **kwargs
-    )
+    use_model_transport(app, limited)
     response = post(client)
     assert response.status_code == 429
     assert 179 <= int(response.headers["retry-after"]) <= 180
@@ -509,6 +487,16 @@ async def test_disconnect_during_backoff_stops_the_original_request():
     assert time.monotonic() - started < 0.1
 
 
+@pytest.fixture
+def immediate_model_retry(monkeypatch):
+    from app.infrastructure.xiaox import model_gateway
+
+    async def no_wait(*args):
+        return True
+
+    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
+
+
 def authorize_backup(app, store):
     primary = app.state.xiaox_model_route
     backup = replace(
@@ -524,16 +512,11 @@ def authorize_backup(app, store):
 
 @pytest.mark.parametrize("failure", ["connect", "rate_limit"])
 def test_authorized_fallback_preserves_payload_budget_and_sticks_to_effective_route(
-    gateway, monkeypatch, failure
+    gateway, immediate_model_retry, failure
 ):
     client, store, calls, response, app = gateway
     primary, backup = authorize_backup(app, store)
-    from app.infrastructure.xiaox import model_gateway
 
-    async def no_wait(*args):
-        return True
-
-    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
     history = [
         {"role": "user", "content": "continue original task; do not repeat its completed tool"}
     ]
@@ -547,9 +530,7 @@ def test_authorized_fallback_preserves_payload_budget_and_sticks_to_effective_ro
             return httpx.Response(429)
         return httpx.Response(200, json={**response, "model": backup.response_model})
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond), **kwargs
-    )
+    use_model_transport(app, respond)
     assert post(client, input=history).status_code == 200
     assert [item["model"] for item in calls] == [primary.model, backup.model]
     assert calls[0]["input"] == calls[1]["input"] == history
@@ -585,23 +566,19 @@ def test_authorized_fallback_preserves_payload_budget_and_sticks_to_effective_ro
         [{"type": "function_call_output", "call_id": "missing-original-call", "output": "done"}],
     ],
 )
-def test_nonportable_context_never_crosses_a_model_route(gateway, monkeypatch, history):
+def test_nonportable_context_never_crosses_a_model_route(
+    gateway, immediate_model_retry, history, tmp_path
+):
     client, store, calls, _, app = gateway
     primary, _ = authorize_backup(app, store)
-    from app.infrastructure.xiaox import model_gateway
-
-    async def no_wait(*args):
-        return True
-
-    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
+    vision = any(p["type"] == "input_image" for item in history for p in item.get("content", []))
+    qualify_gateway_route(app, primary, tmp_path, vision=vision)
 
     def reject(request):
         calls.append(json.loads(request.content))
         return httpx.Response(429)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(reject), **kwargs
-    )
+    use_model_transport(app, reject)
     assert post(client, input=history).status_code == 429
     assert len(calls) == 3
     assert {item["model"] for item in calls} == {primary.model}
@@ -620,9 +597,7 @@ def test_authorized_backup_does_not_permit_replaying_an_unknown_or_denied_reques
             raise httpx.ReadTimeout("unknown", request=request)
         return httpx.Response(503 if failure == "server_error" else 403)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(fail), **kwargs
-    )
+    use_model_transport(app, fail)
     assert post(client).status_code == (403 if failure == "forbidden" else 502)
     assert [item["model"] for item in calls] == [primary.model]
 
@@ -657,8 +632,9 @@ def test_plain_business_file_identifiers_do_not_block_a_self_contained_tool_hist
     assert not _portable_fallback_body({**body, "prompt": {"id": "provider-template"}})
 
 
-def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(gateway, monkeypatch):
-    from app.infrastructure.xiaox import model_gateway
+def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(
+    gateway, monkeypatch, immediate_model_retry
+):
 
     client, store, calls, response, app = gateway
     monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "2")
@@ -667,11 +643,6 @@ def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(gate
     app.state.xiaox_model_routes = (primary, backup)
     config = store.binding.metadata["runtime_config"]
     config.update(authorized_model_routes=[primary.identity, backup.identity], max_model_calls=2)
-
-    async def no_wait(*args):
-        return True
-
-    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
 
     def respond(request):
         body = json.loads(request.content)
@@ -682,18 +653,17 @@ def test_backup_capacity_does_not_expand_the_original_output_or_call_budget(gate
             else httpx.Response(200, json={**response, "model": backup.model})
         )
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond), **kwargs
-    )
+    use_model_transport(app, respond)
     assert post(client).status_code == 200
     assert [item["max_output_tokens"] for item in calls] == [primary.max_output_tokens] * 2
     assert post(client).status_code == 429
     assert len(calls) == 2
 
 
-def test_fallback_retry_leaves_verification_inside_original_call_ceiling(gateway, monkeypatch):
+def test_fallback_retry_leaves_verification_inside_original_call_ceiling(
+    gateway, monkeypatch, immediate_model_retry
+):
     from app.application.agent_runtime.verification_budget import initialize_verification_budget
-    from app.infrastructure.xiaox import model_gateway
     from tests.test_application.test_goal_verification_budget import post_review, reviewing
 
     client, store, calls, response, app = gateway
@@ -712,19 +682,12 @@ def test_fallback_retry_leaves_verification_inside_original_call_ceiling(gateway
         store.run, metadata, context_window=32000, max_model_calls=4, total_seconds=60
     )
 
-    async def no_wait(*args):
-        return True
-
-    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
-
     def respond(request):
         body = json.loads(request.content)
         calls.append(body)
         return httpx.Response(429) if len(calls) == 1 else httpx.Response(200, json=response)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond), **kwargs
-    )
+    use_model_transport(app, respond)
     refused = post(client)
     assert refused.status_code == 429 and "reserved" in refused.text
     assert len(calls) == 1 and len(metadata["model_requests"]) == 3
@@ -738,9 +701,10 @@ def test_fallback_retry_leaves_verification_inside_original_call_ceiling(gateway
     assert post_review(client).status_code == 429 and len(calls) == 2
 
 
-def test_verification_fallback_keeps_job_receipt_and_actual_route_observation(gateway, monkeypatch):
+def test_verification_fallback_keeps_job_receipt_and_actual_route_observation(
+    gateway, immediate_model_retry
+):
     from app.application.agent_runtime.verification_budget import initialize_verification_budget
-    from app.infrastructure.xiaox import model_gateway
     from tests.test_application.test_goal_verification_budget import post_review, reviewing
 
     client, store, calls, response, app = gateway
@@ -751,11 +715,6 @@ def test_verification_fallback_keeps_job_receipt_and_actual_route_observation(ga
     )
     reviewing(store.run, metadata)
 
-    async def no_wait(*args):
-        return True
-
-    monkeypatch.setattr(model_gateway, "_wait_for_model_retry", no_wait)
-
     def respond(request):
         body = json.loads(request.content)
         calls.append(body)
@@ -763,9 +722,7 @@ def test_verification_fallback_keeps_job_receipt_and_actual_route_observation(ga
             return httpx.Response(429)
         return httpx.Response(200, json={**response, "model": backup.response_model})
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(respond), **kwargs
-    )
+    use_model_transport(app, respond)
     assert post_review(client).status_code == 200
     attempts = list(metadata["model_requests"].values())
     assert [row["model"] for row in attempts] == [primary.model, backup.model]
@@ -800,8 +757,6 @@ def test_effective_route_change_during_backoff_cannot_move_another_requests_cont
         calls.append(request)
         return httpx.Response(429)
 
-    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-        transport=httpx.MockTransport(reject), **kwargs
-    )
+    use_model_transport(app, reject)
     assert post(client).status_code == 409
     assert len(calls) == 1

@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import hashlib
+import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image, ImageColor
 
 from app.application.agent_orchestrator import AgentOrchestrator, set_agent_run_repository_for_tests
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
@@ -22,18 +29,211 @@ from app.application.agent_orchestrator.task_execution_repository import (
 from app.application.agent_orchestrator.task_execution_sql_repository import (
     SQLAlchemyTaskExecutionRepository,
 )
-from app.application.agent_runtime import gateway
+from app.application.agent_runtime import gateway, goal_admission
 from app.application.agent_runtime.chat import runtime_chat_payload
+from app.domain.task_lifecycle.agent_runtime_contract import validate_runtime_goal
+from app.domain.task_lifecycle.goal_review_models import goal_source_catalogue
 from app.fastapi_routes.domains.agent.agent_routes import router
+from app.infrastructure.xiaox import model_gateway, qualification
 from app.infrastructure.xiaox.policy import (
     CODEX_VERSION,
     QUALIFICATION_CHECKS,
     ModelRoute,
+    RuntimePolicyError,
     RuntimeSettings,
     qualification_host_identity,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import response as goal_review_response
 from tests.fixtures.xiaox_qualification import synthetic_qualification
+
+
+def use_model_transport(app, handler):
+    app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), **kwargs
+    )
+
+
+def inventory_route():
+    return ModelRoute(
+        base_url="http://127.0.0.1:9876/v1",
+        model="fixture-model",
+        provider_id="fixture",
+        upstream_vendor="fixture",
+        context_window=32000,
+        max_output_tokens=4000,
+    )
+
+
+def settle_original_goal(store, grant, requirements):
+    run_id = grant.binding.run_id
+    run = store.get(run_id).run
+    digest = validate_runtime_goal(run)
+    assert digest == run.metadata["runtime_goal_digest"]
+    catalogue = goal_source_catalogue(run.metadata["runtime_goal_contract"])
+    obligations = [
+        {
+            "source_id": row.get("source_id", "request"),
+            "source": row["source"],
+            "kind": row["kind"],
+            "acceptance": row.get("acceptance", row["source"]),
+        }
+        for row in requirements
+    ]
+    assert obligations
+    for row in obligations:
+        original = catalogue[row["source_id"]]
+        assert row["source"] in original["text"] and row["kind"] in original["allowed_kinds"]
+    if not hasattr(goal_admission, "prepare_goal_inventory"):
+        return  # Earlier hosts bind the original request directly.
+    if run.metadata["runtime_goal_contract"].get("obligations"):
+        inventory = goal_admission.require_goal_inventory(run)
+        assert [{k: row[k] for k in obligations[0]} for row in inventory["goals"]] == obligations
+        return
+
+    def prepare(parent, metadata):
+        if not any(event.event_type == "runtime.goal.bound" for event in parent.events):
+            parent.add_event("runtime.goal.bound", data={"goal_digest": digest})
+        goal_admission.prepare_goal_inventory(parent, metadata)
+
+    route = inventory_route()
+    app = FastAPI()
+    app.include_router(model_gateway.router)
+    app.state.xiaox_binding_store = store
+    app.state.xiaox_model_route = route
+    app.state.xiaox_run_id = run_id
+
+    def provider(request):
+        prompt = json.loads(json.loads(request.content)["input"][1]["content"])
+        if prompt["task"] == "extract_original_goal_obligations":
+            result = {"obligations": obligations, "unresolved": []}
+        else:
+            assert prompt["task"] == "review_original_goal_obligations"
+            candidates = prompt["candidate_obligations"]
+            assert [{k: item[k] for k in obligations[0]} for item in candidates] == obligations
+            result = {
+                "obligations": [
+                    {"goal_id": row["goal_id"], "verdict": "supported", "reason": row["source"]}
+                    for row in candidates
+                ],
+                "unresolved": [],
+                "omissions": [],
+            }
+        return httpx.Response(
+            200, json={**goal_review_response(result), "id": "resp_" + prompt["task"]}
+        )
+
+    use_model_transport(app, provider)
+    binding = store.update(run_id, prepare)
+    with TestClient(app) as client:
+        for phase in ("extract", "review"):
+            job = binding.run.metadata[goal_admission.INVENTORY_KEY]
+            assert job["phase"] == phase
+            result = client.post(
+                model_gateway.MODEL_PATH,
+                headers={
+                    "authorization": "Bearer " + grant.model_token,
+                    goal_admission.INVENTORY_HEADER: job["job_id"],
+                },
+                json={**job["request"], "model": route.model},
+            )
+            assert result.status_code == 200, result.text
+            binding = store.update(run_id, goal_admission.advance_goal_inventory)
+    saved = store.get(run_id)
+    inventory = goal_admission.require_goal_inventory(saved.run)
+    assert [{k: row[k] for k in obligations[0]} for row in inventory["goals"]] == obligations
+    for phase in ("extract", "review"):
+        key = inventory["sources"][phase]["request_id"]
+        assert saved.metadata["model_requests"][key]["state"] == "completed"
+        assert any(
+            call.call_id == key and call.status == "completed" for call in saved.run.llm_calls
+        )
+
+
+def _observe_capability_probe(route, directory, schema, output, vision):
+    from tests.test_application.test_xiaox_gateway_integration import _events
+    from tests.test_application.test_xiaox_qualification import message
+
+    probe = qualification._Probe(directory)
+    probe.initialize()
+    headers = {
+        "content-type": "text/event-stream",
+        "x-litellm-attempted-retries": "0",
+        "x-litellm-attempted-fallbacks": "0",
+    }
+
+    def respond(request):
+        item = output
+        if vision:
+            (user,) = json.loads(request.content)["input"]
+            picture = user["content"][1]["image_url"].removeprefix("data:image/png;base64,")
+            colors = ("red", "green", "blue", "yellow", "black", "white")
+            palette = {ImageColor.getrgb("lime" if c == "green" else c): c for c in colors}
+            with Image.open(io.BytesIO(base64.b64decode(picture, validate=True))) as grid:
+                assert grid.format == "PNG" and grid.mode == "RGB" and grid.size == (192, 144)
+                item = message()
+                item["content"][0]["text"] = " ".join(
+                    palette[grid.getpixel((48 * x + 24, 48 * y + 24))]
+                    for y in range(3)
+                    for x in range(4)
+                )
+        frames = _events(1, item, route.response_model)
+        return httpx.Response(200, headers=headers, content=b"".join(frames))
+
+    class LocalProvider(qualification.IndependentModelTransport):
+        def __init__(self, candidate):
+            super().__init__(candidate)
+            self._http = httpx.MockTransport(respond)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(qualification, "IndependentModelTransport", LocalProvider)
+        app = qualification._probe_app(route, probe, "probe-model", "probe-mcp")
+        if vision:
+            asyncio.run(qualification._probe_vision(app, "probe-model", route, probe))
+        else:
+            text = {"format": {"type": "json_schema", "name": "probe", "schema": schema}}
+            with TestClient(app) as client:
+                result = client.post(
+                    "/v1/responses",
+                    headers={"Authorization": "Bearer probe-model"},
+                    json={
+                        "model": route.model,
+                        "stream": True,
+                        "input": "Return one action",
+                        "text": text,
+                    },
+                )
+            assert result.status_code == 200, result.text
+    (observed,) = probe.models
+    assert observed["single_attempt"] and observed["completed"]
+    return observed
+
+
+def qualify_gateway_route(app, route, directory, *, schema=None, output=None, vision=False):
+    """Read a local, route-bound evidence bundle through the runtime's qualification policy."""
+    receipt = synthetic_qualification(route, directory)
+    vision = vision and hasattr(qualification, "_probe_vision")
+    if schema is not None or vision:
+        observation = _observe_capability_probe(route, directory, schema, output, vision)
+        evidence_path = Path(receipt["evidence_refs"][0])
+        evidence = json.loads(evidence_path.read_bytes())
+        raw = json.dumps({**evidence, "models": [observation]}).encode()
+        evidence_path.write_bytes(raw)
+        receipt["evidence_sha256"][str(evidence_path)] = hashlib.sha256(raw).hexdigest()
+    certificate = directory / "gateway-qualification.json"
+    certificate.write_text(json.dumps(receipt))
+    settings = RuntimeSettings(route=route, qualification_file=certificate)
+    assert settings.require_qualified() == route
+
+    def require_capabilities(candidate, required):
+        if candidate.identity != route.identity:
+            raise RuntimePolicyError("The requested route has no qualification evidence")
+        policy_check = getattr(settings, "require_capabilities", None)
+        if not callable(policy_check):
+            raise RuntimePolicyError("The installed policy cannot verify model capabilities")
+        policy_check(required)
+
+    app.state.xiaox_require_model_capabilities = require_capabilities
 
 
 @pytest.fixture
@@ -271,42 +471,21 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         prompt = json.loads(body["input"][1]["content"])
         assert prompt["task"] == "verify_runtime_goal"
         state.model_requests.append(prompt)
-        reviewed = state.review(prompt)
-        return httpx.Response(
-            200,
-            json={
-                "id": "resp_dynamic_fixture",
-                "object": "response",
-                "created_at": 1,
-                "model": body["model"],
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_dynamic_fixture",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [
-                            {
-                                "type": "output_text",
-                                "text": json.dumps(reviewed, ensure_ascii=False),
-                                "annotations": [],
-                            }
-                        ],
-                    }
-                ],
-                "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
-            },
+        reply = goal_review_response(state.review(prompt))
+        reply.update(
+            id="resp_dynamic_fixture",
+            model=body["model"],
+            usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
         )
+        reply["output"][0]["id"] = "msg_dynamic_fixture"
+        return httpx.Response(200, json=reply)
 
     class Server:
         url = "http://127.0.0.1:19113"
 
         def __init__(self, app):
             state.servers.append(app)
-            app.state.xiaox_http_client_factory = lambda **kwargs: httpx.AsyncClient(
-                transport=httpx.MockTransport(upstream), **kwargs
-            )
+            use_model_transport(app, upstream)
 
         def __enter__(self):
             return self
