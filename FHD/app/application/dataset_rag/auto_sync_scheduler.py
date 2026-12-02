@@ -10,6 +10,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -64,16 +66,9 @@ def run_due_source_sync_once(
                 stopped=stopped,
             )
         return get_dataset_rag_app_service().refresh_all_due_sources(max_age_hours=hours)
-    except RECOVERABLE_ERRORS as exc:
+    except (*RECOVERABLE_ERRORS, SQLAlchemyError) as exc:
         logger.warning("知识库来源定时同步失败: %s", type(exc).__name__)
         return {"success": False, "error": type(exc).__name__}
-    except Exception as exc:
-        from sqlalchemy.exc import SQLAlchemyError
-
-        if isinstance(exc, SQLAlchemyError):
-            logger.warning("知识库来源定时同步数据库异常: %s", type(exc).__name__)
-            return {"success": False, "error": type(exc).__name__}
-        raise
     finally:
         _sync_lock.release()
 
