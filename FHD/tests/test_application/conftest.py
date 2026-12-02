@@ -1,9 +1,5 @@
 """Shared real SQL history lifecycle for application tests."""
 
-from __future__ import annotations
-
-from typing import Any
-
 import pytest
 
 from tests.fixtures.backend_ci_isolation import dialogue_db as dialogue_db
@@ -15,7 +11,7 @@ _EMPLOYEE_LIST_QUERY_NODE = (
 )
 
 
-def _directory_employee(pack_id: str, label: str) -> dict[str, Any]:
+def _directory_employee(pack_id: str, label: str) -> dict:
     """Build a complete, deterministic employee-directory row for router tests."""
     return {
         "pack_id": pack_id,
@@ -32,7 +28,7 @@ def _directory_employee(pack_id: str, label: str) -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_employee_list_directory(request: pytest.FixtureRequest, monkeypatch):
+def _isolate_employee_list_directory(request, monkeypatch):
     """Keep the employee-list branch test independent of installed packs and process caches."""
     if not request.node.nodeid.endswith(_EMPLOYEE_LIST_QUERY_NODE):
         yield
@@ -46,7 +42,7 @@ def _isolate_employee_list_directory(request: pytest.FixtureRequest, monkeypatch
         _directory_employee("pdf-full-read-employee", "PDF full read"),
     ]
 
-    def build_directory(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+    def build_directory(*_args, **_kwargs) -> list[dict]:
         return [dict(row) for row in employees]
 
     monkeypatch.setattr(employee_directory, "build_employee_directory", build_directory)
