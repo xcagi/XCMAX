@@ -1,5 +1,5 @@
 {
-  "lines": 2983622,
+  "lines": 2983623,
   "updated": "2026-12-02",
-  "note": "fix(ci): resolve mypy, excel_qc, neuro_bus, recovery, and contract test blockers on #3809"
+  "note": "fix(ci): map check_openapi_compat.py in ci_test_scopes.json on #3809"
 }
