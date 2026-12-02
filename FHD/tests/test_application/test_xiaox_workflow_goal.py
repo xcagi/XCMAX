@@ -37,7 +37,9 @@ def dynamic_runtime(trusted_actor, monkeypatch, tmp_path):
     parent = AgentRun(
         user_id=str(actor.user_id), message="查看产品后按结果处理客户", status="running"
     )
-    parent.metadata.update(runtime_type="xiaox", runtime_context=actor.context)
+    parent.metadata.update(
+        runtime_type="xiaox", runtime_context=actor.context, ai_cost_budget_units=100
+    )
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
     freeze_inventory(

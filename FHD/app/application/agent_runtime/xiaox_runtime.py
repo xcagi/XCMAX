@@ -1392,27 +1392,6 @@ async def run_xiaox_agent(
                 )
 
             mutate(bind_goal)
-        from app.application.agent_runtime.task_complexity import (
-            initialize_complexity,
-            recognition_instructions,
-        )
-
-        mutate(
-            lambda run, _metadata: initialize_complexity(
-                run,
-                model_capacities={
-                    "context_window": config.context_window,
-                    **(
-                        {
-                            "max_output_tokens": config.context_window
-                            - config.auto_compact_token_limit
-                        }
-                        if config.auto_compact_token_limit is not None
-                        else {}
-                    ),
-                },
-            )
-        )
         binding = store.get(run_id)
         if not verification_only and not binding.metadata.get("waiting_input"):
             from app.application.agent_runtime.goal_admission import (
@@ -1466,6 +1445,28 @@ async def run_xiaox_agent(
             except AgentRuntimeContractError as exc:
                 raise XiaoxBindingError(exc.code, str(exc)) from exc
             binding = store.get(run_id)
+        from app.application.agent_runtime.task_complexity import (
+            initialize_complexity,
+            recognition_instructions,
+        )
+
+        mutate(
+            lambda run, _metadata: initialize_complexity(
+                run,
+                model_capacities={
+                    "context_window": config.context_window,
+                    **(
+                        {
+                            "max_output_tokens": config.context_window
+                            - config.auto_compact_token_limit
+                        }
+                        if config.auto_compact_token_limit is not None
+                        else {}
+                    ),
+                },
+            )
+        )
+        binding = store.get(run_id)
         skill_rules = [
             rule
             for evidence in (binding.run.metadata.get("runtime_goal_contract") or {})

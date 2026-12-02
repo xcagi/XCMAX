@@ -1,5 +1,5 @@
 {
-  "lines": 2898977,
+  "lines": 2983435,
   "updated": "2026-12-02",
-  "note": "test(employee): isolate trusted directory fixture from installed packs and process caches"
+  "note": "合并 main(#3966) 与收敛 PR #3809 全量功能及门禁修复（含 goal_inventory、task_complexity 初始化顺序与 MODstore 测试隔离修复）"
 }

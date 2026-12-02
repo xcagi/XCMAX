@@ -124,15 +124,12 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
                 content = {
                     "obligations": [
                         {
-                            "goal_id": keyword,
                             "source_id": "request",
                             "source": source,
                             "kind": "read",
+                            "acceptance": source,
                         }
-                        for keyword, source in (
-                            ("first", "先查询 first 产品"),
-                            ("second", "再查询 second 产品"),
-                        )
+                        for source in ("先查询 first 产品", "再查询 second 产品")
                     ],
                     "unresolved": [],
                 }
@@ -181,17 +178,15 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             by_keyword = {row["params"]["keyword"]: row for row in prompt["evidence"]}
             assert set(by_keyword) == ({"first"} if verify_count == 1 else {"first", "second"})
             goals = []
-            for keyword, source in (
-                ("first", "先查询 first 产品"),
-                ("second", "再查询 second 产品"),
-            ):
+            for item in prompt["original_obligations"]:
+                keyword = "first" if "first" in item["source"] else "second"
                 evidence = by_keyword.get(keyword)
                 goals.append(
                     {
-                        "goal_id": keyword,
-                        "source_id": "request",
-                        "source": source,
-                        "kind": "read",
+                        "goal_id": item["goal_id"],
+                        "source_id": item["source_id"],
+                        "source": item["source"],
+                        "kind": item["kind"],
                         "status": "satisfied" if evidence else "unmet",
                         "evidence_ids": [evidence["evidence_id"]] if evidence else [],
                         "reason": "Synthetic independent judgement over actual SQL action receipts",

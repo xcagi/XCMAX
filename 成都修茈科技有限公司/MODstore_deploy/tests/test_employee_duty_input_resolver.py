@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-
 from modstore_server import employee_duty_filesystem_inputs as filesystem_inputs
 from modstore_server import employee_duty_input_resolver as resolver
 from modstore_server.employee_duty_cron_runtime import (
@@ -214,6 +213,8 @@ def test_quality_validator_indexes_actual_pack_files(
 ) -> None:
     fhd_root = tmp_path / "FHD"
     config_path = fhd_root / "config" / "duty_employee_work_contracts.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text('{"contracts": []}', encoding="utf-8")
     pack_root = fhd_root / "mods" / "_employees" / "real-role"
     (pack_root / "backend" / "employees").mkdir(parents=True)
     (pack_root / "manifest.json").write_text("{}", encoding="utf-8")
