@@ -1,5 +1,5 @@
 {
-  "lines": 2983523,
+  "lines": 2983540,
   "updated": "2026-12-02",
-  "note": "ruff format 与 source-growth 审查记录对齐当前 binding blob，净增 2 行；用户指令『执行吧』批准"
+  "note": "更新 test_xiaox_mcp_tools 与 test_xiaox_tools 适配静态目录及独立读回桩"
 }
