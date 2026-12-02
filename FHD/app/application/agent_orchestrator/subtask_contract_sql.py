@@ -116,6 +116,13 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
         raise SubtaskContractError(
             "subtask_reconciliation_required", "父任务存在未知业务效果，须先核对原回执"
         )
+    if CONTRACT_KEY not in (run.metadata or {}) and run.status in {"completed", "failed"}:
+        # Terminal rows are original receipts, not new execution admissions.
+        # Their business effect is reconciled through the receipt projection.
+        if not attach_child_result(parent, run):
+            raise SubtaskContractError("subtask_binding_changed", "子任务不能绑定到当前父任务")
+        repository.save_in_session(db, parent)
+        return
     if migrating:
         # Only the dedicated pristine-SQL migration may replace this child's
         # historical projection. Other siblings keep their original obligations.
@@ -132,7 +139,11 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
     children = parent.metadata.get("child_results") or {}
     if len(children) >= 256 and run.run_id not in children:
         raise SubtaskContractError("subtask_capacity_exceeded", "原父任务的子任务登记容量已满")
-    for child_id in children:
+    for child_id, entry in children.items():
+        if isinstance(entry, dict) and not entry.get("contract_digest"):
+            # Projection-only links (legacy or imported child maps) carry no
+            # admitted contract identity, so they cannot conflict or reconcile.
+            continue
         child = read(child_id)
         if child is None:
             raise SubtaskContractError("subtask_receipt_unavailable", "已登记子任务缺少原始回执")

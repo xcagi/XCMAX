@@ -171,11 +171,11 @@ def settle_inventory_response(run, payload):
         "inventory_response": raw,
         "inventory_response_digest": canonical_digest(raw),
         "usage": {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40},
-        "cost_units": 1,
+        "cost_units": 0,
         "model": "fixture-model",
         "route_identity": "fixture-route",
     }
-    run.llm_calls.append(LLMCall(call_id=request_id, status="completed", cost_units=1))
+    run.llm_calls.append(LLMCall(call_id=request_id, status="completed", cost_units=0))
     run.add_event("runtime.model.started", data={"request_id": request_id, "purpose": "execution"})
     run.add_event(
         "runtime.model.completed", data={"request_id": request_id, "purpose": "execution"}

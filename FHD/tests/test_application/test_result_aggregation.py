@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -25,6 +26,19 @@ from tests.fixtures.result_verification import _adapter, _passed
 from tests.fixtures.xiaox_goal_review import goal, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.test_application.test_xiaox_binding import make_binding
+
+
+@pytest.fixture(autouse=True)
+def _result_fixture_capability(monkeypatch):
+    from app.application.agent_orchestrator import tool_spec
+
+    original = tool_spec.get_tool_action_spec
+    fixture = ToolActionSpecV2(tool_id="result_fixture", action="read", risk="low", read_only=True)
+
+    def resolve(tool_id, action):
+        return fixture if (tool_id, action) == ("result_fixture", "read") else original(tool_id, action)
+
+    monkeypatch.setattr(tool_spec, "get_tool_action_spec", resolve)
 
 
 def _source(
@@ -84,8 +98,13 @@ def _source(
             "task_context": {
                 "task_id": task_id or f"task-{index}",
                 "tenant_id": str(context["tenant_id"]),
+                "root_run_id": (parent.metadata.get("task_context") or {}).get("root_run_id")
+                if parent is not None
+                else identity,
             },
             "plan": {
+                "plan_id": f"plan-{index}",
+                "intent": "read original result",
                 "nodes": [
                     {
                         "node_id": step.node_id,
@@ -443,6 +462,9 @@ def _real_sql_receipt_batch(actor, count, *, no_effect=False):
     from app.utils.json_safe import json_safe
 
     store, parent, grant = make_binding(actor)
+    store.update(
+        parent.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 600)
+    )
     with owned_tenant_scope(actor.tenant_id), actor.factory.begin() as db:
         products = [
             Product(tenant_id=actor.tenant_id, name=f"Original {index}", model_number=f"P-{index}")
