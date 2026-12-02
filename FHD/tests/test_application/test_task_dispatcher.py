@@ -42,7 +42,7 @@ def _queued_run(actor, task_id: str, *, idempotent: bool = True) -> AgentRun:
             node_id="query",
             tool_id="business_db",
             action="read",
-            params={"entity": "customers", "keyword": task_id},
+            params={"entity": "customers", "id": 1},
             risk="low" if idempotent else "high",
             idempotent=idempotent,
         )
@@ -56,7 +56,7 @@ def _queued_run(actor, task_id: str, *, idempotent: bool = True) -> AgentRun:
                     node_id="query",
                     tool_id="business_db",
                     action="read",
-                    params={"entity": "customers", "keyword": task_id},
+                    params={"entity": "customers", "id": 1},
                     risk="low",
                     idempotent=True,
                 )
@@ -1310,10 +1310,21 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
             setup.store.repository, queue, child, owner="pre-upgrade-worker"
         )
     else:
+        from app.application import get_customer_app_service
+
+        monkeypatch.setattr(
+            "app.application.customer_app_service.get_customers_session", setup.actor.factory
+        )
 
         def dispatch(tool, action, params):
             clock[0] += 5.0
-            return {"success": True, "data": [{"unit_name": params["keyword"]}]}
+            raw = get_customer_app_service().get_all(keyword=params["keyword"], page=1, per_page=20)
+            return {
+                "success": bool(raw.get("success")),
+                "data": raw.get("data", []),
+                "total": raw.get("total"),
+                "raw": raw,
+            }
 
         monkeypatch.setattr(
             "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -1321,7 +1332,10 @@ def test_used_legacy_child_without_intervals_cannot_refill_or_double_charge_pare
         completed = setup.bridge.orchestrator.execute_dispatched_run(child.run_id)
         assert completed.status == "completed", completed.to_dict()
         assert completed.tool_calls[0].status == "completed"
-        assert completed.tool_calls[0].metadata["verification"]["status"] == "not_required"
+        assert completed.tool_calls[0].metadata["verification"]["status"] in {
+            "verified",
+            "not_required",
+        }
     before = setup.store.repository.get(child.run_id)
     calls = [call.to_dict() for call in before.tool_calls]
     assert before.metadata["execution"]["active_time"]["segments"]

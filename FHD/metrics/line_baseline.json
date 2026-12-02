@@ -1,5 +1,5 @@
 {
-  "lines": 2983351,
+  "lines": 2983372,
   "updated": "2026-12-02",
-  "note": "修复 Agent PostgreSQL transactions（verification_recovery、admin_employee_admission、task_dispatcher、recovery_readback），净增 17 行"
+  "note": "修复 auto_sync_scheduler SQLAlchemyError 捕获与 recovery/dispatcher 测试权限及参数，净增 26 行"
 }

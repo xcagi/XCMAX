@@ -67,6 +67,13 @@ def run_due_source_sync_once(
     except RECOVERABLE_ERRORS as exc:
         logger.warning("知识库来源定时同步失败: %s", type(exc).__name__)
         return {"success": False, "error": type(exc).__name__}
+    except Exception as exc:
+        from sqlalchemy.exc import SQLAlchemyError
+
+        if isinstance(exc, SQLAlchemyError):
+            logger.warning("知识库来源定时同步数据库异常: %s", type(exc).__name__)
+            return {"success": False, "error": type(exc).__name__}
+        raise
     finally:
         _sync_lock.release()
 

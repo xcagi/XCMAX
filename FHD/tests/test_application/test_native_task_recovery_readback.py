@@ -31,7 +31,7 @@ def pending_read_checkpoint(trusted_actor, monkeypatch):
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
     from app.infrastructure.workflow.checkpoint_bridge import run_checkpoint_thread
 
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     repository, queue = _repositories(actor)
     run = _run(actor, status="running")
     run.metadata.update(

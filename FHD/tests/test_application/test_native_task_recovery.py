@@ -217,7 +217,7 @@ def test_real_executor_resumes_crashed_read_claim_under_replacement_queue_lease(
     from app.db.models.purchase_unit import PurchaseUnit
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     with actor.factory.begin() as db:
         db.add_all(
             PurchaseUnit(id=index, tenant_id=actor.tenant_id, unit_name=f"customer-{index}")
@@ -311,7 +311,7 @@ def test_read_takeover_fences_live_duplicate_and_stale_worker_completion(
     from app.application.agent_orchestrator.business_write_guard import worker_claim_scope
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     repository, queue = _repositories(actor)
     run = repository.save(_run(actor))
     queue.enqueue(run)
@@ -368,7 +368,7 @@ def test_process_exit_real_startup_resumes_native_checkpoint_without_repeating_r
     desktop,
     crash_at,
 ):
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     repository, queue = _repositories(actor)
     run = repository.save(_run(actor))
     queue.enqueue(run)
@@ -526,7 +526,7 @@ def test_restart_preserves_exact_queued_approval_before_first_write(
     from app.infrastructure.tenant_scope import tenant_scope
 
     monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
-    actor = trusted_actor(role="admin")
+    actor = trusted_actor(role="admin", permissions=["customer.view", "business_db.read"])
     repository, queue = _repositories(actor)
     node = WorkflowNode(
         "import",
