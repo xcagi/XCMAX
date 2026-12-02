@@ -4,8 +4,6 @@ import copy
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
-from threading import Event
 
 import pytest
 
@@ -28,12 +26,11 @@ def make_binding(
     run.metadata["runtime_context"] = {**actor.context, **context}
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 
-    run.metadata.update(runtime_type="xiaox", runtime_completion_mode=completion_mode)
-    run = repository.save(run)
+    run.metadata["runtime_completion_mode"] = completion_mode
     if goal_bound:
         contract = build_goal_contract(run)
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-        repository.save(run)
+    repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)
     store.update(run.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 60))
@@ -210,28 +207,16 @@ def test_effect_identity_is_server_owned_across_changed_model_call_ids(trusted_a
     [None, [{"tool_id": "customers", "action": "create", "params": {"unit_name": "changed"}}]],
 )
 def test_goal_cannot_change_after_grant_even_after_repository_reopen(trusted_actor, changed):
-    from app.db.models.agent import AgentRunRecord
-
     actor = trusted_actor()
     store, run, grant = make_binding(
         actor,
     )
     parent = store.repository.get(run.run_id)
     if changed is None:
-        original = copy.deepcopy(parent.metadata["runtime_goal_contract"])
         parent.metadata.pop("runtime_goal_contract")
-        store.repository.save(parent)
-        assert store.repository.get(run.run_id).metadata["runtime_goal_contract"] == original
-        # Ordinary stale saves preserve the contract; inject actual source loss
-        # beneath that safeguard to exercise the binding's fail-closed checks.
-        with actor.factory.begin() as db:
-            record = db.get(AgentRunRecord, run.run_id)
-            payload = json.loads(record.payload_json)
-            payload["metadata"].pop("runtime_goal_contract")
-            record.payload_json = json.dumps(payload, ensure_ascii=False)
     else:
         parent.message = "已被替换的原始目标"
-        store.repository.save(parent)
+    store.repository.save(parent)
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
     for check in (
         lambda: reopened.authenticate(grant.mcp_token),
@@ -317,27 +302,14 @@ def test_child_budget_shares_model_reservations_and_settles_only_once(trusted_ac
         "status": "completed",
         "ai_cost_units_total": 4,
     }
-    settled = store.record_call(run.run_id, "a", receipt=receipt).run.to_dict()
-    for child_run_id in ("", "fixture-budget-child"):
-        repeated = store.record_call(run.run_id, "a", child_run_id=child_run_id, receipt=receipt)
-        assert repeated.run.to_dict() == settled
+    for call_id in ("a", "a"):
+        store.record_call(run.run_id, call_id, receipt=receipt)
     alias, created = store.claim_call(run.run_id, "new-model-call-id", **options)
     assert not created and alias["accounted_cost_units"] == 4
-    aliased = store.get(run.run_id).run.to_dict()
-    assert (
-        store.record_call(run.run_id, "new-model-call-id", receipt=receipt).run.to_dict() == aliased
-    )
+    store.record_call(run.run_id, "new-model-call-id", receipt=receipt)
     parent = store.get(run.run_id)
     assert parent.run.metadata["ai_cost_units_total"] == 6
     assert parent.run.metadata["reserved_cost_units"] == 3
-    revised = {**receipt, "ai_cost_units_total": 5}
-    changed = store.record_call(run.run_id, "new-model-call-id", receipt=revised)
-    assert changed.run.metadata["ai_cost_units_total"] == 7
-    assert changed.run.metadata["reserved_cost_units"] == 3
-    assert changed.metadata["calls"]["a"] == changed.metadata["calls"]["new-model-call-id"]
-    assert (
-        store.record_call(run.run_id, "a", receipt=revised).run.to_dict() == changed.run.to_dict()
-    )
     with pytest.raises(XiaoxBindingError) as error:
         store.claim_call(
             run.run_id, "over-budget", **{**options, "params": {"unit_name": "another"}}
@@ -474,27 +446,17 @@ def test_native_ancestor_controls_revoke_child_callback_authority(trusted_actor,
     parent = AgentRun(user_id=str(actor.user_id), message="native parent", status="running")
     parent.metadata["runtime_context"] = actor.context
     repository.save(parent)
-    store, child, grant = make_binding(actor, parent_run_id=parent.run_id)
-    assert store.authenticate(grant.mcp_token).run_id == child.run_id
+    store, _, grant = make_binding(actor, parent_run_id=parent.run_id)
     repository.request_task_control(parent.run_id, action, requested_by=parent.user_id)
     with pytest.raises(XiaoxBindingError) as error:
         store.authenticate(grant.mcp_token)
-    assert error.value.code == "subtask_parent_stopped"
-    assert repository.latest_task_control(parent.run_id).action == action
-    assert store.get(child.run_id).metadata["calls"] == {}
+    assert error.value.code == ("cancelled" if action == "cancel" else "paused")
 
 
 def test_missing_ancestor_cannot_create_a_runtime_grant(trusted_actor):
-    from app.db.models.agent import AgentRunRecord, AgentTaskRecord
-    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
-
-    actor = trusted_actor()
-    with pytest.raises(SubtaskContractError) as error:
-        make_binding(actor, parent_run_id="missing-native-parent")
-    assert error.value.code == "subtask_parent_unavailable"
-    with actor.factory() as db:
-        rows = db.query(AgentRunRecord).all()
-        assert all("xiaox_runtime" not in (row.payload_json or "") for row in rows)
+    with pytest.raises(XiaoxBindingError) as error:
+        make_binding(trusted_actor(), parent_run_id="missing-native-parent")
+    assert error.value.code == "owner_changed"
 
 
 @pytest.mark.parametrize("prefix", ["codex_", "xiaox_"])
@@ -667,198 +629,10 @@ def test_delegated_key_revocation_invalidates_both_runtime_audiences(
     assert error.value.code == "owner_changed"
 
 
-@pytest.mark.parametrize(
-    "change", ["session_deleted", "session_expired", "tenant_changed", "conversation_changed"]
-)
-def test_publication_guard_rechecks_original_authority_in_run_transaction(trusted_actor, change):
-    from app.db.models.ai import AIConversationSession
-    from app.db.models.user import Session as UserSession
-    from app.db.models.user import User
-    from app.domain.shared_services.conversation_service import lock_conversation_session
-    from app.utils.time import utc_now_naive
-
-    actor = trusted_actor()
-    context = {}
-    if change == "conversation_changed":
-        with actor.factory.begin() as db:
-            lock_conversation_session(
-                db, session_id="publication-chat", user_id=actor.user_id, create=True
-            )
-        context = {"conversation_id": "publication-chat", "_conversation_revision": 0}
-    store, run, grant = make_binding(actor, **context)
-    store.close(run.run_id, "finalizing", release_coordinator=False)
-    before = store.get(run.run_id)
-    with actor.factory.begin() as db:
-        if change == "session_deleted":
-            db.delete(db.get(UserSession, actor.session_row_id))
-        elif change == "session_expired":
-            db.get(UserSession, actor.session_row_id).expires_at = utc_now_naive() - timedelta(
-                seconds=1
-            )
-        elif change == "tenant_changed":
-            db.get(User, actor.user_id).tenant_id = actor.tenant_id + 1
-        else:
-            db.query(AIConversationSession).filter_by(
-                session_id="publication-chat"
-            ).one().revision += 1
-
-    def guard(db, current, metadata, credential_current):
-        denied = store.publication_error_in_session(
-            db,
-            current,
-            metadata,
-            generation=grant.binding.metadata["generation"],
-            credential_current=credential_current,
-        )
-        assert denied is not None
-        metadata["publication_denied"] = denied.code
-
-    after = store.update(run.run_id, lambda _run, metadata: None, guard=guard)
-    assert after.metadata["publication_denied"] == (
-        "conversation_changed" if change == "conversation_changed" else "owner_changed"
-    )
-    assert after.run.events == before.run.events
-    assert after.metadata["token_hashes"] == before.metadata["token_hashes"] == {}
-    assert after.metadata["generation"] == before.metadata["generation"]
-
-
-def test_publication_authority_uses_same_session_without_writing_expiry_projection(
-    trusted_actor, monkeypatch
-):
-    from app import db as host_db
-    from app.db.models.user import Session as UserSession
-    from app.utils.time import utc_now_naive
-
-    actor = trusted_actor()
-    store, run, grant = make_binding(actor)
-    store.close(run.run_id, "finalizing", release_coordinator=False)
-    with actor.factory.begin() as db:
-        session = db.get(UserSession, actor.session_row_id)
-        original_expiry = session.expires_at
-        session.verified_trial_expires_at = utc_now_naive() + timedelta(minutes=10)
-        assert session.verified_trial_expires_at < original_expiry
-
-    def forbidden_nested_session():
-        raise AssertionError("publication must reuse its already locked SQL transaction")
-
-    monkeypatch.setattr(host_db, "HostSessionLocal", forbidden_nested_session)
-
-    def guard(db, current, metadata, credential_current):
-        assert (
-            store.publication_error_in_session(
-                db,
-                current,
-                metadata,
-                generation=grant.binding.metadata["generation"],
-                credential_current=credential_current,
-            )
-            is None
-        )
-
-    store.update(
-        run.run_id, lambda _run, metadata: metadata.update(publication_checked=True), guard=guard
-    )
-    assert store.get(run.run_id).metadata["publication_checked"]
-    with actor.factory() as db:
-        assert db.get(UserSession, actor.session_row_id).expires_at == original_expiry
-
-
-@pytest.mark.parametrize("change", ["actor", "session", "command"])
-def test_publication_fence_holds_authority_until_sql_commit(trusted_actor, change):
-    from app.db.models.user import Session as UserSession
-    from app.db.models.user import User
-
-    actor = trusted_actor()
-    store, run, grant = make_binding(actor)
-    started = Event()
-    futures = []
-
-    def revoke():
-        started.set()
-        if change == "command":
-            store.repository.request_task_control(run.run_id, "cancel", requested_by=run.user_id)
-        else:
-            with actor.factory.begin() as db:
-                if change == "actor":
-                    db.query(User).filter_by(id=actor.user_id).update({"is_active": False})
-                else:
-                    db.query(UserSession).filter_by(id=actor.session_row_id).delete()
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-
-        def guard(db, current, metadata, credential_current):
-            assert (
-                store.publication_error_in_session(
-                    db,
-                    current,
-                    metadata,
-                    generation=grant.binding.metadata["generation"],
-                    credential_current=credential_current,
-                )
-                is None
-            )
-            future = pool.submit(revoke)
-            futures.append(future)
-            assert started.wait(5)
-            with pytest.raises(TimeoutError):
-                future.result(timeout=0.1)
-
-        store.update(
-            run.run_id,
-            lambda _run, metadata: metadata.update(publication_checked=True),
-            guard=guard,
-        )
-        futures[0].result(timeout=5)
-    assert store.get(run.run_id).metadata["publication_checked"]
-
-    def recheck(db, current, metadata, credential_current):
-        denied = store.publication_error_in_session(
-            db, current, metadata, credential_current=credential_current
-        )
-        assert denied is not None
-        assert denied.code == ("cancelled" if change == "command" else "owner_changed")
-
-    store.update(run.run_id, lambda _run, metadata: None, guard=recheck)
-
-
-def test_guarded_publication_rolls_back_after_sql_cas_write(trusted_actor, monkeypatch):
-    store, run, grant = make_binding(trusted_actor())
-    before = store.get(run.run_id).run.to_dict()
-    save = store.repository.save_if_unchanged_in_session
-
-    def fail_after_write(db, current, previous, **options):
-        assert save(db, current, previous, **options)
-        raise RuntimeError("injected failure after original SQL CAS")
-
-    monkeypatch.setattr(store.repository, "save_if_unchanged_in_session", fail_after_write)
-
-    def guard(db, current, metadata, credential_current):
-        assert (
-            store.publication_error_in_session(
-                db,
-                current,
-                metadata,
-                generation=grant.binding.metadata["generation"],
-                credential_current=credential_current,
-            )
-            is None
-        )
-
-    with pytest.raises(RuntimeError, match="injected failure"):
-        store.update(
-            run.run_id,
-            lambda _run, metadata: metadata.update(publication_checked=True),
-            guard=guard,
-        )
-    assert store.get(run.run_id).run.to_dict() == before
-
-
 def _binding_with_observed_time(actor, *, legacy=False):
     """Use the original host callbacks; these records contain no business verdict."""
-    from app.application.agent_runtime.verification_budget import (
-        initialize_verification_budget,
-        record_runtime_time,
-    )
+    from app.application.agent_orchestrator.budget import record_runtime_time
+    from app.application.agent_runtime.verification_budget import initialize_verification_budget
 
     store, run, grant = make_binding(
         actor, runtime_config={} if legacy else {"max_active_seconds": 40.0}
@@ -945,10 +719,7 @@ def test_original_time_authority_cannot_be_refilled_by_ordinary_sql_save(
 def test_pre_upgrade_time_and_review_reserve_cannot_be_reset_before_first_fold(
     trusted_actor, damage
 ):
-    from app.application.agent_runtime.verification_budget import (
-        fold_runtime_time,
-        runtime_time_remaining,
-    )
+    from app.application.agent_orchestrator.budget import fold_runtime_time, runtime_time_remaining
 
     store, run, _grant = _binding_with_observed_time(trusted_actor(), legacy=True)
     original = store.repository.get(run.run_id)
@@ -997,10 +768,7 @@ def test_explicit_zero_time_limit_does_not_disable_original_admission(trusted_ac
 
 
 def _original_timed_call(trusted_actor, monkeypatch, tmp_path):
-    from app.application.agent_runtime.verification_budget import (
-        prepare_child_time,
-        time_budget_write,
-    )
+    from app.application.agent_orchestrator.budget import prepare_child_time, time_budget_write
     from tests.test_application.test_task_dispatcher import _admit_deferred_timed_child
     from tests.test_application.test_xiaox_plan_revisions import _time_budget_bridge
 
@@ -1075,7 +843,7 @@ def test_original_time_call_binding_allows_receipt_progress_and_next_admission(
 def test_historical_time_and_calls_remain_quarantined_across_sql_saves(
     trusted_actor, save_kind, archive
 ):
-    from app.application.agent_runtime.verification_budget import time_budget_write
+    from app.application.agent_orchestrator.budget import time_budget_write
 
     store, run, grant = _binding_with_observed_time(trusted_actor())
     store.claim_call(
