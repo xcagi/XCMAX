@@ -311,7 +311,8 @@
         "FHD/scripts/autonomy/runtime_tools/merge_worker.test.mjs",
         "FHD/scripts/ci/check_structure_gates.py",
         "FHD/.github/workflows/independent-review.yml",
-        ".github/workflows/fhd-independent-review.yml"
+        ".github/workflows/fhd-independent-review.yml",
+        "FHD/scripts/ci/ai_review.py"
       ],
       "backend": [
         "FHD/tests/test_ci/test_backend_shard*.py",
@@ -529,7 +530,8 @@
         "FHD/app/application/shipment_excel_elt_app_service.py",
         "FHD/app/application/shipment_excel_elt_fingerprint_store.py",
         "FHD/app/fastapi_routes/domains/excel/excel_extract_shipment.py",
-        "FHD/app/infrastructure/auth/shipment_elt_access_gate.py"
+        "FHD/app/infrastructure/auth/shipment_elt_access_gate.py",
+        "FHD/app/services/skills/label_template_generator/*"
       ],
       "backend": [
         "FHD/tests/test_application/test_elt*.py",
