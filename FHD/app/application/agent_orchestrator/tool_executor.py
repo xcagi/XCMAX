@@ -1013,6 +1013,10 @@ class AgentToolExecutor:
         if empty is not None:
             result = {**empty, "outcome": "unknown", "reconciliation_required": True}
 
+        if (validation.tool_id, action) == ("products", "query"):
+            from app.utils.json_safe import json_safe
+
+            result = json_safe(result)
         output_validation = validate_tool_result(validation.tool_id, action, result)
         if not output_validation.ok:
             # A completed read with an invalid response is a contract failure.

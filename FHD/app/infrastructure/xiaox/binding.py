@@ -211,8 +211,6 @@ class XiaoxBindingStore:
             with time_budget_write(run_id):
                 if guard is None:
                     mutation(current, metadata)
-                    if skip_unchanged and current.to_dict() == previous.to_dict():
-                        return XiaoxBinding(previous)
                     accepted = self.repository.save_if_unchanged(
                         current,
                         previous,
