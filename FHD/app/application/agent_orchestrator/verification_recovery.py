@@ -486,7 +486,12 @@ def verification_can_finalize(run: AgentRun) -> bool:
         run.status != "unknown"
         and run.steps
         and run.metadata.get("verification_queue_state") != "unknown"
+        and not (run.metadata.get("interrupted") or {}).get("checkpoint_readback_sha256")
         and report.get("accepted") is True
+        and (
+            all(step.status in {"completed", "skipped"} for step in run.steps)
+            or any(pending_execution_receipt(call.output) for call in run.tool_calls)
+        )
         and verified_execution_frontier(run)
         and all(
             not execution_result_error(verified_step_output(run, step))

@@ -1,5 +1,5 @@
 {
-  "lines": 2984243,
+  "lines": 2984304,
   "updated": "2026-12-03",
-  "note": "Preserve bounded original-goal proofs and authorization and continuation regressions after synchronizing protected main (#3809)"
+  "note": "Retain original receipt migration, lost-ACK protection and staged workbook validation cases while restoring checkpoint authority (#3809)"
 }

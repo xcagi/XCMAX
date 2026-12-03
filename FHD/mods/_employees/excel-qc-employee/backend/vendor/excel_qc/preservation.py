@@ -228,10 +228,12 @@ def check_preserved_cells(wb, template_wb, plan, planned_targets, finding, proje
             overridden = address in planned_targets or in_ranges(cleared, sheet, row, col)
             if not overridden and _value(original, changes) != _value(actual, ()):
                 finding.fail("批准范围外的原数据或公式改变", sheet=sheet, ref=actual.coordinate)
-            if style_signature(projection(*address)) != style_signature(actual):
-                finding.fail(
-                    "未获批准的单元格样式改变", sheet=sheet, row=row, col=col, ref=actual.coordinate
-                )
+            expected_style = projection(*address)
+            if style_signature(expected_style) != style_signature(actual):
+                detail = "未获批准的单元格样式改变"
+                if expected_style.number_format != actual.number_format:
+                    detail += "（number_format）"
+                finding.fail(detail, sheet=sheet, row=row, col=col, ref=actual.coordinate)
             if original.comment != actual.comment:
                 finding.fail("未获批准的单元格批注改变", sheet=sheet, ref=actual.coordinate)
             before, after = original.hyperlink, actual.hyperlink

@@ -207,7 +207,7 @@ def approved_styles(tmp_path):
             rule_spec={},
         )
         result = qc.run_qc(output, plan, template_path=source)
-        assert result["verdict"] == "PASS", result
+        assert result["verdict"] == "PASS", result["sections"]["conformance"]["issues"]
         return source, output, plan, qc
 
     return run

@@ -425,7 +425,7 @@ def _check_final_cells(
         if sheet in wb.sheetnames:
             actual = wb[sheet].cell(row, col).number_format
             if actual != expected:
-                f.warn(
+                f.fail(
                     "number_format 与计划不符",
                     sheet=sheet,
                     row=row,

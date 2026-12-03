@@ -115,7 +115,10 @@ def test_sync_clarification_result_requires_its_own_committed_delivery(
 
     # A late whole-run save and a replay of the old request cannot move admission back.
     waiting.add_event("run.observed", "late observer")
-    state.repository.save(waiting)
+    with pytest.raises(
+        ValueError, match="active time accounting requires the original host transaction"
+    ):
+        state.repository.save(waiting)
     deduplicated = gateway.run_runtime_task(
         run_id=waiting.run_id,
         task="解释库存含义",

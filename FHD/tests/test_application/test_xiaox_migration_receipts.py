@@ -8,7 +8,7 @@ import pytest
 
 from app.application.agent_orchestrator.run_models import ToolCall
 from app.infrastructure.xiaox.binding import XiaoxBindingError
-from tests.test_application.test_xiaox_tools import _invoke
+from tests.test_application.test_xiaox_tools import _invoke, official_customers_output
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 from tests.test_application.test_xiaox_tools import trusted_actor as trusted_actor
 
@@ -125,7 +125,7 @@ def test_revoked_coordinator_can_record_original_late_fact_without_regaining_aut
 
     def read(tool, action, params):
         dispatched.append((tool, action, params))
-        return {"success": True, "data": [{"unit_name": "original"}]}
+        return official_customers_output(state.actor, params["keyword"])
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", read
@@ -134,7 +134,12 @@ def test_revoked_coordinator_can_record_original_late_fact_without_regaining_aut
         state.bridge,
         state.grant.mcp_token,
         "execute_action",
-        {"call_id": "original-read", "tool_id": "customers", "action": "query", "params": {}},
+        {
+            "call_id": "original-read",
+            "tool_id": "customers",
+            "action": "query",
+            "params": {"keyword": "lookup"},
+        },
     )
     assert receipt["verified"] is True
     # The tool response adds current SDK feedback; late-fact recovery preserves

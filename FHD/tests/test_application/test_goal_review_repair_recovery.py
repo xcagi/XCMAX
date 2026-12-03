@@ -21,7 +21,7 @@ from app.domain.task_lifecycle.goal_review_models import GoalReview, goal_review
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import review_task as review_task
-from tests.fixtures.xiaox_goal_review import goal, receipt, response, review
+from tests.fixtures.xiaox_goal_review import freeze_inventory, goal, receipt, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 
@@ -40,7 +40,17 @@ def _large_sql_review(review_task, verifier=None, *, hierarchy=False):
         intent="xiaox.runtime",
     )
     run.metadata.update(runtime_type="xiaox", runtime_context=copy.deepcopy(actor.context))
+    repository.save(run)
+    run = repository.get(run.run_id)
     run.metadata["runtime_goal_contract"] = build_goal_contract(run)
+    spans = goal_review_spans(run.metadata["runtime_goal_contract"])
+    inventory = freeze_inventory(
+        run,
+        [
+            {"source_id": span["source_id"], "source": span["text"].strip(), "kind": "reply"}
+            for span in spans
+        ],
+    )
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(
@@ -91,10 +101,14 @@ def _large_sql_review(review_task, verifier=None, *, hierarchy=False):
     job = checkpoint.begin_verification(
         store, run.run_id, generation=generation, rows=rows, output=output
     )
-    spans = goal_review_spans(run.metadata["runtime_goal_contract"])
     assessments = [
         {
-            **goal(span["text"].strip(), goal_id=str(i), kind="reply", evidence_ids=["response"]),
+            **goal(
+                span["text"].strip(),
+                goal_id=inventory["goals"][i]["goal_id"],
+                kind="reply",
+                evidence_ids=["response"],
+            ),
             "source_span_ids": [span["span_id"]],
         }
         for i, span in enumerate(spans)

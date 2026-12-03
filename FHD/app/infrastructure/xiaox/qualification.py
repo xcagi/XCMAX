@@ -721,9 +721,21 @@ def apply_record_call(
     if call is None:
         raise XiaoxBindingError("call_missing", "调用未持久登记")
     original_run_id = call["child_run_id"] or child_run_id
-    if receipt is not None and call.get("goal_node_id"):
+    previous_receipt = call.get("receipt") or {}
+    changed_descendant = (
+        receipt is not None
+        and previous_receipt.get("result_manifest") is not None
+        and receipt.get("child_updated_at") == previous_receipt.get("child_updated_at")
+        and receipt.get("result_manifest") != previous_receipt.get("result_manifest")
+    )
+    if receipt is not None and (call.get("goal_node_id") or changed_descendant):
         original = {**call, "child_run_id": original_run_id}
         authoritative = read_call_receipt(store, XiaoxBinding(run), original)
+        if changed_descendant and (
+            authoritative.get("result_manifest") is None
+            or authoritative["result_manifest"] != receipt.get("result_manifest")
+        ):
+            return  # An unchanged child timestamp cannot establish descendant freshness.
         if any(
             receipt.get(key) is True and authoritative.get(key) is not True
             for key in ("success", "verified")
@@ -736,7 +748,6 @@ def apply_record_call(
         or (not original_run_id and receipt.get("status") not in {"claimed", "unknown"})
     ):
         raise XiaoxBindingError("evidence_mismatch", "业务回执与原任务或执行标识不一致")
-    previous_receipt = call.get("receipt") or {}
     if (
         receipt is not None
         and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))

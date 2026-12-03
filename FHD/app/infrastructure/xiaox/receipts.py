@@ -472,22 +472,6 @@ def read_call_receipt(
         bool(child.metadata.get("non_retryable"))
         and (child.metadata.get("recovery") or {}).get("state") == "manual_reconciliation_required"
     )
-    if (
-        unknown
-        or unverified_effect
-        or any(
-            execution_result_outcome_unknown(output, include_execution=True) for output in outputs
-        )
-    ):
-        return {
-            **_unknown(call),
-            "run_id": child.run_id,
-            "child_updated_at": child.updated_at,
-            "ai_cost_units_total": total_cost,
-            "verification": _safe_output(verification),
-            "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
-            "call_receipts": project_call_receipts(child),
-        }
     nodes = (child.metadata.get("plan") or {}).get("nodes") or []
     from app.application.agent_orchestrator.compensation import registered_compensation_steps
 
@@ -513,6 +497,22 @@ def read_call_receipt(
             or list(node.get("depends_on") or []) != step.depends_on
         ):
             raise XiaoxBindingError("evidence_mismatch", "业务任务已偏离原调用动作")
+    if (
+        unknown
+        or unverified_effect
+        or any(
+            execution_result_outcome_unknown(output, include_execution=True) for output in outputs
+        )
+    ):
+        return {
+            **_unknown(call),
+            "run_id": child.run_id,
+            "child_updated_at": child.updated_at,
+            "ai_cost_units_total": total_cost,
+            "verification": _safe_output(verification),
+            "tool_calls": [_safe_output(record.to_dict()) for record in child.tool_calls],
+            "call_receipts": project_call_receipts(child),
+        }
     latest = {record.step_id: record for record in child.tool_calls}
     completed_steps = [
         step
@@ -569,7 +569,18 @@ def read_call_receipt(
         status = "running"
     if status == "completed" and not verified:
         status = "failed"
-    business_verified = verified and verification_supports_business_completion(verification)
+    control_only = (
+        verified
+        and verification.get("status") == "not_required"
+        and any(
+            (record.metadata.get("verification_contract") or {}).get("result_semantics")
+            == "control"
+            for record in latest.values()
+        )
+    )
+    business_verified = (
+        verified and not control_only and verification_supports_business_completion(verification)
+    )
     from app.domain.autonomy.browser_policy import BROWSER_OBSERVATIONS
 
     def _step_surface_verified(step: Any, record: Any) -> bool:
@@ -704,7 +715,7 @@ def read_call_receipt(
     selection = selection_receipt(binding, child)
     return {
         "state_dimensions": run_state_dimensions(child),
-        "success": action_verified,
+        "success": action_verified or control_only,
         "verified": action_verified,
         "contract_checked": verified,
         **(
@@ -925,12 +936,7 @@ def _tenant_of(run: Any) -> str:
 
 def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
     """Expose verified child business outputs on the parent run so results can be opened."""
-    import copy
-
-    from app.domain.task_lifecycle.agent_runtime_results import (
-        receipt_verified,
-        verified_receipt_artifacts,
-    )
+    from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
 
     if not child_run_id:
         return

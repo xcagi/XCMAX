@@ -1372,9 +1372,9 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "21ffed9d5d22cdc486a794da95d7d0ed2fc49330",
+      "head_blob": "85cd5b64088efb3b12d664abfdf4e8fc76d278ba",
       "before_lines": 741,
-      "after_lines": 993,
+      "after_lines": 999,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
@@ -1395,9 +1395,9 @@
     },
     "FHD/app/application/agent_orchestrator/verification_recovery.py": {
       "base_blob": "466c9b630150bd704e688a50b5f463a6f90dd2f1",
-      "head_blob": "cb4409201969fc56d74d093d7028e4433cb1ed75",
+      "head_blob": "02630af6e3971dc0cdf759faa7682c6fed49082b",
       "before_lines": 701,
-      "after_lines": 917,
+      "after_lines": 922,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": "FHD/app/application/agent_orchestrator/verification_recovery.py",
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",

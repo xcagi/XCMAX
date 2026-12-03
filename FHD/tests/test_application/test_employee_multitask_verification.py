@@ -108,10 +108,21 @@ def _host_case(env, operation="start", **payload):
     return case
 
 
-def _execute_case(case):
+def _execute_case(env, case):
+    from app.application.agent_orchestrator.result_verification import bind_execution_receipt
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
-    return AgentToolExecutor().execute(case.step, runtime_context=case.context)
+    output = AgentToolExecutor().execute(case.step, runtime_context=case.context)
+    # Persist the original effect before invoking the independent readback, as the host does.
+    case.run = env.repository.get(case.run.run_id)
+    case.step = case.run.steps[0]
+    case.call = case.run.tool_calls[0]
+    case.step.output = copy.deepcopy(output)
+    case.call.output = copy.deepcopy(output)
+    case.step.status = case.call.status = "completed" if output.get("success") else "failed"
+    bind_execution_receipt(case.call)
+    env.repository.save(case.run)
+    return output
 
 
 def _verify(case, output):
@@ -126,9 +137,10 @@ def _verify(case, output):
 def actual_children(continuity_case):
     env = continuity_case
     case = _host_case(env, steps=_steps())
-    output = _execute_case(case)
+    output = _execute_case(env, case)
     assert output["success"] is True, output
-    assert _verify(case, output)["status"] == "verified"
+    report = _verify(case, output)
+    assert report["status"] == "verified", report
     return SimpleNamespace(
         env=env,
         case=case,
@@ -147,7 +159,7 @@ def test_original_host_employee_results_verify_from_child_runs_without_replay(
         case, output = data.case, data.output
     else:
         case = _host_case(data.env, operation, task_id=data.child_id)
-        output = _execute_case(case)
+        output = _execute_case(data.env, case)
         assert output["success"] is True, output
     original = data.env.repository.get(data.child_id).to_dict()
     calls_before = len(data.env.calls)

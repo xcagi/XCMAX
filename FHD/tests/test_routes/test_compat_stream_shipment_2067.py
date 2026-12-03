@@ -282,6 +282,7 @@ def test_mainline_uses_owned_upload_not_caller_file_path(
 
     state = dynamic_chat_runtime
     state.actions = []
+    state.inventory_kind = "reply"
 
     def inspect_turn(binding):
         original = binding.run.metadata["runtime_goal_contract"]["request"]

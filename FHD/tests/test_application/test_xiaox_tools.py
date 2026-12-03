@@ -74,7 +74,11 @@ def bridge_setup(trusted_actor, monkeypatch, tmp_path):
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["customer.edit", "customer.view", "business_db.read"])
-    bind_official_customers(actor, monkeypatch, ("lookup", "refine", "finish", "later", "overlap"))
+    bind_official_customers(
+        actor,
+        monkeypatch,
+        ("lookup", "refine", "finish", "later", "overlap", "direct", "new-parent-evidence"),
+    )
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     run = AgentRun(user_id=str(actor.user_id), message="执行企业任务", status="running")
     run.metadata["runtime_context"] = actor.context
