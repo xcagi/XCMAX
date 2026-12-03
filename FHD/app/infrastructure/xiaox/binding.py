@@ -812,13 +812,21 @@ class XiaoxBindingStore:
     ) -> XiaoxBinding:
         from app.infrastructure.xiaox.qualification import apply_record_call
 
-        return self.update(
+        binding = self.update(
             run_id,
             lambda run, metadata: apply_record_call(
                 self, run, metadata, call_id, child_run_id=child_run_id, receipt=receipt
             ),
             skip_unchanged=True,
         )
+        if binding is not None and (receipt is not None or child_run_id):
+            from app.infrastructure.xiaox.receipts import sync_child_artifacts
+
+            observed = (binding.metadata.get("calls") or {}).get(call_id) or {}
+            sync_child_artifacts(
+                self, run_id, observed.get("child_run_id") or child_run_id
+            )
+        return binding
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:
         """Refresh original receipts; denied readback cannot overwrite a saved call.

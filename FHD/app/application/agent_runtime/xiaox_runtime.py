@@ -1011,7 +1011,19 @@ async def run_xiaox_agent(
                     else:
                         run.metadata.pop(key, None)
                 _project_child_calls(run, rows)
-                if (
+                if result.get("reconciliation_required"):
+                    # stop() may have already marked the run failed; the
+                    # unfinished native dispatch still has no determinate end.
+                    run.status = "blocked"
+                    result.update(
+                        ok=False,
+                        business_completed=False,
+                        reply_completed=False,
+                        runtime_completed=False,
+                        execution_state="unknown",
+                        exit_status="unknown",
+                    )
+                elif (
                     run.status not in AGENT_TERMINAL_STATES
                     and run.status != "paused"
                     # Answer cleanup cannot consume an independent approval/auth gate.
@@ -1394,6 +1406,11 @@ async def run_xiaox_agent(
             mutate(bind_goal)
         binding = store.get(run_id)
         if not verification_only and not binding.metadata.get("waiting_input"):
+            from app.infrastructure.xiaox.lifecycle import require_settled_runtime_attempt
+
+            # A later host start must not rewrite inventory or replay an
+            # unfinished native turn just because a model receipt already settled.
+            require_settled_runtime_attempt(binding.metadata)
             from app.application.agent_runtime.goal_admission import (
                 INVENTORY_KEY,
                 advance_goal_inventory,
@@ -1598,11 +1615,18 @@ async def run_xiaox_agent(
                         from app.application.agent_orchestrator.run_terminal_metrics import (
                             observed_source_sha,
                         )
+                        from app.application.agent_orchestrator.decomposition_quality import (
+                            freeze_decomposition_rules,
+                        )
                         from app.application.agent_orchestrator.trace_observation import (
                             freeze_trace_rules,
                         )
 
                         freeze_trace_rules(run)
+                        # Recall is scoped by the frozen rubric. Freeze it on the
+                        # same start mutation, before the started event that would
+                        # otherwise refuse a late freeze.
+                        freeze_decomposition_rules(run)
                         run.status = "running"
                         metadata["runtime_status"] = "running"
                         run.add_event(

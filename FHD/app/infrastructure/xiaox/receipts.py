@@ -935,8 +935,13 @@ def _tenant_of(run: Any) -> str:
 
 
 def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
-    """Expose child business outputs on the parent run so task results can be opened."""
+    """Expose verified child business outputs on the parent run so results can be opened."""
     import copy
+
+    from app.domain.task_lifecycle.agent_runtime_results import (
+        receipt_verified,
+        verified_receipt_artifacts,
+    )
 
     if not child_run_id:
         return
@@ -946,11 +951,28 @@ def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
         return
     if child.user_id != parent.user_id or _tenant_of(child) != _tenant_of(parent):
         return
+    call = next(
+        (
+            row
+            for row in ((parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}).values()
+            if row.get("child_run_id") == child_run_id
+        ),
+        None,
+    )
+    if call is None or not receipt_verified(call):
+        return
+    proven = {
+        (item["artifact_id"], item["uri"])
+        for item in verified_receipt_artifacts([call])
+    }
+    if not proven:
+        return
     known = {(artifact.artifact_id, artifact.uri) for artifact in parent.artifacts}
     pending = [
         artifact
         for artifact in child.artifacts
-        if (artifact.artifact_id, artifact.uri) not in known
+        if (artifact.artifact_id, artifact.uri) in proven
+        and (artifact.artifact_id, artifact.uri) not in known
     ]
     if not pending:
         return

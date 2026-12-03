@@ -296,14 +296,29 @@ def _deferred_input_error(error: Any, references: set[tuple], missing: set[str])
     return False
 
 
+def _schema_allows_blank_string(field_schema, value):
+    if not isinstance(field_schema, dict) or not isinstance(value, str):
+        return False
+    if "const" in field_schema and field_schema["const"] == value:
+        return True
+    if "enum" in field_schema and value in field_schema["enum"]:
+        return True
+    return field_schema.get("minLength") == 0
+
+
 def _nonempty_required(validator, required, instance, schema):
     from jsonschema import Draft202012Validator, ValidationError
 
     yield from Draft202012Validator.VALIDATORS["required"](validator, required, instance, schema)
     if isinstance(instance, dict):
+        properties = schema.get("properties") if isinstance(schema, dict) else {}
         for name in required:
-            if isinstance(instance.get(name), str) and not instance[name].strip():
-                yield ValidationError(f"必填字段 {name} 不能为空")
+            value = instance.get(name)
+            if not isinstance(value, str) or value.strip():
+                continue
+            if _schema_allows_blank_string((properties or {}).get(name) or {}, value):
+                continue
+            yield ValidationError(f"必填字段 {name} 不能为空")
 
 
 def _supported_format(validator, declared, instance, schema):

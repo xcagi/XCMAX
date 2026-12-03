@@ -434,7 +434,7 @@ def test_feedback_telemetry_and_diagnostics_remain_independent_and_bounded(
             dispatcher._dispatch_available()
         assert counts == dict.fromkeys(entered, 1)
         assert dispatcher._outcome_workers == workers
-        assert len(workers) == 7
+        assert len(workers) == 9
         health = dispatcher.snapshot()
         assert health["feedback"]["started_at"] > 0
         if blocked_kind in {"feedback", "all"}:

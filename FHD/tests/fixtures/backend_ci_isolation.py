@@ -156,6 +156,10 @@ def trusted_actor(tmp_path, monkeypatch):
     try:
         yield create
     finally:
+        from app.infrastructure.experience_readback import drain_experience_readback
+
+        # Optional readback daemons may still hold this engine after a timeout.
+        drain_experience_readback()
         engine.dispose()
 
 

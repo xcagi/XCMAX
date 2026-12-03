@@ -229,8 +229,7 @@ def test_reworded_business_claims_without_new_evidence_use_existing_loop_recover
     from tests.fixtures.xiaox_goal_review import goal, review
 
     invoke, _ = setup_runtime
-    store = Store()
-    store.review_kind = kind
+    store = Store(goal_kind=kind)
     store.reviews = [
         review(goal(store.run.message, kind=kind, status="unmet", evidence_ids=[]))
     ] * 10

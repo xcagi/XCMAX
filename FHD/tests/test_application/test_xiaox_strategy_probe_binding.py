@@ -25,7 +25,28 @@ def test_settled_sibling_probe_is_bound_and_selection_rechecks_its_source(
     from app.infrastructure.xiaox import strategy_proposals
 
     setup = bridge_setup
+    import app.application.facades.tools_facade as tools_facade
+
+    official = tools_facade.execute_registered_workflow_tool
     child, args, dispatched, notifications = _failed_native_child(setup, monkeypatch)
+
+    def dispatch(tool, action, params):
+        keyword = params.get("keyword", "")
+        dispatched.append(keyword)
+        if keyword == "unavailable":
+            return {
+                "success": False,
+                "error_code": "business_rule",
+                "message": "source unavailable",
+                "execution": {"outcome": "not_executed", "committed": False, "effect": "none"},
+            }
+        # Official customers.query can independently read back; fabricated
+        # rows from the helper stub cannot be marked verified.
+        return official(tool, action, params)
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
     probe = _invoke(
         setup.bridge,
         setup.grant.mcp_token,
@@ -56,7 +77,7 @@ def test_settled_sibling_probe_is_bound_and_selection_rechecks_its_source(
     assert evidence["parent_run_id"] == setup.run.run_id
     assert evidence["child_run_id"] == probe_child.run_id
     assert evidence["child_call_id"] == probe_child.tool_calls[0].call_id
-    assert evidence["verification_level"] == "contract_checked_observation"
+    assert evidence["verification_level"] == "independent_readback"
     assert evidence["proves_candidate_execution"] is False
     assert dispatched == ["unavailable", "probe"] and notifications == []
     original_collect = strategy_proposals.collect_strategy_evidence

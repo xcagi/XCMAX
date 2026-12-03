@@ -577,22 +577,64 @@ def test_completed_child_artifacts_surface_on_the_parent_run(trusted_actor):
         generation=generation,
     )
     child_id = "run-child-report"
+    digest = "a" * 64
+    artifact = AgentArtifact(
+        artifact_id="art-1",
+        artifact_type="file",
+        name="发货单.xlsx",
+        uri=f"/api/agent/runs/{child_id}/artifacts/art-1",
+        metadata={"run_id": child_id, "sha256": digest},
+    )
     child = AgentRun(user_id=run.user_id, message="生成发货单", status="completed", run_id=child_id)
     child.metadata["runtime_context"] = {"tenant_id": run.metadata["runtime_context"]["tenant_id"]}
-    child.artifacts.append(
-        AgentArtifact(
-            artifact_type="file",
-            name="发货单.xlsx",
-            uri=f"/api/agent/runs/{child_id}/artifacts/art-1",
-            metadata={"run_id": child_id, "sha256": "a" * 64},
-        )
-    )
+    child.artifacts.append(artifact)
     store.repository.save(child)
     store.record_call(
         run.run_id,
         "report",
         child_run_id=child_id,
-        receipt={"task_id": call["child_task_id"], "run_id": child_id, "status": "completed"},
+        receipt={
+            "task_id": call["child_task_id"],
+            "run_id": child_id,
+            "status": "completed",
+            "success": True,
+            "verified": True,
+            "artifacts": [artifact.to_dict()],
+            "verification": {
+                "accepted": True,
+                "status": "not_required",
+                "steps": [
+                    {
+                        "accepted": True,
+                        "status": "not_required",
+                        "code": "read_only_output_contract_checked",
+                        "checks": [
+                            {
+                                "check_id": "output_schema",
+                                "status": "passed",
+                                "source": "host_tool_contract",
+                                "evidence": {"schema_sha256": "0" * 64},
+                            }
+                        ],
+                    },
+                    {
+                        "accepted": True,
+                        "status": "verified",
+                        "checks": [
+                            {
+                                "source": "run_artifact",
+                                "status": "passed",
+                                "evidence": {
+                                    "run_id": child_id,
+                                    "artifact_id": "art-1",
+                                    "sha256": digest,
+                                },
+                            }
+                        ],
+                    },
+                ],
+            },
+        },
     )
     persisted = store.repository.get(run.run_id)
     assert [artifact.name for artifact in persisted.artifacts] == ["发货单.xlsx"]

@@ -401,12 +401,6 @@ class AgentTaskDispatcher:
             ),
             ("feedback", None, "_recover_feedback", None),
             (
-                "recovery_learning",
-                "app.application.agent_orchestrator.recovery_learning",
-                "reconcile_recovery_learning",
-                self._recovery_learning_cursor,
-            ),
-            (
                 "telemetry",
                 "app.infrastructure.llm.trace_store",
                 "maintain_trace_delivery",

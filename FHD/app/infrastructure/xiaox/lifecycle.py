@@ -106,6 +106,24 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return fact, native
 
 
+def require_settled_runtime_attempt(metadata: dict[str, Any]) -> None:
+    """An unfinished native dispatch cannot be replayed from a later host start."""
+    prior = metadata.get("runtime_attempt") or {}
+    if not prior:
+        return
+    terminal = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(
+        prior.get("turn_id")
+    ) or {}
+    if terminal.get("state") not in _TERMINAL or any(
+        terminal.get(key) != prior.get(key) for key in ("generation", "host_attempt")
+    ):
+        from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+        raise XiaoxBindingError(
+            "runtime_event_reconciliation_required", "原 SDK 派发意图尚无确定终态，请核对原回执"
+        )
+
+
 def begin_runtime_attempt(
     run: Any, metadata: dict[str, Any], *, generation: int, host_attempt: int
 ) -> None:
@@ -129,17 +147,7 @@ def _admit_runtime_attempt(metadata: dict[str, Any], *, generation: int, host_at
         _conflict("宿主轮次意图与原运行授权不一致")
     prior = metadata.get("runtime_attempt") or {}
     if prior:
-        terminal = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(
-            prior.get("turn_id")
-        ) or {}
-        if terminal.get("state") not in _TERMINAL or any(
-            terminal.get(key) != prior.get(key) for key in ("generation", "host_attempt")
-        ):
-            from app.infrastructure.xiaox.binding import XiaoxBindingError
-
-            raise XiaoxBindingError(
-                "runtime_event_reconciliation_required", "原 SDK 派发意图尚无确定终态，请核对原回执"
-            )
+        require_settled_runtime_attempt(metadata)
         if prior.get("generation") == generation and host_attempt <= prior["host_attempt"]:
             _conflict("原宿主轮次已经派发，不能重复启动")
     metadata["runtime_attempt"] = {

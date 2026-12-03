@@ -582,8 +582,24 @@ def test_verified_child_receipts_are_projected_not_fabricated(setup_runtime, mon
         ],
         verification={
             "accepted": True,
+            "status": "not_required",
             "steps": [
                 {
+                    "accepted": True,
+                    "status": "not_required",
+                    "code": "read_only_output_contract_checked",
+                    "checks": [
+                        {
+                            "check_id": "output_schema",
+                            "status": "passed",
+                            "source": "host_tool_contract",
+                            "evidence": {"schema_sha256": "0" * 64},
+                        }
+                    ],
+                },
+                {
+                    "accepted": True,
+                    "status": "verified",
                     "checks": [
                         {
                             "source": "run_artifact",
@@ -594,8 +610,8 @@ def test_verified_child_receipts_are_projected_not_fabricated(setup_runtime, mon
                                 "sha256": digest,
                             },
                         }
-                    ]
-                }
+                    ],
+                },
             ],
         },
     )

@@ -145,10 +145,67 @@ def _validate_hierarchy_capabilities(
             raise XiaoxBindingError("hierarchy_dependency_invalid", error)
 
 
+def _sql_goal_review_history(
+    bridge: XiaoxToolBridge, binding: XiaoxBinding, deadline: float
+) -> list[dict[str, Any]]:
+    """Recheck stored terminal plans against the current tree; never copy goals."""
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+    from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
+    from app.domain.task_lifecycle.hierarchy import HierarchyError, hierarchy_snapshot
+    from app.infrastructure.experience_readback import ReadbackUnavailable
+
+    history: list[dict[str, Any]] = []
+    for prior in bridge.store.repository.list_recent(user_id=binding.run.user_id, limit=24):
+        if time.monotonic() >= deadline:
+            raise ReadbackUnavailable("recall_timeout")
+        if (
+            prior.run_id == binding.run_id
+            or tenant_id_of_run(prior) != tenant_id_of_run(binding.run)
+            or mod_id_of_run(prior) != mod_id_of_run(binding.run)
+            or prior.status not in {"completed", "failed", "blocked", "cancelled"}
+            or not prior.metadata.get("runtime_hierarchy")
+        ):
+            continue
+        calls = (prior.metadata.get("xiaox_runtime") or {}).get("calls", {})
+        try:
+            snapshot = hierarchy_snapshot(prior.metadata["runtime_hierarchy"], calls)
+        except (HierarchyError, KeyError, TypeError):
+            # Corrupt historical advice cannot change or block today's plan.
+            continue
+        report = prior.metadata.get("runtime_goal_verification") or {}
+        result = prior.final_output.get("xiaox_result") or {}
+        verified = (
+            prior.status == "completed"
+            and snapshot["completed"]
+            and report.get("hierarchy_digest") == snapshot["digest"]
+            and goal_report_coverage(
+                prior.metadata.get("runtime_goal_contract"),
+                [{"call_id": key, **call} for key, call in calls.items()],
+                str(result.get("goal_response", result.get("output")) or ""),
+                goal_answers(prior),
+                report,
+            )["completed"]
+        )
+        history.append(
+            {
+                "plan_digest": snapshot["digest"],
+                "strategy": prior.metadata["runtime_hierarchy"].get("strategy"),
+                "quality": snapshot.get("quality", {}),
+                "cost_units": prior.metadata.get("ai_cost_units_total", 0),
+                "outcome": "verified" if verified else "unverified",
+                "status": prior.status,
+                "source": "original_sql_goal_review",
+            }
+        )
+        if len(history) == 5:
+            break
+    return history
+
+
 def _hierarchy_strategy_history(
     bridge: XiaoxToolBridge, binding: XiaoxBinding
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Use the same revocable SQL learning view that the background consumer owns."""
+    """Recall current-tree SQL reviews first, then the revocable learning view."""
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.application.neuro_learning import recall_replanning_experiences
     from app.infrastructure.experience_readback import ReadbackUnavailable, blocked, readback
@@ -170,14 +227,16 @@ def _hierarchy_strategy_history(
             actions.add((spec.tool_id, spec.action))
         if time.monotonic() >= deadline:
             raise ReadbackUnavailable("recall_timeout")
-        history = recall_replanning_experiences(
-            user_id=binding.run.user_id,
-            tenant_id=tenant_id_of_run(binding.run),
-            mod_id=mod_id_of_run(binding.run),
-            allowed_actions=actions,
-            limit=3,
-            deadline=deadline,
-        )
+        history = _sql_goal_review_history(bridge, binding, deadline)
+        if not history:
+            history = recall_replanning_experiences(
+                user_id=binding.run.user_id,
+                tenant_id=tenant_id_of_run(binding.run),
+                mod_id=mod_id_of_run(binding.run),
+                allowed_actions=actions,
+                limit=3,
+                deadline=deadline,
+            )
         if time.monotonic() >= deadline:
             raise ReadbackUnavailable("recall_timeout")
         current = bridge.store.check_current(

@@ -247,8 +247,10 @@ def _close_fixture_runtime(state=None) -> None:
     from sqlalchemy.orm import close_all_sessions
 
     from app.application.dataset_rag.auto_sync_scheduler import stop_auto_sync_scheduler
+    from app.infrastructure.experience_readback import drain_experience_readback
 
     stop_auto_sync_scheduler()
+    drain_experience_readback()
     close_all_sessions()
 
 
