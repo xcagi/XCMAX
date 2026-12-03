@@ -6,6 +6,7 @@ import copy
 import math
 import time
 from datetime import UTC, datetime
+from threading import Event
 from typing import Any
 
 from app.application.agent_orchestrator.run_lifecycle import requires_retry_reconciliation
@@ -193,6 +194,7 @@ class RunRepair:
         from app.application.agent_orchestrator.tool_permission import actor_tool_denial
         from app.application.tool_execution_deadline import remaining_invocation_seconds
         from app.domain.task_lifecycle.budget import budget_exceeded_payload
+        from app.infrastructure.chat_stream_lifetime import current_lifetime
         from app.infrastructure.llm.retry_policy import retry_delay
 
         spec = self.dependencies.action_spec(step.tool_id, step.action)
@@ -255,8 +257,10 @@ class RunRepair:
         if original is None:
             return None
         self._require_original_read(run, original)
-        if delay > 0:
-            time.sleep(delay)
+        lifetime = current_lifetime.get()
+        stopped = lifetime.stopped if lifetime is not None else Event()
+        if stopped.wait(delay):
+            return None
         delay = 0.0
         recheck_worker_claim()
         current = self.repository.get(run.run_id)

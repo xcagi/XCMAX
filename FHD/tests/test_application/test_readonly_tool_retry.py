@@ -7,6 +7,7 @@ import errno
 import sqlite3
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import event
@@ -494,8 +495,8 @@ def test_automatic_retry_retains_existing_safety_and_budget_boundaries(
     repair.repository.save(run)
     slept = []
     monkeypatch.setattr(
-        "app.application.agent_orchestrator.run_repair.time.sleep",
-        lambda delay: slept.append(delay),
+        "app.application.agent_orchestrator.run_repair.Event",
+        lambda: SimpleNamespace(wait=slept.append),
     )
     before = repair.repository.get(run.run_id).to_dict()
     assert not repair.prepare_repair_or_retry(run, step, runtime_context=actor.context)
@@ -517,8 +518,25 @@ def test_automatic_retry_rechecks_authority_after_backoff(reason, trusted_actor,
                 role = db.query(Role).filter_by(name="automatic-read").one()
                 role.permissions.clear()
 
-    monkeypatch.setattr("app.application.agent_orchestrator.run_repair.time.sleep", revoke)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repair.Event",
+        lambda: SimpleNamespace(wait=revoke),
+    )
     assert not repair.prepare_repair_or_retry(run, step, runtime_context=actor.context)
+    assert step.repair_history == [] and step.attempt_count == 1
+
+
+def test_stopped_stream_does_not_schedule_automatic_retry(trusted_actor):
+    from app.infrastructure.chat_stream_lifetime import StreamLifetime, current_lifetime
+
+    repair, run, step, actor = _automatic_sql_owner(trusted_actor)
+    lifetime = StreamLifetime()
+    lifetime.stopped.set()
+    token = current_lifetime.set(lifetime)
+    try:
+        assert not repair.prepare_repair_or_retry(run, step, runtime_context=actor.context)
+    finally:
+        current_lifetime.reset(token)
     assert step.repair_history == [] and step.attempt_count == 1
 
 
@@ -540,7 +558,10 @@ def test_cancellation_during_automatic_backoff_keeps_original_task_and_never_red
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
     )
-    monkeypatch.setattr("app.application.agent_orchestrator.run_repair.time.sleep", cancel)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repair.Event",
+        lambda: SimpleNamespace(wait=cancel),
+    )
     run = AgentOrchestrator(
         repository=repository, tool_executor=_InProcessExecutor()
     ).start_run_from_plan(
@@ -564,7 +585,10 @@ def test_automatic_retry_cas_loss_preserves_latest_cancelled_snapshot(trusted_ac
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
 
     repair, run, step, actor = _automatic_sql_owner(trusted_actor)
-    monkeypatch.setattr("app.application.agent_orchestrator.run_repair.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repair.Event",
+        lambda: SimpleNamespace(wait=lambda _: None),
+    )
 
     def cancel_before_cas(candidate, previous):
         current = repair.repository.get(run.run_id)
