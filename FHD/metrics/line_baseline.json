@@ -1,5 +1,5 @@
 {
-  "lines": 2984632,
+  "lines": 2984631,
   "updated": "2026-12-03",
-  "note": "PR #3809 serializes the original product query result before receipt hashing and covers both real CLI flows and current employee admission contracts."
+  "note": "棘轮下调"
 }
