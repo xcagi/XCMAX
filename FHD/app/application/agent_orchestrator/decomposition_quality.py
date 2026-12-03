@@ -81,6 +81,7 @@ from app.application.agent_orchestrator.trace_observation import (
     _request_identity,
     grade_trace,
     inspect_observation,
+    original_goal_receipt_rows,
 )
 
 
@@ -673,13 +674,11 @@ def _grade_decomposition(
     return {**body, "sha256": canonical_digest(body)}
 
 
-def grade_decomposition(run: Any) -> dict:
-    trace = grade_trace(run)
-    if "decomposition_quality" in trace:
-        return dict(trace["decomposition_quality"])
+def grade_decomposition(run: Any, *, trace: dict | None = None) -> dict:
+    trace = grade_trace(run) if trace is None else trace
     from app.application.agent_orchestrator.result_verification import summarize_verification
 
-    rows = [call.to_dict() for call in run.tool_calls]
+    rows = original_goal_receipt_rows(run)
     goal = _goal_result(run, rows)
     verification = summarize_verification(run)
     observation = inspect_observation(run)
@@ -695,22 +694,7 @@ def observe_trace_quality(run: Any) -> dict:
     """
     try:
         trace = grade_trace(run)
-        if "decomposition_quality" not in trace:
-            from app.application.agent_orchestrator.result_verification import (
-                summarize_verification,
-            )
-
-            rows = [call.to_dict() for call in run.tool_calls]
-            goal = _goal_result(run, rows)
-            verification = summarize_verification(run)
-            observation = inspect_observation(run)
-            trace = {
-                **trace,
-                "decomposition_quality": _grade_decomposition(
-                    run, rows, goal, verification, observation, trace["metrics"]
-                ),
-            }
-        return trace
+        return {**trace, "decomposition_quality": grade_decomposition(run, trace=trace)}
     except BOUNDARY_ERRORS as exc:
         error_type = type(exc).__name__
         try:

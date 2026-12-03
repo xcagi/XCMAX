@@ -522,21 +522,33 @@ def _number(value: Any) -> float | None:
     return float(value) if math.isfinite(value) and value >= 0 else None
 
 
+def original_goal_receipt_rows(run: Any) -> list[dict]:
+    runtime = _dict(run.metadata.get("xiaox_runtime"))
+    return [
+        {**row, "call_id": key}
+        for key, row in _dict(runtime.get("calls")).items()
+        if isinstance(row, dict)
+    ]
+
+
 def _goal_result(run: Any, rows: list[dict]) -> dict:
     try:
         validate_runtime_goal(run)
     except (TypeError, ValueError, KeyError):
         return {"completed": False, "required": 0, "verified": 0, "mode": "unknown"}
     result = _dict(run.final_output.get("xiaox_result")) or run.final_output
+    contract = run.metadata["runtime_goal_contract"]
     coverage = goal_report_coverage(
-        run.metadata["runtime_goal_contract"],
+        contract,
         rows,
         str(result.get("goal_response", result.get("output")) or ""),
         goal_answers(run),
         run.metadata.get("runtime_goal_verification"),
     )
-    # Raw judge prose may contain customer text. Export counts only.
-    return {key: coverage[key] for key in ("completed", "required", "verified", "mode")}
+    return {
+        **{key: coverage[key] for key in ("completed", "required", "verified", "mode")},
+        "inventory_sha256": _dict(contract.get("obligations")).get("digest"),
+    }
 
 
 def grade_trace(run: Any) -> dict:
@@ -549,11 +561,7 @@ def grade_trace(run: Any) -> dict:
     from app.application.agent_orchestrator.trace_observation import inspect_observation
 
     runtime = _dict(run.metadata.get("xiaox_runtime"))
-    rows = [
-        {**row, "call_id": key}
-        for key, row in _dict(runtime.get("calls")).items()
-        if isinstance(row, dict)
-    ]
+    rows = original_goal_receipt_rows(run)
     observation = inspect_observation(run)
     goal = _goal_result(run, rows)
     verification = summarize_verification(run)

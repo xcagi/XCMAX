@@ -1443,13 +1443,13 @@
     },
     "FHD/app/application/neuro_learning.py": {
       "base_blob": null,
-      "head_blob": "27923925e5256f007591a9094c59f6dbbb327def",
+      "head_blob": "43fbe55fd10c6138c2e7ec0addcbf879553bad2f",
       "before_lines": 0,
-      "after_lines": 996,
+      "after_lines": 992,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": null,
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
-      "validation": "Ruff check/format, push_preflight, and #3809 CI suite.",
+      "validation": "Ruff check/format, push_preflight, and #3809 CI suite. 重开原 SQL 学习样本时根据原冻结义务和已核验的子回执重算拆解测量，原件缺失拒绝复用。",
       "follow_up": "Split oversized modules into cohesive domain/application files after #3809 convergence.",
       "review_owner": "@42433422"
     },

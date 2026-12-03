@@ -89,9 +89,8 @@ def _decomposition_kind(report: dict[str, Any], *, verified: bool, failed: bool)
     )
 
 
-def _native_business_verified(quality: dict[str, Any]) -> bool:
+def _native_business_verified(quality: dict[str, Any], decomposition: dict) -> bool:
     """Semantic inference may pass; missing original obligations or vetoes may not."""
-    decomposition = quality.get("decomposition_quality") or {}
     return bool(
         quality.get("status") == "PASS"
         and quality.get("metrics", {}).get("verified_business_receipts", 0) > 0
@@ -221,6 +220,7 @@ def revoke_learning_evidence(
 
 def revalidate_learning_sample(row: dict[str, Any], *, store: LearningStore) -> bool:
     """Re-read native SQL rewards and recompute independent verification without execution."""
+    from app.application.agent_orchestrator.decomposition_quality import grade_decomposition
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.application.agent_orchestrator.trace_observation import grade_trace
     from app.application.agent_runtime.goal_admission import require_goal_inventory
@@ -257,7 +257,7 @@ def revalidate_learning_sample(row: dict[str, Any], *, store: LearningStore) -> 
             and not execution_result_error(run.final_output)
             and row.get("success") is True
             and row.get("reward") == 1.0
-            and _native_business_verified(quality)
+            and _native_business_verified(quality, grade_decomposition(run, trace=quality))
             and quality["sha256"] == extra.get("trace_quality_sha256")
         )
 
@@ -371,11 +371,7 @@ def _independent_run_outcome(run) -> dict[str, Any]:
         and len(run.steps) == len(run.tool_calls) == 1
         and _failed_execution_receipt(run, run.steps[0], run.tool_calls[0]) is not None
     )
-    decomposition = (
-        quality["decomposition_quality"]
-        if (quality is not None and "decomposition_quality" in quality)
-        else grade_decomposition(run)
-    )
+    decomposition = grade_decomposition(run, trace=quality)
     evidence = {
         "status": run.status,
         "verification": report,

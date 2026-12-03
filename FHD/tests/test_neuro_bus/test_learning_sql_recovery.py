@@ -355,6 +355,7 @@ def test_canonical_success_saved_by_real_repository_is_recovered_once(ledger, mo
 
 
 def complete_native_source(store, verifier, status="completed"):
+    from app.application.agent_orchestrator.decomposition_quality import freeze_decomposition_rules
     from app.application.agent_orchestrator.trace_observation import (
         freeze_trace_rules,
         grade_trace,
@@ -366,6 +367,7 @@ def complete_native_source(store, verifier, status="completed"):
     bind_decision(store, run)
     assert inspect_observation(run)["status"] == "PASS"
     freeze_trace_rules(run)
+    assert freeze_decomposition_rules(run).get("sha256")
     run.add_event("run.started")
     verifier.replies = [response(review(goal(), goal("再查询second", goal_id="second")))]
     report = verifier.verify()
