@@ -26,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[3]
 def test_protection_credential_stays_on_the_read_only_branch_policy_endpoint(monkeypatch):
     def run(command, *, env, **_kwargs):
         is_protection_read = command[4] == "GET" and any(
-            arg.endswith("/branches/main/protection") for arg in command
+            arg.endswith(("/branches/main/protection", "/protection/required_pull_request_reviews"))
+            for arg in command
         )
         assert env["GH_TOKEN"] == ("protection-reader" if is_protection_read else "workflow-token")
         assert "RELEASE_PROTECTION_TOKEN" not in env
@@ -38,6 +39,7 @@ def test_protection_credential_stays_on_the_read_only_branch_policy_endpoint(mon
     monkeypatch.setenv("RELEASE_PROTECTION_TOKEN", "protection-reader")
     monkeypatch.setattr(integration.subprocess, "run", run)
     assert integration.github("branches/main/protection") == {}
+    assert integration.github("branches/main/protection/required_pull_request_reviews") == {}
     assert integration.github("branches/main/protection", "PUT", {}) == {}
 
 

@@ -148,6 +148,13 @@ def protection_rules(read, required):
         result["protection"] = policy
         if required_checks({"protected": True, "protection": policy}) != required:
             raise SnapshotBlocked("full protection required checks changed")
+        if "required_pull_request_reviews" not in policy:
+            # GitHub can omit the embedded policy even when approval is required.
+            reviews = read("branches/main/protection/required_pull_request_reviews")
+            if not isinstance(reviews, dict):
+                raise ValueError("review protection response is incomplete")
+            policy = {**policy, "required_pull_request_reviews": reviews}
+            result["protection"] = policy
         reviews = policy["required_pull_request_reviews"]
         count = 0 if reviews is None else reviews["required_approving_review_count"]
         if type(count) is not int or count < 0:

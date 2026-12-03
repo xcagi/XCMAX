@@ -554,6 +554,29 @@ def test_protection_403_preserves_repair_facts_but_cannot_authorize_integration(
         facts.integration_readiness(snapshot, snapshot["pulls"][0])
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_omitted_review_policy_requires_authoritative_review_endpoint(unavailable):
+    source = GitHubFacts()
+    del source.protection["required_pull_request_reviews"]
+
+    def read(path):
+        if path.endswith("/required_pull_request_reviews"):
+            if unavailable:
+                raise coordination.GitHubAPIError("review protection unavailable", 403)
+            return {
+                "required_approving_review_count": 1,
+                "require_code_owner_reviews": False,
+                "require_last_push_approval": False,
+            }
+        return source.read(path)
+
+    snapshot = facts.collect_snapshot(read, source.read_threads, now=NOW)
+    assert snapshot["rules"]["complete"] is not unavailable
+    assert snapshot["rules"]["required_approving_review_count"] == (None if unavailable else 1)
+    with pytest.raises(facts.SnapshotBlocked, match="protection" if unavailable else "approvals"):
+        facts.integration_readiness(snapshot, snapshot["pulls"][0])
+
+
 @pytest.mark.parametrize("fault", ["count", "boolean_count", "code_owner", "last_push", "rulesets"])
 def test_incomplete_or_unparsed_approval_rules_never_pass_readiness(fault):
     source = GitHubFacts()
