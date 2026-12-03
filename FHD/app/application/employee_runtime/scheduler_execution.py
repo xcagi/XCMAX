@@ -24,6 +24,30 @@ def _facade() -> Any:
     return scheduler
 
 
+def _admission_refusal(error: str, **fields: Any) -> tuple[bool, dict[str, Any], str]:
+    payload = {"success": False, "error": error, "retryable": False}
+    payload.update(fields)
+    return False, payload, error
+
+
+def _manual_session_context(
+    session_id: str | None, user_id: int, context: dict[str, Any]
+) -> dict[str, Any]:
+    """Bind only the official live session; never take identity from input_data."""
+    from app.application.facades.session_facade import get_session_service
+
+    identifier = str(session_id or "").strip()
+    user = (
+        get_session_service().validate_session(identifier)
+        if identifier and int(user_id or 0) > 0
+        else None
+    )
+    tenant = getattr(user, "tenant_id", None) if user is not None else None
+    if user is None or int(user.id) != int(user_id) or tenant is None:
+        return context
+    return {**context, "user_id": int(user.id), "tenant_id": int(tenant), "session_id": identifier}
+
+
 def _execute_job_task(
     job: EmployeeCronJob,
     *,
@@ -48,43 +72,32 @@ def _execute_job_task(
     from app.application.employee_runtime.scheduler_canonical import submit_occurrence
 
     context = dict(runtime_context or {})
+    if source == "manual" and (
+        str(context.get("user_id") or "") != str(user_id) or not context.get("tenant_id")
+    ):
+        context = _manual_session_context(session_id, user_id, context)
     if source != "manual":
         from app.application.tenant_workspace_prefs import workspace_life_identity
 
         try:
-            # A clock trigger is not an autonomy level. Legacy env/manifest jobs
-            # have no actor binding; never execute them as user 0 or borrow an
-            # identity from input_data. Account-scoped scheduled work retains the
-            # executor's existing RBAC/approval contract.
+            # Clock triggers are not autonomy; never borrow identity from input_data.
             identity = workspace_life_identity(user_id)
             if identity is None or identity["tenant_id"] is None:
                 raise ValueError("scheduled_enterprise_actor_missing")
         except RECOVERABLE_ERRORS as exc:
             error = f"定时任务的原账号无法核验，任务尚未开始：{exc}"
-            return (
-                False,
-                {
-                    "success": False,
-                    "error_code": "scheduled_actor_unavailable",
-                    "error": error,
-                    "retryable": False,
-                    "execution": {"outcome": "not_executed", "committed": False},
-                },
+            return _admission_refusal(
                 error,
+                error_code="scheduled_actor_unavailable",
+                execution={"outcome": "not_executed", "committed": False},
             )
     if str(context.get("user_id") or "") != str(user_id) or not context.get("tenant_id"):
         error = "定时任务缺少可信账号与租户绑定，任务尚未执行"
-        return (
-            False,
-            {
-                "success": False,
-                "error": error,
-                "error_code": "employee_cron_identity_required",
-                "execution_state": "blocked",
-                "retryable": False,
-                "execution": {"outcome": "not_executed", "committed": False},
-            },
+        return _admission_refusal(
             error,
+            error_code="employee_cron_identity_required",
+            execution_state="blocked",
+            execution={"outcome": "not_executed", "committed": False},
         )
     try:
         if workspace_root:
@@ -96,7 +109,7 @@ def _execute_job_task(
             queue, SQLAlchemyTaskExecutionRepository
         ):
             raise UnifiedTaskConflictError("定时任务需要统一的 SQL 任务与执行队列")
-        if job.next_run_at is None:
+        if getattr(job, "next_run_at", None) is None:
             raise UnifiedTaskConflictError("定时任务缺少冻结的计划时间")
         result = submit_occurrence(
             job,
@@ -113,32 +126,16 @@ def _execute_job_task(
             "" if result["success"] else "请读取或处理原定时任务",
         )
     except UnifiedTaskConflictError as exc:
-        return (
-            False,
-            {
-                "success": False,
-                "error": str(exc),
-                "error_code": "employee_cron_scope_conflict",
-                "execution_state": "blocked",
-                "retryable": False,
-                "execution": {"outcome": "not_executed", "committed": False},
-            },
+        return _admission_refusal(
             str(exc),
+            error_code="employee_cron_scope_conflict",
+            execution_state="blocked",
+            execution={"outcome": "not_executed", "committed": False},
         )
     except RECOVERABLE_ERRORS:
         logger.exception("employee cron admission unavailable")
         error = "定时任务状态暂不可核对，请读取原任务，勿重新派发"
-        return (
-            False,
-            {
-                "success": False,
-                "error": error,
-                "execution_state": "unknown",
-                "reconciliation_required": True,
-                "retryable": False,
-            },
-            error,
-        )
+        return _admission_refusal(error, execution_state="unknown", reconciliation_required=True)
 
 
 def _apply_job_outcome(

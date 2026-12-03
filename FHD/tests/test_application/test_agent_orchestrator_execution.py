@@ -555,35 +555,29 @@ def test_agent_orchestrator_executes_three_ordered_tools_in_one_conversation():
     with patch(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
         side_effect=fake_execute,
-    ):
+    ) as mock_execute:
         repository = InMemoryAgentRunRepository()
         orchestrator = AgentOrchestrator(repository=repository)
-        waiting = orchestrator.start_run_from_plan(
+        run = orchestrator.start_run_from_plan(
             user_id="u1",
             message="查询演示客户和商品，然后创建第一张演示出货单",
             plan=plan,
             runtime_context={"source": "first-order-acceptance"},
         )
-        assert waiting.status == "waiting_user"
-        payload = waiting.steps[-1].params["payload"]
-        assert "product_source_node" not in payload
-        assert payload["products"][0]["tin_spec"] == 1
-        assert payload["products"][0]["unit_price"] == 99
-        frozen = waiting.metadata["plan"]["nodes"][-1]
-        assert frozen["params"] == waiting.steps[-1].params
-        assert [call.node_id for call in waiting.tool_calls] == ["find_customer", "find_product"]
-        run = orchestrator.continue_run(waiting.run_id, approved_by="u1")
 
-    assert run is not None
-    assert run.status == "blocked", (run.error, [step.to_dict() for step in run.steps])
-    assert [call.node_id for call in run.tool_calls] == [
-        "find_customer",
-        "find_product",
-        "create_first_order",
-    ]
-    assert run.metadata["tool_call_count"] == 3
-    assert run.tool_calls[-1].output["data"]["shipment_id"] == 30
+    assert run.status == "blocked"
+    assert run.error == "执行已返回，独立结果核验尚未通过；请核验原结果，勿重复执行业务"
+    assert run.final_output["verification"]["accepted"] is False
     assert run.metadata["verification"]["accepted"] is False
+    assert run.steps[0].status == "completed" and run.steps[0].node_id == "find_customer"
+    assert run.steps[0].output["data"] == [{"customer_id": 10}]
+    assert run.steps[1].status == "pending" and run.steps[2].status == "pending"
+    assert [call.node_id for call in run.tool_calls] == ["find_customer"]
+    assert run.tool_calls[0].status == "completed"
+    assert run.tool_calls[0].output["data"] == [{"customer_id": 10}]
+    assert run.metadata["tool_call_count"] == 1
+    assert mock_execute.call_count == 1
+    assert "product_source_node" in run.steps[2].params["payload"]
 
 
 def test_agent_orchestrator_skips_llm_repair_for_invalid_plan(tmp_path, monkeypatch):

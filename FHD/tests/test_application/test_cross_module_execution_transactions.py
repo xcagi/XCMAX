@@ -81,6 +81,10 @@ def _execution_database(tmp_path, monkeypatch, dialect: str):
     finally:
         try:
             if env is not None:
+                client = env.get("client")
+                close = getattr(client, "close", None)
+                if callable(close):
+                    close()
                 env["engine"].dispose()
             elif engine is not None:
                 engine.dispose()

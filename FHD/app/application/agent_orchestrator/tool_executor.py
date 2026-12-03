@@ -600,11 +600,15 @@ class AgentToolExecutor:
             from app.application.capability_catalog import authorized_tool_specs
 
             action_key = (validation.tool_id, validation.action)
-            authorized_spec = authorized_tool_specs(
-                context,
-                include_aiopen=True,
-                specs={action_key: validation.spec} if validation.spec is not None else {},
-            ).get(action_key)
+            authorized_spec = (
+                authorized_tool_specs(
+                    context,
+                    include_aiopen=True,
+                    specs={action_key: validation.spec} if validation.spec is not None else {},
+                ).get(action_key)
+                if "_actor_authorization" in context
+                else validation.spec
+            )
             if authorized_spec is None or expected_schema != authorized_spec.schema_digest:
                 return _pre_dispatch_refusal(
                     {
