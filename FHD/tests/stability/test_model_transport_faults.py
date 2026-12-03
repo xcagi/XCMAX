@@ -6,6 +6,7 @@ LangGraph checkpoints and the Xiaox admission boundary are production code.
 
 from __future__ import annotations
 
+import copy
 import json
 import socket
 import threading
@@ -142,7 +143,9 @@ def test_transport_fault_preserves_checkpoint_and_blocks_unsettled_replay(
             "fault-plan", 1, {"node_outputs": {"prepared": step.output}}, ["prepared"]
         )
         before = checkpoints.get("fault-plan", checkpoint_id)
-    deadline = store.get(run.run_id).metadata["deadline_at"]
+    initial = store.get(run.run_id)
+    original_requests = copy.deepcopy(initial.metadata["model_requests"])
+    deadline = initial.metadata["deadline_at"]
 
     app = FastAPI()
     app.state.xiaox_binding_store = store
@@ -181,7 +184,14 @@ def test_transport_fault_preserves_checkpoint_and_blocks_unsettled_replay(
         assert [item.to_dict() for item in saved.run.steps] == [step.to_dict()]
         assert saved.metadata["deadline_at"] == deadline
         assert saved.metadata["model_reconciliation_required"] is True
-        attempts = list(saved.metadata["model_requests"].values())
+        assert {
+            key: saved.metadata["model_requests"][key] for key in original_requests
+        } == original_requests
+        attempts = [
+            row
+            for key, row in saved.metadata["model_requests"].items()
+            if key not in original_requests
+        ]
         assert len(attempts) == 1 and attempts[0]["state"] == "unknown"
         assert attempts[0]["diagnostic"]["outcome"] == "unknown"
         assert attempts[0]["diagnostic"]["retryable"] is False
@@ -220,7 +230,9 @@ def test_real_http_429_retries_with_original_budget_and_once_only_settlement(
         max_output_tokens=4000,
     )
     store, run, grant = make_binding(actor, runtime_config=route.runtime_identity())
-    deadline = store.get(run.run_id).metadata["deadline_at"]
+    initial = store.get(run.run_id)
+    original_requests = copy.deepcopy(initial.metadata["model_requests"])
+    deadline = initial.metadata["deadline_at"]
     app = FastAPI()
     app.state.xiaox_binding_store = store
     app.state.xiaox_model_route = route
@@ -235,7 +247,12 @@ def test_real_http_429_retries_with_original_budget_and_once_only_settlement(
     assert response.status_code == 200 and len(provider.requests) == 2
     reopened = XiaoxBindingStore(SQLAlchemyAgentRunRepository(session_factory=actor.factory))
     saved = reopened.get(run.run_id)
-    attempts = list(saved.metadata["model_requests"].values())
+    assert {
+        key: saved.metadata["model_requests"][key] for key in original_requests
+    } == original_requests
+    attempts = [
+        row for key, row in saved.metadata["model_requests"].items() if key not in original_requests
+    ]
     assert [row["state"] for row in attempts] == ["failed", "completed"]
     assert [row["attempt"] for row in attempts] == [1, 2]
     assert len({row["request_group"] for row in attempts}) == 1
@@ -248,5 +265,5 @@ def test_real_http_429_retries_with_original_budget_and_once_only_settlement(
     model_gateway._finish(
         reopened, run.run_id, request_id, usage=original["usage"], usage_key=original["usage_key"]
     )
-    assert len(reopened.get(run.run_id).run.llm_calls) == 2
+    assert len(reopened.get(run.run_id).run.llm_calls) == len(initial.run.llm_calls) + 2
     assert ledger.get_model_wallet("71")["balance_units"] == 98
