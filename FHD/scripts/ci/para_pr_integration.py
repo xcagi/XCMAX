@@ -75,6 +75,11 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
     ]
     if body is not None:
         command.extend(["--input", "-"])
+    env = dict(os.environ)
+    protection_token = env.pop("RELEASE_PROTECTION_TOKEN", "")
+    if method == "GET" and endpoint == f"{repository_endpoint}/branches/main/protection":
+        if protection_token:
+            env["GH_TOKEN"] = protection_token
     request_started = time.monotonic()
     # Only idempotent reads may recover an EOF before receiving an HTTP status.
     readonly = method == "GET" or (
@@ -91,6 +96,7 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
             capture_output=True,
             check=False,
             timeout=35,
+            env=env,
         )
         if not (
             readonly

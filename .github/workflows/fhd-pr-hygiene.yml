@@ -43,6 +43,7 @@ jobs:
           persist-credentials: false
       - name: Refresh the shared coordination view
         env:
+          RELEASE_PROTECTION_TOKEN: ${{ secrets.RELEASE_PROTECTION_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: >-
           python3 FHD/scripts/ci/para_pr_integration.py refresh --initialize
@@ -76,6 +77,7 @@ jobs:
           persist-credentials: false
       - name: Read engineering state and retain unverified work
         env:
+          RELEASE_PROTECTION_TOKEN: ${{ secrets.RELEASE_PROTECTION_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: >-
