@@ -163,12 +163,10 @@ def preserve_model_requests(run: AgentRun, previous: AgentRun, *, compare_and_sw
             if row.get("state") not in terminal
         )
 
-    other_holds = max(0, int(run.metadata.get("reserved_cost_units") or 0) - held(incoming))
-    if not compare_and_swap:
-        other_holds = max(
-            other_holds,
-            int(previous.metadata.get("reserved_cost_units") or 0) - held(before),
-        )
+    # An ordinary stale save carries an older aggregate, while the model
+    # evidence may already have been restored to the latest durable snapshot.
+    budget, requests = (run, incoming) if compare_and_swap else (previous, before)
+    other_holds = max(0, int(budget.metadata.get("reserved_cost_units") or 0) - held(requests))
     merged = copy.deepcopy(incoming)
     for request_id, original in before.items():
         candidate = incoming.get(request_id)

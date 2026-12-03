@@ -134,8 +134,9 @@ def test_omitted_frozen_evidence_is_retained_without_business_replay(repository,
 def test_legacy_calls_without_verification_contract_keep_previous_save_behavior(repository):
     run = pending_run(repository)
     run.tool_calls[0].metadata = {}
-    # A genuinely old record was never frozen; use a separate run identity.
+    # A legacy original predates both the verification contract and this event history.
     run.run_id += "_legacy"
+    run.events = []
     repository.save(run)
     run.tool_calls[0].params["name"] = "legacy update"
     repository.save(run)

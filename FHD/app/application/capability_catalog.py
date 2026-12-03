@@ -193,7 +193,9 @@ def authorized_tool_specs(
     }
 
 
-def available_employees(context: dict[str, Any]) -> list[dict[str, Any]]:
+def available_employees(
+    context: dict[str, Any], *, include_execution_facts: bool = True
+) -> list[dict[str, Any]]:
     from pathlib import Path
 
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
@@ -214,13 +216,14 @@ def available_employees(context: dict[str, Any]) -> list[dict[str, Any]]:
 
     _bound_actor(context)
     employee_actions = (workflow_registry(context).get("employee") or {}).get("actions") or {}
-    if not {"list", "execute"}.issubset(employee_actions):
+    if "list" not in employee_actions or actor_tool_denial("employee", "list", context):
         return []
-    if any(actor_tool_denial("employee", action, context) for action in ("list", "execute")):
+    directory = build_employee_directory(include_management=True)
+    if "execute" not in employee_actions or actor_tool_denial("employee", "execute", context):
         return []
     employees = [
         {"employee_id": row["pack_id"], **row}
-        for row in build_employee_directory(include_management=True)
+        for row in directory
         if row.get("runtime_ok") is True
         and row.get("enabled") is not False
         and (pack_dir := resolve_pack_dir(str(row["pack_id"]))) is not None
@@ -246,6 +249,8 @@ def available_employees(context: dict[str, Any]) -> list[dict[str, Any]]:
             row["actions_status"] = "observed"
         except RECOVERABLE_ERRORS:
             pass
+    if not include_execution_facts:
+        return employees
     facts = _employee_execution_facts(context, {row["employee_id"] for row in employees})
     return [{**row, "execution_facts": facts[row["employee_id"]]} for row in employees]
 
@@ -494,7 +499,11 @@ def capability_entries(runtime_context: dict[str, Any] | None = None) -> list[di
 
 
 def discover_capabilities(
-    context: dict[str, Any], *, query: str = "", limit: int = 200
+    context: dict[str, Any],
+    *,
+    query: str = "",
+    limit: int = 200,
+    include_execution_facts: bool = True,
 ) -> dict[str, Any]:
     """Discover current account grants; revocation and tenant changes are rechecked."""
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
@@ -502,7 +511,7 @@ def discover_capabilities(
     try:
         _bound_actor(context)
         entries = capability_entries(context)
-        employees = available_employees(context)
+        employees = available_employees(context, include_execution_facts=include_execution_facts)
         term = str(query or "").strip().casefold()
         if term:
             entries = [

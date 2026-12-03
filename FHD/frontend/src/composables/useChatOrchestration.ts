@@ -582,7 +582,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
     chatSessionActivity.forSession(observation.sessionId).setStatus('review')
   }, { flush: 'post' })
   watch([sessionId, chatIdentity], stopTurnObservation, { flush: 'sync' })
-  onDeactivated(stopTurnObservation)
+  onDeactivated(() => { localViewRevision++; stopTurnObservation() })
   onBeforeUnmount(stopTurnObservation)
   const canonicalTaskBridge = useCanonicalChatTaskBridge({
     sessionId,
@@ -746,23 +746,34 @@ export function useChatOrchestration(options: UseChatViewOptions) {
   )
 
   // 全权限自动：运行停在待确认步骤时，自动取审批凭证并继续，无需人工点「确认执行」。
-  const autoApprovedRuns = new Set<string>()
+  const fullAutoApproval = computed(() => approvalModeState.enabled && approvalModeState.mode === 'full')
+  let fullAutoApprovalRevision = 0
+  watch(fullAutoApproval, () => { fullAutoApprovalRevision++ }, { flush: 'sync' })
+  const autoApprovedSteps = new Set<string>()
   watch(
-    [messages, isLoading],
-    ([list, loading]) => {
-      if (loading || isRecalling.value) return
-      if (!(approvalModeState.enabled && approvalModeState.mode === 'full')) return
+    [messages, isLoading, fullAutoApproval],
+    ([list, loading, enabled]) => {
+      if (!enabled || loading || isRecalling.value) return
       for (const msg of list) {
-        if (msg.role !== 'ai') continue
         const trace = msg.agentRunTrace
-        if (!trace || trace.terminal || trace.status !== 'waiting') continue
-        if (msg.approvalCard?.status === 'pending') continue
-        const runId = String(trace.run_id || '')
-        if (!runId || autoApprovedRuns.has(runId)) continue
-        autoApprovedRuns.add(runId)
-        void approveRunWithFreshGrant(runId, {
+        const pending = trace?.pending_approval
+        if (msg.role !== 'ai' || !trace?.run_id || trace.terminal || trace.status !== 'waiting'
+          || !pending || msg.approvalCard?.status === 'pending') continue
+        const key = JSON.stringify([trace.run_id, pending.stepId, pending.eventId])
+        if (autoApprovedSteps.has(key)) continue
+        autoApprovedSteps.add(key)
+        const scope = captureLocalScope(), revision = fullAutoApprovalRevision
+        const isCurrent = () => scope.isCurrent() && revision === fullAutoApprovalRevision
+          && fullAutoApproval.value && !isRecalling.value && messages.value.some(current =>
+            current.role === 'ai' && current.agentRunTrace?.run_id === trace.run_id
+            && current.agentRunTrace.status === 'waiting' && !current.agentRunTrace.terminal
+            && current.agentRunTrace.pending_approval?.eventId === pending.eventId && current.approvalCard?.status !== 'pending')
+        void approveRunWithFreshGrant(trace.run_id, {
           runtimeContext: { source: 'chat_approval_full_auto' },
-        }).catch(() => autoApprovedRuns.delete(runId))
+          expectedStepId: pending.stepId,
+          isCurrent,
+        }).then(result => { if (!result) autoApprovedSteps.delete(key) })
+          .catch(() => autoApprovedSteps.delete(key))
       }
     },
     { deep: true },
@@ -893,7 +904,7 @@ export function useChatOrchestration(options: UseChatViewOptions) {
       if (String(request.status || '') !== 'pending') continue
       if (Number(request.applicant_id) !== userId) continue
       if (String(request.business_type || '') !== 'workflow_tool') continue
-      if (!isCurrent()) return
+      if (!isCurrent() || !autoApprovalActive.value) return
       await approvalApi.approve(Number(request.id), userId, '自动审批模式：确认本轮 AI 工作流写入')
       if (!isCurrent()) return
     }

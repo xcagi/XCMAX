@@ -27,6 +27,7 @@ from app.application.agent_orchestrator.artifact_files import (
     store_spreadsheet,
 )
 from app.application.elt.service import get_elt_service
+from app.application.facades.session_facade import get_auth_service
 from app.application.office_parse_app_service import EMPLOYEE_BY_SUFFIX
 from app.application.shipment_excel_elt_security import (
     _validated_path_component,
@@ -34,6 +35,7 @@ from app.application.shipment_excel_elt_security import (
     resolve_elt_path,
 )
 from app.db.models.elt import EltUpload
+from app.db.models.user import User
 from app.db.session import get_db
 from app.domain.context.session_excel_context import excel_analysis_from_runtime
 from app.infrastructure.auth.agent_mod_scope import _bound_actor
@@ -264,19 +266,15 @@ def resolve_owned_upload_path(file_path: str, context: dict[str, Any]) -> str:
     return value
 
 
-def _shipment_output_file(file_path: str, context: dict[str, Any]) -> tuple[bytes, str] | None:
-    """读取当前租户 shipment_outputs 下由发货流程生成的文档。
-
-    发货单文档由 ``shipment_orders.generate`` 写入 ``tenants/<tenant>/shipment_outputs``，
-    既不是聊天上传也不是跨轮次的 run 产物，后续 ``excel_analysis.read`` 仅凭展示名
-    无法命中上传/产物解析。这里限定只接受当前租户受控输出目录内、且位于该目录直接
-    子级的常规表格文件；归属由已认证租户作用域决定，绝不采用工具入参路径。
-    """
+def _shipment_output_file(
+    file_path: str, context: dict[str, Any], actor: User
+) -> tuple[bytes, str] | None:
+    """Read a shipment workbook within the bound actor's shipment download scope."""
     value = str(file_path or "").strip()
     if not value or "\\" in value:
         return None
     tenant = str(context.get("tenant_id") or "").strip()
-    if not tenant.isdigit():
+    if not tenant.isdigit() or tenant != str(actor.tenant_id):
         return None
     root = (Path(get_app_data_dir()) / "tenants" / tenant / "shipment_outputs").resolve()
     target = (root / value if Path(value).name == value else Path(value)).resolve()
@@ -286,6 +284,8 @@ def _shipment_output_file(file_path: str, context: dict[str, Any]) -> tuple[byte
         return None
     suffix = target.suffix.lower()
     if suffix not in {".xlsx", ".xlsm", ".xltx", ".xltm", ".csv"} or not target.is_file():
+        return None
+    if not get_auth_service().has_permission(actor, "shipment.view"):
         return None
     size = target.stat().st_size
     if size <= 0 or size > excel_export_limits.MAX_EXPORT_INPUT_BYTES:
@@ -306,7 +306,7 @@ def workflow_file_snapshot(file_path: str, context: dict[str, Any]) -> Iterator[
 
         prior = read_action_artifact(file_path, context)
     if prior is None and reference is None:
-        prior = _shipment_output_file(file_path, context)
+        prior = _shipment_output_file(file_path, context, actor)
     if prior is not None:
         content, suffix = prior
     else:

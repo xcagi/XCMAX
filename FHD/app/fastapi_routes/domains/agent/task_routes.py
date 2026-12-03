@@ -757,8 +757,16 @@ def _task_delivery(
         )
         return success(data)
     except XiaoxBindingError as exc:
+        message = {
+            "owner_changed": "原任务权限已失效",
+            "delivery_changed": "任务成果版本已变化，请重新核对",
+            "delivery_not_ready": "原任务尚未完成独立验收",
+            "delivery_decision_invalid": "签收参数无效；拒收须填写具体问题",
+            "delivery_decided": "此交付版本已有签收决定",
+            "request_conflict": "同一签收请求已绑定不同内容",
+        }.get(exc.code, "原任务交付状态需要重新核对")
         return JSONResponse(
-            {"success": False, "code": exc.code, "message": str(exc)},
+            {"success": False, "code": exc.code, "message": message},
             status_code=403 if exc.code == "owner_changed" else 409,
         )
     except AgentModAuthorizationError:

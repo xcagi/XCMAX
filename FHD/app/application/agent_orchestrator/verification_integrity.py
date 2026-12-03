@@ -95,7 +95,9 @@ def unchanged_receipt_observation(previous, current) -> dict | None:
     return copy.deepcopy(report) if valid else None
 
 
-def preserve_verification_receipts(run: AgentRun, previous: AgentRun) -> None:
+def preserve_verification_receipts(
+    run: AgentRun, previous: AgentRun, *, submitted_approval: object
+) -> None:
     from app.application.agent_orchestrator.result_verification import (
         PROTOCOL,
         _scope,
@@ -167,8 +169,7 @@ def preserve_verification_receipts(run: AgentRun, previous: AgentRun) -> None:
                             != "manual_reconciliation_required"
                             for snapshot in (previous, run)
                         )
-                        and run.metadata.get("approval_receipt")
-                        == previous.metadata.get("approval_receipt")
+                        and submitted_approval == previous.metadata.get("approval_receipt")
                         and approval_scope_matches(previous, prior_step)
                         and current_step.params == proposed
                         and canonical_hash(successor.params) == canonical_hash(proposed)

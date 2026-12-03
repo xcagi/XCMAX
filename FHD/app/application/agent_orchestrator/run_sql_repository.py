@@ -580,6 +580,7 @@ def preserve_run_evidence(
     from app.application.agent_orchestrator.run_state_dimensions import preserve_phase_evidence
     from app.application.agent_runtime.verification_budget import preserve_time_budget
 
+    submitted_approval = run.metadata.get("approval_receipt")
     # Validate original time authority against the submitted data before phase
     # preservation can restore or hide any removed fields.
     preserve_time_budget(run, previous)
@@ -632,7 +633,7 @@ def preserve_run_evidence(
         verified_pending_settlement,
     )
 
-    preserve_verification_receipts(run, previous)
+    preserve_verification_receipts(run, previous, submitted_approval=submitted_approval)
     if (run.run_id, run.user_id, run.created_at, tenant_id_of_run(run), mod_id_of_run(run)) != (
         previous.run_id,
         previous.user_id,

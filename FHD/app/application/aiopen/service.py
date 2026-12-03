@@ -309,7 +309,7 @@ def _tool_api_catalog() -> dict[str, Any]:
     from app.application.capability_catalog import discover_capabilities
     from app.infrastructure.aiopen.principal_context import current_execution_context
 
-    return discover_capabilities(current_execution_context())
+    return discover_capabilities(current_execution_context(), include_execution_facts=False)
 
 
 def _tool_chat(app: ASGIApp, args: dict[str, Any]) -> dict[str, Any]:

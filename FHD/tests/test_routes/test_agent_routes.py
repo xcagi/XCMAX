@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 from app.application.agent_orchestrator import (
     AgentOrchestrator,
@@ -471,6 +470,25 @@ def test_delivery_route_rejects_stale_task_run_mapping(
     )
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "delivery_changed"
+
+
+@pytest.mark.parametrize(("code", "status"), [("owner_changed", 403), ("delivery_changed", 409)])
+def test_delivery_route_does_not_serialize_internal_exception(
+    delivery_route_boundary, monkeypatch, code, status
+):
+    from app.application.ai_chat import queued_chat_delivery
+    from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+    def reject(*_args):
+        raise XiaoxBindingError(code, "internal stack details at /private/test/task.py")
+
+    monkeypatch.setattr(queued_chat_delivery, "delivery_acceptance", reject)
+    _run, task = delivery_route_boundary
+    client = _client(tenant_id="7", mod_authorization={"mod_id": "mod-a"})
+    response = client.get(f"/api/agent/tasks/{task.task_id}/delivery")
+    assert response.status_code == status
+    assert response.json()["code"] == code
+    assert "internal stack details" not in response.text
 
 
 def test_original_call_receipts_share_authorized_run_readback():

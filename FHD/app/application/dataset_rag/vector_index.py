@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -93,6 +95,30 @@ def _semantic_embedding_available(embedding_count: int = 0) -> bool:
         return False
 
 
+def _chunks_source_digest(state: _DatasetState) -> str:
+    """Include every persisted vector input, including scope and model identity."""
+    return hashlib.sha256(
+        json.dumps(
+            [
+                {
+                    "text": chunk.text,
+                    "source": chunk.source,
+                    "chunk_index": chunk.chunk_index,
+                    "char_start": chunk.char_start,
+                    "char_end": chunk.char_end,
+                    "source_url": chunk.source_url,
+                    "page": chunk.page,
+                    "metadata": chunk.metadata,
+                }
+                for chunk in state.chunks
+            ],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
 class VectorIndexService:
     """Own the embedding adapter and persistent vector index projection."""
 
@@ -104,6 +130,7 @@ class VectorIndexService:
     ) -> None:
         self.backend = backend
         self.embedder = embedder
+        self.loaded_projections: dict[str, tuple[object, str]] = {}
 
     def _query_vector_index_candidates(
         self,
@@ -133,11 +160,17 @@ class VectorIndexService:
             return None
 
     def _sync_vector_index_locked(self, state: _DatasetState) -> None:
+        # The replacement can outlive a rejected dataset snapshot publication.
+        self.loaded_projections.pop(state.dataset_id, None)
+        state.index.pop("vector_backend_source_digest", None)
         if self.backend is None:
             state.index["vector_backend_sync_status"] = "disabled"
             return
         try:
+            digest = _chunks_source_digest(state)
             count = self.backend.replace_dataset(state.dataset_id, state.chunks)
+            self.loaded_projections[state.dataset_id] = (self.backend, digest)
+            state.index["vector_backend_source_digest"] = digest
             state.index["vector_backend_sync_status"] = "synced"
             state.index["vector_backend_error"] = ""
             state.index["vector_backend_synced_chunks"] = count

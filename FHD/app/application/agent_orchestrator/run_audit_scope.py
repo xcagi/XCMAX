@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 from app.domain.task_lifecycle.results import verification_supports_business_completion
@@ -376,6 +376,21 @@ def _independently_verified_child(
     return True
 
 
+def artifact_conflict_owners(
+    sources: Iterable[tuple[str, list[dict[str, Any]]]],
+) -> dict[str, set[str]]:
+    """Find every owner of each URI whose independently observed digests differ."""
+    versions: dict[str, dict[str, set[str]]] = {}
+    for owner, artifacts in sources:
+        for artifact in artifacts:
+            versions.setdefault(artifact["uri"], {}).setdefault(artifact["sha256"], set()).add(
+                owner
+            )
+    return {
+        uri: set().union(*digests.values()) for uri, digests in versions.items() if len(digests) > 1
+    }
+
+
 def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[str, Any]:
     """Reduce original SQL descendants bottom-up, without executing or copying files.
 
@@ -392,7 +407,6 @@ def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[s
     sources: dict[str, dict[str, Any]] = {}
     observed: dict[str, Any] = {}
     conflicts: list[dict[str, Any]] = []
-    artifacts: dict[str, tuple[str, str]] = {}
     parents: dict[str, str] = {root.run_id: ""}
     active: set[str] = set()
     stack = [(root, "", 0, False)]
@@ -461,11 +475,6 @@ def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[s
         observed[identity] = copy.deepcopy(run)
         active.add(identity)
         stack.append((run, parent_id, depth, True))
-        for artifact in source["artifacts"]:
-            uri, digest = artifact["uri"], artifact["sha256"]
-            if uri in artifacts and artifacts[uri][0] != digest:
-                conflict("artifact_content_conflict", identity, artifacts[uri][1], uri=uri)
-            artifacts[uri] = digest, identity
         registrations = run.metadata.get("child_results") or {}
         native = run.metadata.get("xiaox_runtime") or {}
         native_calls = native.get("calls") or {} if isinstance(native, dict) else {}
@@ -526,6 +535,10 @@ def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[s
                 conflict("result_source_changed", identity)
         except RECOVERABLE_ERRORS:
             conflict("result_source_unavailable", identity)
+    for uri, owners in artifact_conflict_owners(
+        (identity, source["artifacts"]) for identity, source in sources.items()
+    ).items():
+        conflict("artifact_content_conflict", *owners, uri=uri)
     conflicts.sort(key=canonical_hash)
     states = {row["execution_status"] for row in sources.values()}
     state = (

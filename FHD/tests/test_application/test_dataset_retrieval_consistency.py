@@ -226,6 +226,7 @@ def test_failed_vector_sync_is_retried_with_the_original_chunk_input(tmp_path, m
         dataset_id="catalog", source="fruit", text="apple description", chunk_strategy="fixed"
     )["success"]
     state = service._repository.datasets["catalog"]
+    assert service._vector.backend.delete_dataset("catalog")
     original_sync = service._vector.backend.replace_dataset
     calls = []
 
@@ -246,3 +247,44 @@ def test_failed_vector_sync_is_retried_with_the_original_chunk_input(tmp_path, m
     assert calls == ["catalog", "catalog"], (
         "unchanged verified projection is reused only in this process"
     )
+
+
+def test_rejected_same_size_refresh_restores_original_vectors(tmp_path, monkeypatch):
+    service = _service(tmp_path, _Embedding("shipment-terms-v1", [1.0, 0.0]))
+    assert service.ingest_document(
+        dataset_id="catalog",
+        source="manual",
+        document_id="manual",
+        text="original shipment terms",
+        chunk_strategy="fixed",
+    )["success"]
+    service = _service(tmp_path, _Embedding("shipment-terms-v1", [1.0, 0.0]))
+    before = service.query(dataset_id="catalog", query="shipment", retrieval_mode="vector")
+    assert [chunk["text"] for chunk in before["chunks"]] == ["original shipment terms"]
+
+    replaced = False
+    replace = service._vector.backend.replace_dataset
+
+    def replace_and_mark(dataset_id, chunks):
+        nonlocal replaced
+        count = replace(dataset_id, chunks)
+        if chunks[0].text == "rejected shipment terms":
+            replaced = True
+        return count
+
+    def deadline():
+        if replaced:
+            raise TimeoutError("automatic source refresh deadline")
+
+    monkeypatch.setattr(service._vector.backend, "replace_dataset", replace_and_mark)
+    result = service._documents.ingest_document(
+        dataset_id="catalog",
+        source="manual",
+        document_id="manual",
+        text="rejected shipment terms",
+        chunk_strategy="fixed",
+        source_write_guard=deadline,
+    )
+    assert replaced and result["success"] is False
+    after = service.query(dataset_id="catalog", query="shipment", retrieval_mode="vector")
+    assert [chunk["text"] for chunk in after["chunks"]] == ["original shipment terms"]

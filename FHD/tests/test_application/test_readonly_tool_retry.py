@@ -346,14 +346,11 @@ async def test_aiopen_catalog_is_read_only_but_requires_its_original_runtime(
     before = copy.deepcopy(service.AIOPEN_STATE)
     anonymous = await service.invoke_tool("api_catalog", {}, FastAPI())
     assert anonymous["error_code"] == "capability_discovery_denied"
-    from app.application.agent_orchestrator import run_models
-
-    observed_at = run_models.utc_now_iso()
-    monkeypatch.setattr(run_models, "utc_now_iso", lambda: observed_at)
     with execution_context_scope(trusted_actor().context):
         first = await service.invoke_tool("api_catalog", {}, FastAPI())
         second = await service.invoke_tool("api_catalog", {}, FastAPI())
     assert first == second and first["success"] is True
+    assert all("execution_facts" not in employee for employee in first["employees"])
     assert before == service.AIOPEN_STATE
     calls = []
     monkeypatch.setattr(

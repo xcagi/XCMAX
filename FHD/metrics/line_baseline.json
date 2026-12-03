@@ -1,5 +1,5 @@
 {
-  "lines": 2984804,
+  "lines": 2985150,
   "updated": "2026-12-04",
-  "note": "PR #3809 reuses the original stream cancellation event during automatic read backoff and tests the exact original read, write, and approval obligations for onboarding."
+  "note": "PR #3809 授权修复后代回执、产物冲突、审批及事务回归，兼容主线可信用例，保留原入口并增加回归覆盖，净增 346 行。"
 }

@@ -302,15 +302,16 @@ def test_snapshot_deduplicates_thousand_calls_and_commits_one_cas(monkeypatch, t
         }
     )
     monkeypatch.setattr(receipts, "read_call_receipt", observed)
-    cas = Mock(wraps=store.repository.save_if_unchanged)
-    monkeypatch.setattr(store.repository, "save_if_unchanged", cas)
+    # An unchanged read may still acquire its CAS fence without publishing a run.
+    persisted = Mock(wraps=store.repository.save_in_session)
+    monkeypatch.setattr(store.repository, "save_in_session", persisted)
     rows = store.receipt_snapshot(run.run_id)
-    assert len(rows) == 1001 and observed.call_count == 1000 and cas.call_count == 1
+    assert len(rows) == 1001 and observed.call_count == 1000 and persisted.call_count == 1
     assert [row["call_id"] for row in rows[:3]] == ["alias", "c0000", "c0001"]
     assert store.get(run.run_id).run.metadata["ai_cost_units_total"] == 1000
-    cas.reset_mock()
+    persisted.reset_mock()
     assert store.receipt_snapshot(run.run_id) == rows
-    cas.assert_not_called()
+    persisted.assert_not_called()
 
 
 def test_hierarchy_thousand_call_aliases_share_one_original_readback_and_budget(
@@ -357,10 +358,11 @@ def test_hierarchy_thousand_call_aliases_share_one_original_readback_and_budget(
     assert after.run.metadata["runtime_hierarchy"] == before.run.metadata["runtime_hierarchy"]
     readback = Mock(wraps=receipts.read_call_receipt)
     monkeypatch.setattr(receipts, "read_call_receipt", readback)
-    cas = Mock(wraps=store.repository.save_if_unchanged)
-    monkeypatch.setattr(store.repository, "save_if_unchanged", cas)
+    # An unchanged read may still acquire its CAS fence without publishing a run.
+    persisted = Mock(wraps=store.repository.save_in_session)
+    monkeypatch.setattr(store.repository, "save_in_session", persisted)
     rows = store.receipt_snapshot(run.run_id)
-    assert len(rows) == 1000 and readback.call_count == 1 and cas.call_count == 1
+    assert len(rows) == 1000 and readback.call_count == 1 and persisted.call_count == 1
     assert {row["child_task_id"] for row in rows} == {original["child_task_id"]}
     assert all(row["receipt"]["verified"] for row in rows)
     settled = store.get(run.run_id)
@@ -369,9 +371,9 @@ def test_hierarchy_thousand_call_aliases_share_one_original_readback_and_budget(
     assert hierarchy_snapshot(settled.run.metadata["runtime_hierarchy"], settled.metadata["calls"])[
         "all_business_verified"
     ]
-    cas.reset_mock()
+    persisted.reset_mock()
     assert store.receipt_snapshot(run.run_id) == rows
-    cas.assert_not_called()
+    persisted.assert_not_called()
     assert store.get(run.run_id).run.metadata["ai_cost_units_total"] == 1
 
 
@@ -503,15 +505,15 @@ def test_real_sql_thousand_distinct_receipts_bound_parent_copy_work(monkeypatch,
         assert db.query(AgentRunRecord).filter(AgentRunRecord.run_id.in_(child_ids)).count() == 1000
     frozen_parent = store.repository.get(parent.run_id)
     copied = _bound_parent_metadata_copies(monkeypatch, parent.run_id, len(original_calls))
-    original_cas = SQLAlchemyAgentRunRepository.save_if_unchanged
+    save = SQLAlchemyAgentRunRepository.save_in_session
     commits = []
 
-    def count_cas(repository, current, previous, **kwargs):
+    def count_save(repository, session, current, **kwargs):
         if current.run_id == parent.run_id:
             commits.append(current.run_id)
-        return original_cas(repository, current, previous, **kwargs)
+        return save(repository, session, current, **kwargs)
 
-    monkeypatch.setattr(SQLAlchemyAgentRunRepository, "save_if_unchanged", count_cas)
+    monkeypatch.setattr(SQLAlchemyAgentRunRepository, "save_in_session", count_save)
     rows = store.receipt_snapshot(parent.run_id)
     assert len(rows) == 1001 and commits == [parent.run_id]
     assert {row["child_task_id"] for row in rows} == task_ids
@@ -899,3 +901,92 @@ def test_old_failed_attempt_keeps_reference_but_loses_factual_qualification(monk
     assert evidence["old-attempt"]["current_attempt"] is False
     assert evidence["old-attempt"]["verification_status"] == "unverified"
     assert evidence[root.tool_calls[-1].call_id]["verification_status"] == "verified"
+
+
+def _review_receipts(monkeypatch, actor, count):
+    _adapter(monkeypatch, lambda **_: _passed())
+    store, parent, grant = make_binding(actor)
+    calls = {}
+    children = []
+    for index in range(count):
+        child = _source(index, parent, context=actor.context)
+        child.metadata["ai_cost_units_total"] = 0
+        store.repository.save(child)
+        params = child.steps[0].params
+        calls[f"review-{index}"] = {
+            "child_run_id": child.run_id,
+            "child_task_id": child.metadata["task_context"]["task_id"],
+            "fingerprint": canonical_digest(
+                {"tool_id": "result_fixture", "action": "read", "params": params}
+            ),
+            "tool_id": "result_fixture",
+            "action": "read",
+            "params": params,
+            "generation": grant.binding.metadata["generation"],
+            "created_at": f"000{index}",
+            "state": "submitted",
+            "receipt": {},
+        }
+        children.append(child)
+    store.update(parent.run_id, lambda _, metadata: metadata.update(calls=calls))
+    return store, parent, children
+
+
+def test_completed_receipt_with_missing_descendant_requires_reconciliation(
+    monkeypatch, trusted_actor
+):
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    actor = trusted_actor()
+    store, parent, (child,) = _review_receipts(monkeypatch, actor, 1)
+    leaf = _source("original-dependency", child, context=actor.context)
+    store.repository.save(leaf)
+    store.repository.save(child)
+    original = store.repository.get(child.run_id).to_dict()
+    read = store.repository.get
+    monkeypatch.setattr(
+        store.repository, "get", lambda run_id: None if run_id == leaf.run_id else read(run_id)
+    )
+    binding = store.get(parent.run_id)
+    call = binding.metadata["calls"]["review-0"]
+
+    receipt = read_call_receipt(store, binding, call)
+
+    assert receipt["result_manifest"]["state"] == "unknown"
+    assert receipt["status"] == "unknown" and receipt["reconciliation_required"] is True
+    assert receipt["success"] is False and receipt["verified"] is False
+    assert receipt["contract_checked"] is True and receipt["retryable"] is False
+    assert read(child.run_id).to_dict() == original
+
+
+@pytest.mark.parametrize("digests", [("a", "b", "b"), ("b", "a", "b"), ("b", "b", "a")])
+def test_shared_artifact_conflict_marks_all_original_branches(monkeypatch, trusted_actor, digests):
+    from app.infrastructure.xiaox import receipts
+
+    store, parent, children = _review_receipts(monkeypatch, trusted_actor(), 3)
+    child_ids = sorted(child.run_id for child in children)
+    uri = "/api/agent/runs/frozen/artifacts/shared"
+    originals = {run_id: store.repository.get(run_id).to_dict() for run_id in child_ids}
+    observed_digests = dict(zip(child_ids, digests, strict=True))
+    read_receipt = receipts.read_call_receipt
+
+    def conflicting_observation(*args):
+        receipt = read_receipt(*args)
+        source = receipt["result_manifest"]["sources"][0]
+        source["artifacts"] = [
+            {"uri": uri, "sha256": observed_digests[receipt["run_id"]] * 64},
+        ]
+        return receipt
+
+    monkeypatch.setattr(receipts, "read_call_receipt", conflicting_observation)
+    rows = store.receipt_snapshot(parent.run_id)
+
+    assert len(rows) == 3
+    for row in rows:
+        receipt = row["receipt"]
+        assert receipt["status"] == "unknown" and receipt["reconciliation_required"] is True
+        assert receipt["success"] is False and receipt["verified"] is False
+        assert receipt["result_manifest"]["conflicts"] == [
+            {"code": "artifact_content_conflict", "run_ids": child_ids, "uri": uri},
+        ]
+    assert {run_id: store.repository.get(run_id).to_dict() for run_id in child_ids} == originals

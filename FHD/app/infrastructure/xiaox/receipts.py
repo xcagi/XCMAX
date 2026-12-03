@@ -569,7 +569,11 @@ def read_call_receipt(
     status = child.status
     if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
         status = "running"
-    if status == "completed" and not verified:
+    result_manifest = collect_result_manifest(child, store.repository.get)
+    reconciliation_required = status == "completed" and result_manifest["state"] == "unknown"
+    if reconciliation_required:
+        status = "unknown"
+    elif status == "completed" and not verified:
         status = "failed"
     control_only = (
         verified
@@ -644,7 +648,9 @@ def read_call_receipt(
         and not surface_verified
         and all(_step_preview_verified(step, latest.get(step.step_id)) for step in completed_steps)
     )
-    action_verified = business_verified or surface_verified or preview_verified
+    action_verified = not reconciliation_required and (
+        business_verified or surface_verified or preview_verified
+    )
     approval_card = None
     clarification = None
     if status == "waiting_user":
@@ -703,7 +709,9 @@ def read_call_receipt(
             else "业务任务尚未完成"
         )
     )
-    if execution is not None:
+    if reconciliation_required:
+        message = "原任务结果依赖缺少可核对回执，需先对账"
+    elif execution is not None:
         message = _failed_step_detail(child) or message
     from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
 
@@ -717,7 +725,7 @@ def read_call_receipt(
     selection = selection_receipt(binding, child)
     return {
         "state_dimensions": run_state_dimensions(child),
-        "success": action_verified or control_only,
+        "success": action_verified or (control_only and not reconciliation_required),
         "verified": action_verified,
         "contract_checked": verified,
         **(
@@ -748,14 +756,14 @@ def read_call_receipt(
         "task_id": call["child_task_id"],
         "child_updated_at": child.updated_at,
         "verification": _safe_output(verification),
-        "result_manifest": collect_result_manifest(child, store.repository.get),
+        "result_manifest": result_manifest,
         "ai_cost_units_total": total_cost,
         "pending_approval": approval_card is not None,
         "approval_card": approval_card,
         "needs_user_input": clarification is not None,
         "clarification": clarification,
         "retryable": False,
-        "reconciliation_required": False,
+        "reconciliation_required": reconciliation_required,
         **({"definitive_failure": True} if status == "failed" and execution is not None else {}),
         **({"execution": execution} if execution is not None else {}),
         "message": message,
@@ -983,6 +991,7 @@ def sync_child_artifacts(store: XiaoxBindingStore, run_id: str, child_run_id: st
 
 def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict[str, Any]]:
     """Collect the bound result tree and publish one observation against the original call set."""
+    from app.application.agent_orchestrator.run_audit_scope import artifact_conflict_owners
     from app.infrastructure.xiaox.lifecycle import fold_runtime_time
     from app.infrastructure.xiaox.qualification import apply_record_call
 
@@ -1023,7 +1032,6 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
     # publish different bytes under one artifact identity. Preserve both
     # observations and their affected identities; never choose a winner.
     source_owners: dict[str, str] = {}
-    artifact_versions: dict[str, tuple[str, str]] = {}
     conflicts: dict[str, list[dict[str, Any]]] = {}
     for task_id, receipt in observed.items():
         for source in (receipt.get("result_manifest") or {}).get("sources", []):
@@ -1033,18 +1041,19 @@ def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict
                 for owner in (task_id, source_owners[identity]):
                     conflicts.setdefault(owner, []).append(detail)
             source_owners[identity] = task_id
-            for artifact in source["artifacts"]:
-                uri, digest = artifact["uri"], artifact["sha256"]
-                if uri in artifact_versions and artifact_versions[uri][0] != digest:
-                    previous = artifact_versions[uri][1]
-                    detail = {
-                        "code": "artifact_content_conflict",
-                        "run_ids": sorted({receipt["run_id"], observed[previous]["run_id"]}),
-                        "uri": uri,
-                    }
-                    for owner in (task_id, previous):
-                        conflicts.setdefault(owner, []).append(detail)
-                artifact_versions[uri] = digest, task_id
+    artifact_conflicts = artifact_conflict_owners(
+        (task_id, source["artifacts"])
+        for task_id, receipt in observed.items()
+        for source in (receipt.get("result_manifest") or {}).get("sources", [])
+    )
+    for uri, owners in artifact_conflicts.items():
+        detail = {
+            "code": "artifact_content_conflict",
+            "run_ids": sorted({observed[owner]["run_id"] for owner in owners}),
+            "uri": uri,
+        }
+        for owner in owners:
+            conflicts.setdefault(owner, []).append(detail)
     for task_id, details in conflicts.items():
         receipt = observed[task_id]
         manifest = receipt["result_manifest"]
