@@ -1372,14 +1372,14 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "85cd5b64088efb3b12d664abfdf4e8fc76d278ba",
+      "head_blob": "10da45ccaafe2df27cabf17e0b563a2323aa511b",
       "before_lines": 741,
-      "after_lines": 999,
-      "reason": "Converge runtime/SQL/receipts in #3809",
-      "follow_up": "Split or extract helpers after #3809 lands",
-      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates; local recheck of the prior shard-8 failure set is 82 passed / 1 skipped. This record is a review request, not architecture approval. The original revised workbook scenario passes with inspection, one approved write, and no-effect rejection recovery. PostgreSQL receipt and verifier comparison resolves three prior failures without adding a failure in 141 selected cases.",
-      "review_owner": "@xcagi/runtime-owners"
+      "after_lines": 1118,
+      "reason": "恢复 008 的批量回执收集、别名去重、分支冲突检测和原子写入。回读已核验的产物和原调用证据。",
+      "boundary": "读取和写入保持在现有回执入口与 SQL 存储。独立业务核验沿用原合同和执行证据。",
+      "validation": "本地 36 项回执聚合、62 项核心回归和 4 项真实浏览器场景通过。正式同提交后端 CI 和评审待确认。",
+      "follow_up": "由 @42433422 复核原子提交、冲突保留和现有预算。",
+      "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/transport.py": {
       "base_file": "FHD/app/infrastructure/xiaox/transport.py",
@@ -1442,15 +1442,15 @@
       "review_owner": "@42433422"
     },
     "FHD/app/application/neuro_learning.py": {
-      "base_blob": null,
-      "head_blob": "43fbe55fd10c6138c2e7ec0addcbf879553bad2f",
-      "before_lines": 0,
-      "after_lines": 992,
-      "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": null,
-      "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
-      "validation": "Ruff check/format, push_preflight, and #3809 CI suite. 重开原 SQL 学习样本时根据原冻结义务和已核验的子回执重算拆解测量，原件缺失拒绝复用。",
-      "follow_up": "Split oversized modules into cohesive domain/application files after #3809 convergence.",
+      "base_blob": null,
+      "head_blob": "600c6d1b011a668d698b601c6eeea52e3c72babd",
+      "before_lines": 0,
+      "after_lines": 983,
+      "reason": "恢复旧版独立任务从原运行取得根身份的可读性，并保留学习记录对已验证候选的原始绑定。",
+      "boundary": "只处理原学习服务的运行身份和发布读取。仍用现有 SQL 任务、学习记录和批准的策略。",
+      "validation": "学习 SQL 恢复本地 44 项通过，1 项跳过。正式后端 CI 待读回。",
+      "follow_up": "由 @42433422 核对旧任务身份兼容和新任务冻结合同的测试结果。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/tools/workflow_spreadsheet_scope.py": {
@@ -1524,6 +1524,30 @@
       "head_blob": "3d205f16e022ae337e57c139133bc6b3faca30fe",
       "before_lines": 241,
       "after_lines": 813
+    },
+    "FHD/app/infrastructure/xiaox/lifecycle.py": {
+      "base_file": null,
+      "base_blob": null,
+      "head_blob": "ed86c60fea1fd63d76f24dc1bb7826593aa6eb76",
+      "before_lines": 0,
+      "after_lines": 802,
+      "reason": "恢复高数量的原调用回执别名，使别名能各自取回同一份已结算结果。",
+      "boundary": "保留原业务执行上限、调用身份、审批与成本记录。别名沿用同一调用台账。",
+      "validation": "本地千条别名、调用次数和预算回归通过。正式同提交后端 CI 待读回。",
+      "follow_up": "由 @42433422 复核原调用上限和去重范围。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/infrastructure/xiaox/qualification.py": {
+      "base_file": "FHD/app/infrastructure/xiaox/qualification.py",
+      "base_blob": "ea0cf2827eafdedd5011f29fb17372b58dfdba8f",
+      "head_blob": "e3cacdf92eb3f04bf1b905fde10266474729d373",
+      "before_lines": 675,
+      "after_lines": 816,
+      "reason": "在既有回执提交入口保留批量结算映射和后代版本比较，以阻止延迟回执覆盖更新结果。",
+      "boundary": "复用当前登记、CAS 和时间折算。批次中的每个原调用只结算一次。",
+      "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。",
+      "follow_up": "由 @42433422 复核批量写入和单回执写入的重叠职责。",
+      "review_owner": "@42433422"
     }
   }
 }
