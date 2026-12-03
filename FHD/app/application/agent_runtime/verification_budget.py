@@ -751,7 +751,6 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
 
 
 def preserve_time_budget(run, previous) -> None:
-    """Ordinary saves cannot erase measured time, release uncertainty, or reset identity."""
     old_metadata = previous.metadata if previous else {}
     if previous:
         from app.infrastructure.xiaox.binding import has_legacy_runtime_binding

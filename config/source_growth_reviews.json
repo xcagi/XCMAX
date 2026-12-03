@@ -1324,9 +1324,9 @@
     "FHD/app/application/agent_runtime/verification_budget.py": {
       "base_file": "FHD/app/application/agent_runtime/verification_budget.py",
       "base_blob": "a09295c1d8b717659df02dc91a19e4366ccb1872",
-      "head_blob": "3cac62902af5d3502a466daaae802a8ed6575a89",
+      "head_blob": "3081c24cffdbb501a5560b5e8b7ebafe6dcc0274",
       "before_lines": 121,
-      "after_lines": 917,
+      "after_lines": 916,
       "reason": "将时间预算与验证配额从 domain/task_lifecycle/budget.py 收敛至 application/agent_runtime/verification_budget.py，满足 layer-ratchet 分层约束。",
       "boundary": "仅承接应用层预算编排与适配，不改变原有领域预算语义与 SQL 持久化账本。",
       "validation": "dev_guards.py layer-ratchet 与 type-debt 已全部通过。",
