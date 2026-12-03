@@ -131,7 +131,7 @@ def bind_new_subtask(db: Any, repository: Any, run: Any, *, migrating: bool = Fa
             for key, value in (parent.metadata.get("child_results") or {}).items()
             if key != run.run_id
         }
-    prepare_subtask_contract(run, read)
+    prepare_subtask_contract(run, read, initial_admission=not migrating)
     contract = validate_subtask_binding(run, parent)
     check_subtask_execution(
         run, read, read_control=lambda identity: _read_control(db, identity), admitting=True

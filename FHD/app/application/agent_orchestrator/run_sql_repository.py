@@ -899,7 +899,7 @@ class SQLAlchemyAgentRunRepository:
             if run.status != "queued":
                 raise ValueError("只有已准入且尚未执行的原任务可以首次入队")
         if self.get(run.run_id) is None:
-            prepare_subtask_contract(run, self.get)
+            prepare_subtask_contract(run, self.get, initial_admission=True)
         if not initial_only:
             from app.db.models.agent import AgentRunRecord
 

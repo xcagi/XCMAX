@@ -21,7 +21,9 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     build_goal_contract,
     canonical_digest,
     goal_answers,
+    goal_scope,
     validate_goal_contract,
+    validate_runtime_goal,
 )
 from app.domain.task_lifecycle.budget import apply_ai_budget_metadata, extract_ai_cost_budget_units
 from app.domain.task_lifecycle.subtask_contract import (
@@ -312,7 +314,49 @@ def validate_run_contract_output(run: Any, output: Any | None = None) -> None:
     )
 
 
-def prepare_subtask_contract(run: Any, read_run: Callable[[str], Any]) -> dict[str, Any] | None:
+def _bind_first_child_goal_scope(run: Any, context: dict[str, Any]) -> None:
+    """Complete host-derived identities before the initial SQL child admission."""
+    goal = run.metadata.get("runtime_goal_contract")
+    if goal is None:
+        return
+    original = run.metadata.get("runtime_context") or {}
+    missing = {
+        key: context[key] for key in ("parent_task_id", "root_run_id") if original.get(key) is None
+    }
+    if not missing:
+        return
+    digest = validate_runtime_goal(run)
+    if run.metadata.get("runtime_goal_digest") != digest:
+        raise SubtaskContractError("subtask_goal_scope_changed", "原目标合同摘要不一致")
+    if (
+        run.events
+        or run.tool_calls
+        or run.llm_calls
+        or run.retrieval_calls
+        or run.artifacts
+        or run.final_output
+        or run.metadata.get("xiaox_runtime")
+        or "obligations" in goal
+    ):
+        raise SubtaskContractError(
+            "subtask_goal_scope_changed", "已有原目标证据，不能补写子任务身份"
+        )
+    updated = {key: copy.deepcopy(value) for key, value in goal.items() if key != "digest"}
+    updated["scope"].update(missing)
+    # The new scope may contain only the missing host identities.
+    admitted = copy.copy(run)
+    admitted.metadata = {**run.metadata, "runtime_context": context}
+    if updated["scope"] != goal_scope(admitted):
+        raise SubtaskContractError("subtask_goal_scope_changed", "子任务原有授权范围不能改变")
+    digest = canonical_digest(updated)
+    run.metadata.update(
+        runtime_goal_contract={**updated, "digest": digest}, runtime_goal_digest=digest
+    )
+
+
+def prepare_subtask_contract(
+    run: Any, read_run: Callable[[str], Any], *, initial_admission: bool = False
+) -> dict[str, Any] | None:
     """Pure preparation; no parent mutation, budget debit, worker or file creation."""
     context = run.metadata.get("runtime_context") or {}
     if not context.get("parent_run_id"):
@@ -364,6 +408,8 @@ def prepare_subtask_contract(run: Any, read_run: Callable[[str], Any]) -> dict[s
         task_id = "task_" + canonical_digest([parent.run_id, run.run_id])[:40]
     context = copy.deepcopy(context)
     context.update(task_id=task_id, parent_task_id=parent_task["task_id"], root_run_id=root)
+    if initial_admission:
+        _bind_first_child_goal_scope(run, context)
     run.metadata["runtime_context"] = context
     apply_task_context(run, context)
     actions, output_schema = _actions_and_output(run)

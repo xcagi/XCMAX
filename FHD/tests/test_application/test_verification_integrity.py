@@ -17,6 +17,14 @@ from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, T
 from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, get_tool_action_spec
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.result_verification import _adapter, _passed
+from tests.fixtures.result_verification import result_source as _source
+from tests.test_application.test_result_aggregation import (
+    _result_fixture_capability as _result_fixture_capability,
+)
+from tests.test_application.test_xiaox_binding import make_binding
 
 
 @pytest.fixture(params=["memory", "sqlite"])
@@ -441,3 +449,92 @@ def test_stale_preview_snapshot_cannot_bypass_a_persisted_hold(
     with pytest.raises(ValueError, match="verification"):
         parallel_repository.save(stale)
     assert parallel_repository.get(stale.run_id).to_dict() == persisted
+
+
+def _review_receipts(monkeypatch, actor, count):
+    _adapter(monkeypatch, lambda **_: _passed())
+    store, parent, grant = make_binding(actor)
+    calls = {}
+    children = []
+    for index in range(count):
+        child = _source(index, parent, context=actor.context)
+        child.metadata["ai_cost_units_total"] = 0
+        store.repository.save(child)
+        params = child.steps[0].params
+        calls[f"review-{index}"] = {
+            "child_run_id": child.run_id,
+            "child_task_id": child.metadata["task_context"]["task_id"],
+            "fingerprint": canonical_digest(
+                {"tool_id": "result_fixture", "action": "read", "params": params}
+            ),
+            "tool_id": "result_fixture",
+            "action": "read",
+            "params": params,
+            "generation": grant.binding.metadata["generation"],
+            "created_at": f"000{index}",
+            "state": "submitted",
+            "receipt": {},
+        }
+        children.append(child)
+    store.update(parent.run_id, lambda _, metadata: metadata.update(calls=calls))
+    return store, parent, children
+
+
+def test_completed_receipt_with_missing_descendant_requires_reconciliation(
+    monkeypatch, trusted_actor
+):
+    from app.infrastructure.xiaox.receipts import read_call_receipt
+
+    actor = trusted_actor()
+    store, parent, (child,) = _review_receipts(monkeypatch, actor, 1)
+    leaf = _source("original-dependency", child, context=actor.context)
+    store.repository.save(leaf)
+    store.repository.save(child)
+    original = store.repository.get(child.run_id).to_dict()
+    read = store.repository.get
+    monkeypatch.setattr(
+        store.repository, "get", lambda run_id: None if run_id == leaf.run_id else read(run_id)
+    )
+    binding = store.get(parent.run_id)
+    call = binding.metadata["calls"]["review-0"]
+
+    receipt = read_call_receipt(store, binding, call)
+
+    assert receipt["result_manifest"]["state"] == "unknown"
+    assert receipt["status"] == "unknown" and receipt["reconciliation_required"] is True
+    assert receipt["success"] is False and receipt["verified"] is False
+    assert receipt["contract_checked"] is True and receipt["retryable"] is False
+    assert read(child.run_id).to_dict() == original
+
+
+@pytest.mark.parametrize("digests", [("a", "b", "b"), ("b", "a", "b"), ("b", "b", "a")])
+def test_shared_artifact_conflict_marks_all_original_branches(monkeypatch, trusted_actor, digests):
+    from app.infrastructure.xiaox import receipts
+
+    store, parent, children = _review_receipts(monkeypatch, trusted_actor(), 3)
+    child_ids = sorted(child.run_id for child in children)
+    uri = "/api/agent/runs/frozen/artifacts/shared"
+    originals = {run_id: store.repository.get(run_id).to_dict() for run_id in child_ids}
+    observed_digests = dict(zip(child_ids, digests, strict=True))
+    read_receipt = receipts.read_call_receipt
+
+    def conflicting_observation(*args):
+        receipt = read_receipt(*args)
+        source = receipt["result_manifest"]["sources"][0]
+        source["artifacts"] = [
+            {"uri": uri, "sha256": observed_digests[receipt["run_id"]] * 64},
+        ]
+        return receipt
+
+    monkeypatch.setattr(receipts, "read_call_receipt", conflicting_observation)
+    rows = store.receipt_snapshot(parent.run_id)
+
+    assert len(rows) == 3
+    for row in rows:
+        receipt = row["receipt"]
+        assert receipt["status"] == "unknown" and receipt["reconciliation_required"] is True
+        assert receipt["success"] is False and receipt["verified"] is False
+        assert receipt["result_manifest"]["conflicts"] == [
+            {"code": "artifact_content_conflict", "run_ids": child_ids, "uri": uri},
+        ]
+    assert {run_id: store.repository.get(run_id).to_dict() for run_id in child_ids} == originals

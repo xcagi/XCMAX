@@ -166,10 +166,13 @@ def _inventory_query_mod_base() -> Iterator[None]:
 def _dispatch_reviewed_query(tool_id: str, action: str, params: dict):
     from app.application.agent_orchestrator.worker_repository import WorkerLeaseLost
     from app.application.facades.tools_facade import execute_registered_workflow_tool
+    from app.utils.json_safe import json_safe
     from app.utils.operational_errors import INFRA_TRANSIENT
 
     try:
-        return execute_registered_workflow_tool(tool_id, action, params)
+        result = execute_registered_workflow_tool(tool_id, action, params)
+        # Product prices may be Decimal in the service's original response.
+        return json_safe(result) if tool_id in {"products", "business_db"} else result
     except (WorkerLeaseLost, TimeoutError, PermissionError):
         # Includes observation/receipt-persistence timeouts. Preserve their owner
         # cancellation and cleanup semantics; never reinterpret them as absence.
