@@ -48,7 +48,7 @@ def _failed_run(
     tenant_id="tenant",
     downstream_value="{{broken.value}}",
     output_schema=None,
-    native_action=False,
+    native=False,
 ):
     run = AgentRun(user_id, "retrieve the original business facts", status="failed")
     run.metadata["task_context"] = {"task_id": run.run_id}
@@ -77,7 +77,7 @@ def _failed_run(
             output={"value": "preserved"},
         ),
     ]
-    if native_action:
+    if native:
         run.steps = run.steps[:1]
     graph = PlanGraph(
         plan_id="original-plan",
@@ -131,7 +131,7 @@ def _failed_run(
     original = repo.save(run)
     if parent:
         action = {}
-        if native_action:
+        if native:
             step = original.steps[0]
             action = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
             action["fingerprint"] = canonical_digest(action)
@@ -801,7 +801,7 @@ def test_late_conflict_returns_unknown_and_fences_current_version_admission(sql)
             metadata={"runtime_context": {"tenant_id": "tenant"}},
         )
     )
-    original = _failed_run(repo, parent=parent, native_action=True)
+    original = _failed_run(repo, parent=parent, native=True)
     parent.metadata["xiaox_runtime"]["version"] = 1
     contract = build_goal_contract(parent)
     parent.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
