@@ -275,6 +275,7 @@ def test_recovery_reopens_original_file_bytes_even_when_metadata_is_unchanged(
     artifact_type,
 ):
     from app.application.agent_orchestrator.artifact_files import artifact_path, store_run_file
+    from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
 
     state = review_task
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "artifact-data"))
@@ -304,9 +305,12 @@ def test_recovery_reopens_original_file_bytes_even_when_metadata_is_unchanged(
                 "verified": True,
                 "artifacts": [artifact],
                 "verification": {
+                    "status": "verified",
                     "accepted": True,
                     "steps": [
                         {
+                            "status": "verified",
+                            "accepted": True,
                             "checks": [
                                 {
                                     "source": "run_artifact",
@@ -317,13 +321,16 @@ def test_recovery_reopens_original_file_bytes_even_when_metadata_is_unchanged(
                                         "sha256": artifact["metadata"]["sha256"],
                                     },
                                 }
-                            ]
+                            ],
                         }
                     ],
                 },
             },
         }
     ]
+    assert verified_receipt_artifacts(rows)[0]["artifact_id"] == artifact["artifact_id"]
+    [checked] = verified_receipt_artifacts(rows)
+    assert checked["artifact_id"] == artifact["artifact_id"]
     checkpoint.verify_artifact_bytes(rows)
     frozen = copy.deepcopy(rows)
     artifact_path("original_child", artifact["artifact_id"]).write_bytes(

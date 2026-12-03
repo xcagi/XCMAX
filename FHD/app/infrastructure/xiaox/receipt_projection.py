@@ -409,7 +409,10 @@ def valid_receipt_projection_update(
     The caller must also lock and re-read the original child and queue rows in
     its SQL transaction. Ordinary saves cannot enable this reconciliation seam.
     """
-    from app.application.agent_orchestrator.trace_observation import ENVELOPE_KEY, PROTOCOL
+    from app.application.agent_orchestrator.trace_observation import (
+        ENVELOPE_KEY,
+        OBSERVATION_PROTOCOL,
+    )
 
     boundary = len(previous.events)
     identities = [event.event_id for event in run.events]
@@ -428,7 +431,7 @@ def valid_receipt_projection_update(
         envelope = data.get(ENVELOPE_KEY) if isinstance(data, dict) else None
         if (
             not isinstance(envelope, dict)
-            or envelope.get("protocol") != PROTOCOL
+            or envelope.get("protocol") != OBSERVATION_PROTOCOL
             or type(envelope.get("sequence")) is not int
             or envelope["sequence"] != index + 1
             or envelope.get("previous_event_id") != (identities[index - 1] if index else "")

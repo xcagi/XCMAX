@@ -198,7 +198,7 @@ def test_find_waiting_step_wanted_matches_node_id():
 
 
 @pytest.mark.parametrize("has_receipt", [True, False], ids=["bound-read", "missing-receipt"])
-def test_execute_ready_steps_skips_completed_step(trusted_actor, has_receipt):
+def test_execute_ready_steps_skips_completed_step(trusted_actor, has_receipt, monkeypatch):
     """Recover completed reads without replay, but only finish with an accepted receipt."""
     from app.application.agent_orchestrator.result_verification import (
         bind_execution_receipt,
@@ -206,26 +206,32 @@ def test_execute_ready_steps_skips_completed_step(trusted_actor, has_receipt):
         verify_step_result,
     )
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from tests.test_application.test_xiaox_tools import (
+        bind_official_customers,
+        official_customers_output,
+    )
 
     actor = trusted_actor(permissions=["customer.view"])
+    bind_official_customers(actor, monkeypatch, ("original",))
     orch, _, executor = _make_orchestrator()
     run = _make_run(user_id=str(actor.user_id))
     run.metadata["runtime_context"] = actor.context
     step = _make_step(tool_id="customers", action="query", status="completed")
-    step.output = {"success": True, "data": []}
+    step.output = official_customers_output(actor, "")
     run.steps = [step]
     if has_receipt:
         call = ToolCall(
             step_id=step.step_id, node_id=step.node_id, tool_id=step.tool_id, action=step.action
         )
         spec = get_tool_action_spec(step.tool_id, step.action)
-        freeze_verification_contract(run, step, call, spec, actor.context)
+        context = {**actor.context, "run_id": run.run_id, "step_id": step.step_id}
+        freeze_verification_contract(run, step, call, spec, context)
         call.status = "completed"
         call.output = dict(step.output)
         bind_execution_receipt(call)
         run.tool_calls = [call]
-        report = verify_step_result(run=run, step=step, call=call, context=actor.context)
-        assert report["status"] == "not_required", report
+        report = verify_step_result(run=run, step=step, call=call, context=context)
+        assert report["status"] == "verified", report
     run.plan_id = "completed-read"
     run.metadata["plan"] = plan_to_dict(
         PlanGraph(

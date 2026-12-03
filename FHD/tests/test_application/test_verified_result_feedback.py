@@ -266,6 +266,7 @@ def _classified_runtime(*, business=False):
         goal_evidence_snapshot,
         validate_goal_review,
     )
+    from tests.fixtures.xiaox_goal_review import freeze_inventory
 
     run = AgentRun(
         user_id="71", message="写入日期" if business else "解释库存含义", status="completed"
@@ -279,18 +280,21 @@ def _classified_runtime(*, business=False):
         rows = [{"call_id": "original-call", **_batch_write_row("original-child", 1)}]
     run.metadata.update(
         runtime_goal_contract=contract,
-        xiaox_runtime={
-            "calls": {row["call_id"]: row for row in rows},
-        },
+        runtime_goal_digest=contract["digest"],
+        xiaox_runtime={},
     )
+    kind = "write" if business else "reply"
+    inventory = freeze_inventory(run, [{"source": run.message, "kind": kind}])
+    run.metadata["xiaox_runtime"]["calls"] = {row["call_id"]: row for row in rows}
+    contract = run.metadata["runtime_goal_contract"]
     snapshot = goal_evidence_snapshot(contract, rows, output)
     raw = {
         "goals": [
             {
-                "goal_id": "reply",
+                "goal_id": inventory["goals"][0]["goal_id"],
                 "source_id": "request",
                 "source": run.message,
-                "kind": "write" if business else "reply",
+                "kind": kind,
                 "status": "satisfied",
                 "evidence_ids": ["original-child" if business else "response"],
                 "reason": "答复解释了原问题",
@@ -321,17 +325,19 @@ def _classified_runtime(*, business=False):
     }
     run.metadata[JOB_KEY] = job
     run.metadata["runtime_goal_verification"] = report
-    run.metadata["xiaox_runtime"]["model_requests"] = {
-        "verifier-original": {
-            "state": "completed",
-            "purpose": "verification",
-            "verification_job_id": job["job_id"],
-            "verification_input_digest": job["input_digest"],
-            "verification_version": VERIFIER_VERSION,
-            "verification_response": review,
-            "verification_response_digest": canonical_digest(review),
+    run.metadata["xiaox_runtime"]["model_requests"].update(
+        {
+            "verifier-original": {
+                "state": "completed",
+                "purpose": "verification",
+                "verification_job_id": job["job_id"],
+                "verification_input_digest": job["input_digest"],
+                "verification_version": VERIFIER_VERSION,
+                "verification_response": review,
+                "verification_response_digest": canonical_digest(review),
+            }
         }
-    }
+    )
     assessment = {
         "protocol": "xcmax.task-complexity.v1",
         "run_id": run.run_id,
