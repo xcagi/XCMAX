@@ -52,13 +52,13 @@
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_executor.py",
       "base_blob": "35f029375e8e59601556da4cda0f89fa1d0c6376",
-      "head_blob": "0fd9d72c2cb701d53c51dfc5175938e55ec340ba",
+      "head_blob": "db5923748faa7962c78d76e30167bc5b7ad10d8e",
       "before_lines": 1216,
-      "after_lines": 1342,
-      "reason": "在原工具入口接开发审批/证据预检，并将库存只读查询绑定真实签名身份和当前主机/Mod及租户作用域。",
+      "after_lines": 1346,
+      "reason": "在原工具入口接开发审批/证据预检，并将库存只读查询绑定真实签名身份和当前主机/Mod及租户作用域。冻结 schema 摘要仅在存在绑定执行者（_actor_authorization）时与授权投影比对，无执行者时沿用主机目录原合同摘要。",
       "boundary": "只补原AgentToolExecutor能力边界；审批和业务调用仍用原执行路径，不泛化其他只读动作，不新增工具执行器。",
-      "validation": "AST/Ruff及结构门禁通过；原工具合同、受审查询Host/Mod边界和ERP/开发消费者纳入范围，当前完整运行结果待正式CI。",
-      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "validation": "AST/Ruff及结构门禁通过；官方合成编排读取保持 blocked 且 accepted 为 False；原工具合同、受审查询Host/Mod边界纳入范围。",
+      "follow_up": "以main@693afa3515c323b2f4cfd1bf71aa697a5e933b52及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
