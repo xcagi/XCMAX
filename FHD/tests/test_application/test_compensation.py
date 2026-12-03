@@ -74,7 +74,8 @@ def _seal_receipt(run, step, *, spec=None):
         run,
         step,
         call,
-        spec or ToolActionSpecV2(
+        spec
+        or ToolActionSpecV2(
             tool_id=step.tool_id,
             action=step.action,
             read_only=False,
@@ -1349,9 +1350,8 @@ def changing_compensation_registry(monkeypatch):
     monkeypatch.setattr(
         "app.application.agent_orchestrator.tool_spec.validate_tool_call",
         lambda tool, action, params: SimpleNamespace(
-            ok=True, spec=ToolActionSpecV2(
-                tool_id=tool, action=action, risk="low", idempotent=False
-            )
+            ok=True,
+            spec=ToolActionSpecV2(tool_id=tool, action=action, risk="low", idempotent=False),
         ),
     )
     monkeypatch.setattr(

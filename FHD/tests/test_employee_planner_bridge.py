@@ -16,7 +16,7 @@ def test_employee_list_matches_the_declared_tool_result(employee_mods_root, trus
     from app.domain.shared_services.tools_workflow_workspace import _registered_router_employee
 
     _write_csv_read_pack(employee_mods_root)
-    actor = trusted_actor(role="admin", tenant_id=None, tier="admin")
+    actor = trusted_actor()
     result = _registered_router_employee("list", {}, actor.context, "normal", "有哪些员工")
     assert validate_tool_result("employee", "list", result).ok
     assert any(item["employee_id"] == "csv-full-read-employee" for item in result["data"])
@@ -257,8 +257,15 @@ def test_execute_employee_csv_read_tool(employee_mods_root, tmp_path, monkeypatc
         pytest.fail("context-only must not execute the file worker")
 
     monkeypatch.setattr(executor, "_action_direct_python_module", no_file_worker)
-    cognition = {"reasoning": "受控模型返回协作上下文", "input": {}}
-    monkeypatch.setattr(executor, "_cognition_fhd", lambda *args, **kwargs: dict(cognition))
+    reply = {"ok": True, "output": "受控模型返回协作上下文"}
+
+    def reply_only_runtime(**request):
+        assert request["completion_mode"] == "reply" and request["tools"] == []
+        return dict(reply)
+
+    monkeypatch.setattr(
+        "app.application.employee_runtime.agent_runner.run_employee_agent_loop", reply_only_runtime
+    )
     context_params = {"employee_id": "csv_full_read", "task": "提供上游上下文"}
 
     def call(action, context, **inputs):
@@ -268,15 +275,15 @@ def test_execute_employee_csv_read_tool(employee_mods_root, tmp_path, monkeypatc
 
     context_result = call("context", owner.context)
     assert context_result["success"]
-    assert context_result["data"]["degraded"] is False
-    assert context_result["data"]["result"]["outputs"][0]["ok"] is True
-    assert context_result["data"]["result"]["outputs"][0]["output"] == cognition["reasoning"]
-    cognition.update(reasoning="", error="model unavailable")
+    assert context_result["data"]["result"]["outputs"] == [
+        {**reply, "handler": "collaboration_context"}
+    ]
+    reply.update(ok=False, output="", error="model unavailable")
     failed_context = call("context", owner.context)
     assert failed_context["success"] is False
-    assert failed_context["data"]["degraded"] is True
-    assert failed_context["data"]["result"]["outputs"][0]["ok"] is False
-    assert failed_context["data"]["result"]["cognition_error"] == "model unavailable"
+    assert failed_context["data"]["result"]["outputs"] == [
+        {**reply, "handler": "collaboration_context"}
+    ]
     assert failed_context["artifacts"] == []
     assert not target.exists()
     viewer = trusted_actor(user_id=9, role="viewer", permissions=["customer.view"])

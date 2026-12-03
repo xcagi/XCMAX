@@ -330,9 +330,7 @@ class XiaoxBindingStore:
         return digest
 
     @staticmethod
-    def _validate_authority(
-        run: AgentRun, metadata: dict[str, Any], locked_db: Any = None
-    ) -> None:
+    def _validate_authority(run: AgentRun, metadata: dict[str, Any], locked_db: Any = None) -> None:
         from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
         from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 

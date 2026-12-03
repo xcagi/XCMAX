@@ -73,10 +73,15 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
+    from app.application.facades import tools_facade
+    from app.db.models import Product
     from app.infrastructure.billing import model_usage as ledger
+    from app.infrastructure.tenant_scope import tenant_scope
     from app.infrastructure.xiaox import queued_runtime
 
     actor = trusted_actor(permissions=["product.view"])
+    with tenant_scope(actor.tenant_id), actor.factory.begin() as db:
+        db.add_all(Product(name=name, model_number=name) for name in ("first", "second"))
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
     monkeypatch.setattr(gateway, "get_agent_run_repository", lambda: repository)
@@ -94,11 +99,12 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
     task_budget = 96
     ledger.set_model_wallet_balance(str(actor.user_id), initial_balance)
     dispatched = []
+    original_dispatch = tools_facade.execute_registered_workflow_tool
 
     def dispatch(tool, action, params):
         assert bool(capture_worker_claim()) is queued
         dispatched.append((tool, action, params["keyword"]))
-        return {"success": True, "data": [{"model_number": params["keyword"]}]}
+        return original_dispatch(tool, action, params)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -222,7 +228,7 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
             assert parent.metadata["runtime_goal_contract"]["request"]["text"] == task
             assert "runtime_frozen_plan" not in parent.metadata
             action, params = "capability_describe", {"tool_id": "products", "action": "query"}
-        elif index in {2, 5}:
+        elif index in {2, 4}:
             if index == 2:
                 outputs = [
                     row for row in body["input"] if row.get("type") == "function_call_output"
@@ -243,11 +249,11 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
                 },
             )
         else:
-            assert index in {3, 6}, "Unexpected model call or retired planner fallback"
+            assert index in {3, 5}, "Unexpected model call or retired planner fallback"
             outputs = [row for row in body["input"] if row.get("type") == "function_call_output"]
             assert outputs, "CLI must return original action receipts to the model"
             expected = [("products", "query", "first")]
-            if index == 6:
+            if index == 5:
                 expected.append(("products", "query", "second"))
             assert dispatched == expected
             item = _message(
@@ -349,7 +355,8 @@ def test_real_cli_corrects_missing_goal_in_original_thread_and_settles_parent(
         for event in parent.events
         if event.event_type == "runtime.goal.verified"
     ] == ["needs_work", "verified"]
-    assert len(requests) == len(parent.llm_calls) == result["model_request_attempts"] == 7
+    assert stream_count == 5 and verify_count == 2
+    assert len(requests) == len(parent.llm_calls) == result["model_request_attempts"] == 9
     assert all(body["model"] == route.model and body["store"] is False for body in requests)
     assert {record.provider_id for record in parent.llm_calls} == {route.provider_id}
     assert {row["state"] for row in metadata["model_requests"].values()} == {"completed"}

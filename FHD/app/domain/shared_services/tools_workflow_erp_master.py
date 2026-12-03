@@ -7,6 +7,7 @@ import uuid
 from typing import Any, cast
 
 from app.domain.product.entities import TRIVIAL_MEASURE_UNITS
+from app.utils.json_safe import json_safe
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
@@ -50,12 +51,14 @@ def _registered_router_products(
     product_name = str(params.get("product_name") or params.get("name") or "").strip()
     keyword = str(params.get("keyword") or product_name or model_number or "").strip()
     if action == "query":
-        result = svc.get_products(
-            unit_name=measure_unit if explicit_measure_unit or legacy_measure_unit else None,
-            model_number=model_number or None,
-            keyword=keyword or None,
-            page=1,
-            per_page=20,
+        result = json_safe(
+            svc.get_products(
+                unit_name=measure_unit if explicit_measure_unit or legacy_measure_unit else None,
+                model_number=model_number or None,
+                keyword=keyword or None,
+                page=1,
+                per_page=20,
+            )
         )
         return {
             "success": bool(result.get("success")),
