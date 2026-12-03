@@ -109,14 +109,14 @@ def _execute_job_task(
             queue, SQLAlchemyTaskExecutionRepository
         ):
             raise UnifiedTaskConflictError("定时任务需要统一的 SQL 任务与执行队列")
-        if getattr(job, "next_run_at", None) is None:
+        if (scheduled_for := job.next_run_at) is None:
             raise UnifiedTaskConflictError("定时任务缺少冻结的计划时间")
         result = submit_occurrence(
             job,
             task=task or job.task,
             payload=dict(input_data or {}),
             context=context,
-            scheduled_for=job.next_run_at,
+            scheduled_for=scheduled_for,
             repository=repository,
             queue=queue,
         )
