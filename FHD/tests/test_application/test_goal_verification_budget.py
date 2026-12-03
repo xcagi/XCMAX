@@ -44,10 +44,14 @@ def reserve(run, metadata, *, calls=24, seconds=120):
 
 
 def reviewing(run, metadata):
-    metadata.update(active_phase="verification", generation=1)
+    # Stay on the live grant generation. A frozen fixture inventory may already
+    # have reserved generation 1, so create() starts at 2; overwriting that
+    # would make later claim_call see token_invalid instead of verification_only.
+    generation = int(metadata.get("generation") or 1)
+    metadata.update(active_phase="verification", generation=generation)
     run.metadata[JOB_KEY] = {
         "job_id": "verify-original",
-        "generation": 1,
+        "generation": generation,
         "state": "running",
         "version": VERIFIER_VERSION,
         "input_digest": "original-evidence",
@@ -251,7 +255,7 @@ def test_only_host_review_uses_reserved_time_and_never_extends_total_deadline(ga
     assert phase_deadline(store.run, metadata) == metadata["execution_deadline_at"]
     reviewing(store.run, metadata)
     assert phase_deadline(store.run, metadata) == metadata["deadline_at"]
-    metadata["generation"] = 2
+    metadata["generation"] = int(metadata["generation"]) + 1
     assert phase_deadline(store.run, metadata) == metadata["execution_deadline_at"]
 
 

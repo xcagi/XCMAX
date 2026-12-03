@@ -7,6 +7,7 @@ import base64
 import hashlib
 import io
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -236,6 +237,21 @@ def qualify_gateway_route(app, route, directory, *, schema=None, output=None, vi
     app.state.xiaox_require_model_capabilities = require_capabilities
 
 
+def _close_fixture_runtime(state=None) -> None:
+    """Return leftover SQLAlchemy sessions after the test body.
+
+    The trusted-actor engine uses NullPool, so closing sessions also closes
+    the raw sqlite checkouts without disposing the engine mid-test. Drain and
+    later assertions still need that engine.
+    """
+    from sqlalchemy.orm import close_all_sessions
+
+    from app.application.dataset_rag.auto_sync_scheduler import stop_auto_sync_scheduler
+
+    stop_auto_sync_scheduler()
+    close_all_sessions()
+
+
 @pytest.fixture
 def runtime_entry(trusted_actor, tmp_path, monkeypatch):
     actor = trusted_actor(role="admin")
@@ -244,7 +260,10 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
     set_agent_run_repository_for_tests(repository)
     set_task_execution_repository_for_tests(queue)
     set_agent_task_dispatcher_for_tests(None)
+    monkeypatch.setenv("XCAGI_KB_AUTO_REFRESH_HOURS", "0")
+    from app.application.dataset_rag.auto_sync_scheduler import stop_auto_sync_scheduler
 
+    stop_auto_sync_scheduler()
     route = ModelRoute(
         base_url="http://127.0.0.1:19112/v1",
         model="test-fixture-model",
@@ -267,6 +286,11 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
             route=route,
             runtime_root=tmp_path / "runtime",
             qualification_file=qualification,
+            # Admission can spend ~230s projecting the enterprise catalog
+            # before assess_task. The default 300s grant minus the 75s
+            # verification reserve leaves only 225s and settles the child
+            # as failed with runtime_budget_exhausted.
+            turn_timeout_seconds=600,
         ),
     )
 
@@ -325,9 +349,34 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
         owner = "http-fixture-worker"
         execution = queue.claim(owner, lease_seconds=120)
         assert execution is not None and execution.run_id == run_id
-        AgentTaskDispatcher(execution_repository=queue, run_repository=repository)._execute_claim(
-            execution, owner
-        )
+        # Production coordinators renew this lease while the claim runs.
+        # The fixture executes the claim on the calling thread, so a long
+        # admission (goal inventory, recall, first turn) must not let the
+        # original 120s lease expire before the first CAS write.
+        stop = threading.Event()
+
+        def renew():
+            # A single failed heartbeat must not stop renewal: this drain can
+            # run past the 120s lease, and a transient miss would then leave
+            # the claim to expire mid-admission (WorkerLeaseLost -> failed).
+            while not stop.wait(4.0):
+                queue.heartbeat(
+                    execution.run_id,
+                    owner,
+                    execution_count=execution.execution_count,
+                    lease_seconds=120,
+                )
+
+        renewer = threading.Thread(target=renew, name="http-fixture-lease", daemon=True)
+        executor = AgentTaskDispatcher(execution_repository=queue, run_repository=repository)
+        renewer.start()
+        try:
+            executor._execute_claim(execution, owner)
+        finally:
+            stop.set()
+            renewer.join(timeout=5)
+            assert not renewer.is_alive(), "fixture lease renewal thread did not stop"
+            executor.stop(timeout=5)
         return repository.get(run_id)
 
     state.drain = drain
@@ -338,8 +387,9 @@ def runtime_entry(trusted_actor, tmp_path, monkeypatch):
         yield state
     set_agent_run_repository_for_tests(None)
     set_task_execution_repository_for_tests(None)
-    stop_agent_task_dispatcher(timeout=0)
+    stop_agent_task_dispatcher(timeout=5)
     set_agent_task_dispatcher_for_tests(None)
+    _close_fixture_runtime(state)
 
 
 def fixture_goal_review(
@@ -475,20 +525,34 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
     def drain(run_id):
         # Exercise the production coordinator's periodic receipt scan before
         # claiming a ready task, as its worker loop does after child approvals.
+        # Stop the dispatcher after the scan so recovery threads honour
+        # cancelled() and cannot spin past the fixture deadline or leave
+        # SQLAlchemy connections for pytest's unraisable hook.
         dispatcher = AgentTaskDispatcher(
-            execution_repository=state.queue, run_repository=state.repository
+            execution_repository=state.queue,
+            run_repository=state.repository,
+            recovery_timeout_seconds=10.0,
         )
-        dispatcher._recover_outcomes()
-        for observer in dispatcher._outcome_workers.values():
-            assert observer.thread is not None
-            observer.thread.join(timeout=10)
-            assert not observer.thread.is_alive(), "receipt recovery exceeded the fixture deadline"
-        with dispatcher._active_lock:
-            readers = tuple(dispatcher._recovery_reads.values())
-        for reader in readers:
-            reader.join(timeout=10)
-            assert not reader.is_alive(), "original readback exceeded the fixture deadline"
-        return drain_claim(run_id)
+        try:
+            dispatcher._recover_outcomes()
+            dispatcher.stop(timeout=dispatcher._recovery_timeout_seconds)
+            for observer in dispatcher._outcome_workers.values():
+                assert observer.thread is not None
+                if observer.thread.is_alive():
+                    observer.thread.join(timeout=0)
+                assert not observer.thread.is_alive(), (
+                    "receipt recovery exceeded the fixture deadline"
+                )
+            with dispatcher._active_lock:
+                readers = tuple(dispatcher._recovery_reads.values())
+            for reader in readers:
+                if reader.is_alive():
+                    reader.join(timeout=0)
+                assert not reader.is_alive(), "original readback exceeded the fixture deadline"
+            return drain_claim(run_id)
+        finally:
+            if not dispatcher._stop.is_set():
+                dispatcher.stop(timeout=5.0)
 
     state.drain = drain
     actual_openai, actual_prepare = openai.OpenAI, goal_admission.prepare_runtime_goal

@@ -19,6 +19,7 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     """
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
     from app.application.agent_orchestrator.verification_readback import _report
+    from app.domain.shared_services.auth_service import get_auth_service
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
     from app.infrastructure.auth.business_scope_gate import check_owned_business_permission
     from app.infrastructure.tenant_scope import tenant_scope
@@ -35,7 +36,19 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     }.get(entity)
     if permission is None:
         return _report("inconclusive", "result_verifier_unavailable", "business_readback")
-    tenant = check_owned_business_permission(_bound_actor(context), permission)
+    # Re-authorize with the same live gate the executor used for this read.
+    # The owned-business enterprise SKU check is only required for product
+    # reads; applying it to every entity made a successful customer read look
+    # unverified and blocked the original run.
+    actor = _bound_actor(context)
+    if entity == "products":
+        tenant = check_owned_business_permission(actor, permission)
+    else:
+        if permission not in get_auth_service().get_user_permissions(actor):
+            return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
+        tenant = getattr(actor, "tenant_id", None)
+        if type(tenant) is not int or tenant <= 0:
+            return _report("failed", "result_scope_mismatch", "task_scope")
     if str(tenant) != str(context.get("tenant_id") or ""):
         return _report("failed", "result_scope_mismatch", "task_scope")
     with tenant_scope(tenant):

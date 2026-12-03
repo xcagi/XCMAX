@@ -70,6 +70,32 @@ def collect_strategy_evidence(
                 "strategy_evidence_not_read_only", "该调用不是只读探查或原生预演"
             )
         receipt = read_call_receipt(bridge.store, binding, original)
+        child = bridge.store.repository.get(
+            str(receipt.get("run_id") or original.get("child_run_id") or "")
+        )
+        if preview and child is not None:
+            from app.application.elt.preview_verification import read_preview_evidence
+
+            steps = active_plan_steps(child, include_compensations=True)
+            record = latest_step_call(child, steps[0]) if len(steps) == 1 else None
+            if record is not None:
+                native = read_preview_evidence(
+                    record, record.output, child.metadata.get("runtime_context") or {}
+                )
+                if (
+                    native.get("status") != "verified"
+                    or native.get("code") != "result_preview_verified"
+                    or not any(
+                        check.get("status") == "passed"
+                        and check.get("source") == "elt_preview"
+                        and (check.get("evidence") or {}).get("scope") == "preview_only"
+                        and (check.get("evidence") or {}).get("business_effect_verified") is False
+                        for check in native.get("checks", [])
+                    )
+                ):
+                    raise XiaoxBindingError(
+                        "strategy_preview_unverified", "原生预演事实已变化或尚未核验"
+                    )
         if (
             receipt.get("verified") is not True
             or receipt.get("success") is not True

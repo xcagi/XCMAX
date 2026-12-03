@@ -103,10 +103,21 @@ def test_delivery_rechecks_current_goal_authority_and_business_facts(completed_d
         original = state.repository.get(state.parent_id)
         changed = copy.deepcopy(original)
         if change == "goal":
-            changed.metadata["runtime_goal_contract"]["request"]["message"] = "Another goal"
+            # Repository CAS refuses to rewrite a frozen goal contract.
+            # Inject the diverged payload at SQL level so delivery can still
+            # recheck the stored contract without weakening that guard.
+            import json
+
+            from app.db.models.agent import AgentRunRecord
+
+            with state.actor.factory.begin() as db:
+                record = db.get(AgentRunRecord, state.parent_id)
+                payload = json.loads(record.payload_json)
+                payload["metadata"]["runtime_goal_contract"]["request"]["message"] = "Another goal"
+                record.payload_json = json.dumps(payload, ensure_ascii=False)
         else:
             changed.final_output["xiaox_result"]["output"] = "Another output"
-        assert state.repository.save_if_unchanged(changed, original)
+            assert state.repository.save_if_unchanged(changed, original)
     rejected = state.client.post(url, json=body)
     assert rejected.status_code in {401, 403, 409}, rejected.text
     assert not state.repository.get(state.parent_id).metadata.get("delivery_acceptances")
@@ -228,7 +239,12 @@ def test_delivery_rechecks_current_hierarchy_before_accepting_completed_result(
         goal_answers,
         goal_report_coverage,
     )
-    from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot, revise_hierarchy
+    from app.domain.task_lifecycle.hierarchy import (
+        HierarchyRevision,
+        hierarchy_snapshot,
+        revise_hierarchy,
+    )
+    from app.domain.task_lifecycle.replanning import record_replanning_decision
 
     state = completed_delivery
 
@@ -244,6 +260,7 @@ def test_delivery_rechecks_current_hierarchy_before_accepting_completed_result(
         proposal = {
             "expected_version": prior["version"] if prior else 0,
             "reason": "Bind the completed SQL receipt to the original delivery goal",
+            "strategy": "direct",
             "nodes": [
                 {
                     "node_id": "delivered",
@@ -267,6 +284,7 @@ def test_delivery_rechecks_current_hierarchy_before_accepting_completed_result(
                     "covers": ["original"],
                 }
             )
+        proposal = HierarchyRevision.model_validate(proposal).model_dump(mode="json")
         plan = revise_hierarchy(
             prior,
             proposal,
@@ -281,7 +299,7 @@ def test_delivery_rechecks_current_hierarchy_before_accepting_completed_result(
             goal_contract_digest=contract["digest"],
         )
         updated.metadata["runtime_hierarchy"] = plan
-        updated.add_event(
+        event = updated.add_event(
             "runtime.hierarchy.revised",
             data={
                 "version": plan["version"],
@@ -290,6 +308,7 @@ def test_delivery_rechecks_current_hierarchy_before_accepting_completed_result(
                 "plan_digest": canonical_digest(plan),
             },
         )
+        record_replanning_decision(updated, prior, plan, proposal, event)
         if prior is None:
             for row in calls.values():
                 row.update(goal_node_id="delivered", hierarchy_plan_version=plan["version"])
@@ -451,9 +470,16 @@ def nested_delivery(receipt_task, request, monkeypatch, tmp_path):
             == "verified"
         )
         state.repository.save(child)
-        changed = copy.deepcopy(parent)
-        assert attach_child_result(changed, child)
-        assert state.repository.save_if_unchanged(changed, parent)
+        # Saving a child with parent_run_id now admits the subtask contract
+        # and attaches the child in the same SQL transaction. Reload the
+        # parent instead of CAS-writing a stale pre-admission snapshot.
+        parent = state.repository.get(parent_id)
+        if child.run_id not in (parent.metadata.get("child_results") or {}):
+            changed = copy.deepcopy(parent)
+            assert attach_child_result(changed, child)
+            assert state.repository.save_if_unchanged(changed, parent)
+            parent = state.repository.get(parent_id)
+        assert child.run_id in (parent.metadata.get("child_results") or {})
         state.descendant_ids.append(child.run_id)
         parent_id = child.run_id
     assert resume_ready_xiaox_runs(repository=state.repository) == 1

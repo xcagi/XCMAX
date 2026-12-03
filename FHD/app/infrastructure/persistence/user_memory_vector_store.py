@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -368,6 +369,7 @@ class SQLiteUserMemoryVectorStore(VectorStorePort):
         self._db_path = db_path
         self._ensure_tables()
 
+    @contextmanager
     def _get_conn(self):
         conn = connect_sqlite(self._db_path)
         # SQLite 默认不开启外键约束；不启用会导致 ON DELETE CASCADE 无效。
@@ -376,10 +378,13 @@ class SQLiteUserMemoryVectorStore(VectorStorePort):
         except RECOVERABLE_ERRORS:
             pass
         conn.row_factory = None
-        return conn
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def _ensure_tables(self) -> None:
-        with connect_sqlite(self._db_path) as conn:
+        with self._get_conn() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS user_memory_vector_indexes (
