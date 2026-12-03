@@ -279,7 +279,8 @@ def _check_structural(wb, plan, template_wb, planned_targets, cleared, f) -> int
 
     checked = 0
     insertions: list[tuple[str, int, int]] = []
-    final_geometry: set[tuple[str, str, int]] = set()
+    expected_row_heights: dict[tuple[str, int], float] = {}
+    expected_freezes: dict[str, str] = {}
     for index, ph in enumerate(_plan_phases(plan)):
         kind = str(ph.get("phase"))
         if kind not in WORKBOOK_STRUCTURAL_PHASES:
@@ -309,20 +310,7 @@ def _check_structural(wb, plan, template_wb, planned_targets, cleared, f) -> int
                     f.fail("计划合并区域在输出中不存在", sheet=sheet, range=str(ph.get("range")))
             elif kind == "set_row_height":
                 row = _moved_row(sheet, int(ph.get("row")), _insertions(plan, index + 1))
-                planned_height = float(ph.get("height"))
-                target = (sheet, kind, row)
-                if target in final_geometry:
-                    continue
-                final_geometry.add(target)
-                height = ws.row_dimensions[row].height
-                if height is None or abs(float(height) - planned_height) > _NUM_TOL:
-                    f.fail(
-                        "行高与计划不符",
-                        sheet=sheet,
-                        row=row,
-                        planned=str(ph.get("height")),
-                        actual=str(height),
-                    )
+                expected_row_heights[(sheet, row)] = float(ph.get("height"))
             elif kind == "set_column_width":
                 column = column_index_from_string(ph["column"].upper())
                 dimensions = [d for d in ws.column_dimensions.values() if d.min <= column <= d.max]
@@ -335,18 +323,31 @@ def _check_structural(wb, plan, template_wb, planned_targets, cleared, f) -> int
             else:
                 ref = str(ph.get("ref") or "").strip().upper()
                 coordinate_to_tuple(ref)
-                target = (sheet, kind, 0)
-                if target in final_geometry:
-                    continue
-                final_geometry.add(target)
                 if ref == "A1":
                     ref = ""
-                if str(ws.freeze_panes or "").upper() != ref:
-                    f.fail(
-                        "冻结窗格与计划不符", sheet=sheet, planned=ref, actual=str(ws.freeze_panes)
-                    )
+                expected_freezes[sheet] = ref
         except (TypeError, ValueError, KeyError) as exc:
             f.fail(f"{kind} 计划无法核验：{exc}", sheet=sheet)
+    for (sheet, row), planned_height in expected_row_heights.items():
+        if sheet not in wb.sheetnames:
+            f.fail(f"set_row_height 的 sheet 不在输出中：{sheet!r}")
+            continue
+        height = wb[sheet].row_dimensions[row].height
+        if height is None or abs(float(height) - planned_height) > _NUM_TOL:
+            f.fail(
+                "行高与计划不符",
+                sheet=sheet,
+                row=row,
+                planned=str(planned_height),
+                actual=str(height),
+            )
+    for sheet, ref in expected_freezes.items():
+        if sheet not in wb.sheetnames:
+            f.fail(f"freeze_panes 的 sheet 不在输出中：{sheet!r}")
+            continue
+        actual = str(wb[sheet].freeze_panes or "")
+        if actual.upper() != ref:
+            f.fail("冻结窗格与计划不符", sheet=sheet, planned=ref, actual=actual)
     if insertions:
         try:
             check_inserted_rows(wb, plan, template_wb, planned_targets, f, _values_match)

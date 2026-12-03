@@ -28,9 +28,20 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
-def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False):
+def _failed_run(
+    repo,
+    *,
+    parent=None,
+    new_ids=("replacement",),
+    no_effect=False,
+    user_id="owner",
+    tenant_id="tenant",
+    downstream_value="{{broken.value}}",
+    output_schema=None,
+):
     graph = PlanGraph(
         plan_id="original-plan",
         intent="query",
@@ -40,18 +51,18 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
                 "downstream",
                 "customers",
                 "query",
-                params={"value": "{{broken.value}}"},
+                params={"value": downstream_value},
                 depends_on=["broken"],
                 idempotent=True,
             ),
             WorkflowNode("independent", "customers", "query", idempotent=True),
         ],
     )
-    run = AgentRun("owner", "retrieve the original business facts", status="failed")
+    run = AgentRun(user_id, "retrieve the original business facts", status="failed")
     run.plan_id, run.intent = graph.plan_id, graph.intent
     run.metadata["plan"] = UnifiedTaskPlanMixin._plan_snapshot(graph)
     run.metadata["task_context"] = {"task_id": run.run_id}
-    run.metadata["runtime_context"] = {"tenant_id": "tenant", "max_cost_units": 100}
+    run.metadata["runtime_context"] = {"tenant_id": str(tenant_id), "max_cost_units": 100}
     if parent:
         run.metadata["runtime_context"]["parent_run_id"] = parent.run_id
     run.metadata["ai_cost_units_total"] = 7
@@ -64,7 +75,7 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
             "customers",
             "query",
             idempotent=True,
-            params={"value": "{{broken.value}}"},
+            params={"value": downstream_value},
             depends_on=["broken"],
         ),
         AgentStep(
@@ -112,6 +123,7 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
     if parent:
         parent.metadata["runtime_type"] = "xiaox"
         parent.metadata["xiaox_runtime"] = {
+            "version": 1,
             "calls": {
                 "original-call": {
                     "child_run_id": original.run_id,
@@ -120,7 +132,7 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
                     "reservation_units": 0,
                     "reservation_state": "released",
                 }
-            }
+            },
         }
         repo.save(parent)
     reserved = copy.deepcopy(original)
@@ -129,17 +141,21 @@ def _failed_run(repo, *, parent=None, new_ids=("replacement",), no_effect=False)
             reserved,
             attempt_id=f"attempt-{new_id}",
             expected_version=0,
-            proposal=_proposal(original, new_id=new_id).model_dump(mode="json"),
+            proposal=_proposal(original, new_id=new_id, output_schema=output_schema).model_dump(
+                mode="json"
+            ),
         )
     assert repo.save_if_unchanged(reserved, original)
     return repo.get(original.run_id)
 
 
-def _proposal(run, *, new_id="replacement"):
+def _proposal(run, *, new_id="replacement", output_schema=None):
     contract = {
         "goal_refs": ["broken"],
         "acceptance": ["independently verify the original facts"],
-        "output_schema": {
+        "output_schema": output_schema
+        if output_schema is not None
+        else {
             "type": "object",
             "properties": {"value": {"type": "string"}},
             "required": ["value"],
@@ -918,21 +934,72 @@ def test_initial_schema_freeze_overrides_untrusted_planner_metadata():
     "verified,requested", [(True, "resolved"), (False, "resolved"), (True, "forged")]
 )
 def test_revised_graph_inputs_only_resolve_from_original_verified_predecessors(
-    sql, verified, requested
+    sql, verified, requested, trusted_actor, monkeypatch
 ):
+    from app.application import get_customer_app_service
     from app.application.agent_orchestrator.result_verification import (
         bind_execution_receipt,
         freeze_verification_contract,
         verify_step_result,
     )
+    from app.application.agent_orchestrator.task_background import task_execution_context
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+    from app.db.models.purchase_unit import PurchaseUnit
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.utils.json_safe import json_safe
+
+    actor = trusted_actor(role="admin", permissions=["customer.view"])
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
+    PurchaseUnit.__table__.create(actor.factory.kw["bind"], checkfirst=True)
+    with actor.factory.begin() as db:
+        db.add(PurchaseUnit(unit_name="resolved", tenant_id=actor.tenant_id, is_active=True))
 
     repo, _queue, _factory = sql
-    original = _failed_run(repo)
-    assert repo.commit_plan_revision(prepare_plan_revision(original, _proposal(original)), original)
+    official_schema = {
+        "type": "object",
+        "properties": {
+            "success": {"type": "boolean"},
+            "data": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {"customer_name": {"type": "string"}},
+                    "required": ["customer_name"],
+                },
+            },
+            "total": {"type": "integer"},
+            "raw": {"type": "object"},
+        },
+        "required": ["success", "data"],
+    }
+    original = _failed_run(
+        repo,
+        user_id=str(actor.user_id),
+        tenant_id=str(actor.tenant_id),
+        downstream_value="{{broken.data[0].customer_name}}",
+        output_schema=official_schema,
+    )
+    assert repo.commit_plan_revision(
+        prepare_plan_revision(original, _proposal(original, output_schema=official_schema)),
+        original,
+    )
     current = repo.get(original.run_id)
     source = next(step for step in current.steps if step.node_id == "replacement")
-    source.status, source.output = "completed", {"success": True, "value": "resolved"}
+    source.params = {"keyword": "resolved"}
+    with tenant_scope(actor.tenant_id):
+        raw = get_customer_app_service().get_all(keyword="resolved", page=1, per_page=20)
+    official = json_safe(
+        {
+            "success": bool(raw.get("success")),
+            "data": raw.get("data", []),
+            "total": raw.get("total"),
+            "raw": raw,
+        }
+    )
+    assert official["success"] is True
+    assert official["data"][0]["customer_name"] == "resolved"
+    source.status, source.output = "completed", official
     call = ToolCall(
         source.step_id,
         source.node_id,
@@ -942,7 +1009,16 @@ def test_revised_graph_inputs_only_resolve_from_original_verified_predecessors(
         output=copy.deepcopy(source.output),
         status="completed",
     )
-    context = current.metadata["runtime_context"]
+    context = {
+        **actor.context,
+        **current.metadata["runtime_context"],
+        **task_execution_context(current, source),
+        "user_id": current.user_id,
+        "tenant_id": str(actor.tenant_id),
+        "run_id": current.run_id,
+        "step_id": source.step_id,
+        "node_id": source.node_id,
+    }
     freeze_verification_contract(
         current, source, call, get_tool_action_spec(source.tool_id, source.action), context
     )

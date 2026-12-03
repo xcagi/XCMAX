@@ -100,7 +100,15 @@ def test_direct_workbook_reader_exposes_required_source_to_model():
     )
     validator = Draft202012Validator(reader.input_schema)
     base = {"call_id": "read-once", "schema_digest": "a" * 64}
-    assert any(error.validator == "required" for error in validator.iter_errors(base))
+    errors = list(validator.iter_errors(base))
+    assert any(
+        error.validator == "required"
+        or (
+            error.validator == "anyOf"
+            and any(child.validator == "required" for child in error.context)
+        )
+        for error in errors
+    )
     assert not list(validator.iter_errors({**base, "file_path": "owned-upload-id"}))
     assert not any(tool.name == "execute_excel_structure" for tool in tools)
     generic = next(tool for tool in tools if tool.name == "execute_action")

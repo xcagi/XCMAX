@@ -164,6 +164,31 @@ def verify_workbook_read(step: Any, output: dict, context: dict) -> dict:
     if actor_tool_denial(step.tool_id, step.action, context, params) is not None:
         return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
     source = str(params.get("file_path") or "")
+    view = params.get("view")
+    document_page = (step.action == "read" and view in {"pages", "regions", "tables", "cells"}) or (
+        "table_id" in params and step.action in {"read", "query", "aggregate", "statistics"}
+    )
+    if document_page:
+        from app.application.tabular_document import read_document_facts_page
+
+        expected = read_document_facts_page({**params, "action": step.action}, context)
+        if expected.get("success") is not True:
+            return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")
+        digest = str(expected.get("source_sha256") or "")
+        expected, observed = json_safe(expected), json_safe(output)
+        matched = canonical_digest(expected) == canonical_digest(observed)
+        return _report(
+            "verified" if matched else "inconclusive",
+            "result_verified" if matched else "result_workbook_readback_mismatch",
+            "owned_workbook_readback",
+            verification_scope="complete_returned_result",
+            source_sha256=digest,
+            query_sha256=canonical_digest(params),
+            observed_sha256=canonical_digest(observed),
+            current_sha256=canonical_digest(expected),
+            verified_fields=sorted(expected) if matched else [],
+            business_fact_verified=matched,
+        )
     with _owned_template(source, context) as path:
         if path.suffix not in {".xlsx", ".xls", ".xlsm", ".csv"}:
             return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")

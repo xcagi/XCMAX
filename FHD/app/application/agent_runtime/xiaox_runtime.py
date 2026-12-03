@@ -1331,7 +1331,7 @@ async def run_xiaox_agent(
             if timeout <= 0:
                 raise XiaoxBindingError("runtime_budget_exhausted", "原任务活动预算已耗尽")
             # 核验预留必须与网关实际执行的轮次上限同源，避免预留占满整轮预算。
-            reserve = initialize_verification_budget(
+            initialize_verification_budget(
                 _run,
                 metadata,
                 context_window=config.context_window,
@@ -1343,7 +1343,16 @@ async def run_xiaox_agent(
             )
             ensure_control(metadata, int(pinned.get("max_model_calls", 24)))
             metadata.update(active_started_at=now, deadline_at=now + timeout)
-            metadata["execution_deadline_at"] = now + max(0, timeout - reserve["seconds"])
+            # Frozen review reserve is charged against the original run limit,
+            # not a nested invocation slice. A leftover I/O budget smaller than
+            # the reserved review window must still leave that slice for execution.
+            metadata["execution_deadline_at"] = now + max(
+                0.0,
+                min(
+                    timeout,
+                    runtime_time_remaining(_run, metadata, now=now, verification=False),
+                ),
+            )
             metadata["active_phase"] = "execution"
 
         mutate(begin_active)
@@ -1506,9 +1515,12 @@ async def run_xiaox_agent(
 
             def pin_instructions(run: AgentRun, _metadata: dict[str, Any]) -> None:
                 admitted = "_xiaox_developer_instructions" in run.metadata
+                frozen = run.metadata.get("_xiaox_developer_instructions")
                 pin_planning_instructions(
                     run,
-                    execution_instructions,
+                    frozen
+                    if admitted and isinstance(frozen, str) and frozen
+                    else execution_instructions,
                     # Queued tasks retain the source observed at admission;
                     # older admissions without provenance remain unknown.
                     source_sha=run.metadata.get("runtime_planning_source_sha")

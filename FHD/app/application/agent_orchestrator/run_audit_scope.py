@@ -204,12 +204,15 @@ def project_child_results(
                 continue
             state = child_result_state(child)
             business_verified = False
+            # A bound child with no tools has no business effect to read back;
+            # the public view still refreshes its current completion message.
+            has_business_work = bool(child.steps or child.tool_calls or contracted)
             if state == "completed":
                 if contract is not None:
                     from app.domain.task_lifecycle.subtask_contract import validate_contract_output
 
                     validate_contract_output(contract, child.final_output)
-                if not _independently_verified_child(
+                if has_business_work and not _independently_verified_child(
                     child, read_run, contracted=contracted, require_business_completion=False
                 ):
                     continue
@@ -223,7 +226,7 @@ def project_child_results(
             projected[run_id] = {
                 "status": state,
                 "execution_state": state,
-                "success": state == "completed" and business_verified,
+                "success": state == "completed" and (business_verified or not has_business_work),
                 "final_output": child.final_output,
                 "source": "child_run",
                 "run_id": child.run_id,

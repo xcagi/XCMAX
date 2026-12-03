@@ -293,7 +293,8 @@ def test_group_native_employee_uses_one_sql_parent_and_frozen_independent_child(
     assert receipt["run_events"] and receipt["run_events"] == events[: len(receipt["run_events"])]
     runtime = child.metadata["xiaox_runtime"]
     reserve = copy.deepcopy(runtime["verification_budget"])
-    assert 0 < reserve["seconds"] <= 15
+    # Official reserve is min(90, envelope/4) and stays frozen on later initialize.
+    assert 0 < reserve["seconds"] <= 90
     from app.application.agent_runtime.verification_budget import initialize_verification_budget
 
     assert (

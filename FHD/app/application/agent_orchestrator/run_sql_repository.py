@@ -577,8 +577,16 @@ def preserve_run_evidence(
     allow_plan_revision: bool = False,
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
+    from app.application.agent_orchestrator.run_state_dimensions import preserve_phase_evidence
     from app.application.agent_runtime.verification_budget import preserve_time_budget
 
+    # Restore committed runtime/delivery facts before time accounting, so a
+    # delayed ordinary save cannot trip the host-transaction fence with stale
+    # time fields that this function would have discarded anyway.
+    if previous is not None:
+        preserve_phase_evidence(
+            run, previous, cas=allow_planning_replacement or allow_verified_xiaox_recovery
+        )
     preserve_time_budget(run, previous)
     _validate_run_status(run.status)
     _preserve_hierarchy_evidence(run, previous, cas=allow_planning_replacement)
@@ -639,11 +647,6 @@ def preserve_run_evidence(
     from app.application.agent_orchestrator.run_model_support import preserve_model_requests
 
     preserve_model_requests(run, previous, compare_and_swap=allow_planning_replacement)
-    from app.application.agent_orchestrator.run_state_dimensions import preserve_phase_evidence
-
-    preserve_phase_evidence(
-        run, previous, cas=allow_planning_replacement or allow_verified_xiaox_recovery
-    )
     from app.infrastructure.xiaox.lifecycle import preserve_lifecycle_evidence
 
     preserve_lifecycle_evidence(run, previous, cas=allow_planning_replacement)

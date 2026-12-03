@@ -275,6 +275,133 @@ def commit_plan_revision(store, run_id, proposal, *, generation, validator=None)
         raise
 
 
+def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
+    """Prepare then commit in one SQL transaction.
+
+    The commit CAS still sees a persisted prepared snapshot, but a failed
+    activation rolls back that snapshot so the original run is unchanged.
+    """
+    import copy
+
+    from app.application.agent_runtime.verification_budget import time_budget_write
+    from app.application.aiopen.service import api_key_execution_publication_scope
+    from app.db.models.agent import AgentRunRecord
+    from app.domain.task_lifecycle.replanning import record_replanning_decision
+
+    proposal = _normalized(proposal)
+    migration_id = plan_migration_id(run_id, proposal)
+
+    def prepare(run, metadata, controls):
+        records = run.metadata.setdefault(MIGRATIONS_KEY, {})
+        if migration_id in records:
+            validate_plan_migration(records[migration_id])
+            return
+        if _already_applied(run, proposal):
+            return
+        if any(row.get("state") in {"prepared", "waiting"} for row in records.values()):
+            raise XiaoxBindingError("hierarchy_version_conflict", "原任务有待完成的计划交接")
+        if len(records) >= 64:
+            raise XiaoxBindingError("migration_limit", "原任务迁移次数已达上限")
+        plan = _candidate(store, run, metadata, proposal, validator)
+        entry = _contract(run, metadata, proposal, plan, generation, controls)
+        entry.update(created_at=utc_now_iso(), updated_at=utc_now_iso())
+        records[migration_id] = entry
+        _event(run, entry)
+
+    def commit(run, metadata, controls):
+        records = run.metadata.get(MIGRATIONS_KEY) or {}
+        entry = records.get(migration_id)
+        if entry is None:
+            if _already_applied(run, proposal):
+                return
+            raise XiaoxBindingError("migration_missing", "原计划交接准备记录不存在")
+        validate_plan_migration(entry)
+        if entry["state"] in {"committed", "completed"}:
+            if not _already_applied(run, proposal):
+                raise XiaoxBindingError("migration_source_changed", "迁移回执与原计划不一致")
+            return
+        if entry["state"] not in {"prepared", "waiting"}:
+            raise XiaoxBindingError("migration_aborted", "原计划交接已停止，请重新读取当前任务")
+        if entry["source_plan_digest"] != canonical_digest(run.metadata.get("runtime_hierarchy")):
+            raise XiaoxBindingError("migration_source_changed", "原计划已变化，请重新评估交接")
+        plan = _candidate(store, run, metadata, proposal, validator)
+        fresh = _contract(run, metadata, proposal, plan, entry["generation"], controls)
+        if fresh["contract_digest"] != entry["contract_digest"]:
+            raise XiaoxBindingError("migration_source_changed", "原事实、预算或执行范围已变化")
+        previous = run.metadata.get("runtime_hierarchy")
+        run.metadata["runtime_hierarchy"] = plan
+        event = run.add_event(
+            "runtime.hierarchy.revised",
+            "原任务层级计划已持久化",
+            {
+                "version": plan["version"],
+                "proposal": proposal,
+                "previous_digest": canonical_digest(previous),
+                "plan_digest": canonical_digest(plan),
+            },
+        )
+        record_replanning_decision(run, previous, plan, proposal, event)
+        entry.update(state="committed", committed_generation=generation, updated_at=utc_now_iso())
+        _event(run, entry)
+
+    try:
+        for _ in range(8):
+            snapshot = store.repository.get(run_id)
+            if snapshot is None:
+                raise XiaoxBindingError("binding_missing", "原任务不存在")
+            store._reject_legacy_binding(snapshot)
+            controls: list[Any] = []
+
+            def guard(db, run, metadata, current, _controls=controls):
+                _controls[:] = _own_root(store, generation, db, run, metadata, current)
+
+            with time_budget_write(run_id):
+                with (
+                    api_key_execution_publication_scope(
+                        snapshot.metadata.get("runtime_context") or {}
+                    ) as credential_current,
+                    store.repository.transaction() as db,
+                ):
+                    db.query(AgentRunRecord).filter_by(run_id=run_id).update(
+                        {AgentRunRecord.status: AgentRunRecord.status},
+                        synchronize_session=False,
+                    )
+                    record = db.get(AgentRunRecord, run_id, populate_existing=True)
+                    locked = store.repository._record_to_run(record) if record is not None else None
+                    if locked is None:
+                        raise XiaoxBindingError("binding_missing", "原任务不存在")
+                    if locked.to_dict() != snapshot.to_dict():
+                        continue
+                    prepared = copy.deepcopy(snapshot)
+                    metadata = prepared.metadata.setdefault("xiaox_runtime", {})
+                    store._validate_current(prepared, metadata, generation)
+                    guard(db, prepared, metadata, credential_current)
+                    prepare(prepared, metadata, controls)
+                    if prepared.to_dict() != snapshot.to_dict():
+                        if not store.repository.save_if_unchanged_in_session(
+                            db, prepared, snapshot, skip_unchanged=True
+                        ):
+                            db.rollback()
+                            continue
+                        record = db.get(AgentRunRecord, run_id, populate_existing=True)
+                        prepared = store.repository._record_to_run(record)
+                        if prepared is None:
+                            raise XiaoxBindingError("binding_missing", "原任务不存在")
+                    current = copy.deepcopy(prepared)
+                    metadata = current.metadata.setdefault("xiaox_runtime", {})
+                    commit(current, metadata, controls)
+                    if current.to_dict() != prepared.to_dict():
+                        if not store.repository.save_if_unchanged_in_session(
+                            db, current, prepared, skip_unchanged=True
+                        ):
+                            db.rollback()
+                            continue
+            return store.get(run_id)
+        raise XiaoxBindingError("binding_conflict", "任务状态已变化，请重新读取")
+    except MigrationError as exc:
+        raise XiaoxBindingError(exc.code, str(exc)) from exc
+
+
 def resume_pending_plan_migration(bridge, binding):
     """The normal MCP entry resumes original prepared work before new dispatch."""
     from app.infrastructure.xiaox.hierarchy_tools import _validate_hierarchy_capabilities

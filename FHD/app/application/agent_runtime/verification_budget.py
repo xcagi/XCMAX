@@ -632,7 +632,31 @@ def start_child_time(repository, run, *, now=None) -> float | None:
         "deadline_at": deadline,
     }
     if claim := capture_worker_claim():
-        if claim[0] not in {run.run_id, binding.run_id}:
+        allowed = {run.run_id, binding.run_id}
+        if claim[0] not in allowed:
+            from app.application.agent_orchestrator.task_models import (
+                mod_id_of_run,
+                tenant_id_of_run,
+            )
+
+            ancestor = run
+            for _ in range(64):
+                parent_id = (ancestor.metadata.get("runtime_context") or {}).get("parent_run_id")
+                if not parent_id:
+                    break
+                parent = durable.get(str(parent_id))
+                if (
+                    parent is None
+                    or parent.user_id != run.user_id
+                    or tenant_id_of_run(parent) != tenant_id_of_run(run)
+                    or mod_id_of_run(parent) != mod_id_of_run(run)
+                ):
+                    break
+                if parent.run_id == claim[0]:
+                    allowed.add(claim[0])
+                    break
+                ancestor = parent
+        if claim[0] not in allowed:
             raise XiaoxBindingError("evidence_mismatch", "其它原任务租约不能承担当前子任务时间")
         segment.update(lease_run_id=claim[0], lease_owner=claim[1], execution_count=claim[2])
         queue = _queue_observation(durable, segment)

@@ -345,7 +345,6 @@ def tool_execution_slot(action_key: str, *, tenant_id: str = "shared"):
     def report_result(result: Any) -> None:
         from app.domain.task_lifecycle.results import (
             execution_result_error,
-            execution_result_outcome_unknown,
             execution_result_requires_reconciliation,
         )
 
@@ -356,9 +355,8 @@ def tool_execution_slot(action_key: str, *, tenant_id: str = "shared"):
             and not execution_result_error(result)
             and not execution_result_requires_reconciliation(result)
         )
-        result_failure = _transient_tool_failure(result=result) or (
-            isinstance(result, dict) and execution_result_outcome_unknown(result)
-        )
+        # Contract or unknown-result receipts are not infra health evidence.
+        result_failure = _transient_tool_failure(result=result)
 
     completed = False
     try:

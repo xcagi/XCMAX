@@ -149,11 +149,16 @@ class DatasetRepository:
                 self._prepare_loaded_state(state)
                 loaded[str(dataset_id)] = state
             self.datasets = loaded
-            if any(state.index.pop("_persist_after_load", None) for state in loaded.values()):
-                self._persist_locked()
         except RECOVERABLE_ERRORS:
             logger.exception("dataset snapshot load failed; serving empty state")
             self.datasets = {}
+            return
+        try:
+            if any(state.index.pop("_persist_after_load", None) for state in loaded.values()):
+                self._persist_locked()
+        except RECOVERABLE_ERRORS:
+            # A later snapshot write must not erase a successfully loaded authority.
+            logger.exception("dataset snapshot persist after load failed; keeping loaded state")
 
     def _persist_locked(self) -> None:
         payload = {

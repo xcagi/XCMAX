@@ -751,17 +751,11 @@ class XiaoxBindingStore:
         generation: int,
         validator: Callable[[XiaoxBinding, dict[str, Any]], None] | None = None,
     ) -> XiaoxBinding:
-        from app.infrastructure.xiaox.plan_migrations import (
-            commit_plan_revision,
-            prepare_plan_revision,
-        )
+        from app.infrastructure.xiaox.plan_migrations import apply_plan_revision
 
-        prepare_plan_revision(self, run_id, proposal, generation=generation, validator=validator)
         return cast(
             "XiaoxBinding",
-            commit_plan_revision(
-                self, run_id, proposal, generation=generation, validator=validator
-            ),
+            apply_plan_revision(self, run_id, proposal, generation=generation, validator=validator),
         )
 
     def claim_call(
