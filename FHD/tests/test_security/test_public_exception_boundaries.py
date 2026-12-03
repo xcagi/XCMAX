@@ -532,6 +532,7 @@ def recovered_bound_receipts(bridge_setup, monkeypatch, tmp_path):
         ("missing_goal", False),
     ],
 )
+@pytest.mark.parametrize("bridge_setup", ["write"], indirect=True)
 def test_recovered_write_no_effect_receipt_requires_verified_goal(
     recovered_bound_receipts, case, completed
 ):

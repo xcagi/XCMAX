@@ -343,6 +343,7 @@ def scan_orchestrator_strings() -> set[str]:
         "agent_orchestrator.llm_repair",
         "agent_orchestrator.tool_call",
         "agent_orchestrator.billing",
+        "xiaox.runtime",  # AgentRun.intent, not an event type.
     }
     # 文件扩展名 denylist(被 [a-z]+.[a-z_]+ 误匹配的文件名)
     FILE_EXTENSIONS = {

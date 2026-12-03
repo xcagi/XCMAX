@@ -120,25 +120,25 @@ def test_real_database_reads_retry_once_and_accept_empty_results(
 
 
 def test_employee_listing_reads_directory_without_executing_employees(trusted_actor, monkeypatch):
+    from app.application import capability_catalog
     from app.application.employee_runtime import executor as employee_executor
-    from app.mod_sdk import employee_directory
 
     spec = get_tool_action_spec("employee", "list")
     assert spec is not None and spec.read_only
     actor = trusted_actor(user_id=772, role="directory-reader", permissions=[spec.permission])
     called = []
-    original = employee_directory.build_employee_directory
+    original = capability_catalog.available_employees
 
-    def flaky_directory(**kwargs):
-        called.append(kwargs)
+    def flaky_directory(context):
+        called.append(context)
         if len(called) == 1:
             raise ConnectionError("directory read interrupted")
-        return original(**kwargs)
+        return original(context)
 
     def cannot_execute(*args, **kwargs):
         raise AssertionError("a directory read must not execute an employee")
 
-    monkeypatch.setattr(employee_directory, "build_employee_directory", flaky_directory)
+    monkeypatch.setattr(capability_catalog, "available_employees", flaky_directory)
     monkeypatch.setattr(employee_executor, "execute_employee_task_local", cannot_execute)
     executor = AgentToolExecutor()
     step = AgentStep(node_id="read", tool_id="employee", action="list")
@@ -345,6 +345,10 @@ async def test_aiopen_catalog_is_read_only_but_requires_its_original_runtime(
     before = copy.deepcopy(service.AIOPEN_STATE)
     anonymous = await service.invoke_tool("api_catalog", {}, FastAPI())
     assert anonymous["error_code"] == "capability_discovery_denied"
+    from app.application.agent_orchestrator import run_models
+
+    observed_at = run_models.utc_now_iso()
+    monkeypatch.setattr(run_models, "utc_now_iso", lambda: observed_at)
     with execution_context_scope(trusted_actor().context):
         first = await service.invoke_tool("api_catalog", {}, FastAPI())
         second = await service.invoke_tool("api_catalog", {}, FastAPI())

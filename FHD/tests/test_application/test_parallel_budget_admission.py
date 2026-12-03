@@ -41,6 +41,7 @@ def test_parallel_prechecked_reads_cannot_double_spend_one_unit(monkeypatch):
     ]
     run = AgentRun(user_id="1", message="two reads", steps=steps)
     run.metadata["ai_cost_budget_units"] = 1
+    runner.repository.save(run)
     gate = Barrier(2)
 
     def execute(step):

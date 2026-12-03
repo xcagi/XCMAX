@@ -146,7 +146,9 @@ def requires_retry_reconciliation(run: AgentRun, *, respect_retry_policy: bool =
     )
 
 
-def continuation_conversation_error(run: AgentRun, context: dict[str, Any]) -> str:
+def continuation_conversation_error(
+    run: AgentRun, context: dict[str, Any], locked_db: Any = None
+) -> str:
     """Never revive old history from a native checkpoint after clear/delete/rebinding."""
     conversation = str(context.get("conversation_id") or "").strip()
     session = str(context.get("session_id") or "").strip()
@@ -197,6 +199,7 @@ def continuation_conversation_error(run: AgentRun, context: dict[str, Any]) -> s
     revision = context.get("_conversation_revision")
     if type(revision) is not int or revision < 0:
         return "恢复任务缺少原会话版本，不能使用旧上下文"
+    from app.application.agent_orchestrator.business_write_guard import _same_database
     from app.application.task_conversation_store import durable_user_id
     from app.db.session import get_db
     from app.domain.shared_services.conversation_service import (
@@ -226,7 +229,10 @@ def continuation_conversation_error(run: AgentRun, context: dict[str, Any]) -> s
         request_token = set_current_http_request(None)
         try:
             with agent_mod_execution_scope(context.get("_mod_authorization")), get_db() as db:
-                begin_conversation_write(db)
+                if locked_db is not None and _same_database(locked_db.get_bind(), db.get_bind()):
+                    db = locked_db
+                else:
+                    begin_conversation_write(db)
                 lock_conversation_session(
                     db,
                     session_id=conversation or session,

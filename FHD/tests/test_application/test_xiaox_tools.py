@@ -69,7 +69,7 @@ def _bind_goal(run, *, kind="write"):
 
 
 @pytest.fixture
-def bridge_setup(trusted_actor, monkeypatch, tmp_path):
+def bridge_setup(trusted_actor, monkeypatch, tmp_path, request):
     from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
@@ -82,9 +82,7 @@ def bridge_setup(trusted_actor, monkeypatch, tmp_path):
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     run = AgentRun(user_id=str(actor.user_id), message="执行企业任务", status="running")
     run.metadata["runtime_context"] = actor.context
-    # This fixture's child work is official customers.query; freeze the request
-    # as a read so a later complete review cannot satisfy a write with a read.
-    _bind_goal(run, kind="read")
+    _bind_goal(run, kind=getattr(request, "param", "read"))
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id)

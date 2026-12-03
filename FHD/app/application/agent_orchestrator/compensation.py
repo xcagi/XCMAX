@@ -349,11 +349,14 @@ def _compensation_result(
         result = _unverified_compensation()
     if denial is not None:
         uncertain = recovery_decision(result)["recovery_action"] == "reconcile"
-        result = {
+        return {
             **denial,
             "success": False,
             "outcome": "unknown" if uncertain else "failed",
             "reconciliation_required": uncertain,
+            "compensation_step_id": step.step_id,
+            "retryable": False,
+            "independently_verified": False,
         }
     return {
         **result,
@@ -420,17 +423,8 @@ def registered_compensation_steps(run: AgentRun) -> list[Any]:
         if len(records) != 1:
             continue
         admission = records[0]
-        identity = canonical_hash(
-            {
-                "run_id": run.run_id,
-                "tool_id": step.tool_id,
-                "action": step.action,
-                "params": step.params,
-            }
-        )
         if (
-            (step.step_id, step.node_id)
-            != (f"step_compensation_{identity}", f"compensation_{identity}")
+            _bound_compensation(run, step.step_id, step.tool_id, step.action) is None
             or admission.get("scope") != _scope(run, context)
             or admission.get("input_sha256") != canonical_hash(step.params)
             or admission.get("risk") != step.risk
@@ -550,6 +544,8 @@ def execute_authorized_compensation(
         result = _compensation_result(run, original, runtime_context, refresh=True)
         orchestrator._repo.save(run)
         return result
+    if reconcile_only:
+        return {**_unverified_compensation(), "error_code": "compensation_original_receipt_missing"}
     validation = validate_tool_call(tool_id, action, concrete)
     if not validation.ok or validation.spec is None:
         return {
@@ -562,7 +558,7 @@ def execute_authorized_compensation(
     context = dict(runtime_context)
     denial = actor_tool_denial(tool_id, spec.action, context, concrete)
     if denial is not None:
-        return denial
+        return {**denial, "outcome": "not_started", "reconciliation_required": False}
     if "_actor_authorization" in context:
         from app.application.capability_catalog import authorized_tool_specs
 
@@ -601,9 +597,6 @@ def execute_authorized_compensation(
         result = _compensation_result(run, previous, context, refresh=True)
         orchestrator._repo.save(run)
         return result
-    denial = actor_tool_denial(tool_id, spec.action, context, concrete)
-    if denial is not None:
-        return {**denial, "outcome": "not_started", "reconciliation_required": False}
     # The original step/plan's approval does not approve a compensating delete.
     # Never mint approval or call the unguarded business-dispatch facade here.
     from app.application.agent_orchestrator.run_repair import RunRepair

@@ -14,6 +14,8 @@ from app.application.agent_orchestrator.compensation import (
     run_compensations,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
+from app.application.agent_orchestrator.run_repair import RunRepair
+from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2, get_tool_action_spec
 from app.application.workflow.workflow_types import PlanGraph
 
 
@@ -48,13 +50,12 @@ def independent_readback(monkeypatch):
     )
 
 
-def _seal_receipt(run, step):
+def _seal_receipt(run, step, *, spec=None):
     from app.application.agent_orchestrator.result_verification import (
         bind_execution_receipt,
         freeze_verification_contract,
         verify_step_result,
     )
-    from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 
     step.attempt_count = 1
     call = ToolCall(
@@ -73,7 +74,7 @@ def _seal_receipt(run, step):
         run,
         step,
         call,
-        ToolActionSpecV2(
+        spec or ToolActionSpecV2(
             tool_id=step.tool_id,
             action=step.action,
             read_only=False,
@@ -434,11 +435,29 @@ def test_safe_compensation_uses_normal_step_boundary_and_stable_identity(indepen
         if not independently_verified:
             assert result["error_code"] == "compensation_verification_required"
     assert len(calls) == 1
-    assert calls[0][1] == {"tenant_id": "owner"}
+    assert calls[0][1] == {
+        "tenant_id": "owner",
+        "tool_schema_digest": get_tool_action_spec("products", "query").schema_digest,
+    }
     assert calls[0][2] == {}
     assert run.status == "failed"
     assert run.error == "original failure"
     assert len(run.steps) == 1
+
+
+def test_compensation_reconciliation_cannot_dispatch_without_original_receipt():
+    service = _orchestrator_for_compensation()
+    run = _run()
+    service._repo.save(run)
+    service._execute_step = lambda *args, **kwargs: pytest.fail("reconciliation cannot dispatch")
+
+    result = execute_authorized_compensation(
+        service, run, "products", "query", {}, runtime_context={}, reconcile_only=True
+    )
+
+    assert result["error_code"] == "compensation_original_receipt_missing"
+    assert result["reconciliation_required"] is True
+    assert service._repo.get(run.run_id).steps == []
 
 
 @pytest.mark.parametrize("forged_source", [False, True])
@@ -799,7 +818,9 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(
     engine = create_engine(path)
     service = _orchestrator_for_compensation()
     service._repo = SQLAlchemyAgentRunRepository(session_factory=sessionmaker(bind=engine))
-    service._can_auto_execute = lambda step: True  # Host policy admits this test's delete.
+    monkeypatch.setattr(
+        RunRepair, "can_auto_execute", lambda step, context: step.action == "delete"
+    )
     service._step_cost_units = lambda step: 0
     run = _run(
         AgentStep(
@@ -842,7 +863,7 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(
             "completed",
             {"success": True, "data": {"private": "original-receipt"}},
         )
-        call = _seal_receipt(run, step)
+        call = _seal_receipt(run, step, spec=get_tool_action_spec(step.tool_id, step.action))
         if missing_report:
             call.metadata.pop("verification")
 
@@ -870,6 +891,7 @@ def test_sql_reopen_rechecks_original_compensation_without_replay(
         )
         assert denied["outcome"] == "unknown" and denied["retryable"] is False
         assert "original-receipt" not in str(denied)
+        assert "verification" not in denied
         apply_failure_compensations(service, restored, plan=_plan(), runtime_context={})
         assert len(dispatches) == 1 and restored.metadata["compensated_node_ids"] == []
         call = restored.tool_calls[-1]
@@ -938,7 +960,9 @@ def test_compensation_success_requires_original_independent_readback(
         db.exec_driver_sql("INSERT INTO original_effects(id) VALUES (7)")
     service = _orchestrator_for_compensation()
     service._repo = repository
-    service._can_auto_execute = lambda step: True  # Explicitly authorized fixture.
+    monkeypatch.setattr(
+        RunRepair, "can_auto_execute", lambda step, context: step.action == "delete"
+    )
     service._step_cost_units = lambda step: 0
     spec = ToolActionSpecV2(
         tool_id="products",
@@ -1165,7 +1189,7 @@ def test_failure_compensation_never_saves_after_losing_original_parent(monkeypat
     service._execute_step = lost_dispatch
     with pytest.raises(WorkerLeaseLost):
         apply_failure_compensations(service, run, plan=_plan(), runtime_context={})
-    assert writes == []
+    assert writes == (["original failure"] if loss == "dispatch" else [])
     assert dispatches == ([True] if loss == "dispatch" else [])
     saved = service._repo.get(run.run_id)
     if loss == "missing":
@@ -1175,7 +1199,8 @@ def test_failure_compensation_never_saves_after_losing_original_parent(monkeypat
             "failed",
             "new authoritative failure" if loss == "cas" else "original failure",
         )
-        assert len(saved.steps) == 1 and saved.tool_calls == original_calls
+        assert len(saved.steps) == (2 if loss == "dispatch" else 1)
+        assert saved.tool_calls == original_calls
 
 
 def test_failed_attempt_is_not_compensated_and_prior_results_are_preserved(monkeypatch):
@@ -1324,7 +1349,9 @@ def changing_compensation_registry(monkeypatch):
     monkeypatch.setattr(
         "app.application.agent_orchestrator.tool_spec.validate_tool_call",
         lambda tool, action, params: SimpleNamespace(
-            ok=True, spec=SimpleNamespace(action=action, risk="low", idempotent=False)
+            ok=True, spec=ToolActionSpecV2(
+                tool_id=tool, action=action, risk="low", idempotent=False
+            )
         ),
     )
     monkeypatch.setattr(
@@ -1336,9 +1363,9 @@ def changing_compensation_registry(monkeypatch):
         step.output = {"success": False, "outcome": "unknown", "reconciliation_required": True}
         step.status = "failed"
 
+    monkeypatch.setattr(RunRepair, "can_auto_execute", lambda step, context: permission[0])
     service = SimpleNamespace(
         _repo=InMemoryAgentRunRepository(),
-        _can_auto_execute=lambda step: permission[0],
         _step_cost_units=lambda step: 0,
         _execute_step=execute,
     )

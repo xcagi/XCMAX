@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import math
-import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -257,7 +256,7 @@ class RunRepair:
             return None
         self._require_original_read(run, original)
         if delay > 0:
-            threading.Event().wait(delay)
+            time.sleep(delay)
         delay = 0.0
         recheck_worker_claim()
         current = self.repository.get(run.run_id)

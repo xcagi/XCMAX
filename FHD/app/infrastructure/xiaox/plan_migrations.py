@@ -374,7 +374,7 @@ def apply_plan_revision(store, run_id, proposal, *, generation, validator=None):
                         continue
                     prepared = copy.deepcopy(snapshot)
                     metadata = prepared.metadata.setdefault("xiaox_runtime", {})
-                    store._validate_current(prepared, metadata, generation)
+                    store._validate_current(prepared, metadata, generation, locked_db=db)
                     guard(db, prepared, metadata, credential_current)
                     prepare(prepared, metadata, controls)
                     if prepared.to_dict() != snapshot.to_dict():

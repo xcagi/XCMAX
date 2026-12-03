@@ -330,7 +330,9 @@ class XiaoxBindingStore:
         return digest
 
     @staticmethod
-    def _validate_authority(run: AgentRun, metadata: dict[str, Any]) -> None:
+    def _validate_authority(
+        run: AgentRun, metadata: dict[str, Any], locked_db: Any = None
+    ) -> None:
         from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
         from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
@@ -355,7 +357,7 @@ class XiaoxBindingStore:
         if context.get("session_id") or context.get("conversation_id"):
             if type(context.get("_conversation_revision")) is not int:
                 raise XiaoxBindingError("conversation_changed", "会话运行缺少可信历史版本")
-            if error := continuation_conversation_error(run, context):
+            if error := continuation_conversation_error(run, context, locked_db):
                 raise XiaoxBindingError("conversation_changed", error)
         XiaoxBindingStore._validate_goal(run, metadata)
 
@@ -486,10 +488,11 @@ class XiaoxBindingStore:
         generation: int | None,
         *,
         check_budget: bool = True,
+        locked_db: Any = None,
     ) -> None:
         self._validate_control(run)
         self._validate_grant(run, metadata, generation, check_budget=check_budget)
-        self._validate_authority(run, metadata)
+        self._validate_authority(run, metadata, locked_db)
 
     @staticmethod
     def _validate_grant(

@@ -337,7 +337,7 @@ class DatasetRagApplicationService:
     def _prepare_loaded_state(self, state: _DatasetState) -> None:
         from app.application.dataset_rag.vector_index import backfill_missing_embeddings
 
-        _recover_rebuild_jobs_locked(state)
+        recovered_jobs = _recover_rebuild_jobs_locked(state)
         # A queued rebuild must claim and persist ownership before model IO.
         # Rehydration runs under the repository lock; probing the embedder here
         # would block the host before the queued job can become running.
@@ -354,7 +354,7 @@ class DatasetRagApplicationService:
         expected_chunks = sum(
             bool((chunk.metadata or {}).get("_embedding")) for chunk in state.chunks
         )
-        need_sync = (
+        need_sync = self._vector.backend is not None and (
             dirty
             or self._loaded_vector_projections.get(state.dataset_id)
             != (self._vector.backend, digest)
@@ -374,6 +374,7 @@ class DatasetRagApplicationService:
             else:
                 self._loaded_vector_projections.pop(state.dataset_id, None)
                 state.index.pop("vector_backend_source_digest", None)
+        if need_sync or dirty or recovered_jobs:
             state.index["_persist_after_load"] = True
 
     def ingest_document(
