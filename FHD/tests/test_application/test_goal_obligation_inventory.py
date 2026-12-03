@@ -487,3 +487,56 @@ def test_inventory_phase_rejects_unbound_or_executing_requests_before_provider(g
     assert client.post(MODEL_PATH, headers=headers, json=body).status_code == 403
     assert not calls and not store.run.llm_calls
     assert ledger.get_model_wallet("71")["balance_units"] == 100
+
+
+@pytest.mark.parametrize("entry", ["queue_recovery", "startup"])
+def test_queued_runtime_recovers_inventory_only_checkpoint(trusted_actor, monkeypatch, entry):
+    from app.infrastructure.xiaox.queued_runtime import recover_abandoned_goal_verification
+    from tests.test_application.test_xiaox_binding import make_binding
+
+    actor = trusted_actor()
+    store, run, _grant = make_binding(
+        actor,
+        goal_bound=False,
+        runtime_config={"max_active_seconds": 60},
+    )
+    turn = "original-inventory-turn"
+    key = canonical_digest({"turn_id": turn, "owner": run.user_id})
+
+    def stage(original, metadata):
+        original.intent = "xiaox.runtime"
+        contract = build_goal_contract(original)
+        original.metadata.update(
+            runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
+        )
+        metadata["goal_digest"] = contract["digest"]
+        original.metadata["runtime_requests"] = {
+            key: {"state": "admitted", "turn_id": turn},
+        }
+        original.add_event(
+            "runtime.goal.bound",
+            data={"goal_digest": original.metadata["runtime_goal_contract"]["digest"]},
+        )
+        prepare_goal_inventory(original, metadata)
+        metadata["expires_at"] = time.time() - 1
+
+    before = store.update(run.run_id, stage).run
+    job_id = before.metadata[INVENTORY_KEY]["job_id"]
+    assert inventory_recovery_ready(before)
+
+    if entry == "startup":
+        from app.application.agent_orchestrator import run_repository, stale_run_reconciler
+
+        monkeypatch.setattr(run_repository, "get_agent_run_repository", lambda: store.repository)
+        monkeypatch.setenv("XCAGI_DESKTOP_MODE", "1")
+        assert stale_run_reconciler.reconcile_stale_running_runs() == 1
+    else:
+        assert recover_abandoned_goal_verification(store, run.run_id)
+
+    after = store.repository.get(run.run_id)
+    assert after.status == "blocked"
+    assert after.metadata[INVENTORY_KEY]["job_id"] == job_id
+    assert after.metadata["runtime_requests"][key]["state"] == "returned"
+    assert not after.metadata["xiaox_runtime"]["coordinator_active"]
+    assert not after.tool_calls and not after.llm_calls
+    assert inventory_recovery_ready(after)

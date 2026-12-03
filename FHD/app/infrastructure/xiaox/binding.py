@@ -328,7 +328,13 @@ class XiaoxBindingStore:
         return digest
 
     @staticmethod
-    def _validate_authority(run: AgentRun, metadata: dict[str, Any], locked_db: Any = None) -> None:
+    def _validate_authority(
+        run: AgentRun,
+        metadata: dict[str, Any],
+        locked_db: Any = None,
+        *,
+        credential_current: bool | None = None,
+    ) -> None:
         from app.application.agent_orchestrator.run_lifecycle import continuation_conversation_error
         from app.infrastructure.auth.agent_mod_scope import AgentModAuthorizationError, _bound_actor
 
@@ -342,12 +348,13 @@ class XiaoxBindingStore:
         ):
             raise XiaoxBindingError("owner_changed", "运行绑定的账号、租户或能力范围已变化")
         if "_credential_authorization" in context:
-            from app.application.aiopen.service import api_key_execution_context_current
+            if credential_current is None:
+                from app.application.aiopen.service import api_key_execution_context_current
 
-            try:
-                credential_current = api_key_execution_context_current(context)
-            except OSError as exc:
-                raise XiaoxBindingError("owner_changed", "原调用凭据无法核验") from exc
+                try:
+                    credential_current = api_key_execution_context_current(context)
+                except OSError as exc:
+                    raise XiaoxBindingError("owner_changed", "原调用凭据无法核验") from exc
             if not credential_current:
                 raise XiaoxBindingError("owner_changed", "原调用凭据已撤销、过期或授权范围已变化")
         if context.get("session_id") or context.get("conversation_id"):
@@ -485,10 +492,11 @@ class XiaoxBindingStore:
         *,
         check_budget: bool = True,
         locked_db: Any = None,
+        credential_current: bool | None = None,
     ) -> None:
         self._validate_control(run)
         self._validate_grant(run, metadata, generation, check_budget=check_budget)
-        self._validate_authority(run, metadata, locked_db)
+        self._validate_authority(run, metadata, locked_db, credential_current=credential_current)
 
     @staticmethod
     def _validate_grant(

@@ -487,6 +487,7 @@ def reconcile_stale_running_runs(
     from app.application.agent_orchestrator.task_execution_sql_repository import (
         SQLAlchemyTaskExecutionRepository,
     )
+    from app.application.agent_runtime.goal_admission import INVENTORY_KEY
     from app.application.agent_runtime.verification_budget import JOB_KEY
     from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
     from app.infrastructure.xiaox.queued_runtime import recover_abandoned_goal_verification
@@ -514,15 +515,23 @@ def reconcile_stale_running_runs(
             direct_query = direct_query.filter(
                 AgentRunRecord.updated_at <= _stale_cutoff(current, stale_after_seconds)
             )
-        direct_ids = [
-            record.run_id
-            for record in direct_query.all()
-            if db.get(AgentTaskExecutionRecord, record.run_id) is None
-            and ((_load_payload(record.payload_json).get("metadata") or {}).get(JOB_KEY) or {}).get(
-                "state"
-            )
-            in {"running", "pending", "needs_work", "verified", "blocked"}
-        ]
+        direct_ids = []
+        for record in direct_query.all():
+            if db.get(AgentTaskExecutionRecord, record.run_id) is not None:
+                continue
+            metadata = _load_payload(record.payload_json).get("metadata") or {}
+            verification = metadata.get(JOB_KEY) or {}
+            inventory = metadata.get(INVENTORY_KEY) or {}
+            verification_ready = verification.get("state") in {
+                "running",
+                "pending",
+                "needs_work",
+                "verified",
+                "blocked",
+            }
+            inventory_ready = not verification and inventory.get("state") in {"running", "frozen"}
+            if verification_ready or inventory_ready:
+                direct_ids.append(record.run_id)
     for run_id in direct_ids:
         try:
             if recover_abandoned_goal_verification(

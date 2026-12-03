@@ -471,3 +471,50 @@ def test_composite_budget_subtracts_original_cost_once_across_call_aliases(hiera
         store, run, grant, goal_node_id="report", call_id="next", cost_units=1
     )
     assert created and next_call["reservation_units"] == next_call["budget_units"] == 1
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_file_backed_key_plan_revision_reuses_publication_authority(
+    trusted_actor, tmp_path, monkeypatch, revoked
+):
+    from app.application.aiopen import service
+    from app.application.aiopen.runtime import ApiKeyRegistry, RuntimeState
+    from app.domain.aiopen.principal import ScreenPrincipal
+
+    actor = trusted_actor()
+    path = tmp_path / "hierarchy-keys.json"
+
+    def registry():
+        return ApiKeyRegistry(
+            RuntimeState({}),
+            lambda: "",
+            lambda _: "hierarchy-fixture",
+            time.time,
+            lambda: path,
+        )
+
+    issuer = registry()
+    verifier = registry()
+    monkeypatch.setattr(service, "_keys", verifier)
+    issued = issuer.generate(
+        principal=ScreenPrincipal.from_ids(actor.user_id, actor.context["tenant_id"]),
+        scopes=["*"],
+        expires_at=time.time() + 60,
+        execution_context=actor.context,
+    )
+    context = verifier.resolve_execution_context(issued["key"])
+    assert context
+    store, run, grant = make_binding(actor, **context)
+    proposal = revision(node())
+    before = store.repository.get(run.run_id).to_dict()
+
+    if revoked:
+        assert issuer.revoke(issued["key"])
+        with pytest.raises(XiaoxBindingError) as failure:
+            revise(store, run, grant, proposal)
+        assert failure.value.code == "owner_changed"
+        assert store.repository.get(run.run_id).to_dict() == before
+    else:
+        revised = revise(store, run, grant, proposal)
+        assert revised.run.metadata["runtime_hierarchy"]["version"] == 1
+        assert revised.run.metadata["runtime_context"] == before["metadata"]["runtime_context"]

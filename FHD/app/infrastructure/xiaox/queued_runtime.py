@@ -150,6 +150,21 @@ def recover_abandoned_goal_verification(
     observed = store.get(run_id)
     metadata = observed.metadata
     job = observed.run.metadata.get(JOB_KEY) or {}
+    from app.application.agent_runtime.goal_admission import INVENTORY_KEY
+
+    if not job and observed.run.metadata.get(INVENTORY_KEY):
+        from app.infrastructure.xiaox.goal_verification_recovery import (
+            recover_abandoned_goal_verification as recover_inventory,
+        )
+
+        return recover_inventory(
+            store,
+            run_id,
+            stage_queued_request=stage_queued_request,
+            return_queue_result=_return_queue_result,
+            claimed=claimed,
+            now=now,
+        )
     current_time = time.time() if now is None else now
     if (
         observed.run.status not in {"planning", "running", "retrying"}

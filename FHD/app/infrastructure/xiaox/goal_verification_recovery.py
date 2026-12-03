@@ -39,7 +39,13 @@ def recover_abandoned_goal_verification(
         review_input_identity,
         verify_artifact_bytes,
     )
-    from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
+    from app.application.agent_runtime.verification_budget import (
+        JOB_KEY,
+        VERIFIER_VERSION,
+        fold_runtime_time,
+        record_runtime_time,
+        time_budget_write,
+    )
     from app.domain.task_lifecycle.agent_runtime_contract import goal_answers, goal_report_coverage
     from app.domain.task_lifecycle.agent_runtime_results import (
         classification_metadata,
@@ -185,7 +191,8 @@ def recover_abandoned_goal_verification(
             or accumulated < 0
         ):
             raise XiaoxBindingError("runtime_budget_exhausted", "原任务活跃预算记录无效")
-        current["active_seconds"] = accumulated + max(0, stopped - started)
+        fold_runtime_time(store.repository, run, current)
+        record_runtime_time(current, started, max(started, stopped))
         current.pop("active_started_at", None)
         if not inventory:
             interrupted_verification(run, current, cancelled=False)
@@ -313,6 +320,7 @@ def recover_abandoned_goal_verification(
         previous = store.get(run_id).run
         current = copy.deepcopy(previous)
         with (
+            time_budget_write(run_id),
             api_key_execution_publication_scope(
                 current.metadata.get("runtime_context") or {}
             ) as credential_current,
