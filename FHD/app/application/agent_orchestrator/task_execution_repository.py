@@ -8,6 +8,7 @@ import random
 import threading
 from datetime import datetime
 from typing import TYPE_CHECKING, cast
+from weakref import WeakSet
 
 from app.application.agent_orchestrator.run_models import AgentRun, utc_now_iso
 from app.application.agent_orchestrator.task_models import tenant_id_of_run
@@ -33,6 +34,10 @@ if TYPE_CHECKING:
     from app.application.agent_orchestrator.run_repository import AgentRunRepository
 
 
+_LOCAL_EXECUTION_QUEUES: WeakSet[InMemoryTaskExecutionRepository] = WeakSet()
+_LOCAL_EXECUTION_QUEUES_LOCK = threading.Lock()
+
+
 class InMemoryTaskExecutionRepository:
     def __init__(
         self,
@@ -51,6 +56,8 @@ class InMemoryTaskExecutionRepository:
         from app.domain.task_lifecycle.control import MemoryBook
 
         self._book = MemoryBook()
+        with _LOCAL_EXECUTION_QUEUES_LOCK:
+            _LOCAL_EXECUTION_QUEUES.add(self)
 
     def enqueue(
         self,
@@ -535,6 +542,25 @@ def locate_task_execution(
         row = repository.get(candidate)
         if row is not None:
             return repository, row
+    return None, None
+
+
+def find_unbound_local_execution(
+    run_id: str, task_id: str
+) -> tuple[InMemoryTaskExecutionRepository | None, AgentTaskExecution | None]:
+    """Identify local lifecycle records that cannot authorize writes outside their queue."""
+    from app.application.agent_orchestrator.task_dispatcher import (
+        current_worker_execution_repository,
+    )
+
+    if current_worker_execution_repository() is not None:
+        return None, None
+    with _LOCAL_EXECUTION_QUEUES_LOCK:
+        queues = tuple(_LOCAL_EXECUTION_QUEUES)
+    for candidate in dict.fromkeys((run_id, task_id)):
+        for repository in queues:
+            if row := repository.get(candidate):
+                return repository, row
     return None, None
 
 

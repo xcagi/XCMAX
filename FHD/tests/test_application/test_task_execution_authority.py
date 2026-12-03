@@ -41,11 +41,12 @@ def _run():
     return run
 
 
-def _denial(run):
+def _denial(run, *, managed_write=False):
     return approval_execution_denial(
         "customers",
         "create",
         {"run_id": run.run_id, "task_id": run.run_id, "tenant_id": "11"},
+        managed_write=managed_write,
     )
 
 
@@ -70,6 +71,17 @@ def test_same_run_in_other_store_cannot_override_sql_approval(sql_authority, oth
     assert row is not None and row.state == "waiting_approval"
     assert _denial(run)["reason"] == "approval_required"
     assert other_queue.get(run.run_id).state == "queued"
+
+
+def test_unbound_memory_lifecycle_never_authorizes_executor_write(sql_authority):
+    repository, _engine = sql_authority
+    run = _run()
+    local = queues.InMemoryTaskExecutionRepository()
+    local.enqueue_waiting_approval(run, approver="11")
+    assert _denial(run, managed_write=True)["reason"] == "approval_required"
+    assert local.resolve_approval(run.run_id, "approve", "11") is not None
+    assert repository.get(run.run_id) is None
+    assert _denial(run, managed_write=True)["reason"] == "approval_authority_unavailable"
 
 
 def test_locator_reopens_sql_authority_even_under_pytest(sql_authority, monkeypatch):

@@ -472,22 +472,31 @@ def _approval_expired(repository: object, run_id: str) -> bool:
 
 
 def approval_execution_denial(
-    tool_id: str, action: str, context: dict[str, Any] | None
+    tool_id: str,
+    action: str,
+    context: dict[str, Any] | None,
+    *,
+    managed_write: bool = False,
 ) -> dict[str, Any] | None:
     """Block a business write while this task is waiting, rejected, cancelled, or expired.
 
-    Caller-supplied approval_id and approved flags are ignored. A task with no
-    lifecycle row is an ordinary ERP call and is left alone.
+    Caller-supplied approval fields are ignored. Writes associated with a local
+    lifecycle record also need the authoritative queue binding.
     """
     ctx = dict(context or {})
     task_id = str(ctx.get("task_id") or ctx.get("run_id") or "").strip()
     if not task_id:
         return None
     from app.application.agent_orchestrator.task_execution_repository import (
+        find_unbound_local_execution,
         locate_task_execution,
     )
 
-    repository, row = locate_task_execution(str(ctx.get("run_id") or task_id), fallback_id=task_id)
+    run_id = str(ctx.get("run_id") or task_id)
+    repository, row = locate_task_execution(run_id, fallback_id=task_id)
+    unbound = repository is None and managed_write
+    if unbound:
+        repository, row = find_unbound_local_execution(run_id, task_id)
     if repository is None or row is None:
         return None
     approval_run_id = str(getattr(row, "run_id", "") or "")
@@ -518,7 +527,7 @@ def approval_execution_denial(
     expired = _approval_expired(repository, approval_run_id) or (
         str(getattr(row, "last_error_code", "") or "") == "approval_timeout"
     )
-    if state not in {"waiting_approval", "rejected", "cancelled"} and not expired:
+    if state not in {"waiting_approval", "rejected", "cancelled"} and not expired and not unbound:
         return None
     if expired:
         reason = "approval_expired"
@@ -529,6 +538,9 @@ def approval_execution_denial(
     elif state == "cancelled":
         reason = "approval_cancelled"
         message = "任务已取消，已拒绝执行"
+    elif unbound and state != "waiting_approval":
+        reason = "approval_authority_unavailable"
+        message = "原任务的审批队列未绑定，已拒绝写入"
     else:
         reason = "approval_required"
         message = "任务仍在等待审批，已拒绝执行"

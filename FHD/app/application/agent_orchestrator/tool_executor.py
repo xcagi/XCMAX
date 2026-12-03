@@ -673,7 +673,10 @@ class AgentToolExecutor:
         if denied is not None:
             return denied
         approval_denied = approval_execution_denial(
-            validation.tool_id, validation.action or step.action, dict(runtime_context or {})
+            validation.tool_id,
+            validation.action or step.action,
+            dict(runtime_context or {}),
+            managed_write=not call_read_only,
         )
         if approval_denied is not None:
             return approval_denied
