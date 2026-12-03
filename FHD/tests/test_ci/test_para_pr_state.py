@@ -2,6 +2,7 @@
 
 import copy
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -193,6 +194,23 @@ def test_changes_during_collection_are_not_fresh_authorization(mutation):
     source.on_open_read = change
     with pytest.raises(facts.SnapshotBlocked):
         source.snapshot()
+
+
+def test_ci_run_telemetry_advancing_does_not_change_the_decision():
+    source = GitHubFacts()
+    item = source.checks[HEAD][0]
+
+    def advance(count):
+        if count != 2:
+            return
+        item["id"] = 901
+        item["completed_at"] = "2026-11-30T12:30:00Z"
+        item["html_url"] = "https://github.com/xcagi/XCMAX/actions/runs/1"
+
+    source.on_open_read = advance
+    checks = source.snapshot()["pulls"][0]["checks"]
+    assert checks["status"] == "BLOCKED"
+    assert checks["failed"] == [] and checks["missing"] == [] and checks["pending"] == []
 
 
 def test_missing_required_checks_cannot_be_hidden_by_successful_cancel_workflow():
@@ -536,6 +554,16 @@ def test_protection_403_preserves_repair_facts_but_cannot_authorize_integration(
         facts.integration_readiness(snapshot, snapshot["pulls"][0])
 
 
+def test_complete_branch_protection_can_omit_disabled_review_rules():
+    source = GitHubFacts()
+    del source.protection["required_pull_request_reviews"]
+    snapshot = source.snapshot()
+    assert snapshot["rules"]["complete"] is True
+    assert snapshot["rules"]["required_approving_review_count"] == 0
+    with pytest.raises(facts.SnapshotBlocked, match="independent tested-source receipt"):
+        facts.integration_readiness(snapshot, snapshot["pulls"][0])
+
+
 @pytest.mark.parametrize("fault", ["count", "boolean_count", "code_owner", "last_push", "rulesets"])
 def test_incomplete_or_unparsed_approval_rules_never_pass_readiness(fault):
     source = GitHubFacts()
@@ -606,7 +634,7 @@ def test_readiness_requires_current_head_eligible_latest_approvals():
     approval["commit_id"] = HEAD
     snapshot = source.snapshot()
     # A valid approval does not manufacture the missing independent source receipt.
-    with pytest.raises(facts.SnapshotBlocked, match="required checks"):
+    with pytest.raises(facts.SnapshotBlocked, match="receipt adapter"):
         facts.integration_readiness(snapshot, snapshot["pulls"][0])
     source.reviews[1] = [{**approval, "id": 2, "state": "DISMISSED"}, approval]
     snapshot = source.snapshot()
@@ -757,8 +785,15 @@ def test_hold_label_change_at_same_timestamp_invalidates_snapshot():
         facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
 
 
+def test_comment_activity_does_not_invalidate_an_unchanged_snapshot():
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    source.pulls[1]["updated_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
+
+
 @pytest.mark.parametrize(
-    "mutation", ["other_label", "head_ref", "head_repository", "base_repository"]
+    "mutation", ["other_label", "head_ref", "head_repository", "base_repository", "body", "title"]
 )
 def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
     source = GitHubFacts()
@@ -767,6 +802,8 @@ def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
         source.pulls[1]["labels"] = [{"name": "do-not-merge"}]
     elif mutation == "head_ref":
         source.pulls[1]["head"]["ref"] = "changed-ref"
+    elif mutation in {"title", "body"}:
+        source.pulls[1][mutation] = "changed delivery scope"
     else:
         side = "head" if mutation == "head_repository" else "base"
         source.pulls[1][side]["repo"] = {**source.repo, "full_name": "changed/XCMAX"}
@@ -837,4 +874,25 @@ def test_closed_deleted_source_repository_remains_a_historical_observation():
             snapshot_id=snapshot["snapshot_id"],
             token="c" * 32,
             now=NOW,
+        )
+
+
+def test_live_recheck_runs_in_bounded_parallel_and_fails_closed():
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    rendezvous = Barrier(2, timeout=10)
+
+    def parallel_read(path, method="GET", body=None):
+        if path in {"pulls/1", "pulls/2"}:
+            rendezvous.wait()
+        return source.read(path, method=method, body=body)
+
+    facts.assert_live_snapshot(
+        snapshot, parallel_read, source.read_threads, numbers=(1, 2), now=NOW
+    )
+
+    source.pulls[2]["head"]["sha"] = "f" * 40
+    with pytest.raises(facts.SnapshotBlocked, match="PR #2 changed"):
+        facts.assert_live_snapshot(
+            snapshot, source.read, source.read_threads, numbers=(1, 2), now=NOW
         )

@@ -1,0 +1,514 @@
+# CI SSOT: generated from FHD/.github/workflows/independent-review.yml — DO NOT edit here.
+# Edit that source, then run: python scripts/dev/publish_ci_workflows_to_root.py
+name: FHD Independent Review Receipt
+run-name: >-
+  Independent review PR #${{ inputs.pr }} @ ${{ inputs.head_sha }}
+
+# Produces the independent_review receipt required by READY_FOR_INTEGRATION.
+# Scope selection and tests use the same exact two-parent PR merge candidate.
+# Candidate code executes only in read-only jobs; only a fresh trusted publisher
+# receives pull-request write permission.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number under independent review"
+        required: true
+        type: string
+      head_sha:
+        description: "Exact 40-character reviewed head SHA"
+        required: true
+        type: string
+      base_sha:
+        description: "Current base SHA reported for the pull request"
+        required: true
+        type: string
+      snapshot_id:
+        description: "Shared engineering ledger snapshot the receipt binds to"
+        required: true
+        type: string
+      main_sha:
+        description: "Current main SHA recorded in that ledger snapshot"
+        required: true
+        type: string
+      reason:
+        description: "Why this source passed independent review"
+        required: true
+        type: string
+      semantic_reviewer:
+        description: "GitHub login whose APPROVED review is bound to this HEAD"
+        required: true
+        type: string
+      semantic_safety:
+        description: "Semantic review verdict"
+        required: true
+        type: choice
+        options: [PASS, FAIL]
+        default: PASS
+
+permissions:
+  contents: read
+
+concurrency:
+  group: independent-review-${{ inputs.pr }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.11"
+  INPUT_PR: ${{ inputs.pr }}
+  INPUT_HEAD: ${{ inputs.head_sha }}
+  INPUT_BASE: ${{ inputs.base_sha }}
+  INPUT_SNAPSHOT_ID: ${{ inputs.snapshot_id }}
+  INPUT_MAIN_SHA: ${{ inputs.main_sha }}
+  INPUT_REASON: ${{ inputs.reason }}
+  INPUT_SEMANTIC_REVIEWER: ${{ inputs.semantic_reviewer }}
+  INPUT_SEMANTIC_SAFETY: ${{ inputs.semantic_safety }}
+
+
+defaults:
+  run:
+    working-directory: FHD
+
+jobs:
+  scope:
+    name: scope
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      backend_count: ${{ steps.scope.outputs.backend_count }}
+      frontend_count: ${{ steps.scope.outputs.frontend_count }}
+      merge_sha: ${{ steps.scope.outputs.merge_sha }}
+      identity_digest: ${{ steps.scope.outputs.identity_digest }}
+      artifact_name: ${{ steps.scope.outputs.artifact_name }}
+    steps:
+      - name: Check out the exact trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.main_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate immutable dispatch identities
+        run: |
+          set -euo pipefail
+          [[ "${INPUT_PR}" =~ ^[1-9][0-9]*$ ]]
+          [[ "${INPUT_HEAD}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${INPUT_BASE}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${INPUT_MAIN_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          test "${INPUT_BASE}" = "${INPUT_MAIN_SHA}"
+          test -n "${INPUT_SNAPSHOT_ID}"
+          test -n "${INPUT_REASON}"
+          test -n "${INPUT_SEMANTIC_REVIEWER//[[:space:]]/}"
+          test "${INPUT_SEMANTIC_SAFETY}" = PASS
+          test "$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)" = "${INPUT_MAIN_SHA}"
+
+      - name: Confirm current main and live pull request facts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          main_ref="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main")"
+          test "$(printf '%s' "${main_ref}" | jq -r '.object.sha')" = "${INPUT_MAIN_SHA}"
+          facts="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PR}")"
+          test "$(printf '%s' "${facts}" | jq -r '.head.sha')" = "${INPUT_HEAD}"
+          test "$(printf '%s' "${facts}" | jq -r '.base.sha')" = "${INPUT_BASE}"
+          test "$(printf '%s' "${facts}" | jq -r '.state')" = open
+          test "$(printf '%s' "${facts}" | jq -r '.draft')" = false
+          test "$(printf '%s' "${facts}" | jq -r '[.labels[].name] | index("hold-merge") | not')" = true
+
+      - name: Check out the exact PR merge candidate
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          path: independent-candidate
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Select tests and freeze dispatch identity
+        id: scope
+        run: |
+          set -euo pipefail
+          candidate_root="${GITHUB_WORKSPACE}/independent-candidate"
+          evidence_root="${GITHUB_WORKSPACE}/independent-review-identity"
+          merge_sha="$(git -C "${candidate_root}" rev-parse HEAD)"
+          read -r commit first second extra < <(
+            git -C "${candidate_root}" rev-list --parents -n 1 HEAD
+          )
+          test "${commit}" = "${merge_sha}"
+          test "${first}" = "${INPUT_BASE}"
+          test "${second}" = "${INPUT_HEAD}"
+          test -z "${extra:-}"
+          python scripts/ci/pr_test_scope.py create \
+            --root "${candidate_root}" \
+            --source "${merge_sha}" \
+            --head "${INPUT_HEAD}" \
+            --output "${GITHUB_WORKSPACE}/independent-scope.json"
+          mkdir -p "${evidence_root}"
+          python3 - \
+            "${GITHUB_WORKSPACE}/independent-scope.json" \
+            "${candidate_root}" \
+            "${evidence_root}" \
+            "${GITHUB_REPOSITORY}" \
+            "${INPUT_PR}" \
+            "${INPUT_HEAD}" \
+            "${INPUT_BASE}" \
+            "${INPUT_MAIN_SHA}" \
+            "${INPUT_SNAPSHOT_ID}" \
+            "${INPUT_REASON}" \
+            "${INPUT_SEMANTIC_REVIEWER}" \
+            "${INPUT_SEMANTIC_SAFETY}" \
+            "${merge_sha}" \
+            "${GITHUB_RUN_ID}" \
+            "${GITHUB_RUN_ATTEMPT}" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          scope_path = pathlib.Path(sys.argv[1])
+          candidate = pathlib.Path(sys.argv[2])
+          output = pathlib.Path(sys.argv[3])
+          identity = {
+              "repository": sys.argv[4],
+              "source_pr": int(sys.argv[5]),
+              "source_head": sys.argv[6],
+              "source_base": sys.argv[7],
+              "main_sha": sys.argv[8],
+              "snapshot_id": sys.argv[9],
+              "reason": sys.argv[10],
+              "semantic_reviewer": sys.argv[11],
+              "semantic_safety": sys.argv[12],
+              "merge_sha": sys.argv[13],
+          }
+          run_id, run_attempt = int(sys.argv[14]), int(sys.argv[15])
+          scope = json.loads(scope_path.read_text())
+          lanes = scope["lanes"]
+          mobile = list(lanes["mobile"]["tests"])
+          if mobile:
+              raise SystemExit(
+                  "mobile scope requires the dedicated mobile review lane: "
+                  + ", ".join(mobile)
+              )
+          backend = list(lanes["backend"]["tests"])
+          frontend = list(lanes["frontend"]["tests"])
+          missing_backend = [
+              name for name in backend if not (candidate / "FHD" / name).is_file()
+          ]
+          missing_frontend = [
+              name
+              for name in frontend
+              if not (candidate / "FHD" / "frontend" / name).is_file()
+          ]
+          if missing_backend or missing_frontend:
+              missing = [
+                  *(f"backend:{name}" for name in missing_backend),
+                  *(f"frontend:{name}" for name in missing_frontend),
+              ]
+              raise SystemExit(
+                  "trusted selected tests are absent from the tested merge candidate: "
+                  + ", ".join(missing)
+              )
+          encoded = json.dumps(
+              identity,
+              sort_keys=True,
+              separators=(",", ":"),
+              ensure_ascii=False,
+          ).encode("utf-8")
+          digest = hashlib.sha256(encoded).hexdigest()
+          artifact_name = (
+              f"independent-review-identity-{run_id}-{run_attempt}-{digest}"
+          )
+          output.mkdir(parents=True, exist_ok=True)
+          backend_text = "\n".join(backend) + ("\n" if backend else "")
+          frontend_text = "\n".join(frontend) + ("\n" if frontend else "")
+          (output / "backend-tests.txt").write_text(backend_text)
+          (output / "frontend-tests.txt").write_text(frontend_text)
+          (output / "scope.json").write_text(
+              json.dumps(scope, sort_keys=True, separators=(",", ":")) + "\n"
+          )
+          identity.update(
+              identity_digest=digest,
+              artifact_name=artifact_name,
+              backend_count=len(backend),
+              frontend_count=len(frontend),
+              backend_sha256=hashlib.sha256(backend_text.encode()).hexdigest(),
+              frontend_sha256=hashlib.sha256(frontend_text.encode()).hexdigest(),
+              scope_sha256=hashlib.sha256(
+                  (output / "scope.json").read_bytes()
+              ).hexdigest(),
+          )
+          (output / "identity.json").write_text(
+              json.dumps(identity, sort_keys=True, separators=(",", ":")) + "\n"
+          )
+          print(f"backend_count={len(backend)}")
+          print(f"frontend_count={len(frontend)}")
+          print(f"merge_sha={identity['merge_sha']}")
+          print(f"identity_digest={digest}")
+          print(f"artifact_name={artifact_name}")
+          PY
+          identity="${evidence_root}/identity.json"
+          echo "backend_count=$(jq -r '.backend_count' "${identity}")" >> "${GITHUB_OUTPUT}"
+          echo "frontend_count=$(jq -r '.frontend_count' "${identity}")" >> "${GITHUB_OUTPUT}"
+          echo "merge_sha=$(jq -r '.merge_sha' "${identity}")" >> "${GITHUB_OUTPUT}"
+          echo "identity_digest=$(jq -r '.identity_digest' "${identity}")" >> "${GITHUB_OUTPUT}"
+          echo "artifact_name=$(jq -r '.artifact_name' "${identity}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload immutable dispatch identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.scope.outputs.artifact_name }}
+          path: ${{ github.workspace }}/independent-review-identity/
+          if-no-files-found: error
+          retention-days: 7
+
+  backend-tests:
+    name: backend-tests
+    needs: scope
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      XCAGI_SKIP_LEGACY_COMPAT_ROUTES: "1"
+      INTENT_BENCHMARK_RUN: "1"
+    steps:
+      - name: Check out the tested merge candidate
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          path: independent-candidate
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Download immutable dispatch identity
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.scope.outputs.artifact_name }}
+          path: ${{ github.workspace }}/independent-review-identity
+
+      - name: Bind the tested candidate and backend scope
+        working-directory: .
+        run: |
+          set -euo pipefail
+          candidate="${GITHUB_WORKSPACE}/independent-candidate"
+          identity="${GITHUB_WORKSPACE}/independent-review-identity/identity.json"
+          test "$(git -C "${candidate}" rev-parse HEAD)" = "${{ needs.scope.outputs.merge_sha }}"
+          read -r _ first second extra < <(git -C "${candidate}" rev-list --parents -n 1 HEAD)
+          test "${first}" = "${INPUT_BASE}"
+          test "${second}" = "${INPUT_HEAD}"
+          test -z "${extra:-}"
+          test "$(jq -r '.identity_digest' "${identity}")" = "${{ needs.scope.outputs.identity_digest }}"
+          test "$(jq -r '.backend_count' "${identity}")" = "${{ needs.scope.outputs.backend_count }}"
+
+      - uses: actions/setup-python@v7
+        if: needs.scope.outputs.backend_count != '0'
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up cached uv installer
+        if: needs.scope.outputs.backend_count != '0'
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
+            independent-candidate/FHD/requirements-server-api.txt
+            independent-candidate/FHD/ops/deploy/requirements-dev.txt
+            independent-candidate/FHD/uv.lock
+            independent-candidate/FHD/pyproject.toml
+            independent-candidate/FHD/packages/**/pyproject.toml
+
+      - name: Install tested backend dependencies
+        if: needs.scope.outputs.backend_count != '0'
+        working-directory: independent-candidate/FHD
+        run: |
+          set -euo pipefail
+          test_pins="$(python scripts/dev/check_requirements_lock.py --test-toolchain-pins)"
+          read -r -a test_requirements <<< "${test_pins}"
+          uv pip install --system --python "$(command -v python)" \
+            -r requirements-server-api.txt \
+            -r ops/deploy/requirements-dev.txt \
+            "${test_requirements[@]}"
+          uv pip check --system --python "$(command -v python)"
+
+      - name: Run the trusted backend scope on the merge candidate
+        if: needs.scope.outputs.backend_count != '0'
+        working-directory: independent-candidate/FHD
+        run: |
+          set -euo pipefail
+          mapfile -t files < "${GITHUB_WORKSPACE}/independent-review-identity/backend-tests.txt"
+          test "${#files[@]}" = "${{ needs.scope.outputs.backend_count }}"
+          export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+          python -m pytest "${files[@]}" -q
+
+      - name: Record an explicitly empty backend scope
+        if: needs.scope.outputs.backend_count == '0'
+        working-directory: .
+        run: echo "No backend tests are required by the trusted scope."
+
+  frontend-tests:
+    name: frontend-tests
+    needs: scope
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the tested merge candidate
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          path: independent-candidate
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Download immutable dispatch identity
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.scope.outputs.artifact_name }}
+          path: ${{ github.workspace }}/independent-review-identity
+
+      - name: Bind the tested candidate and frontend scope
+        working-directory: .
+        run: |
+          set -euo pipefail
+          candidate="${GITHUB_WORKSPACE}/independent-candidate"
+          identity="${GITHUB_WORKSPACE}/independent-review-identity/identity.json"
+          test "$(git -C "${candidate}" rev-parse HEAD)" = "${{ needs.scope.outputs.merge_sha }}"
+          read -r _ first second extra < <(git -C "${candidate}" rev-list --parents -n 1 HEAD)
+          test "${first}" = "${INPUT_BASE}"
+          test "${second}" = "${INPUT_HEAD}"
+          test -z "${extra:-}"
+          test "$(jq -r '.identity_digest' "${identity}")" = "${{ needs.scope.outputs.identity_digest }}"
+          test "$(jq -r '.frontend_count' "${identity}")" = "${{ needs.scope.outputs.frontend_count }}"
+
+      - uses: actions/setup-node@v7
+        if: needs.scope.outputs.frontend_count != '0'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: independent-candidate/FHD/frontend/package-lock.json
+
+      - name: Install tested frontend dependencies
+        if: needs.scope.outputs.frontend_count != '0'
+        working-directory: independent-candidate/FHD/frontend
+        run: bash ../scripts/ci/npm_ci_with_network_retry.sh --no-audit --no-fund
+
+      - name: Run the trusted frontend scope on the merge candidate
+        if: needs.scope.outputs.frontend_count != '0'
+        working-directory: independent-candidate/FHD/frontend
+        run: |
+          set -euo pipefail
+          mapfile -t files < "${GITHUB_WORKSPACE}/independent-review-identity/frontend-tests.txt"
+          test "${#files[@]}" = "${{ needs.scope.outputs.frontend_count }}"
+          npm test -- "${files[@]}"
+
+      - name: Record an explicitly empty frontend scope
+        if: needs.scope.outputs.frontend_count == '0'
+        working-directory: .
+        run: echo "No frontend tests are required by the trusted scope."
+
+  semantic-review:
+    name: semantic-review
+    needs: scope
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require APPROVED review on the exact source HEAD
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "${INPUT_SEMANTIC_SAFETY}" = PASS
+          reviews="$(
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PR}/reviews?per_page=100"
+          )"
+          verdict="$(
+            printf '%s' "${reviews}" |
+              jq -r \
+                --arg reviewer "${INPUT_SEMANTIC_REVIEWER}" \
+                --arg head "${INPUT_HEAD}" \
+                '[.[] |
+                  select((.user.login | ascii_downcase) == ($reviewer | ascii_downcase)) |
+                  select(.commit_id == $head)] |
+                 last |
+                 .state // ""'
+          )"
+          test "${verdict}" = APPROVED
+
+  publish-receipt:
+    name: publish-receipt
+    needs: [scope, backend-tests, frontend-tests, semantic-review]
+    if: >-
+      ${{
+        always() &&
+        needs.scope.result == 'success' &&
+        needs.backend-tests.result == 'success' &&
+        needs.frontend-tests.result == 'success' &&
+        needs.semantic-review.result == 'success'
+      }}
+    runs-on: ${{ vars.XCAGI_LINUX_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+    steps:
+      - name: Check out the exact trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.main_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out the tested merge candidate for identity binding
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ inputs.pr }}/merge
+          path: independent-candidate
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Download immutable dispatch identity
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.scope.outputs.artifact_name }}
+          path: ${{ github.workspace }}/independent-review-identity
+
+      - name: Publish the independently verified receipt
+        working-directory: FHD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          candidate="${GITHUB_WORKSPACE}/independent-candidate"
+          identity="${GITHUB_WORKSPACE}/independent-review-identity/identity.json"
+          test "$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)" = "${INPUT_MAIN_SHA}"
+          test "$(git -C "${candidate}" rev-parse HEAD)" = "${{ needs.scope.outputs.merge_sha }}"
+          test "$(jq -r '.identity_digest' "${identity}")" = "${{ needs.scope.outputs.identity_digest }}"
+          python scripts/ci/integration_receipt.py \
+            --publish \
+            --pr "${INPUT_PR}" \
+            --head "${INPUT_HEAD}" \
+            --snapshot-id "${INPUT_SNAPSHOT_ID}" \
+            --main-sha "${INPUT_MAIN_SHA}" \
+            --merge-sha "${{ needs.scope.outputs.merge_sha }}" \
+            --identity-digest "${{ needs.scope.outputs.identity_digest }}" \
+            --reason "${INPUT_REASON}" \
+            --tested-root "${candidate}" \
+            --semantic-reviewer "${INPUT_SEMANTIC_REVIEWER}" \
+            --semantic-safety "${INPUT_SEMANTIC_SAFETY}" \
+            --tests-status PASS
