@@ -1,5 +1,5 @@
 {
-  "lines": 2983895,
+  "lines": 2983903,
   "updated": "2026-12-03",
-  "note": "工作簿核验逐列保全样式和分组并按批准顺序校验格式，原中断回读及订单审批终审测试通过；必要净增登记在 PR"
+  "note": "Restore original SQL descendant evidence to the goal verifier and bind the regression fixture to its read obligation (#3809)"
 }

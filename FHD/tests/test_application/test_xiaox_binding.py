@@ -19,6 +19,7 @@ def make_binding(
     *,
     runtime_config=None,
     goal_bound=True,
+    goal_kind="write",
     completion_mode="auto",
     **context,
 ):
@@ -45,7 +46,7 @@ def make_binding(
 
         # Tool execution now requires the original obligations frozen before the
         # first action; bind the same host inventory the runtime would freeze.
-        freeze_inventory(run, official_inventory_requirements(run, kind="write"))
+        freeze_inventory(run, official_inventory_requirements(run, kind=goal_kind))
         repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id, runtime_config=runtime_config)

@@ -405,7 +405,7 @@ def test_mixed_tree_semantic_review_uses_verified_leaf_facts_not_employee_summar
     from tests.test_application.test_xiaox_binding import make_binding
 
     actor = trusted_actor()
-    store, parent, grant = make_binding(actor)
+    store, parent, grant = make_binding(actor, goal_kind="read")
     database = tmp_path / "mixed-result-facts.sqlite3"
     with sqlite3.connect(database) as db:
         db.execute("CREATE TABLE facts (amount INTEGER, unit TEXT)")
@@ -497,7 +497,7 @@ def test_mixed_tree_semantic_review_uses_verified_leaf_facts_not_employee_summar
 
     verifier.observe_request = model_boundary
     report = verifier.verify()
-    assert report["accepted"] is (claimed_unit == "件"), report
+    assert report["accepted"] is (claimed_unit == "件"), report["feedback"]
     assert rows == before and readbacks == ["employee", "business_db"]
     assert len(verifier.requests) == 1
     projected = _review_evidence_view(

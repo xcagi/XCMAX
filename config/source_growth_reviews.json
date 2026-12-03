@@ -1372,13 +1372,13 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "93948451d712f1f3a4f564a9ef88e49bc68fe9d2",
+      "head_blob": "11d68e298bf76107336c0f0c448d18064f0b6c68",
       "before_lines": 741,
-      "after_lines": 989,
+      "after_lines": 996,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates; local recheck of the prior shard-8 failure set is 82 passed / 1 skipped. This record is a review request, not architecture approval. The original revised workbook scenario passes with inspection, one approved write, and no-effect rejection recovery.",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates; local recheck of the prior shard-8 failure set is 82 passed / 1 skipped. This record is a review request, not architecture approval. The original revised workbook scenario passes with inspection, one approved write, and no-effect rejection recovery. PostgreSQL receipt and verifier comparison resolves three prior failures without adding a failure in 141 selected cases.",
       "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/infrastructure/xiaox/transport.py": {
