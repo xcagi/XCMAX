@@ -14,8 +14,7 @@ PROTOCOL = "xiaox.lifecycle.v1"
 METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
 _TERMINAL = frozenset({"completed", "failed", "interrupted", "declined"})
 _ATTEMPT_ADMITTED = "runtime.xiaox.attempt.admitted"
-# These SDK ThreadItem variants have no status field. Tool variants do, so a
-# malformed raw notification cannot invent their successful completion.
+# Status-less SDK ThreadItem variants cannot invent tool-style successful completion.
 _STATUSLESS_ITEMS = frozenset(
     {
         "agentMessage",
@@ -84,9 +83,8 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         _conflict("运行事件状态与生命周期不一致")
     if not item_event and native_status == "declined":
         _conflict("原生轮次状态无效")
-    # Normalize optional native fields, but hash the complete original body.
-    # A second completion with changed text, tool arguments or output is a
-    # conflict even when its status is unchanged. Private bodies are not stored.
+    # Hash the complete original body; a second completion with changed text,
+    # arguments or output conflicts even if status is unchanged. Private bodies stay unstored.
     native.update(id=item_id if item_event else turn, status=native_status)
     fact = {
         "protocol": PROTOCOL,
@@ -293,8 +291,7 @@ def reduce_runtime_event(
                     }
                 )
             ):
-                # Correlation only: the native item never authorizes a call or
-                # changes business execution, accounting or verification facts.
+                # Correlation only: the native item never authorizes a call or changes business facts.
                 target["call_id"] = call_id
                 fact["call_id"] = call_id
                 fact["child_run_id"] = call.get("child_run_id") or None

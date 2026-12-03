@@ -7,9 +7,9 @@ not model autonomy quality, live-provider qualification or production acceptance
 from __future__ import annotations
 
 import asyncio
-import time
 import copy
 import json
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -225,11 +225,10 @@ def test_three_level_refinement_executes_original_sql_children_once(
         ["regional"],
     ]
     assert run_state_dimensions(parent)["verification_status"] == "passed"
-    from app.infrastructure.xiaox.hierarchy_tools import _hierarchy_strategy_history
-
     from app.application.agent_orchestrator.run_models import AgentRun
     from app.application.agent_orchestrator.task_context import apply_task_context
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
+    from app.infrastructure.xiaox.hierarchy_tools import _hierarchy_strategy_history
 
     querying_run = AgentRun(
         user_id=parent.user_id,
