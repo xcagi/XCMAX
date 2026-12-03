@@ -126,6 +126,7 @@ def test_sql_approval_cannot_forget_its_original_enterprise_binding(
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
     state = dynamic_chat_runtime
+    state.inventory_kind = "write"
     actor = state.actor
     monkeypatch.setattr("app.db.SessionLocal", actor.factory)
     order_id, item_id, warehouse_id, ledger_id = _seed_order(actor)
@@ -246,6 +247,7 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
     monkeypatch.setattr(user_memory_service.UserMemoryService, "_instance", None)
     monkeypatch.setattr(user_memory_service, "_user_memory_service", None)
     state = dynamic_chat_runtime
+    state.inventory_kind = "write"
     actor = state.actor
     # Configure test-owned stores; no permission, source, execution or outcome
     # response is replaced by a test double.
@@ -293,28 +295,38 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
     recognition = fixture_task_complexity(source=message, tools=["sales.confirm", "sales.deliver"])
     state.on_turn = lambda _binding: state.assess(recognition)
 
+    def inventory(prompt):
+        from tests.fixtures.xiaox_goal_review import official_inventory_requirements
+
+        rows = official_inventory_requirements(kind="write", catalogue=prompt["source_catalogue"])
+        for item in rows:
+            if item["source_id"] == "request":
+                item.update(source="先审批确认订单", acceptance="先审批确认订单")
+        rows.append(
+            {
+                "source_id": "request",
+                "source": "再审批交付全部数量",
+                "kind": "constraint",
+                "acceptance": "再审批交付全部数量",
+            }
+        )
+        return rows
+
     def review(prompt):
         verified = {
             row["action"]: row["evidence_id"]
             for row in prompt["evidence"]
             if row["receipt"].get("verified") is True
         }
-        result = fixture_goal_review(
-            prompt, kind="write", source="先审批确认订单", evidence_ids=[verified["confirm"]]
-        )
-        result["goals"].append(
-            {
-                "goal_id": "original-business-objective",
-                "source_id": "objective",
-                "source": prompt["host_constraints"]["objective"],
-                "kind": "write",
-                "status": "satisfied",
-                "evidence_ids": [verified["deliver"]],
-                "reason": "Verify the original order remaining quantity against independently read delivery receipts",
-            }
-        )
-        return result
+        report = fixture_goal_review(prompt, kind="write")
+        for goal in report["goals"]:
+            if goal["source_id"] == "objective" or goal["source"] == "再审批交付全部数量":
+                goal["evidence_ids"] = [verified["deliver"]]
+            elif goal["source_id"] == "request":
+                goal["evidence_ids"] = [verified["confirm"]]
+        return report
 
+    state.inventory_requirements = inventory
     state.review = review
     state.reply = "原订单已按两次原任务审批完成确认和交付。"
     outcomes = OutcomeService(repository=repository, projection=projection, memory_service=memory)
@@ -390,9 +402,12 @@ def test_order_goal_approval_receipt_stock_and_memory_share_one_original_task(
             for assessment in state.assessments
         ), state.assessments
         result = completed.final_output["xiaox_result"]
+        review_result = completed.metadata.get("runtime_goal_verification") or {}
         assert completed.status == "completed", (
             result.get("error"),
-            completed.metadata.get("runtime_goal_verification"),
+            review_result.get("error_code"),
+            review_result.get("feedback"),
+            result.get("goal_coverage"),
         )
         assert completed.final_output["xiaox_result"]["business_completed"] is True
         assert len(state.model_requests) == 1

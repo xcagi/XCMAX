@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -527,9 +528,7 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
     def drain(run_id):
         # Exercise the production coordinator's periodic receipt scan before
         # claiming a ready task, as its worker loop does after child approvals.
-        # Stop the dispatcher after the scan so recovery threads honour
-        # cancelled() and cannot spin past the fixture deadline or leave
-        # SQLAlchemy connections for pytest's unraisable hook.
+        # Join the original scan before shutting down its dispatcher.
         dispatcher = AgentTaskDispatcher(
             execution_repository=state.queue,
             run_repository=state.repository,
@@ -537,19 +536,17 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
         )
         try:
             dispatcher._recover_outcomes()
-            dispatcher.stop(timeout=dispatcher._recovery_timeout_seconds)
+            deadline = time.monotonic() + dispatcher._recovery_timeout_seconds
             for observer in dispatcher._outcome_workers.values():
                 assert observer.thread is not None
-                if observer.thread.is_alive():
-                    observer.thread.join(timeout=0)
+                observer.thread.join(timeout=max(0, deadline - time.monotonic()))
                 assert not observer.thread.is_alive(), (
                     "receipt recovery exceeded the fixture deadline"
                 )
             with dispatcher._active_lock:
                 readers = tuple(dispatcher._recovery_reads.values())
             for reader in readers:
-                if reader.is_alive():
-                    reader.join(timeout=0)
+                reader.join(timeout=max(0, deadline - time.monotonic()))
                 assert not reader.is_alive(), "original readback exceeded the fixture deadline"
             return drain_claim(run_id)
         finally:
