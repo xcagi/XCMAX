@@ -28,13 +28,13 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "5e4643c65d9ab0b9fa1ca518d2be9389fdf926b9",
-      "head_blob": "bef32307734e9b14fe988dce6499f5e1a2fdb336",
+      "head_blob": "98c39d5a972212fedd9e4a278ae40e79a4edd0d2",
       "before_lines": 1729,
-      "after_lines": 1967,
-      "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
-      "boundary": "复用原SQLAlchemy事务和queue到child到parent锁顺序；原budget仅投影同一任务账本，不新增计时服务、Runtime、任务表或第二事实源。",
-      "validation": "终态业务结果先于父回执快照落定，父回执保留合同修订号；相关子任务合同、管理端回执与重启恢复回归在最终 head blob 上通过。 原 SQL 保存入口先校验提交的时间账本，再恢复已提交阶段。原阶段和绑定回归通过。",
-      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "after_lines": 1968,
+      "reason": "原工作入队遇到旧请求未冻结父任务和根运行，首次落库时由原父绑定补全，保持旧绑定与已运行的请求不变。",
+      "boundary": "时间、父子绑定和原队列状态仍在 SQL 仓储原事务内核对。",
+      "validation": "旧绑定和首次入队回归 78 项通过。正式同提交后端 CI 待核对。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/task_execution_sql_repository.py": {
@@ -52,13 +52,13 @@
     "FHD/app/application/agent_orchestrator/tool_executor.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_executor.py",
       "base_blob": "35f029375e8e59601556da4cda0f89fa1d0c6376",
-      "head_blob": "637608d07ad34f7b23ce6898285da8fba1716415",
+      "head_blob": "5255730ee25451befd27458936e615431eb31192",
       "before_lines": 1216,
-      "after_lines": 1350,
-      "reason": "在原工具入口接开发审批/证据预检，并将库存只读查询绑定真实签名身份和当前主机/Mod及租户作用域。冻结 schema 摘要仅在存在绑定执行者（_actor_authorization）时与授权投影比对，无执行者时沿用主机目录原合同摘要。 原产品查询通过既有 JSON 规范化进入执行回执与原结果核验。",
-      "boundary": "只补原AgentToolExecutor能力边界；审批和业务调用仍用原执行路径，不泛化其他只读动作，不新增工具执行器。",
-      "validation": "AST/Ruff及结构门禁通过；官方合成编排读取保持 blocked 且 accepted 为 False；原工具合同、受审查询Host/Mod边界纳入范围。 原真实 CLI 同步和队列模式均通过，独立回读两次，核对钱包和请求记录。",
-      "follow_up": "以main@693afa3515c323b2f4cfd1bf71aa697a5e933b52及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
+      "after_lines": 1349,
+      "reason": "已评审产品和业务库查询把真实 SQL Decimal 转为原回执可序列化值，查询和独立读回保持同一规范。",
+      "boundary": "沿用原签名身份、租户及 Mod 授权、查询执行器和规范化读取边界。",
+      "validation": "真实 SQLite 商品查询与 business_db.read、123 条评估覆盖在 18 项测试中通过。正式同提交 CI 待核对。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
@@ -280,13 +280,13 @@
     "FHD/app/application/dataset_rag_app_service.py": {
       "base_file": "FHD/app/application/dataset_rag_app_service.py",
       "base_blob": "0968ba7002637690e4e6da9640e121276918db4c",
-      "head_blob": "5df8075d222e54b3d95253b31df2a1cbed553055",
+      "head_blob": "6e2632757b70afc16becebcd103e1c4122ffe989",
       "before_lines": 2150,
-      "after_lines": 2234,
-      "reason": "本记录为本次全部开放PR集成的精确架构评审请求。为统一能力入口提供从现役登录绑定解析DatasetAccessContext的薄适配，拒绝模型参数伪造授权。 只有索引投影、嵌入或重建状态实际改变时才持久化重载结果，消除禁用向量索引时的幂等重读写回。",
-      "boundary": "ACL由现有agent_mod_scope决定；原知识库存储、权限和正文分段独立核验继续使用。",
-      "validation": "22项知识库路由/归属回归及原owned PDF实际导入场景通过；最终CI验证。 通过原数据集文件幂等、真实持久化存储和 RAG 重建用例共 67 项。",
-      "follow_up": "由 @42433422 结合本次不可变base/head/blob和CI复核；后续相同职责继续归现役模块，保留单一事实源。此记录是评审请求，不代表人工审批。",
+      "after_lines": 2199,
+      "reason": "保留原数据集授权解析，禁用向量索引时仅在投影或重建状态确有变化才持久化。",
+      "boundary": "复用原知识库 ACL、持久化与独立读回。数据集入口承担实际变更判断。",
+      "validation": "原数据集幂等、真实持久化和 RAG 重建先前回归共 67 项通过。此提交需核对后端 CI。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/app/application/elt/attendance_pipeline.py": {
@@ -748,13 +748,13 @@
     "FHD/frontend/src/composables/useChatOrchestration.ts": {
       "base_file": "FHD/frontend/src/composables/useChatOrchestration.ts",
       "base_blob": "48f7f758035bf4608da53b345512518b934d9431",
-      "head_blob": "0b9ee157344ce42d19d6ed208c4cbb3c820e025b",
+      "head_blob": "5b5cd34406725ea6354f7320ab1ad4447e461890",
       "before_lines": 1155,
-      "after_lines": 1209,
-      "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；复用原任务观察器补收最终结果，保持会话版本、撤权和卸载屏障。 本登记不是人工架构批准。 本轮修复只接受同会话、同revision和同turn/run的持久核对回执，以unknown结束原观察，保留服务端文本且不重发业务。 本次复用既有鉴权SSE和Trace，把后台模型与工具事件接回原会话，并在阻断后读取原turn/run的持久终态回执。 本登记仍为架构评审请求。 正式CI复现blocked原对话误恢复，现只读回执并保留单一观察器；模型/SDK事件按各自原身份配对，终态回执收束临时进度。",
-      "boundary": "删除远程轮次内的独立一次性回传流程，现有观察器只读原session/turn/run回执，single-flight加有界退避；切号、停止、卸载、撤权、删除和revision变化使旧观察失效，不重发业务请求；原鉴权SSE的只读连接按已有游标恢复，执行调度保持原路径。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
-      "validation": "本轮 Vitest run：sanitizeHtml、chatBubbleDisplay、lightMarkdown及deep四个原测试模块58项通过，Kellai两模块11项通过；前者覆盖共享富文本边界，不替代ChatView/消息编排的完整frontend-test与构建，最终集成CI仍按新HEAD核对。 真实HTTP边界的SSE/JSON及排队恢复、归属和取消组合6模块283项通过；迁移的3个queued场景前后总数138不变。最终HEAD正式前端CI继续核验。 本次在最新集成基线复验后台相关211项和前端相关242项通过；真实桌面端仍待安装版本验收。 集成补修先复现原blocked断言、重复观察器与事件错配；8个原模块348项通过，最终恢复/Trace两模块84项通过（分组重叠不累计），严格定向TypeScript通过，完整前端类型与正式CI仍按最终HEAD验证。",
-      "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
+      "after_lines": 1220,
+      "reason": "在原对话观察器读取同会话同版本的持久终态，将恢复和后台运行证据投影到原消息。",
+      "boundary": "保持原会话、turn/run、撤权及卸载边界，终态读回由原观察器处理。",
+      "validation": "前序 Vitest 与真实 HTTP/SSE 回归已有记录。正式同提交前端分片及构建仍需核对。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/frontend/src/composables/useVoiceCall.ts": {
@@ -1240,14 +1240,14 @@
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
       "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
       "base_blob": "93fb50585254657bea5961b9dbd5eb538027a101",
-      "head_blob": "f20c9ca476efc0f681d84bff1ac0fd929ff0e1b9",
+      "head_blob": "9cc74bf00af5c11b08c003a90aaa85facf118d4e",
       "before_lines": 801,
-      "after_lines": 810,
+      "after_lines": 825,
       "review_owner": "@42433422",
-      "reason": "原独立目标核验崩溃恢复通过同一活动区间折叠保存真实已运行时间，并在原队列恢复事务前验证计时读集。",
-      "boundary": "只接原recover_abandoned_goal_verification事务，复用原队列租约、检查点和goal_verifier；无新恢复引擎或核验循环。",
-      "validation": "生产AST/Ruff通过；修订后活动图官方输出 Schema 核验与原核验恢复回归保留；完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 仍待执行，本记录只是审查请求。",
-      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。"
+      "reason": "将原持久盘点检查点接回已有恢复入口，核验原请求与已核验回执，并折叠本次真实执行时间。",
+      "boundary": "复用原恢复队列、请求身份与落库事务，保持已有完整目标核验恢复分支。",
+      "validation": "盘点和目标核验原队列与启动恢复共 4 个用例通过，正式同提交运行时 CI 待核对。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。"
     },
     "FHD/app/application/agent_orchestrator/budget.py": {
       "base_file": "FHD/app/application/agent_orchestrator/budget.py",
@@ -1372,13 +1372,13 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "10da45ccaafe2df27cabf17e0b563a2323aa511b",
+      "head_blob": "a08461b1af4a68babb26f7a2b3ed60023fc4fadb",
       "before_lines": 741,
-      "after_lines": 1118,
-      "reason": "恢复 008 的批量回执收集、别名去重、分支冲突检测和原子写入。回读已核验的产物和原调用证据。",
-      "boundary": "读取和写入保持在现有回执入口与 SQL 存储。独立业务核验沿用原合同和执行证据。",
-      "validation": "本地 36 项回执聚合、62 项核心回归和 4 项真实浏览器场景通过。正式同提交后端 CI 和评审待确认。",
-      "follow_up": "由 @42433422 复核原子提交、冲突保留和现有预算。",
+      "after_lines": 1127,
+      "reason": "递归核对原成果来源，保留共享产物冲突影响的所有分支及未冲突数据，缺失证据返回待核对。",
+      "boundary": "沿用既有回执读取、SQL 事务及原调用证据，保持写入和恢复授权。",
+      "validation": "共享产物冲突及缺失证据原场景共 4 项通过。正式后端分片和独立评审待完成。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/xiaox/transport.py": {
@@ -1455,26 +1455,26 @@
     },
     "FHD/app/application/tools/workflow_spreadsheet_scope.py": {
       "base_blob": "d5068387f374848d3602a39bbad6a60dc524feb2",
-      "head_blob": "fcd0162948c9cc2742283408cf9190742ab02839",
+      "head_blob": "d8597c7192f1964c5eae96c831eaa3bffdc0ae4b",
       "before_lines": 582,
       "after_lines": 884,
-      "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
+      "reason": "保留工作簿源数据、输出和原计划读写权限范围的核对，限制路径与租户证据。",
       "base_file": "FHD/app/application/tools/workflow_spreadsheet_scope.py",
-      "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
-      "validation": "Ruff check/format, push_preflight, and #3809 CI suite.",
-      "follow_up": "Split oversized modules into cohesive domain/application files after #3809 convergence.",
+      "boundary": "工作簿作用域绑定保留在原工作流工具层，复用已有制品与调用合同。",
+      "validation": "前序工作簿回归及本轮预检保留，正式同提交后端用例仍以 GitHub 回执为准。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/app/fastapi_routes/domains/agent/task_routes.py": {
       "base_blob": "da4933beb2dfb4bd1de2ef0f33435a3a2de8a1f9",
-      "head_blob": "3374c80f2c61408c16cb715f2b60cd7547fbb4ec",
+      "head_blob": "570605b2fd6b7ad42a6ebfc7b4b4003186f73398",
       "before_lines": 622,
-      "after_lines": 841,
-      "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
+      "after_lines": 849,
+      "reason": "在原任务接口返回经原租户鉴权的续接、签收及原任务读回证据。",
       "base_file": "FHD/app/fastapi_routes/domains/agent/task_routes.py",
-      "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
-      "validation": "Ruff check/format, push_preflight, and #3809 CI suite.",
-      "follow_up": "Split oversized modules into cohesive domain/application files after #3809 convergence.",
+      "boundary": "入口使用既有身份与服务调用链，签收账本及持久化在原应用层。",
+      "validation": "路由与交付回归已登记，最终签收和正式后端分片仍需核对。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
     "FHD/app/infrastructure/neuro_learning.py": {
@@ -1552,13 +1552,25 @@
     "FHD/app/application/agent_orchestrator/subtask_contracts.py": {
       "base_file": null,
       "base_blob": null,
-      "head_blob": "01d43020b2cdcf007da120b318f97655963c957c",
+      "head_blob": "96492b783677aed9908a81197df145d108b891b7",
       "before_lines": 0,
-      "after_lines": 802,
-      "reason": "在原子任务合同保留父计划明确冻结的低风险幂等只读范围，修订后的同一写入仍需原批准和独立回读。",
-      "boundary": "只读取原父任务已登记的同一调用，子任务修订只能使用该凭据内的低风险只读能力，写入权限仍取原冻结动作。",
-      "validation": "原客户和库存替换、独立回执、单次写入及目标验收 3 项通过。子任务写闸和层级授权原测试 80 项通过。",
-      "follow_up": "复核原父调用的租户、任务和动作绑定，按本 PR 精确提交回查 SQL 和 CI，记录独立批准。",
+      "after_lines": 848,
+      "reason": "保留原父计划冻结的低风险只读范围和原子任务证据，计划修订跨越原授权时重新要求批准。",
+      "boundary": "子任务合同只处理原父子任务、调用版本、租户和动作锚定，原执行器仍承担执行与读回。",
+      "validation": "前序子任务合同及层级回归保留。当前提交须核对正式后端分片，特别是原目标与首次入队。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/application/agent_orchestrator/run_audit_scope.py": {
+      "base_file": "FHD/app/application/agent_orchestrator/run_audit_scope.py",
+      "base_blob": "fcf493f22e389d58ba93070ad9c9e63e2006a6e4",
+      "head_blob": "953f8ff72f29bf95a8cc76f22c58b057011ff967",
+      "before_lines": 192,
+      "after_lines": 813,
+      "reason": "递归读取原子任务的调用与产物回执，保存各分支版本、证据摘要及缺失或冲突位置。",
+      "boundary": "原运行审计范围已有归属与回执读入口，新增计算复用原 SQL 快照，签收仍由原交付入口处理。",
+      "validation": "子任务缺失、共享产物冲突两条原场景及顺序负控共 4 项通过。正式后端及签收回归待核对。",
+      "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     }
   }
