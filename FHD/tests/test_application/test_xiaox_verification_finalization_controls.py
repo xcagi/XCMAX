@@ -16,7 +16,7 @@ from app.application.agent_runtime import goal_verification_task as checkpoint
 from app.application.agent_runtime import xiaox_runtime
 from app.application.agent_runtime.verification_budget import JOB_KEY
 from app.db.models.user import User
-from app.infrastructure.xiaox.binding import XiaoxBindingStore
+from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures import xiaox_http_runtime
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
@@ -112,7 +112,16 @@ def test_control_after_committed_review_prevents_successful_finalization(
     assert saved.metadata["runtime_goal_verification"] == committed_reports[0]
     assert len(state.transports) == len(state.model_requests) == len(state.dispatches) == 1
     assert state.names() == ["verification-only-customer"]
-    assert XiaoxBindingStore(reopened).receipt_snapshot(state.parent_id) == state.original_rows
+    receipt_store = XiaoxBindingStore(reopened)
+    if control in {"revoke_actor", "revoke_key"}:
+        with pytest.raises(XiaoxBindingError, match="当前授权不足"):
+            receipt_store.receipt_snapshot(state.parent_id)
+        calls = reopened.get(state.parent_id).metadata["xiaox_runtime"]["calls"]
+        assert [
+            {"call_id": identity, **row} for identity, row in calls.items()
+        ] == state.original_rows
+    else:
+        assert receipt_store.receipt_snapshot(state.parent_id) == state.original_rows
     assert (
         saved.metadata["runtime_goal_contract"]
         == state.original_parent.metadata["runtime_goal_contract"]

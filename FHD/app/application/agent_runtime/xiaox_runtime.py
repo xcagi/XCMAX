@@ -1433,14 +1433,11 @@ async def run_xiaox_agent(
                 advance_goal_inventory(run, metadata)
 
             try:
-                # Reopen an already settled response before spending another call.
-                # Extraction and its independent review share the original execution
-                # envelope; the final-result verification reserve remains untouched.
+                # Consume settled responses before spending the original execution budget.
                 mutate(advance_inventory)
                 binding = store.get(run_id)
                 batch_count = binding.run.metadata[INVENTORY_KEY].get("batch_count", 1)
                 for _ in range(2 * batch_count):
-                    binding = store.get(run_id)
                     inventory = binding.run.metadata[INVENTORY_KEY]
                     if inventory["state"] == "frozen":
                         break

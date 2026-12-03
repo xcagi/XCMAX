@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -244,7 +245,7 @@ def _inventory_job(run: Any, metadata: dict) -> tuple[dict, dict]:
     return raw, job
 
 
-def _batch_position(raw: dict, job: dict) -> tuple[list, int | None]:
+def _batch_position(raw: dict, job: dict) -> tuple[Sequence[list[dict] | None], int | None]:
     if "batch" not in job:
         return [None], None  # Stored single-batch requests retain their original wire identity.
     batches = _inventory_batches(raw, job["answers"])
@@ -259,7 +260,9 @@ def _batch_position(raw: dict, job: dict) -> tuple[list, int | None]:
     return batches, index
 
 
-def _extracted_inventory(run, metadata, raw, job, batch, spans):
+def _extracted_inventory(
+    run: Any, metadata: dict, raw: dict, job: dict, batch: int | None, spans: list[dict] | None
+) -> tuple[tuple[str, dict], dict]:
     request = _inventory_request(raw, job["answers"], "extract", source_batch=spans)
     call = _inventory_call(run, metadata, job, "extract", request, batch=batch)
     if call is None:
@@ -399,9 +402,10 @@ def inventory_request_context(run: Any, metadata: dict, body: dict, job_id: str)
         ) from exc
 
 
-def _inventory_commitment(run, metadata, raw, job):
+def _inventory_commitment(run: Any, metadata: dict, raw: dict, job: dict) -> tuple[dict, set[str]]:
     batches, current = _batch_position(raw, job)
-    goals, ids = [], set()
+    goals: list[dict] = []
+    ids: set[str] = set()
     sources: dict[str, list[dict]] = {"extract": [], "review": []}
     for index, spans in enumerate(batches):
         batch = index if current is not None else None

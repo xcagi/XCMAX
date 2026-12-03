@@ -131,7 +131,12 @@ def inventory_obligations(
     return _bind_inventory_goals(contract, parsed.obligations, answers, source_batch)
 
 
-def _bind_inventory_goals(contract, requirements, answers, source_batch=None):
+def _bind_inventory_goals(
+    contract: dict[str, Any],
+    requirements: Sequence[GoalRequirement],
+    answers: Sequence[dict[str, Any]],
+    source_batch: Sequence[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 
     sources = goal_source_catalogue(contract, answers)
@@ -188,7 +193,9 @@ def reviewed_inventory_obligations(
     return obligations
 
 
-def validate_inventory_goals(contract, goals, answers):
+def validate_inventory_goals(
+    contract: dict[str, Any], goals: list[dict[str, Any]], answers: Sequence[dict[str, Any]]
+) -> None:
     if not 1 <= len(goals) <= MAX_GOAL_REVIEW_ITEMS:
         raise ValueError("Invalid original goal inventory size")
     requirements = [

@@ -1,5 +1,5 @@
 {
-  "lines": 2983903,
+  "lines": 2984243,
   "updated": "2026-12-03",
-  "note": "Restore original SQL descendant evidence to the goal verifier and bind the regression fixture to its read obligation (#3809)"
+  "note": "Preserve bounded original-goal proofs and authorization and continuation regressions after synchronizing protected main (#3809)"
 }

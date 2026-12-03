@@ -92,7 +92,9 @@ def preflight_revision(
     No call is claimed, no approval is granted and no business tool is invoked.
     Concrete inputs and business readback remain the existing executor's duty.
     """
+    from app.application.agent_orchestrator.subtask_contracts import check_subtask_execution
     from app.domain.task_lifecycle.execution_mode import CONTEXT_KEY, deny_reason
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
     candidate = prepare_plan_revision(child, revision, selection_id=selection_id)
     graph = plan_from_dict(candidate.metadata["plan"])
@@ -101,6 +103,12 @@ def preflight_revision(
         raise XiaoxBindingError("schema_changed", "替代节点必须逐项绑定当前能力契约摘要")
     cost, specs = 0, {}
     for node in revision.nodes:
+        try:
+            check_subtask_execution(
+                child, bridge.store.repository.get, action=f"{node.tool_id}.{node.action}"
+            )
+        except SubtaskContractError as exc:
+            raise XiaoxBindingError(exc.code, str(exc)) from exc
         parameters = bridge.action_parameters(
             {"tool_id": node.tool_id, "action": node.action, "params": node.params}
         )

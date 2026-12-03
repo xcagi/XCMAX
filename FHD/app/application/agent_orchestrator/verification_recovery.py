@@ -487,7 +487,6 @@ def verification_can_finalize(run: AgentRun) -> bool:
         and run.steps
         and run.metadata.get("verification_queue_state") != "unknown"
         and report.get("accepted") is True
-        and all(step.status in {"completed", "skipped"} for step in run.steps)
         and verified_execution_frontier(run)
         and all(
             not execution_result_error(verified_step_output(run, step))

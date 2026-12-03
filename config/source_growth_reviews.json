@@ -184,9 +184,9 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "62958eadd7632f77d9c2dbbea171cce623f69b5b",
+      "head_blob": "87c18685fda9cf3b60fd75b8c2e9d951ad82cda8",
       "before_lines": 1577,
-      "after_lines": 2061,
+      "after_lines": 2064,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
       "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。 取消和暂停保留原用户控制终态，同时继续将尚未确认的副作用标记为未知并对账。恢复及控制回归 36 项通过。",
@@ -1372,9 +1372,9 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "11d68e298bf76107336c0f0c448d18064f0b6c68",
+      "head_blob": "21ffed9d5d22cdc486a794da95d7d0ed2fc49330",
       "before_lines": 741,
-      "after_lines": 996,
+      "after_lines": 993,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
@@ -1395,9 +1395,9 @@
     },
     "FHD/app/application/agent_orchestrator/verification_recovery.py": {
       "base_blob": "466c9b630150bd704e688a50b5f463a6f90dd2f1",
-      "head_blob": "0405b30681ed142a10223328cc2108821a4c09b6",
+      "head_blob": "cb4409201969fc56d74d093d7028e4433cb1ed75",
       "before_lines": 701,
-      "after_lines": 918,
+      "after_lines": 917,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": "FHD/app/application/agent_orchestrator/verification_recovery.py",
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
@@ -1407,9 +1407,9 @@
     },
     "FHD/app/application/agent_runtime/goal_admission.py": {
       "base_blob": "e6f1e1587961bd1816cf0579f4463d8ba7e7eb9a",
-      "head_blob": "259ee447bd5bfe5842d681c1bcd75a5d0dfd1328",
+      "head_blob": "20026ab78fb1ac847e2aa6395f4d11f4698fbad9",
       "before_lines": 242,
-      "after_lines": 1179,
+      "after_lines": 1274,
       "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
       "base_file": "FHD/app/application/agent_runtime/goal_admission.py",
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
@@ -1512,6 +1512,18 @@
       "validation": "生产AST/Ruff通过；屏幕动作与修订回执相关测试及完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
+    },
+    "FHD/app/domain/task_lifecycle/goal_review_models.py": {
+      "reason": "Retain the original bounded model schema while freezing multiple source batches in #3809",
+      "boundary": "Preserves read-only review, exact original quotes, stable obligation identities, and full coverage",
+      "validation": "76 local original-obligation and goal-transport cases passed including both 1,000-goal cases. Exact-head CI pending.",
+      "follow_up": "Reassess schema co-location during runtime contract consolidation",
+      "review_owner": "@xcagi/runtime-owners",
+      "base_file": "FHD/app/domain/task_lifecycle/goal_review_models.py",
+      "base_blob": "8994578d437431fa0468405fd993f186fadb2dfb",
+      "head_blob": "3d205f16e022ae337e57c139133bc6b3faca30fe",
+      "before_lines": 241,
+      "after_lines": 813
     }
   }
 }
