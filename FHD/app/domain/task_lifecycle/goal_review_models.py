@@ -54,6 +54,14 @@ class GoalInventoryReview(BaseModel):
     unresolved: list[str] = Field(max_length=64)
 
 
+class GoalInventoryBatchDraft(GoalInventoryDraft):
+    obligations: list[GoalRequirement] = Field(max_length=GOAL_REVIEW_BATCH_SIZE)
+
+
+class GoalInventoryBatchReview(GoalInventoryReview):
+    obligations: list[GoalInventoryJudgment] = Field(max_length=GOAL_REVIEW_BATCH_SIZE)
+
+
 def unique_goal_json(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -109,24 +117,38 @@ def goal_inventory_response(raw: Any) -> dict[str, Any]:
 
 
 def inventory_obligations(
-    contract: dict[str, Any], draft: Any, answers: Sequence[dict[str, Any]] = ()
+    contract: dict[str, Any],
+    draft: Any,
+    answers: Sequence[dict[str, Any]] = (),
+    *,
+    source_batch: Sequence[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Bind model meaning to exact original sources and host-generated stable IDs."""
-    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-    parsed = GoalInventoryDraft.model_validate(draft)
+    schema = GoalInventoryDraft if source_batch is None else GoalInventoryBatchDraft
+    parsed = schema.model_validate(draft)
     if parsed.unresolved:
         raise ValueError("Goal inventory has unresolved original requirements")
+    return _bind_inventory_goals(contract, parsed.obligations, answers, source_batch)
+
+
+def _bind_inventory_goals(contract, requirements, answers, source_batch=None):
+    from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+
     sources = goal_source_catalogue(contract, answers)
     obligations = []
     seen = set()
-    for requirement in parsed.obligations:
+    for requirement in requirements:
         row = requirement.model_dump()
         source = sources.get(requirement.source_id)
         if (
             source is None
             or requirement.source not in source["text"]
             or requirement.kind not in source["allowed_kinds"]
+            or source_batch is not None
+            and not any(
+                span["source_id"] == requirement.source_id and requirement.source in span["text"]
+                for span in source_batch
+            )
         ):
             raise ValueError("Goal inventory changes an original source or its authority")
         identity = "goal_" + canonical_digest(row)[:40]
@@ -134,18 +156,24 @@ def inventory_obligations(
             raise ValueError("Goal inventory repeats an obligation")
         seen.add(identity)
         obligations.append({"goal_id": identity, **row})
-    if not any(row["source_id"] == "request" for row in obligations) or (
-        "objective" in sources and not any(row["source_id"] == "objective" for row in obligations)
-    ):
+    if source_batch is None and not ({"request", "objective"} & sources.keys()) <= {
+        row["source_id"] for row in obligations
+    }:
         raise ValueError("Goal inventory omits the current request or host objective")
     return obligations
 
 
 def reviewed_inventory_obligations(
-    contract: dict[str, Any], draft: Any, assessment: Any, answers: Sequence[dict[str, Any]] = ()
+    contract: dict[str, Any],
+    draft: Any,
+    assessment: Any,
+    answers: Sequence[dict[str, Any]] = (),
+    *,
+    source_batch: Sequence[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    obligations = inventory_obligations(contract, draft, answers)
-    review = GoalInventoryReview.model_validate(assessment)
+    obligations = inventory_obligations(contract, draft, answers, source_batch=source_batch)
+    schema = GoalInventoryReview if source_batch is None else GoalInventoryBatchReview
+    review = schema.model_validate(assessment)
     identities = [row.goal_id for row in review.obligations]
     if (
         len(identities) != len(set(identities))
@@ -158,6 +186,19 @@ def reviewed_inventory_obligations(
             "Independent goal inventory review found omitted or unsupported obligations"
         )
     return obligations
+
+
+def validate_inventory_goals(contract, goals, answers):
+    if not 1 <= len(goals) <= MAX_GOAL_REVIEW_ITEMS:
+        raise ValueError("Invalid original goal inventory size")
+    requirements = [
+        GoalRequirement.model_validate(
+            {key: value for key, value in row.items() if key != "goal_id"}
+        )
+        for row in goals
+    ]
+    if _bind_inventory_goals(contract, requirements, answers) != goals:
+        raise ValueError("Goal inventory stable identities changed")
 
 
 def validate_inventory_contract(contract: dict[str, Any]) -> None:
@@ -184,19 +225,7 @@ def validate_inventory_contract(contract: dict[str, Any]) -> None:
     raw = {key: value for key, value in contract.items() if key not in {"obligations", "digest"}}
     if inventory["goal_digest"] != canonical_digest(raw):
         raise ValueError("Goal inventory belongs to another original request")
-    expected = inventory_obligations(
-        contract,
-        {
-            "obligations": [
-                {key: value for key, value in row.items() if key != "goal_id"}
-                for row in inventory["goals"]
-            ],
-            "unresolved": [],
-        },
-        inventory["answers"],
-    )
-    if expected != inventory["goals"]:
-        raise ValueError("Goal inventory stable identities changed")
+    validate_inventory_goals(contract, inventory["goals"], inventory["answers"])
 
 
 def obligation_review_errors(
@@ -205,11 +234,15 @@ def obligation_review_errors(
     answers: Sequence[dict[str, Any]],
     *,
     require_completion: bool,
+    source_batch: Sequence[dict[str, Any]] | None = None,
 ) -> list[str]:
     inventory = contract.get("obligations")
     if not isinstance(inventory, dict) or not isinstance(inventory.get("goals"), list):
         return []  # Legacy fact/provenance diagnostics do not grant global completion.
-    expected = {row["goal_id"]: row for row in review_obligations(contract, answers)}
+    expected = {
+        row["goal_id"]: row
+        for row in review_obligations(contract, answers, source_batch=source_batch)
+    }
     seen = set()
     errors = []
     for goal in goals:
@@ -242,7 +275,10 @@ def obligation_review_errors(
 
 
 def review_obligations(
-    contract: dict[str, Any], answers: Sequence[dict[str, Any]] = ()
+    contract: dict[str, Any],
+    answers: Sequence[dict[str, Any]] = (),
+    *,
+    source_batch: Sequence[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Later host answers add full-source constraints without replacing original IDs."""
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -255,7 +291,7 @@ def review_obligations(
     original = inventory.get("answers") or []
     if list(answers[: len(original)]) != original:
         raise ValueError("Original goal clarification sources changed")
-    return [
+    goals = [
         *(inventory.get("goals") or []),
         *[
             {
@@ -267,6 +303,16 @@ def review_obligations(
             }
             for answer in answers[len(original) :]
         ],
+    ]
+    if source_batch is None:
+        return goals
+    return [
+        row
+        for row in goals
+        if any(
+            row["source_id"] == span["source_id"] and row["source"] in span["text"]
+            for span in source_batch
+        )
     ]
 
 

@@ -210,20 +210,28 @@ def test_expired_original_deadline_does_not_start_new_verifier_budget(verifier):
     assert not verifier.requests
 
 
-def _large_source_review(verifier, count=1000, *, business=False, separator="\n"):
-    verb = "查询" if business else "解释"
+def _large_source_review(verifier, count=1000, *, kind="reply", separator="\n"):
+    verb = {"read": "查询", "write": "执行", "reply": "解释"}[kind]
+    business = kind != "reply"
     verifier.run.message = separator.join(f"{verb}第{index}项" for index in range(count))
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
     verifier.rows = [receipt(str(index)) for index in range(count)] if business else []
     verifier.output = "\n".join(f"第{index}项结果" for index in range(count))
     spans = goal_review_spans(verifier.run.metadata["runtime_goal_contract"])
+    inventory = verifier.freeze(
+        *(
+            {"source": span["text"].strip(), "source_id": span["source_id"], "kind": kind}
+            for span in spans
+        )
+    )
+    assert len(inventory["goals"]) == count
     assessments = [
         {
             **goal(
                 span["text"].strip(),
-                goal_id=str(index),
+                goal_id=inventory["goals"][index]["goal_id"],
                 source_id=span["source_id"],
-                kind="read" if business else "reply",
+                kind=kind,
                 evidence_ids=["child-" + str(index)] if business else ["response"],
             ),
             "source_span_ids": [span["span_id"]],
@@ -242,7 +250,7 @@ def test_thousand_goals_are_reviewed_in_bounded_batches_with_host_source_coverag
 ):
     spans = _large_source_review(verifier, separator=separator)
     report = verifier.verify()
-    assert report["accepted"] and len(report["review"]["goals"]) == 1000
+    assert report["accepted"] and len(report["review"]["goals"]) == 1000, report["feedback"]
     assert len(verifier.requests) == 16
     bodies = [json.loads(request.content) for request in verifier.requests]
     payloads = [json.loads(body["input"][1]["content"]) for body in bodies]
@@ -326,7 +334,7 @@ def test_batched_goal_review_retains_exact_hierarchy_through_final_merge(verifie
             not report["accepted"] and report["error_code"] == "goal_verification_evidence_changed"
         )
         return
-    assert report["accepted"] and report["hierarchy_digest"]
+    assert report["accepted"] and report["hierarchy_digest"], report["feedback"]
     assert saved[-1]["input"]["hierarchy_digest"] == report["hierarchy_digest"]
     for request in verifier.requests:
         payload = json.loads(json.loads(request.content)["input"][1]["content"])
@@ -352,7 +360,7 @@ def test_batched_goal_review_retains_exact_hierarchy_through_final_merge(verifie
 
 @pytest.mark.parametrize("mutation", ["omit", "wrong_batch", "missing_binding", "duplicate_write"])
 def test_cross_batch_gaps_and_reused_writes_never_complete_root(verifier, mutation):
-    _large_source_review(verifier, 65, business=True)
+    _large_source_review(verifier, 65, kind="write" if mutation == "duplicate_write" else "read")
     last = json.loads(verifier.replies[1]["output"][0]["content"][0]["text"])
     first = json.loads(verifier.replies[0]["output"][0]["content"][0]["text"])
     if mutation == "omit":
@@ -363,7 +371,7 @@ def test_cross_batch_gaps_and_reused_writes_never_complete_root(verifier, mutati
     elif mutation == "missing_binding":
         del last["goals"][0]["source_span_ids"]
     else:
-        verifier.rows[0] = receipt("0", read_only=False)
+        verifier.rows = [receipt(str(index), read_only=False) for index in range(65)]
         first["goals"][0].update(kind="write", evidence_ids=["child-0"])
         last["goals"][0].update(kind="write", evidence_ids=["child-0"])
         verifier.replies[0] = response(first)
@@ -377,7 +385,7 @@ def test_cross_batch_gaps_and_reused_writes_never_complete_root(verifier, mutati
 def test_stored_large_review_cannot_remove_source_proof_or_goal_with_new_hash(verifier):
     _large_source_review(verifier, 65)
     report = verifier.verify()
-    assert report["accepted"]
+    assert report["accepted"], report["feedback"]
     for removed in ("source_coverage", "goal"):
         tampered = copy.deepcopy(report)
         if removed == "source_coverage":

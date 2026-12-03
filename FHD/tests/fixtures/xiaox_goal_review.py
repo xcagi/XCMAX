@@ -159,12 +159,12 @@ def settle_inventory_response(run, payload):
 
     metadata = run.metadata["xiaox_runtime"]
     job = run.metadata[INVENTORY_KEY]
-    phase = job["phase"]
-    request_id = "fixture_inventory_" + phase
+    context = inventory_request_context(run, metadata, job["request"], job["job_id"])
+    request_id = "fixture_inventory_" + context["inventory_phase"]
     raw = response(payload)
     raw["id"] = "resp_" + request_id
     metadata.setdefault("model_requests", {})[request_id] = {
-        **inventory_request_context(run, metadata, job["request"], job["job_id"]),
+        **context,
         "state": "completed",
         "purpose": "execution",
         "model_identity_verified": True,
@@ -241,40 +241,51 @@ def freeze_inventory(run, requirements):
     contract = run.metadata["runtime_goal_contract"]
     if not any(event.event_type == "runtime.goal.bound" for event in run.events):
         run.add_event("runtime.goal.bound", data={"goal_digest": contract["digest"]})
-    prepare_goal_inventory(run, metadata)
-    settle_inventory_response(
-        run,
+    obligations = [
         {
-            "obligations": [
-                {
-                    "source_id": item.get("source_id", "request"),
-                    "source": item["source"],
-                    "kind": item["kind"],
-                    "acceptance": item.get("acceptance", item["source"]),
-                }
-                for item in requirements
-            ],
-            "unresolved": [],
-        },
-    )
-    job = advance_goal_inventory(run, metadata)
-    payload = json.loads(job["request"]["input"][1]["content"])
-    settle_inventory_response(
-        run,
-        {
-            "obligations": [
-                {
-                    "goal_id": item["goal_id"],
-                    "verdict": "supported",
-                    "reason": "Explicit semantic test input",
-                }
-                for item in payload["candidate_obligations"]
-            ],
-            "omissions": [],
-            "unresolved": [],
-        },
-    )
-    advance_goal_inventory(run, metadata)
+            "source_id": item.get("source_id", "request"),
+            "source": item["source"],
+            "kind": item["kind"],
+            "acceptance": item.get("acceptance", item["source"]),
+        }
+        for item in requirements
+    ]
+    job = prepare_goal_inventory(run, metadata)
+    for _ in range(job.get("batch_count", 1)):
+        spans = json.loads(job["request"]["input"][1]["content"]).get("source_batch")
+        batch = (
+            obligations
+            if spans is None
+            else [
+                row
+                for row in obligations
+                if any(
+                    row["source_id"] == span["source_id"] and row["source"] in span["text"]
+                    for span in spans
+                )
+            ]
+        )
+        obligations = [row for row in obligations if row not in batch]
+        settle_inventory_response(run, {"obligations": batch, "unresolved": []})
+        job = advance_goal_inventory(run, metadata)
+        payload = json.loads(job["request"]["input"][1]["content"])
+        settle_inventory_response(
+            run,
+            {
+                "obligations": [
+                    {
+                        "goal_id": item["goal_id"],
+                        "verdict": "supported",
+                        "reason": "Explicit semantic test input",
+                    }
+                    for item in payload["candidate_obligations"]
+                ],
+                "omissions": [],
+                "unresolved": [],
+            },
+        )
+        job = advance_goal_inventory(run, metadata)
+    assert not obligations, "A declared test obligation has no original batch"
     return require_goal_inventory(run)
 
 

@@ -564,14 +564,11 @@ def read_call_receipt(
             )
     from app.application.agent_orchestrator.run_audit_scope import collect_result_manifest
 
-    manifest = collect_result_manifest(child, store.repository.get)
-    contract_checked = verified
-    verified = contract_checked and manifest["complete"]
     status = child.status
     if status == "blocked" and any(record.call_id in pending_calls for record in latest.values()):
         status = "running"
     if status == "completed" and not verified:
-        status = manifest["state"] if contract_checked else "failed"
+        status = "failed"
     business_verified = verified and verification_supports_business_completion(verification)
     from app.domain.autonomy.browser_policy import BROWSER_OBSERVATIONS
 
@@ -709,7 +706,7 @@ def read_call_receipt(
         "state_dimensions": run_state_dimensions(child),
         "success": action_verified,
         "verified": action_verified,
-        "contract_checked": contract_checked,
+        "contract_checked": verified,
         **(
             {"execution_receipt_verified": True, "business_effect_verified": False}
             if verified and not business_verified
@@ -738,14 +735,14 @@ def read_call_receipt(
         "task_id": call["child_task_id"],
         "child_updated_at": child.updated_at,
         "verification": _safe_output(verification),
-        "result_manifest": manifest,
+        "result_manifest": collect_result_manifest(child, store.repository.get),
         "ai_cost_units_total": total_cost,
         "pending_approval": approval_card is not None,
         "approval_card": approval_card,
         "needs_user_input": clarification is not None,
         "clarification": clarification,
         "retryable": False,
-        "reconciliation_required": status == "unknown",
+        "reconciliation_required": False,
         **({"definitive_failure": True} if status == "failed" and execution is not None else {}),
         **({"execution": execution} if execution is not None else {}),
         "message": message,

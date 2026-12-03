@@ -409,7 +409,7 @@ def _verify_runtime_goal_batch(
         "rules": list(_RULES),
         "original_request": request_view,
         "source_catalogue": goal_source_catalogue(contract, answers),
-        "original_obligations": review_obligations(contract, answers),
+        "original_obligations": review_obligations(contract, answers, source_batch=source_batch),
         "host_constraints": contract["scope"].get("constraints") or {},
         **(
             {"requested_deliverable": contract["scope"]["requested_deliverable"]}

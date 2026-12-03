@@ -1437,7 +1437,9 @@ async def run_xiaox_agent(
                 # Extraction and its independent review share the original execution
                 # envelope; the final-result verification reserve remains untouched.
                 mutate(advance_inventory)
-                for _ in range(2):
+                binding = store.get(run_id)
+                batch_count = binding.run.metadata[INVENTORY_KEY].get("batch_count", 1)
+                for _ in range(2 * batch_count):
                     binding = store.get(run_id)
                     inventory = binding.run.metadata[INVENTORY_KEY]
                     if inventory["state"] == "frozen":
@@ -1459,7 +1461,11 @@ async def run_xiaox_agent(
                     mutate(advance_inventory)
                     binding = store.get(run_id)
                     after = binding.run.metadata[INVENTORY_KEY]
-                    if after["state"] != "frozen" and after["phase"] == phase:
+                    if (
+                        after["state"] != "frozen"
+                        and after["phase"] == phase
+                        and after.get("batch") == inventory.get("batch")
+                    ):
                         raise XiaoxBindingError(
                             "goal_inventory_unavailable", "原义务核验尚无已结算证据，未执行业务"
                         )

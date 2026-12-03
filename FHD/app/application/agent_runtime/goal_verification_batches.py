@@ -258,12 +258,9 @@ def verify_runtime_goal(
         "plan_content": None,
     }
     feedback = []
-    for index, saved in enumerate(checkpoint["reports"]):
+    for saved in checkpoint["reports"]:
         partial = saved["report"]
         review = copy.deepcopy(partial["review"])
-        for goal in review["goals"]:
-            original_id = goal["goal_id"]
-            goal["goal_id"] = f"b{index}:{original_id[:50]}:{canonical_digest(original_id)[:12]}"
         aggregate["goals"].extend(review["goals"])
         aggregate["violations"].extend(review["violations"])
         aggregate["uncovered_sources"].extend(review["uncovered_sources"])

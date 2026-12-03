@@ -550,7 +550,11 @@ def validate_goal_review(
     if file_evidence is None:
         file_evidence = runtime_file_evidence(contract, snapshot)
     errors = list(snapshot["conflicts"]) + obligation_review_errors(
-        contract, review.goals, snapshot["answers"], require_completion=require_completion
+        contract,
+        review.goals,
+        snapshot["answers"],
+        require_completion=require_completion,
+        source_batch=source_batch,
     )
     spans = goal_review_spans(contract, snapshot["answers"])
     if source_batch is not None or len(spans) > GOAL_REVIEW_BATCH_SIZE:
