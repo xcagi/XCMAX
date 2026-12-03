@@ -124,12 +124,18 @@ def attach_child_result(parent: Any, child: Any) -> bool:
 
 def child_result_state(child: Any) -> str:
     """Classify the original child without confusing a known wait with an unknown effect."""
+    from app.application.agent_orchestrator.plan_revision import replacement_effects_safe
     from app.application.agent_orchestrator.trace_payloads import _payload_status
     from app.domain.task_lifecycle.results import execution_result_pending_state
 
+    superseded = set((child.metadata.get("plan_revision") or {}).get("superseded_step_ids") or [])
     outputs = {
         "final_output": child.final_output,
-        "outputs": [step.output for step in child.steps],
+        "outputs": [
+            step.output
+            for step in child.steps
+            if step.step_id not in superseded or not replacement_effects_safe(child, step)
+        ],
     }
     state = execution_result_pending_state(outputs) or _payload_status(
         {"agent_status": child.status, **outputs}
@@ -279,16 +285,26 @@ def _independently_verified_child(
     from app.application.agent_orchestrator.result_verification import (
         latest_step_call,
         summarize_verification,
+        verified_effect_receipt,
         verified_step_output,
         verify_step_result,
     )
     from app.application.agent_orchestrator.run_models import active_plan_steps
     from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
     # Superseded failures stay on the ledger; only the active graph can settle.
     planned = active_plan_steps(child, include_compensations=True)
     if not planned or not summarize_verification(child)["accepted"]:
         return False
+    revision = child.metadata.get("plan_revision") or {}
+    replacement_writes = revision.get("business_operation_step_ids") or {}
+    prior_reads = {
+        dependency
+        for step in planned
+        if step.step_id in replacement_writes and verified_effect_receipt(child, step)
+        for dependency in step.depends_on
+    }
     outputs = {}
     for step in planned:
         if step.status == "skipped":
@@ -310,6 +326,14 @@ def _independently_verified_child(
                 "step_id": step.step_id,
                 "node_id": step.node_id,
             }
+            # Preserve the pre-write observation and recheck current read authority.
+            if (
+                step.node_id in prior_reads
+                and (call.metadata.get("verification_contract") or {}).get("read_only") is True
+                and verified_effect_receipt(child, step)
+                and actor_tool_denial(step.tool_id, step.action, observed, step.params) is None
+            ):
+                continue
             checked = verify_step_result(run=child, step=step, call=call, context=observed)
             if not checked.get("accepted") and readback_failure is not None:
                 readback_failure.update(checked)

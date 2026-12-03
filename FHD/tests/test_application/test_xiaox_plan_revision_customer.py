@@ -59,6 +59,8 @@ def _exercise_business_replacement(
         PurchaseUnit,
         Warehouse,
     )
+    from app.domain.task_lifecycle.replanning import pin_planning_instructions
+    from app.domain.task_lifecycle.replanning_outcomes import original_obligations
 
     tmp_path.mkdir(parents=True, exist_ok=True)
 
@@ -144,11 +146,27 @@ def _exercise_business_replacement(
         status="running",
     )
     parent.metadata["runtime_context"] = {**actor.context, "execution_autonomy_level": 3}
-    _bind_goal(parent)
+    write_goal, constraint = parent.message.rsplit("，", 1)
+    _bind_goal(
+        parent,
+        requirements=[
+            {"source": write_goal, "kind": "write"},
+            {"source": constraint, "kind": "constraint"},
+        ],
+    )
     repository.save(parent)
     store = XiaoxBindingStore(repository)
     goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")
     grant = store.create(parent.run_id, runtime_config=goal_runtime.runtime_config)
+    store.update(
+        parent.run_id,
+        lambda run, _: pin_planning_instructions(
+            run,
+            "Review this original task using its current host receipts.",
+            source_sha=None,
+            strategy_sha256=None,
+        ),
+    )
 
     def orchestrator(repo):
         return AgentOrchestrator(
@@ -156,6 +174,36 @@ def _exercise_business_replacement(
         )
 
     bridge = XiaoxToolBridge(store, orchestrator(repository))
+    capability = _invoke(
+        bridge, grant.mcp_token, "capability_describe", {"tool_id": tool_id, "action": write_action}
+    )["capability"]
+    obligations = original_obligations(parent)
+    store.revise_hierarchy(
+        parent.run_id,
+        {
+            "expected_version": 0,
+            "reason": "Delegate the original write and the authorized read needed for recovery",
+            "requirements": [
+                {"requirement_id": goal["goal_id"], "source": goal["source"]}
+                for goal in obligations
+            ],
+            "nodes": [
+                {
+                    "node_id": "original-operation",
+                    "goal": parent.message,
+                    "kind": "atomic",
+                    "covers": [goal["goal_id"] for goal in obligations],
+                    "capability": {
+                        "tool_id": tool_id,
+                        "action": write_action,
+                        "schema_digest": capability["schema_digest"],
+                    },
+                    "allowed_actions": [f"{tool_id}.{read_action}", f"{tool_id}.{write_action}"],
+                },
+            ],
+        },
+        generation=grant.binding.metadata["generation"],
+    )
     dispatcher = AgentTaskDispatcher(
         execution_repository=queue, run_repository=repository, orchestrator_factory=orchestrator
     )
@@ -202,6 +250,8 @@ def _exercise_business_replacement(
                 "action": write_action,
                 "params": params,
                 "call_id": "original-create",
+                "goal_node_id": "original-operation",
+                "schema_digest": capability["schema_digest"],
             },
         )
         assert receipt["pending_approval"] is True
@@ -447,12 +497,14 @@ def _exercise_business_replacement(
             assert observed["receipt"]["verified"] is True
             assert observed["receipt"]["tool_calls"][-1]["action"] == write_action
             return review(
-                goal(parent.message, kind="write", evidence_ids=[completed.run_id]),
-                goal(
-                    "确保仅一条流水" if inventory else "确保仅一条记录",
-                    goal_id="no-duplicate",
-                    kind="constraint",
-                    evidence_ids=[completed.run_id],
+                *(
+                    goal(
+                        original["source"],
+                        goal_id=original["goal_id"],
+                        kind=original["kind"],
+                        evidence_ids=[completed.run_id],
+                    )
+                    for original in prompt["original_obligations"]
                 ),
             )
 

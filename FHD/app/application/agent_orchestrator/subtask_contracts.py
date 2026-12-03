@@ -223,6 +223,35 @@ def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
     }
 
 
+def _delegated_recovery_reads(parent: Any, run: Any, task_id: str) -> set[str]:
+    """Use the parent's original delegated read scope for an issued action."""
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    context = run.metadata.get("runtime_context") or {}
+    goal_node_id = context.get("goal_node_id")
+    if len(run.steps) != 1 or context.get("source") != "xiaox_runtime" or not goal_node_id:
+        return set()
+    step = run.steps[0]
+    calls = (parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}
+    for call in calls.values():
+        if (
+            call.get("child_task_id") != task_id
+            or call.get("goal_node_id") != goal_node_id
+            or (call.get("tool_id"), call.get("action"), call.get("params"))
+            != (step.tool_id, step.action, step.params)
+        ):
+            continue
+        return {
+            action
+            for action in call.get("narrowed_allowed_actions") or []
+            if (spec := get_tool_action_spec(*action.split(".", 1))) is not None
+            and spec.read_only
+            and spec.idempotent
+            and spec.risk == "low"
+        }
+    return set()
+
+
 def _parent_deadline(parent: Any) -> str | None:
     contract = parent.metadata.get(CONTRACT_KEY)
     if contract:
@@ -338,6 +367,9 @@ def prepare_subtask_contract(run: Any, read_run: Callable[[str], Any]) -> dict[s
     run.metadata["runtime_context"] = context
     apply_task_context(run, context)
     actions, output_schema = _actions_and_output(run)
+    original_actions = actions
+    if not assignment:
+        actions = sorted(set(actions) | _delegated_recovery_reads(parent, run, task_id))
     required = assignment.get("required_capabilities") or []
     if (
         assignment
@@ -424,7 +456,7 @@ def prepare_subtask_contract(run: Any, read_run: Callable[[str], Any]) -> dict[s
             if assignment.get("output_schema")
             else "envelope",
             "dependency_task_ids": assignment.get("dependency_task_ids") or [],
-            "required_capabilities": required or actions,
+            "required_capabilities": required or original_actions,
             "allowed_actions": actions,
             "forbidden_actions": forbidden,
             "workspace": _workspace(run),

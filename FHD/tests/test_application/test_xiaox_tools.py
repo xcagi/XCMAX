@@ -59,13 +59,18 @@ def bind_official_customers(actor, monkeypatch, names):
             db.add(PurchaseUnit(unit_name=name, tenant_id=actor.tenant_id, is_active=True))
 
 
-def _bind_goal(run, *, kind="write"):
+def _bind_goal(run, *, kind="write", requirements=None):
     from tests.fixtures.xiaox_goal_review import freeze_inventory, official_inventory_requirements
 
     run.metadata["runtime_type"] = "xiaox"
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    freeze_inventory(run, official_inventory_requirements(run, kind=kind))
+    freeze_inventory(
+        run,
+        requirements
+        if requirements is not None
+        else official_inventory_requirements(run, kind=kind),
+    )
 
 
 @pytest.fixture
