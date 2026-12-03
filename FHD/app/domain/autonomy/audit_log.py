@@ -54,6 +54,8 @@ BEGIN
 END;
 """
 
+_TRANSACTION_ERRORS: tuple[type[BaseException], ...] = (Exception,)
+
 _VETO_DECISIONS = frozenset(
     {
         "require_human",
@@ -109,7 +111,7 @@ def _connect():
         conn.executescript(_SCHEMA)
         yield conn
         conn.commit()
-    except Exception:
+    except _TRANSACTION_ERRORS:
         conn.rollback()
         raise
     finally:
