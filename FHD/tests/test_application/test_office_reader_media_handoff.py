@@ -51,6 +51,8 @@ def _write_source(path: Path, image_format: str) -> bytes:
 
 @pytest.fixture
 def media_case(tmp_path, monkeypatch, trusted_actor):
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.elt.service_uploads import register_chat_upload
     from app.application.employee_runtime import executor
     from app.application.tools import workflow_spreadsheet_scope as scope
@@ -64,6 +66,11 @@ def media_case(tmp_path, monkeypatch, trusted_actor):
     installed.mkdir()
     monkeypatch.setenv("XCAGI_MODS_ROOT", str(installed))
     owner = trusted_actor(user_id=17, role="admin")
+    repository = SQLAlchemyAgentRunRepository(session_factory=owner.factory)
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.run_repository.get_agent_run_repository",
+        lambda: repository,
+    )
     registry.invalidate_employee_tool_cache()
     transport = AsyncMock(return_value={"success": True, "content": "must not send"})
     monkeypatch.setattr(mod_employee_llm, "mod_employee_complete", transport)
@@ -82,9 +89,12 @@ def media_case(tmp_path, monkeypatch, trusted_actor):
             content_type="application/octet-stream",
             stream=io.BytesIO(case.content),
         )
+        run = AgentRun(str(owner.user_id), "读取原件内容")
+        run.metadata["runtime_context"] = dict(owner.context)
+        repository.save(run)
         case.context = {
-            **owner.context,
-            "run_id": f"reader-{kind}-{image_format}",
+            **repository.get(run.run_id).metadata["runtime_context"],
+            "run_id": run.run_id,
             "step_id": "read",
             "node_id": "read",
             "call_id": "read-1",

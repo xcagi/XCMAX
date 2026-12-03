@@ -178,6 +178,7 @@ def test_native_assignment_passes_schema_to_sdk_and_keeps_real_sql_goal_verifica
     )
     assert parent.steps, parent.error
     state.actions = []
+    state.inventory_kind = "reply"
     valid = scenario not in {"malformed", "recover_malformed"}
     state.reply = '{"report":"合同指定的 JSON 报告"}' if valid else "没有 JSON 结构的报告"
     state.review = lambda prompt: fixture_goal_review(
@@ -271,7 +272,9 @@ def test_native_assignment_passes_schema_to_sdk_and_keeps_real_sql_goal_verifica
     assert contract.output_schema == ENVELOPE
     assert len(state.model_requests) == attempts
     assert state.model_requests[-1]["response"] == state.reply
-    assert child.metadata["runtime_goal_verification"]["accepted"] is True
+    assert child.metadata["runtime_goal_verification"]["accepted"] is True, child.metadata[
+        "runtime_goal_verification"
+    ]
     if valid:
         assert result["ok"] is True and child.status == "completed", result
         validate_contract_output(contract, child.final_output)
@@ -293,6 +296,7 @@ def test_plan_delivery_schema_cannot_silently_override_a_frozen_json_delivery(se
     )
     goal = build_goal_contract(store.run)
     store.run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
+    store.declare_goals()
     transport = Transport(store, completed('{"report":"wrong representation"}'))
     result = asyncio.run(invoke(store, transport, completion_mode="reply"))
     assert result["ok"] is False

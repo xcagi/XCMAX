@@ -30,7 +30,7 @@ from app.infrastructure.xiaox.binding import (
     XiaoxGrant,
 )
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
-from tests.fixtures.xiaox_goal_review import freeze_inventory
+from tests.fixtures.xiaox_goal_review import freeze_inventory, official_inventory_requirements
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 
 
@@ -89,7 +89,7 @@ class Store:
             self.review_kind = kind
         return freeze_inventory(
             self.run,
-            requirements or [{"source": self.run.message, "kind": self.review_kind}],
+            requirements or official_inventory_requirements(self.run, kind=self.review_kind),
         )
 
     def get_run(self, run_id):

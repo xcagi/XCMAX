@@ -183,10 +183,11 @@ def settle_inventory_response(run, payload):
     )
 
 
-def official_inventory_requirements(run, *, kind="write"):
+def official_inventory_requirements(run=None, *, kind="write", catalogue=None):
     """Cover official catalogue sources so freeze/review goal_ids stay aligned."""
-    contract = run.metadata.get("runtime_goal_contract") or build_goal_contract(run)
-    sources = goal_source_catalogue(contract)
+    sources = catalogue or goal_source_catalogue(
+        run.metadata.get("runtime_goal_contract") or build_goal_contract(run)
+    )
     requirements = []
     request = sources["request"]
     request_kind = kind if kind in request["allowed_kinds"] else request["allowed_kinds"][0]

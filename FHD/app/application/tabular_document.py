@@ -421,11 +421,11 @@ def read_document_facts_page(arguments: dict, runtime_context: dict) -> dict[str
             raise DocumentPageError("invalid_document_file_reference")
         with workflow_file_snapshot(original, runtime_context) as snapshot:
             if snapshot.suffix in {".xlsx", ".xlsm", ".xls"} and arguments.get("view") == "cells":
-                from app.application.tools.workflow import handle_excel_analysis
-
-                result: dict[str, Any] = handle_excel_analysis(
-                    {**arguments, "action": "read", "file_path": str(snapshot)}
+                from app.application.tools.workflow_tools.excel_analysis import (
+                    _native_workbook_page,
                 )
+
+                result: dict[str, Any] = _native_workbook_page(snapshot, arguments)
                 if result.get("success") is True:
                     with snapshot.open("rb") as stream:
                         result["source_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()

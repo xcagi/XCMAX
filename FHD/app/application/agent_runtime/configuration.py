@@ -541,7 +541,7 @@ def _turn_timeout_seconds() -> int:
         value = int(float(raw))
     except ValueError:
         value = 540
-    return max(60, min(value, 3570))
+    return max(60, min(value, 570))
 
 
 def _account_runtime_inputs(

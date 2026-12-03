@@ -67,14 +67,32 @@ def _approval_required_actions(registry: dict[str, Any]) -> set[tuple[str, str]]
     return {(node.tool_id, node.action) for node in nodes if node.node_id in approvals}
 
 
-def _authorized_registry(registry: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-    from app.application.agent_orchestrator.tool_permission import actor_tool_denial
+def _authorized_registry(
+    registry: dict[str, Any], context: dict[str, Any], *, specs=None
+) -> dict[str, Any]:
+    from app.application.agent_orchestrator.tool_permission import (
+        actor_tool_denial,
+        catalog_listing,
+    )
     from app.application.workflow.planning_graph_policy import filter_registry_for_profile
     from app.application.workflow.tool_profile import resolve_tool_execution_profile
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
 
-    _bound_actor(context)
+    actor = _bound_actor(context)
+    specs = build_tool_specs_v2() if specs is None else specs
     trusted = {key: value for key, value in context.items() if key != "_tool_approval_scope"}
+
+    def denied(tool_id, action, params):
+        with catalog_listing():
+            return actor_tool_denial(
+                tool_id,
+                action,
+                trusted,
+                params,
+                resolved_actor=actor,
+                resolved_spec=specs.get((tool_id, action)),
+            )
+
     visible: dict[str, Any] = {}
     for tool_id, tool in filter_registry_for_profile(
         registry, resolve_tool_execution_profile(context)
@@ -96,13 +114,13 @@ def _authorized_registry(registry: dict[str, Any], context: dict[str, Any]) -> d
                 entities = [
                     str(entity)
                     for entity in entity_schema.get("enum", [])
-                    if actor_tool_denial(tool_id, action, trusted, {"entity": entity}) is None
+                    if denied(tool_id, action, {"entity": entity}) is None
                 ]
                 if not entities:
                     continue
                 entity_schema["enum"] = entities
                 params["entity"] = entities[0]
-            if actor_tool_denial(tool_id, action, trusted, params) is None:
+            if denied(tool_id, action, params) is None:
                 actions[action] = projected
         if actions:
             visible[tool_id] = {**tool, "actions": actions}
@@ -126,7 +144,8 @@ def workflow_registry(
     runtime_context: dict[str, Any] | None = None, *, include_aiopen: bool = False
 ) -> dict[str, Any]:
     """Internal metadata without context; live authorized projection with context."""
-    registry = _project_registry(include_aiopen=include_aiopen)
+    specs = build_tool_specs_v2()
+    registry = _project_registry(include_aiopen=include_aiopen, specs=specs)
     if include_aiopen and "aiopen" in registry:
         from app.application.aiopen.agent_bridge import supports_aiopen_step
 
@@ -140,7 +159,7 @@ def workflow_registry(
     if runtime_context is None:
         return registry
     try:
-        return _authorized_registry(registry, dict(runtime_context))
+        return _authorized_registry(registry, dict(runtime_context), specs=specs)
     except RECOVERABLE_ERRORS:
         return {}
 
@@ -161,7 +180,7 @@ def authorized_tool_specs(
         specs = build_tool_specs_v2()
     try:
         registry = _authorized_registry(
-            _project_registry(include_aiopen=include_aiopen, specs=specs), context
+            _project_registry(include_aiopen=include_aiopen, specs=specs), context, specs=specs
         )
     except RECOVERABLE_ERRORS:
         return {}

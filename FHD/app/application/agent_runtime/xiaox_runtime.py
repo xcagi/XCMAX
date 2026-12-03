@@ -1013,14 +1013,16 @@ async def run_xiaox_agent(
                 _project_child_calls(run, rows)
                 if result.get("reconciliation_required"):
                     # stop() may already have marked failed; the native dispatch is still unsettled.
-                    run.status = "blocked"
+                    run.status = status if runtime_status in {"cancelled", "paused"} else "blocked"
                     result.update(
                         ok=False,
                         business_completed=False,
                         reply_completed=False,
                         runtime_completed=False,
                         execution_state="unknown",
-                        exit_status="unknown",
+                        exit_status=status
+                        if runtime_status in {"cancelled", "paused"}
+                        else "unknown",
                     )
                 elif (
                     run.status not in AGENT_TERMINAL_STATES

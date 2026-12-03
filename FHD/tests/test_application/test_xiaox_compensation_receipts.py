@@ -11,8 +11,17 @@ from app.infrastructure.xiaox.binding import XiaoxBindingError
 from app.infrastructure.xiaox.receipts import read_call_receipt
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_application.test_xiaox_plan_revisions import _failed_native_child
-from tests.test_application.test_xiaox_tools import _invoke
+from tests.test_application.test_xiaox_tools import (
+    _invoke,
+    bind_official_customers,
+    official_customers_output,
+)
 from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
+
+
+@pytest.fixture(autouse=True)
+def compensation_customers(bridge_setup, monkeypatch):
+    bind_official_customers(bridge_setup.actor, monkeypatch, ("readback", "compensation-readback"))
 
 
 @pytest.mark.parametrize("revised", [False, True])
@@ -31,7 +40,7 @@ def test_registered_compensation_step_does_not_invalidate_original_call_shape(
                     "error_code": "business_rule",
                     "execution": {"outcome": "not_executed", "committed": False},
                 }
-            return {"success": True, "data": []}
+            return official_customers_output(setup.actor, params.get("keyword", ""))
 
         monkeypatch.setattr(
             "app.application.facades.tools_facade.execute_registered_workflow_tool",
@@ -112,7 +121,9 @@ def test_unverified_host_compensation_cannot_complete_the_original_goal(
     setup = bridge_setup
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool",
-        lambda *args: {"success": True, "data": []},
+        lambda _tool, _action, params: official_customers_output(
+            setup.actor, params.get("keyword", "")
+        ),
     )
     original = _invoke(
         setup.bridge,

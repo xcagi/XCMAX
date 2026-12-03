@@ -42,6 +42,7 @@ def plan(verifier, monkeypatch):
             }
         ],
     )
+    verifier.freeze({"source": verifier.run.message, "kind": "reply"})
     verifier.rows = []
     monkeypatch.setattr(XiaoxToolBridge, "visible_actions", lambda *_: iter(()))
     verifier.binding = XiaoxBinding(verifier.run)
@@ -70,6 +71,7 @@ def test_cannot_promote_reply_to_new_action_plan(plan):
 def test_existing_legacy_plan_keeps_its_original_contract(plan):
     plan.run.metadata.pop("plan_delivery_version")
     plan.run.metadata["runtime_goal_contract"] = build_goal_contract(plan.run)
+    plan.freeze({"source": plan.run.message, "kind": "reply"})
     plan.output = "逐项确认库区、货架、托盘和标签。"
     plan.replies = [
         response(review(goal(plan.run.message, kind="reply", evidence_ids=["response"])))

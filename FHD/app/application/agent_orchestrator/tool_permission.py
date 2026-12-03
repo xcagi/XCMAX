@@ -244,6 +244,7 @@ def actor_tool_denial(
     params: dict[str, Any] | None = None,
     *,
     resolved_actor: Any | None = None,
+    resolved_spec: ToolActionSpecV2 | None = None,
 ) -> dict[str, Any] | None:
     """Deny when a sealed actor, tenant owner, or employee allowlist does not grant this tool.
 
@@ -298,7 +299,9 @@ def actor_tool_denial(
     tenant_denial = _tenant_tool_denial(tool_id, action, ctx)
     if tenant_denial is not None:
         return tenant_denial
-    spec = get_tool_action_spec(tool_id, action)
+    spec = resolved_spec if resolved_spec is not None else get_tool_action_spec(tool_id, action)
+    if resolved_spec is not None and (resolved_spec.tool_id, resolved_spec.action) != (str(tool_id), str(action)):
+        spec = None
     if (
         not isinstance(ctx.get("_actor_authorization"), dict)
         and "employee_tool_allowlist" not in ctx

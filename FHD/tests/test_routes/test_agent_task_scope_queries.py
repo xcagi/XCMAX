@@ -589,6 +589,12 @@ def test_same_repository_backfills_each_switched_database(switching_store):
 
 def test_list_envelopes_do_not_cross_same_repository_database_switch(monkeypatch, switching_store):
     repository, factory, engines = switching_store
+    from app.application.agent_orchestrator.task_execution_sql_repository import (
+        SQLAlchemyTaskExecutionRepository,
+    )
+
+    queue = SQLAlchemyTaskExecutionRepository(session_factory=factory)
+    monkeypatch.setattr(task_routes, "get_task_execution_repository", lambda: queue)
     for index, engine in enumerate(engines):
         factory.configure(bind=engine)
         run = AgentRun(
@@ -603,7 +609,7 @@ def test_list_envelopes_do_not_cross_same_repository_database_switch(monkeypatch
         )
         repository.save(run)
     monkeypatch.setattr(task_routes, "get_agent_run_repository", lambda: repository)
-    monkeypatch.setattr(task_routes, "_execution_map", lambda tasks: {})
+    monkeypatch.setattr(task_routes, "_execution_map", lambda tasks, **kwargs: {})
     for index in (0, 1, 0):
         factory.configure(bind=engines[index])
         response = task_routes.list_agent_tasks(

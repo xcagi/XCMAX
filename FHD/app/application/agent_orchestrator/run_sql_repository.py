@@ -578,19 +578,15 @@ def preserve_run_evidence(
 ) -> None:
     """Keep receipts across mutable context updates; only a verified CAS replaces a plan."""
     from app.application.agent_orchestrator.run_state_dimensions import preserve_phase_evidence
-    from app.application.agent_runtime.verification_budget import (
-        preserve_time_budget,
-        validate_runtime_time_totals,
-    )
+    from app.application.agent_runtime.verification_budget import preserve_time_budget
 
-    # A stale but consistent snapshot can restore the committed phase evidence.
+    # Validate original time authority against the submitted data before phase
+    # preservation can restore or hide any removed fields.
+    preserve_time_budget(run, previous)
     if previous is not None:
-        # Validate the submitted ledger before an ordinary save restores the committed copy.
-        validate_runtime_time_totals(run.metadata.get("xiaox_runtime") or {})
         preserve_phase_evidence(
             run, previous, cas=allow_planning_replacement or allow_verified_xiaox_recovery
         )
-    preserve_time_budget(run, previous)
     _validate_run_status(run.status)
     _preserve_hierarchy_evidence(run, previous, cas=allow_planning_replacement)
     from app.infrastructure.xiaox.plan_migrations import preserve_migration_evidence

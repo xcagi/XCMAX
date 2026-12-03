@@ -28,12 +28,10 @@ import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, Iterator
 
 from langgraph.checkpoint.base.id import uuid6
-
-from app.utils.resilience.retry import retry_on_exception
 
 _LG_PREFIX = "lg"
 _SNAPSHOT_CHANNEL = "__workflow__"
@@ -90,20 +88,28 @@ def validate_sqlite_checkpoint_schema(
             raise ValueError(f"native checkpoint schema requires offline provisioning: {table}")
 
 
-@retry_on_exception(
-    max_attempts=20,
-    initial_wait=0.05,
-    max_wait=0.5,
-    max_elapsed=5.0,
-    exceptions=(sqlite3.OperationalError,),
-    replay_safe=True,
-)
-def _setup_sqlite_saver(saver: _Saver) -> None:
-    # WAL conversion may return BUSY immediately while a host transaction owns
-    # the writer. Only native idempotent setup retries, before any graph node;
-    # the shared classifier rejects permanent database errors. No host SQL
-    # transaction remains open in this caller while the original owner commits.
-    saver.setup()
+def _setup_sqlite_saver(saver: _Saver, connection: sqlite3.Connection) -> None:
+    """Keep native WAL/schema setup inside the original connection/invocation budget."""
+    from app.application.tool_execution_deadline import remaining_invocation_seconds
+
+    busy_ms = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    deadline = monotonic() + remaining_invocation_seconds(busy_ms / 1000)
+    try:
+        connection.execute("PRAGMA busy_timeout=0")
+        while True:
+            try:
+                saver.setup()
+                return
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) or 0
+                remaining = deadline - monotonic()
+                if code & 0xFF != sqlite3.SQLITE_BUSY or remaining <= 0:
+                    raise
+                sleep(min(0.05, remaining))
+                if monotonic() >= deadline:
+                    raise
+    finally:
+        connection.execute(f"PRAGMA busy_timeout={busy_ms}")
 
 
 @contextmanager
@@ -137,7 +143,7 @@ def open_run_checkpointer(repository: Any) -> Iterator[Any]:
         ) as sqlite_connection:
             saver = SqliteSaver(sqlite_connection)
             if allow_setup:
-                _setup_sqlite_saver(saver)
+                _setup_sqlite_saver(saver, sqlite_connection)
             else:
                 validate_sqlite_checkpoint_schema(sqlite_connection)
                 saver.is_setup = True

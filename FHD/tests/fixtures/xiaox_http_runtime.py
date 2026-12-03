@@ -572,9 +572,11 @@ def dynamic_chat_runtime(runtime_entry, monkeypatch):
                 requirements = state.inventory_requirements
                 if callable(requirements):
                     requirements = requirements(prompt)
-                requirements = requirements or [
-                    {"source": prompt["original_request"]["text"], "kind": state.inventory_kind}
-                ]
+                from tests.fixtures.xiaox_goal_review import official_inventory_requirements
+
+                requirements = requirements or official_inventory_requirements(
+                    kind=state.inventory_kind, catalogue=prompt["source_catalogue"]
+                )
                 reviewed = {
                     "obligations": [
                         {"source_id": "request", "acceptance": item["source"], **item}

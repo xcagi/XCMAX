@@ -96,8 +96,7 @@ def _validate_formula_tokens(plan: dict) -> None:
 
 
 @contextmanager
-def _owned_template(source: str, context: dict):
-    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
+def _workbook_owner_scope(context: dict):
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
     from app.infrastructure.tenant_scope import owned_tenant_id, tenant_scope
 
@@ -112,7 +111,15 @@ def _owned_template(source: str, context: dict):
         raise PermissionError("模板核验缺少原账号租户范围")
     # Host contract capture/readback occurs outside the tool's tenant wrapper.
     # Restore only the already sealed, live actor scope for the original reader.
-    with tenant_scope(int(tenant)), workflow_file_snapshot(source, context) as template:
+    with tenant_scope(int(tenant)):
+        yield
+
+
+@contextmanager
+def _owned_template(source: str, context: dict):
+    from app.application.tools.workflow_spreadsheet_scope import workflow_file_snapshot
+
+    with _workbook_owner_scope(context), workflow_file_snapshot(source, context) as template:
         yield template
 
 
@@ -170,37 +177,23 @@ def verify_workbook_read(step: Any, output: dict, context: dict) -> dict:
     )
     if document_page:
         from app.application.tabular_document import read_document_facts_page
-
-        expected = read_document_facts_page({**params, "action": step.action}, context)
-        if expected.get("success") is not True:
-            return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")
+        with _workbook_owner_scope(context):
+            expected = read_document_facts_page({**params, "action": step.action}, context)
         digest = str(expected.get("source_sha256") or "")
-        expected, observed = json_safe(expected), json_safe(output)
-        matched = canonical_digest(expected) == canonical_digest(observed)
-        return _report(
-            "verified" if matched else "inconclusive",
-            "result_verified" if matched else "result_workbook_readback_mismatch",
-            "owned_workbook_readback",
-            verification_scope="complete_returned_result",
-            source_sha256=digest,
-            query_sha256=canonical_digest(params),
-            observed_sha256=canonical_digest(observed),
-            current_sha256=canonical_digest(expected),
-            verified_fields=sorted(expected) if matched else [],
-            business_fact_verified=matched,
-        )
-    with _owned_template(source, context) as path:
-        if path.suffix not in {".xlsx", ".xls", ".xlsm", ".csv"}:
-            return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        # Resolve exclusively to the already authorized, pinned snapshot.
-        reader = ExcelAnalysis(
-            ExcelIO(lambda _root, _source: path, read_excel_dataframe, lambda _args: header),
-            safe_filter_dataframe,
-            customer_hint,
-            logging.getLogger(__name__),
-        )
-        expected = reader.analyze({**params, "action": step.action, "file_path": str(path)})
+    else:
+        with _owned_template(source, context) as path:
+            if path.suffix not in {".xlsx", ".xls", ".xlsm", ".csv"}:
+                return _report(
+                    "inconclusive", "result_source_unavailable", "owned_workbook_readback"
+                )
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            reader = ExcelAnalysis(
+                ExcelIO(lambda _root, _source: path, read_excel_dataframe, lambda _args: header),
+                safe_filter_dataframe,
+                customer_hint,
+                logging.getLogger(__name__),
+            )
+            expected = reader.analyze({**params, "action": step.action, "file_path": str(path)})
     if expected.get("success") is not True:
         return _report("inconclusive", "result_source_unavailable", "owned_workbook_readback")
     expected.update(file_path=source, source_sha256=digest)

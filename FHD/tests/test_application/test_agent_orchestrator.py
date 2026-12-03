@@ -139,7 +139,9 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
             runtime_context={"source": "test"},
         )
 
-    assert run.status == "completed"
+    # Synthetic rows carry no owned independent proof; preserve the tool receipt.
+    assert run.status == "blocked"
+    assert run.final_output["verification"]["accepted"] is False
     assert run.intent == "business_db_read"
     assert len(run.steps) == 1
     assert run.steps[0].status == "completed"
@@ -152,8 +154,8 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
     assert run.tool_calls[0].cost_units == 1
     assert run.metadata["tool_call_count"] == 1
     assert run.metadata["cost_units_total"] == 1
-    assert run.final_output["cost_units_total"] == 1
-    assert run.final_output["node_outputs"][run.steps[0].node_id]["success"] is True
+    assert run.steps[0].output["data"] == [{"model_number": "XG-5003"}]
+    assert run.metadata["verification"]["accepted"] is False
     assert repo.get(run.run_id) is not None
 
     mock_execute.assert_called_once()
@@ -167,11 +169,11 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
     assert "run.created" in event_types
     assert "planner.completed" in event_types
     assert "tool.started" in event_types
-    assert "tool.completed" in event_types
-    assert "run.completed" in event_types
-    completed_event = next(event for event in run.events if event.event_type == "tool.completed")
+    assert "tool.completed" not in event_types
+    assert len([event for event in run.events if event.event_type.startswith("verification.")]) == 1
+    assert "run.completed" not in event_types
+    completed_event = next(event for event in run.events if event.event_type.startswith("verification."))
     assert completed_event.data["call_id"] == run.tool_calls[0].call_id
-    assert completed_event.data["cost_units"] == 1
 
 
 def test_agent_tool_executor_restores_durable_purchase_tenant_scope():

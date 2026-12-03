@@ -855,7 +855,7 @@ def goal_report_coverage(
             and report.get("status") == "verified"
             and report.get("accepted") is True
             and all(g["status"] != "unmet" for g in goals),
-            "required": len(goals),
+            "required": result["required"] if contract.get("obligations") else len(goals),
             "source_required": len(spans),
             "source_coverage_proven": bool(
                 isinstance(source_proof, dict)
