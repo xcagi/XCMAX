@@ -53,6 +53,7 @@ jobs:
 
       - name: Refresh shared engineering state
         env:
+          RELEASE_PROTECTION_TOKEN: ${{ secrets.RELEASE_PROTECTION_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           XCMAX_MAIN_MERGE_QUEUE: ${{ vars.XCMAX_MAIN_MERGE_QUEUE }}
         run: |
@@ -66,6 +67,7 @@ jobs:
 
       - name: Process ai-self-heal PRs by SLA
         env:
+          RELEASE_PROTECTION_TOKEN: ${{ secrets.RELEASE_PROTECTION_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # PAT 用于 update-branch 与 post-merge workflow_dispatch：
           # - synchronize 产生的新 head 自动运行 PR checks；

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations
@@ -94,7 +95,14 @@ def pull_identity(pull: dict) -> list:
         pull["base"]["ref"],
         pull["state"],
         pull.get("draft"),
-        pull.get("updated_at"),
+        snapshot_digest(
+            {
+                "title": pull.get("title"),
+                "body": pull.get("body"),
+                "author": (pull.get("user") or {}).get("id"),
+                "assignees": sorted(row["login"] for row in pull.get("assignees") or []),
+            }
+        ),
         (pull["base"].get("repo") or {}).get("id"),
         (pull["head"].get("repo") or {}).get("id"),
         pull["head"].get("ref"),
@@ -147,7 +155,8 @@ def protection_rules(read, required):
         result["protection"] = policy
         if required_checks({"protected": True, "protection": policy}) != required:
             raise SnapshotBlocked("full protection required checks changed")
-        reviews = policy["required_pull_request_reviews"]
+        # The complete branch-protection document omits disabled review rules.
+        reviews = policy.get("required_pull_request_reviews")
         count = 0 if reviews is None else reviews["required_approving_review_count"]
         if type(count) is not int or count < 0:
             raise ValueError("unknown required approval count")
@@ -410,6 +419,20 @@ def ci_decision_facts(evidence):
     return {field: evidence.get(field) for field in CI_DECISION_FIELDS}
 
 
+_RESOLVED_SOURCE_RECEIPT: ContextVar[dict | None] = ContextVar(
+    "resolved_tested_source_receipt", default=None
+)
+
+
+def validate_resolved_integration(snapshot, pull, receipt: dict) -> None:
+    """Bind an independently resolved receipt to one live readiness check."""
+    token = _RESOLVED_SOURCE_RECEIPT.set(receipt)
+    try:
+        integration_readiness(snapshot, pull)
+    finally:
+        _RESOLVED_SOURCE_RECEIPT.reset(token)
+
+
 def integration_readiness(snapshot, pull, receipt=None) -> None:
     """Additional live-fact gate; independent lifecycle receipts remain required."""
     validate_snapshot(snapshot, require_complete=True)
@@ -423,7 +446,7 @@ def integration_readiness(snapshot, pull, receipt=None) -> None:
             "complete branch protection and rulesets are required for integration"
         )
     required = required_checks({"protected": True, "protection": rules.get("protection")})
-    review_policy = rules["protection"]["required_pull_request_reviews"]
+    review_policy = rules["protection"].get("required_pull_request_reviews")
     approvals = 0 if review_policy is None else review_policy.get("required_approving_review_count")
     if (
         required != snapshot["required_checks"]
@@ -457,6 +480,8 @@ def integration_readiness(snapshot, pull, receipt=None) -> None:
     )
     if approved < approvals:
         raise SnapshotBlocked("current HEAD requires more eligible approvals")
+    if receipt is None:
+        receipt = _RESOLVED_SOURCE_RECEIPT.get()
     checks = pull.get("checks") or {}
     if (
         checks.get("head_sha") != pull["head_sha"]
@@ -478,7 +503,7 @@ def integration_readiness(snapshot, pull, receipt=None) -> None:
         or receipt.get("main_sha") != snapshot["main_sha"]
     ):
         # Raw API greens and caller-supplied booleans cannot attest the tested source.
-        raise SnapshotBlocked("independent tested-source receipt adapter is unavailable")
+        raise SnapshotBlocked("required checks lack an independent tested-source receipt adapter")
 
 
 def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, clock=None):

@@ -554,6 +554,16 @@ def test_protection_403_preserves_repair_facts_but_cannot_authorize_integration(
         facts.integration_readiness(snapshot, snapshot["pulls"][0])
 
 
+def test_complete_branch_protection_can_omit_disabled_review_rules():
+    source = GitHubFacts()
+    del source.protection["required_pull_request_reviews"]
+    snapshot = source.snapshot()
+    assert snapshot["rules"]["complete"] is True
+    assert snapshot["rules"]["required_approving_review_count"] == 0
+    with pytest.raises(facts.SnapshotBlocked, match="independent tested-source receipt"):
+        facts.integration_readiness(snapshot, snapshot["pulls"][0])
+
+
 @pytest.mark.parametrize("fault", ["count", "boolean_count", "code_owner", "last_push", "rulesets"])
 def test_incomplete_or_unparsed_approval_rules_never_pass_readiness(fault):
     source = GitHubFacts()
@@ -775,8 +785,15 @@ def test_hold_label_change_at_same_timestamp_invalidates_snapshot():
         facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
 
 
+def test_comment_activity_does_not_invalidate_an_unchanged_snapshot():
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    source.pulls[1]["updated_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
+
+
 @pytest.mark.parametrize(
-    "mutation", ["other_label", "head_ref", "head_repository", "base_repository"]
+    "mutation", ["other_label", "head_ref", "head_repository", "base_repository", "body", "title"]
 )
 def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
     source = GitHubFacts()
@@ -785,6 +802,8 @@ def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
         source.pulls[1]["labels"] = [{"name": "do-not-merge"}]
     elif mutation == "head_ref":
         source.pulls[1]["head"]["ref"] = "changed-ref"
+    elif mutation in {"title", "body"}:
+        source.pulls[1][mutation] = "changed delivery scope"
     else:
         side = "head" if mutation == "head_repository" else "base"
         source.pulls[1][side]["repo"] = {**source.repo, "full_name": "changed/XCMAX"}

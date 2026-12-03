@@ -75,15 +75,41 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
     ]
     if body is not None:
         command.extend(["--input", "-"])
+    env = dict(os.environ)
+    protection_token = env.pop("RELEASE_PROTECTION_TOKEN", "")
+    if (
+        protection_token
+        and method == "GET"
+        and endpoint == f"{repository_endpoint}/branches/main/protection"
+    ):
+        env["GH_TOKEN"] = protection_token
     request_started = time.monotonic()
-    result = subprocess.run(
-        command,
-        input=json.dumps(body) if body is not None else None,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=35,
+    # Only idempotent reads may recover an EOF before receiving an HTTP status.
+    readonly = method == "GET" or (
+        endpoint == "graphql"
+        and method == "POST"
+        and isinstance(body, dict)
+        and str(body.get("query", "")).lstrip().startswith("query(")
     )
+    for attempt in range(3):
+        result = subprocess.run(
+            command,
+            input=json.dumps(body) if body is not None else None,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=35,
+            env=env,
+        )
+        if not (
+            readonly
+            and result.returncode
+            and re.search(r"\bEOF\b", result.stderr)
+            and not re.search(r"HTTP\s+\d{3}", result.stderr)
+            and attempt < 2
+        ):
+            break
+        time.sleep(0.25 * (attempt + 1))
     if result.returncode:
         code = re.search(r"HTTP\s+(\d{3})", result.stderr)
         raise GitHubAPIError(
@@ -300,7 +326,9 @@ def _integration_readiness(state, pull, receipt_resolver):
         or not isinstance(record.get("events"), list)
         or not record["events"]
     ):
-        raise CoordinationBlocked("integration lifecycle is not ready for the current facts")
+        raise CoordinationBlocked(
+            "integration lifecycle is not ready for current CI or review evidence"
+        )
     event = record["events"][-1]
     if (
         not isinstance(event, dict)
@@ -328,7 +356,7 @@ def _integration_readiness(state, pull, receipt_resolver):
 
 
 def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_resolver=None):
-    from scripts.ci.para_pr_state import assert_live_snapshot, integration_readiness
+    from scripts.ci.para_pr_state import assert_live_snapshot, validate_resolved_integration
 
     snapshot = state["snapshot"]
     assert_live_snapshot(snapshot, read, read_threads, numbers=(number,), now=now)
@@ -360,7 +388,7 @@ def _integration_pull(state, number, head_sha, read, read_threads, now, receipt_
     if pull.get("draft") is not False or "hold-merge" in pull.get("labels", []):
         raise CoordinationBlocked("integration PR is draft or held")
     proof = _integration_readiness(state, pull, receipt_resolver)
-    integration_readiness(snapshot, pull, receipt=proof)
+    validate_resolved_integration(snapshot, pull, proof)
     return pull
 
 
@@ -406,9 +434,9 @@ def check_integration_lease(number: int, expected_head_sha: str) -> tuple[bool, 
         proof = _integration_readiness(latest, latest_pull, active["receipt_resolver"])
         # Receipt lookup can overlap a live hold/HEAD change as well as a ledger
         # downgrade. Resolve proof before this final live-facts and lease fence.
-        from scripts.ci.para_pr_state import assert_live_snapshot, integration_readiness
+        from scripts.ci.para_pr_state import assert_live_snapshot, validate_resolved_integration
 
-        integration_readiness(latest["snapshot"], latest_pull, receipt=proof)
+        validate_resolved_integration(latest["snapshot"], latest_pull, proof)
         assert_live_snapshot(
             latest["snapshot"],
             active["read"],
@@ -442,6 +470,10 @@ def integration_lease(
     receipt_resolver=None,
 ):
     """Use the shared ledger, with no implicit initialization or dry-run writes."""
+    if receipt_resolver is None and store is None and read is None and read_threads is None:
+        from scripts.ci.integration_receipt import resolve_receipt
+
+        receipt_resolver = resolve_receipt
     read = github if read is None else read
     read_threads = github_review_threads if read_threads is None else read_threads
     store = GitHubStateStore(read) if store is None else store
@@ -528,7 +560,6 @@ def process_integration_queue(
     process: Callable[[dict[str, Any]], str],
     *,
     dry_run: bool,
-    receipt_resolver=None,
 ) -> bool:
     """Stop at the first unready entry so successors cannot overtake it."""
     for number, head_sha in queue.items():
@@ -554,9 +585,7 @@ def process_integration_queue(
             print(f"[integration] PR #{number}: closed without a merge receipt; queue paused")
             break
         try:
-            with integration_lease(
-                number, head_sha, dry_run=dry_run, receipt_resolver=receipt_resolver
-            ):
+            with integration_lease(number, head_sha, dry_run=dry_run):
                 result = process(pr)
         except _INTEGRATION_STATE_ERRORS as exc:
             print(f"[integration] PR #{number}: BLOCKED: {exc}; queue paused")

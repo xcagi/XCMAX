@@ -108,7 +108,9 @@ def _artifact_name(run_id, attempt, digest):
 def receipt_body(payload):
     if not isinstance(payload, dict):
         raise CoordinationBlocked("receipt payload must be an object")
-    return RECEIPT_MARKER + json.dumps(payload, sort_keys=True, separators=(",", ":")) + " -->"
+    return RECEIPT_MARKER + json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ) + " -->"
 
 
 def parse_receipt_body(body):
@@ -169,7 +171,8 @@ def _require_semantic_approval(read, number, head, reviewer):
         row
         for row in _reviews(read, number)
         if isinstance(row, dict)
-        and str((row.get("user") or {}).get("login") or "").casefold() == login.casefold()
+        and str((row.get("user") or {}).get("login") or "").casefold()
+        == login.casefold()
         and row.get("commit_id") == head
     ]
     if not matching or matching[-1].get("state") != "APPROVED":
@@ -295,7 +298,10 @@ def _require_live_source(read, number, source_head, main_sha):
     ):
         raise CoordinationBlocked("live pull request identity is no longer reviewable")
     branch = read("branches/main")
-    if not isinstance(branch, dict) or (branch.get("commit") or {}).get("sha") != main_sha:
+    if (
+        not isinstance(branch, dict)
+        or (branch.get("commit") or {}).get("sha") != main_sha
+    ):
         raise CoordinationBlocked("main changed after independent review")
 
 
@@ -310,14 +316,13 @@ def _require_merge_candidate(read, number, merge_sha, main_sha, source_head):
     commit = read(f"git/commits/{merge_sha}")
     parents = commit.get("parents") if isinstance(commit, dict) else None
     if (
-        (commit.get("sha") != merge_sha if isinstance(commit, dict) else True)
-        or not isinstance(parents, list)
-        or [row.get("sha") for row in parents]
-        != [
-            main_sha,
-            source_head,
-        ]
-    ):
+        commit.get("sha") != merge_sha
+        if isinstance(commit, dict)
+        else True
+    ) or not isinstance(parents, list) or [row.get("sha") for row in parents] != [
+        main_sha,
+        source_head,
+    ]:
         raise CoordinationBlocked("tested merge candidate parents changed")
 
 
@@ -407,9 +412,11 @@ def resolve_receipt(evidence, *, read=None, source_pr=None, repository=REPOSITOR
         or source_base != main_sha
         or receipt.get("snapshot_id") != snapshot_id
         or receipt.get("identity_digest") != digest
-        or tested_merge != {"sha": merge_sha, "base_sha": main_sha, "source_head": source_head}
+        or tested_merge
+        != {"sha": merge_sha, "base_sha": main_sha, "source_head": source_head}
         or receipt.get("required_tests") != expected_tests
-        or receipt.get("semantic_safety") != {"status": "PASS", "source_head": source_head}
+        or receipt.get("semantic_safety")
+        != {"status": "PASS", "source_head": source_head}
         or not reviewer
     ):
         raise CoordinationBlocked("receipt claims differ from the ledger evidence")
@@ -538,7 +545,9 @@ def publish_receipt(
         run_attempt,
         run.get("head_sha"),
     )
-    _require_identity_artifact(read, run_id, run_attempt, expected_digest, run.get("head_sha"))
+    _require_identity_artifact(
+        read, run_id, run_attempt, expected_digest, run.get("head_sha")
+    )
     _require_live_source(read, source_pr, head, main)
     _require_merge_candidate(read, source_pr, merge, main, head)
     _require_semantic_approval(read, source_pr, head, reviewer)
