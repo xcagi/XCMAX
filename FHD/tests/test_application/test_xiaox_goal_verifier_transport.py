@@ -161,14 +161,16 @@ def test_mimo_review_reserves_reasoning_output_within_qualified_capacity(
 
 
 def test_long_request_reserves_more_than_8192_on_qualified_route_first_attempt(verifier):
-    verifier.run.message = "请逐项核对以下原始要求：" + "原始任务细节。" * 1500
-    verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
-    verifier.freeze({"source": "原始任务细节。", "kind": "read"})
     verifier.config.context_window = 64000
     verifier.config.auto_compact_token_limit = 32000
-    verifier.replies = [response(review(goal("原始任务细节。", status="unmet", evidence_ids=[])))]
+    _large_source_review(verifier, count=256, detail="，保留原始业务条件并逐项核对对应记录身份" * 2)
+    first = json.loads(verifier.replies[0]["output"][0]["content"][0]["text"])
+    first["goals"][0].update(status="unmet", evidence_ids=[])
+    verifier.replies[0] = response(first)
     report = verifier.verify()
     assert not report["accepted"]
+    assert len(verifier.requests) == 4
+    assert report["review"]["goals"][0]["status"] == "unmet"
     assert 8192 < json.loads(verifier.requests[0].content)["max_output_tokens"] <= 32000
 
 
@@ -210,10 +212,10 @@ def test_expired_original_deadline_does_not_start_new_verifier_budget(verifier):
     assert not verifier.requests
 
 
-def _large_source_review(verifier, count=1000, *, kind="reply", separator="\n"):
+def _large_source_review(verifier, count=1000, *, kind="reply", separator="\n", detail=""):
     verb = {"read": "查询", "write": "执行", "reply": "解释"}[kind]
     business = kind != "reply"
-    verifier.run.message = separator.join(f"{verb}第{index}项" for index in range(count))
+    verifier.run.message = separator.join(f"{verb}第{index}项{detail}" for index in range(count))
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
     verifier.rows = [receipt(str(index)) for index in range(count)] if business else []
     verifier.output = "\n".join(f"第{index}项结果" for index in range(count))

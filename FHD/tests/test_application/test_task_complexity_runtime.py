@@ -29,8 +29,13 @@ from app.domain.task_lifecycle.task_complexity import DIMENSIONS
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_goal_review import (
+    freeze_inventory,
+    official_inventory_requirements,
+    response,
+    review,
+)
 from tests.fixtures.xiaox_goal_review import goal as fixture_goal
-from tests.fixtures.xiaox_goal_review import response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.fixtures.xiaox_runtime import Store, Transport, completed
 from tests.fixtures.xiaox_runtime import setup_runtime as setup_runtime
@@ -74,6 +79,7 @@ def setup_factory(trusted_actor, monkeypatch, tmp_path):
         context=None,
         initialize_recognition=True,
         create_binding=True,
+        inventory_kind=None,
     ):
         repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
         run = AgentRun(user_id=str(actor.user_id), message="执行企业任务", status="running")
@@ -86,6 +92,8 @@ def setup_factory(trusted_actor, monkeypatch, tmp_path):
             run.metadata["plan"] = plan_to_dict(plan)
         if initialize_recognition:
             initialize_complexity(run)
+        if inventory_kind:
+            freeze_inventory(run, official_inventory_requirements(run, kind=inventory_kind))
         repository.save(run)
         store = XiaoxBindingStore(repository)
         grant = (
@@ -282,7 +290,9 @@ def test_real_sql_runtime_freezes_sdk_model_capacities_once(
     from app.application.agent_runtime.xiaox_runtime import run_xiaox_agent
     from app.infrastructure.xiaox import XiaoxTransportConfig
 
-    setup = setup_factory(initialize_recognition=False, create_binding=False)
+    setup = setup_factory(
+        initialize_recognition=False, create_binding=False, inventory_kind="reply"
+    )
     config = XiaoxTransportConfig(
         runtime_root=tmp_path.resolve(),
         scope_id="sql-capacity-fixture",
@@ -562,7 +572,12 @@ def test_mcp_cannot_supply_host_facts_authorization_or_identity(setup_factory, i
 def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_evidence(
     setup_factory, monkeypatch
 ):
-    setup = setup_factory()
+    from app.application.facades.tools_facade import execute_registered_workflow_tool
+    from app.db.models.purchase_unit import PurchaseUnit
+
+    setup = setup_factory(inventory_kind="read")
+    with setup.actor.factory.begin() as db:
+        db.add(PurchaseUnit(unit_name="authorized-read", tenant_id=setup.actor.tenant_id))
     written = _action(setup, "create", params={"unit_name": "must-not-exist"})
     assert written["error_code"] == "complexity_assessment_required"
     assert written["status"] == "not_started"
@@ -573,7 +588,7 @@ def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_ev
     def read(tool, action, params):
         runtime = params["_runtime_context"]
         seen.append((tool, action, params["keyword"], runtime["user_id"], runtime["tenant_id"]))
-        return {"success": True, "data": [{"unit_name": "authorized-read"}]}
+        return execute_registered_workflow_tool(tool, action, params)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", read
@@ -606,7 +621,7 @@ def test_unknown_assessment_blocks_writes_but_original_read_pipeline_collects_ev
 
 
 def test_c1_high_risk_assessment_preserves_original_approval_and_deduplication(setup_factory):
-    setup = setup_factory()
+    setup = setup_factory(inventory_kind="write")
     report = _report(tools=["customers.create"])
     report["dimensions"]["risk"]["score"] = 5
     assessed = _assess(setup, report)
@@ -817,8 +832,8 @@ def test_real_runtime_reply_completion_reuses_existing_review_without_extra_sdk_
     invoke, _config = setup_runtime
     store = Store()
     store.run.message = "你好，请简短回复"
-    goal = build_goal_contract(store.run)
-    store.run.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
+    store.declare_goals(kind="reply")
+    goal = copy.deepcopy(store.run.metadata["runtime_goal_contract"])
     transport = Transport(store, completed("你好！"))
     original_review = goal_verifier.verify_runtime_goal
     reviews = []

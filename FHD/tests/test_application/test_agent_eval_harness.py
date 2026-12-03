@@ -111,7 +111,7 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
         observed["pack_read"] = True
         parent_grant = client.get(f"/api/agent/runs/{run.run_id}").json()["approval"]["grant"]
         run = review(client, run, repository, checks, expected)
-        assert run.status == "completed", (
+        assert run.status == "blocked", (
             run.error,
             [
                 (call.status, call.error, call.metadata.get("verification"))
@@ -131,8 +131,9 @@ def test_employee_eval_admits_original_sql_plan_without_business_completion(monk
         assert evidence["task_id"] == child_id and evidence["scope"] == "task_admission"
         assert evidence["admission_verified"] is True
         assert evidence["business_effect_verified"] is False
-        business = run.final_output["business_result"]
-        assert business["status"] == "pending_approval" and business["success"] is False
+        assert call.output["data"]["pending_approval"] is True
+        assert run.final_output.get("business_result", {}).get("success") is not True
+        assert "run.completed" not in {event.event_type for event in run.events}
         child_view = client.get(f"/api/agent/runs/{child_id}").json()
         child_grant = child_view["approval"]["grant"]
         assert child_grant and child_grant != parent_grant
@@ -262,7 +263,7 @@ def test_employee_eval_rejects_unbound_or_uncertain_sql_admission(monkeypatch):
 
     def inspect_admission(client, run, repository, checks, expected):
         run = review(client, run, repository, checks, expected)
-        assert run.status == "completed"
+        assert run.status == "blocked"
         step, call = run.steps[0], run.tool_calls[0]
         child_id = call.output["data"]["agent_run_id"]
         original = repository.get(child_id)

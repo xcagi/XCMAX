@@ -10,7 +10,6 @@ import pytest
 from app.application.agent_orchestrator.orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.plan_revision import PlanRevision, goal_digest
 from app.application.agent_orchestrator.redecomposition import (
-    RedecompositionBlocked,
     recovery_learning_candidate,
     recovery_learning_metadata,
     reserve_redecomposition_attempt,
@@ -145,11 +144,15 @@ def test_two_candidates_select_one_then_reopen_original_sql_and_execute_once(
     quality = json.loads(recovery_learning_metadata(persisted)["recovery_strategy_quality"])
     assert quality["counts"]["total"] == 2
     assert quality["counts"]["committed"] == 1
-    assert quality["observed_outcome"] == "unverified"
+    assert quality["observed_outcome"] == "verified_local_effect"
+    verified_calls = sorted(call.call_id for call in persisted.tool_calls[1:])
+    assert quality["verified_replacement_call_ids"] == verified_calls
     assert quality["automatically_applied"] is False
-    with pytest.raises(RedecompositionBlocked) as learning:
-        recovery_learning_candidate(persisted)
-    assert learning.value.code == "recovery_effect_unverified"
+    learning = recovery_learning_candidate(persisted)
+    assert learning["source"]["verified_replacement_call_ids"] == verified_calls
+    assert learning["stage"] == "proposed" and learning["acceptance"] == "BLOCKED"
+    assert learning["blocked_reason"] == "independent_holdout_and_release_authority_required"
+    assert learning["automatically_applied"] is False
     assert fresh.get(setup.run.run_id).status == "running"
     assert dispatched == ["unavailable", "lookup", "refine"]
     replay = _select(setup, args)

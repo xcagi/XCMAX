@@ -527,6 +527,9 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
         type(task["employee_pack"]) is not str or task["employee_pack"] != "approval_clerk"
     ):
         raise ValueError("unknown employee pack fixture")
+    product_fixture = task.get("product_fixture")
+    if "product_fixture" in task and product_fixture != "search_5003":
+        raise ValueError("unknown product fixture")
 
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -559,6 +562,8 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
         )
         if dispatch_index < len(mock_results):
             return dict(mock_results[dispatch_index])
+        if product_fixture and (tool_id, action) == ("business_db", "read"):
+            return execute_registered_workflow_tool(tool_id, action, params)
         if (tool_id, action) in {
             ("business_db", "write"),
             ("employee", "execute"),
@@ -597,6 +602,18 @@ def _run_agent_plan_task(task: dict[str, Any]) -> dict[str, Any]:
             )
             principal = require_agent_principal(request, x_user_id=None)
             actor_id = principal.user_id
+            if product_fixture:
+                from app import db as host_db
+                from app.db.models.product import Product
+
+                with host_db.HostSessionLocal.begin() as db:
+                    db.add(
+                        Product(
+                            name="Sample product",
+                            model_number="5003",
+                            tenant_id=principal.tenant_id,
+                        )
+                    )
             wallet_backend = str(task.get("wallet_backend") or "audit").strip().lower() or "audit"
             env_patch = {
                 "XCAGI_PRODUCT_SKU": "enterprise",

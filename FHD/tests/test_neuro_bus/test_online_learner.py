@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -50,7 +51,7 @@ def test_should_update_threshold():
 
 
 def test_reward_calculation():
-    """reward = success*0.9 + sla_hit*0.1。"""
+    """只有已核验成功的结果可以获得 SLA 奖励。"""
     learner = OnlineLearner()
     # sla_hit=True, success=True → reward=1.0
     learner.record_decision(
@@ -63,7 +64,7 @@ def test_reward_calculation():
     sample = list(learner._window)[-1]
     assert sample[2] == 1.0  # reward
 
-    # sla_hit=True, success=False → reward=0.1
+    # sla_hit=True, success=False → reward=0.0
     learner.record_decision(
         features=[0.2] * 16,
         action=1,
@@ -72,7 +73,7 @@ def test_reward_calculation():
         propensity=0.5,
     )
     sample = list(learner._window)[-1]
-    assert sample[2] == 0.1
+    assert sample[2] == 0.0
 
     # sla_hit=False, success=True → reward=0.9
     learner.record_decision(
@@ -134,12 +135,12 @@ def test_get_stats():
     )  # reward=0.9
     learner.record_decision(
         [0.3] * 16, action=2, sla_hit=True, success=False, propensity=0.5
-    )  # reward=0.1
+    )  # reward=0.0
 
     stats = learner.get_stats()
     assert stats["window_size"] == 3
     assert stats["max_window_size"] == 100
-    assert stats["avg_reward"] == (1.0 + 0.9 + 0.1) / 3
+    assert stats["avg_reward"] == (1.0 + 0.9) / 3
     assert stats["sla_hit_count"] == 2
     assert stats["success_count"] == 2
     assert stats["epsilon"] == 0.2
@@ -325,15 +326,21 @@ def test_sql_candidate_snapshot_is_not_a_release_authorization(monkeypatch):
 def test_explicitly_accepted_manifest_and_authorized_override_still_load(
     policy_files, monkeypatch, override
 ):
+    parameters = {"weights": 0.25}
+
     class Model:
         def __init__(self, **_kwargs):
-            pass
+            self.parameters = {}
 
         def load_state_dict(self, state):
-            assert state == {"weights": "fixture"}
+            assert state == parameters
+            self.parameters = state
+
+        def state_dict(self):
+            return self.parameters
 
         def train(self, mode=True):
-            pass
+            assert mode is False
 
         def to(self, device):
             assert device == "cpu"
@@ -361,10 +368,18 @@ def test_explicitly_accepted_manifest_and_authorized_override_still_load(
         policy_nn,
         "torch",
         SimpleNamespace(
-            load=lambda *_args, **_kwargs: {"weights": "fixture"},
+            load=lambda *_args, **_kwargs: parameters,
+            isfinite=lambda weight: SimpleNamespace(
+                all=lambda: SimpleNamespace(item=lambda: math.isfinite(weight))
+            ),
             cuda=SimpleNamespace(is_available=lambda: False),
         ),
     )
     monkeypatch.setattr(policy_nn, "nn", object())
     monkeypatch.setattr(policy_nn, "RoutingMLP", Model)
-    assert isinstance(policy_nn.load_active_policy(), Model)
+    loaded = policy_nn.load_active_policy()
+    assert isinstance(loaded, Model)
+    assert loaded.policy_identity == {
+        "policy_version": "4",
+        "weights_sha256": hashlib.sha256(artifact).hexdigest(),
+    }
