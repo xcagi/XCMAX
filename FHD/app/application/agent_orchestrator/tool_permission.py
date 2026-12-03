@@ -300,7 +300,10 @@ def actor_tool_denial(
     if tenant_denial is not None:
         return tenant_denial
     spec = resolved_spec if resolved_spec is not None else get_tool_action_spec(tool_id, action)
-    if resolved_spec is not None and (resolved_spec.tool_id, resolved_spec.action) != (str(tool_id), str(action)):
+    if resolved_spec is not None and (resolved_spec.tool_id, resolved_spec.action) != (
+        str(tool_id),
+        str(action),
+    ):
         spec = None
     if (
         not isinstance(ctx.get("_actor_authorization"), dict)

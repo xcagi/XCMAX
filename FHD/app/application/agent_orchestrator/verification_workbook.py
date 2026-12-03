@@ -177,6 +177,7 @@ def verify_workbook_read(step: Any, output: dict, context: dict) -> dict:
     )
     if document_page:
         from app.application.tabular_document import read_document_facts_page
+
         with _workbook_owner_scope(context):
             expected = read_document_facts_page({**params, "action": step.action}, context)
         digest = str(expected.get("source_sha256") or "")

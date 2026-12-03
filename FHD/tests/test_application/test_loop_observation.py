@@ -410,7 +410,11 @@ def test_actual_runtime_automatically_records_round_and_independent_exit(setup_r
         2, event("turn/plan/updated", {"plan": [{"step": "PRIVATE_PLAN", "status": "completed"}]})
     )
     result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
-    assert result["ok"] and result["observation_integrity"]["status"] == "PASS"
+    integrity = result["observation_integrity"]
+    assert result["ok"] and integrity["status"] == "PASS", (
+        integrity,
+        [row.event_type for row in store.run.events if ENVELOPE_KEY not in row.data],
+    )
     assert result["observation_integrity"]["round_count"] == 1
     assert store.run.metadata["trace_quality_contract"]["rules"]
     terminal = store.run.events[-1]
@@ -439,7 +443,11 @@ def test_actual_runtime_replayed_plan_does_not_duplicate_native_events_or_trajec
         copy.deepcopy(plan),
     ]
     result = asyncio.run(invoke(store, Transport(store, events), completion_mode="reply"))
-    assert result["ok"] and result["observation_integrity"]["status"] == "PASS"
+    integrity = result["observation_integrity"]
+    assert result["ok"] and integrity["status"] == "PASS", (
+        integrity,
+        [row.event_type for row in store.run.events if ENVELOPE_KEY not in row.data],
+    )
     assert len([row for row in result["trajectory"] if row["event"] == "turn/started"]) == 1
     assert len([row for row in result["trajectory"] if row["event"] == "turn/plan/updated"]) == 1
     assert len([row for row in store.run.events if row.event_type.endswith("plan.updated")]) == 1

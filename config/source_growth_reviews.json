@@ -64,9 +64,9 @@
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_permission.py",
       "base_blob": "71201abf2e8ff0f336eb82013583719a42403b70",
-      "head_blob": "793193ba596694bb6f7849ccfac55db93dac227d",
+      "head_blob": "1e2edba94d91ab55192918e2868ec0ac4e641c8c",
       "before_lines": 1560,
-      "after_lines": 1592,
+      "after_lines": 1595,
       "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；复用原身份、审批和SQL幂等检查，在当前账号及租约下控制工具副作用。 本登记不是人工架构批准。",
       "boundary": "身份索引与原claim在同一事务中，不新增执行状态机；保留原actor/tenant/Mod指纹、owner CAS、client键跨run回放和有证据的旧schema兼容，不猜测缺失历史关联。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
       "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。 能力目录一次绑定当前原生身份和工具契约，每个工具仍按原权限检查和目录读取边界过滤。目录和权限相关 43 项通过。",

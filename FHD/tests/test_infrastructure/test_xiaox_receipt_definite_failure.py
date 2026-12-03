@@ -20,16 +20,24 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from app.domain.task_lifecycle.results import execution_result_proven_not_executed
 from app.infrastructure.xiaox import receipts
 from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
+from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_application.test_xiaox_tools import (
+    bind_official_customers,
+    official_customers_output,
+)
 
 
-def _revised_failure():
+def _revised_failure(trusted_actor, monkeypatch):
     from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
 
-    run = AgentRun("owner", "Create the original record", status="failed")
-    run.metadata["runtime_context"] = {"tenant_id": "tenant"}
+    actor = trusted_actor(permissions=["customer.view", "customer.edit"])
+    monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
+    bind_official_customers(actor, monkeypatch, ("original",))
+    run = AgentRun(str(actor.user_id), "Create the original record", status="failed")
+    run.metadata["runtime_context"] = actor.context
     for identity, action in (("old", "create"), ("inspect", "query"), ("new", "create")):
         output = (
-            {"success": True, "data": []}
+            official_customers_output(actor, "")
             if action == "query"
             else {
                 "success": False,
@@ -55,24 +63,25 @@ def _revised_failure():
         )
         run.steps.append(step)
         run.tool_calls.append(record)
+        context = {**actor.context, "run_id": run.run_id, "step_id": step.step_id}
         result_verification.freeze_verification_contract(
             run,
             step,
             record,
             get_tool_action_spec(step.tool_id, action),
-            run.metadata["runtime_context"],
+            context,
         )
         result_verification.bind_execution_receipt(record)
-        result_verification.verify_step_result(
-            run=run, step=step, call=record, context=run.metadata["runtime_context"]
-        )
+        result_verification.verify_step_result(run=run, step=step, call=record, context=context)
     run.steps[0].status = "skipped"
     run.metadata["plan_revision"] = {"version": 1, "superseded_step_ids": [run.steps[0].step_id]}
     return run
 
 
-def test_revised_failure_checks_each_original_write_and_keeps_read_progress():
-    run = _revised_failure()
+def test_revised_failure_checks_each_original_write_and_keeps_read_progress(
+    trusted_actor, monkeypatch
+):
+    run = _revised_failure(trusted_actor, monkeypatch)
     assert receipts.failed_execution_receipt(run) == {
         "outcome": "not_executed",
         "committed": False,
@@ -86,8 +95,10 @@ def test_revised_failure_checks_each_original_write_and_keeps_read_progress():
     "defect",
     ["unknown", "partial", "running", "input", "contract", "late", "duplicate", "artifact"],
 )
-def test_revised_no_effect_cannot_hide_old_uncertainty_or_unbound_history(defect):
-    run = _revised_failure()
+def test_revised_no_effect_cannot_hide_old_uncertainty_or_unbound_history(
+    defect, trusted_actor, monkeypatch
+):
+    run = _revised_failure(trusted_actor, monkeypatch)
     record = run.tool_calls[0]
     if defect in {"unknown", "partial"}:
         record.output["execution"] = {"outcome": defect, "committed": defect == "partial"}
@@ -262,7 +273,6 @@ def test_legacy_http_rejection_does_not_create_replay_authority(conflict):
     repository = Mock(spec=SQLAlchemyAgentRunRepository)
     repository.get.return_value = child
     binding = _receipt_binding()
-    binding.run_id = "parent"
     result = receipts.read_call_receipt(
         XiaoxBindingStore(repository),
         binding,

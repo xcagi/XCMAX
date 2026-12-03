@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import time
 
 import pytest
 
@@ -37,6 +38,7 @@ from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from app.infrastructure.xiaox.receipts import read_call_receipt
 from app.infrastructure.xiaox.tools import XiaoxToolBridge
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.fixtures.xiaox_http_runtime import inventory_route, settle_original_goal
 from tests.test_application.test_subtask_contract_group_dispatch import (
     _approve,
     _pending_super_group,
@@ -273,7 +275,15 @@ def test_native_reader_rechecks_original_external_call_without_replaying(super_g
     parent.metadata.update(runtime_goal_contract=goal, runtime_goal_digest=goal["digest"])
     core.repo.save(parent)
     store = XiaoxBindingStore(core.repo)
-    grant = store.create(parent.run_id, allowed_actions=["super_employee.execute"])
+    grant = store.create(
+        parent.run_id,
+        allowed_actions=["super_employee.execute"],
+        runtime_config=inventory_route().runtime_identity(),
+    )
+    store.update(
+        parent.run_id, lambda _run, metadata: metadata.update(deadline_at=time.time() + 30)
+    )
+    settle_original_goal(store, grant, [{"source": parent.message, "kind": "write"}])
     bridge = XiaoxToolBridge(store, AgentOrchestrator(repository=core.repo))
     args = {
         "tool_id": "super_employee",

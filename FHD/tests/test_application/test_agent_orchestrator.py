@@ -172,7 +172,9 @@ def test_agent_orchestrator_executes_low_risk_tool_and_records_events():
     assert "tool.completed" not in event_types
     assert len([event for event in run.events if event.event_type.startswith("verification.")]) == 1
     assert "run.completed" not in event_types
-    completed_event = next(event for event in run.events if event.event_type.startswith("verification."))
+    completed_event = next(
+        event for event in run.events if event.event_type.startswith("verification.")
+    )
     assert completed_event.data["call_id"] == run.tool_calls[0].call_id
 
 

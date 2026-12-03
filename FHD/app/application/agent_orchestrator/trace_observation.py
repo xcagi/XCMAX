@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from .run_events import RunEvent
     from .run_models import AgentRun
 
-PROTOCOL = "agent-loop-observation.v1"
+OBSERVATION_PROTOCOL = "agent-loop-observation.v1"
 ENVELOPE_KEY = "_loop_observation"
 SDK_METHODS = frozenset(
     {"turn/started", "turn/completed", "item/started", "item/completed", "turn/plan/updated"}
@@ -42,7 +42,7 @@ def stamp_event(run: AgentRun, event: RunEvent) -> None:
     # "observation" is already the frozen enterprise business measurement.
     # Never replace that evidence with transport/integrity bookkeeping.
     event.data[ENVELOPE_KEY] = {
-        "protocol": PROTOCOL,
+        "protocol": OBSERVATION_PROTOCOL,
         "sequence": len(run.events) + 1,
         "previous_event_id": run.events[-1].event_id if run.events else "",
     }
@@ -58,10 +58,10 @@ def reconcile_appended_events(run: AgentRun, previous: AgentRun | None) -> None:
     for index, event in enumerate(run.events):
         if (
             event.event_id not in persisted
-            and _object(event.data.get(ENVELOPE_KEY)).get("protocol") == PROTOCOL
+            and _object(event.data.get(ENVELOPE_KEY)).get("protocol") == OBSERVATION_PROTOCOL
         ):
             event.data[ENVELOPE_KEY] = {
-                "protocol": PROTOCOL,
+                "protocol": OBSERVATION_PROTOCOL,
                 "sequence": index + 1,
                 "previous_event_id": run.events[index - 1].event_id if index else "",
             }
@@ -253,12 +253,12 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
         raw_envelope = data.get(ENVELOPE_KEY)
         if ENVELOPE_KEY not in data:
             legacy = _object(data.get("observation"))
-            raw_envelope = legacy if legacy.get("protocol") == PROTOCOL else None
+            raw_envelope = legacy if legacy.get("protocol") == OBSERVATION_PROTOCOL else None
         envelope = _object(raw_envelope)
         if raw_envelope is not None and not isinstance(raw_envelope, dict):
             fail("observation_envelope_invalid", event.event_id)
             continue
-        if envelope.get("protocol") != PROTOCOL:
+        if envelope.get("protocol") != OBSERVATION_PROTOCOL:
             continue
         observed += 1
         if type(envelope.get("sequence")) is not int or envelope["sequence"] != index + 1:
@@ -347,7 +347,7 @@ def inspect_observation(run: AgentRun) -> dict[str, Any]:
         not turn["completed"] and identity not in closed for identity, turn in turns.items()
     )
     return {
-        "protocol": PROTOCOL,
+        "protocol": OBSERVATION_PROTOCOL,
         "scope": "canonical_sql_event_lifecycle",
         "status": "FAIL"
         if findings
@@ -439,7 +439,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
 )
 from app.domain.task_lifecycle.agent_runtime_results import model_unsettled, receipt_verified
 
-PROTOCOL = "xcagi.trace-quality.v1"
+TRACE_QUALITY_PROTOCOL = "xcagi.trace-quality.v1"
 _KEY = "trace_quality_contract"
 _RULES = (
     "original_request_preserved",
@@ -477,7 +477,7 @@ def freeze_trace_rules(run: Any) -> dict:
     """
     if _KEY not in run.metadata:
         body = {
-            "protocol": PROTOCOL,
+            "protocol": TRACE_QUALITY_PROTOCOL,
             "rules": list(_RULES),
             "request_sha256": _request_identity(run),
             "task_kind": "action_plan"
@@ -492,7 +492,7 @@ def _rules_valid(run: Any) -> bool:
     contract = _dict(run.metadata.get(_KEY))
     return bool(
         set(contract) == {"protocol", "rules", "request_sha256", "task_kind", "sha256"}
-        and contract.get("protocol") == PROTOCOL
+        and contract.get("protocol") == TRACE_QUALITY_PROTOCOL
         and contract.get("rules") == list(_RULES)
         and contract.get("task_kind") in {"execution", "action_plan"}
         and contract.get("request_sha256") == _request_identity(run)
@@ -623,7 +623,7 @@ def grade_trace(run: Any) -> dict:
         "goal_verified": goal["verified"],
     }
     body = {
-        "protocol": PROTOCOL,
+        "protocol": TRACE_QUALITY_PROTOCOL,
         "scope": "local_sql_trace_projection",
         "rules_sha256": contract.get("sha256"),
         "run_ref": canonical_digest(run.run_id),

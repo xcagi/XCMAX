@@ -125,8 +125,10 @@ def workbook_runtime(trusted_actor, monkeypatch, tmp_path, request):
     store.update(
         parent.run_id,
         lambda run, _metadata: pin_planning_instructions(
-            run, "Review this original task using its current host receipts.",
-            source_sha=None, strategy_sha256=None,
+            run,
+            "Review this original task using its current host receipts.",
+            source_sha=None,
+            strategy_sha256=None,
         ),
     )
     store.update(
