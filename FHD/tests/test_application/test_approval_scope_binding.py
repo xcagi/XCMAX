@@ -1,9 +1,12 @@
 """An approval authorizes the displayed scope and tool contract until either changes."""
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from app.application.agent_orchestrator import AgentOrchestrator, tool_spec
 from app.application.agent_orchestrator.approval_grant import (
     ApprovalGrantError,
     execution_scope_claims,
@@ -11,6 +14,9 @@ from app.application.agent_orchestrator.approval_grant import (
     validate_approval_grant,
 )
 from app.application.agent_orchestrator.run_models import AgentRun, AgentStep
+from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
+from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.db.models.purchase_unit import PurchaseUnit
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -143,7 +149,6 @@ def test_authority_change_requires_new_approval(pending_approval, binding, field
     ],
 )
 def test_tool_contract_change_requires_new_approval(pending_approval, monkeypatch, change):
-    from app.application.agent_orchestrator import tool_spec
 
     run, token = pending_approval
     current = tool_spec.get_tool_action_spec("customers", "create")
@@ -191,7 +196,6 @@ def test_effective_server_workspace_is_bound_and_changes_require_reapproval(
 
 
 def test_executor_rechecks_approved_contract_before_each_attempt(pending_approval, monkeypatch):
-    from app.application.agent_orchestrator import tool_spec
     from app.application.agent_orchestrator.tool_permission import actor_tool_denial
 
     run, _token = pending_approval
@@ -215,13 +219,6 @@ def test_executor_rechecks_approved_contract_before_each_attempt(pending_approva
     [None, "employee", "contract", "legacy_receipt", "params_after_first_attempt"],
 )
 def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch, tmp_path, drift):
-    from types import SimpleNamespace
-
-    from app.application.agent_orchestrator import AgentOrchestrator, tool_spec
-    from app.application.agent_orchestrator.run_repository import (
-        InMemoryAgentRunRepository,
-    )
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "audit")
@@ -321,19 +318,13 @@ def test_queued_approval_and_retry_do_not_execute_after_scope_drift(monkeypatch,
 )
 @pytest.mark.parametrize("entry", ["plan", "task"])
 def test_existing_plan_result_is_bound_to_scope_and_live_permission(
-    trusted_actor, monkeypatch, tmp_path, drift, entry
+    trusted_actor, local_tools, monkeypatch, tmp_path, drift, entry
 ):
-    from types import SimpleNamespace
-
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import (
-        InMemoryAgentRunRepository,
-    )
+    from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
     from app.application.agent_orchestrator.unified_task import (
         UnifiedTaskConflictError,
         create_unified_task,
     )
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
     from app.db.models.permission import Role
 
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
@@ -343,13 +334,16 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
         mod_id="mod-a",
         permissions=["business_db.read", "customer.view"],
     )
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
+    customer = f"owned-result-{entry}-{drift}"
+    query = {"entity": "customers", "keyword": customer}
+    with actor.factory.begin() as db:
+        owned = PurchaseUnit(unit_name=customer, tenant_id=actor.tenant_id)
+        db.add_all([owned, PurchaseUnit(unit_name=customer, tenant_id=actor.tenant_id + 1)])
+        db.flush()
+        owned_id = owned.id
     context = {**actor.context, "employee_tool_allowlist": ["business_db.read"]}
-    calls = []
-
-    def execute(step, **_):
-        calls.append(step.step_id)
-        return {"success": True, "data": [{"private": "owned-result"}]}
-
+    execute = Mock(wraps=AgentToolExecutor().execute)
     repo = InMemoryAgentRunRepository()
     orchestrator = AgentOrchestrator(
         repository=repo, tool_executor=SimpleNamespace(execute=execute)
@@ -357,7 +351,7 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
     plan = PlanGraph(
         "same-plan",
         "read",
-        nodes=[WorkflowNode("read", "business_db", "read", {"entity": "customers"})],
+        nodes=[WorkflowNode("read", "business_db", "read", query)],
     )
 
     def start():
@@ -370,7 +364,7 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
                 message="read",
                 tool_id="business_db",
                 action="read",
-                params={"entity": "customers"},
+                params=query,
                 runtime_context=context,
             ).run
         return orchestrator.start_run_from_plan(
@@ -380,7 +374,9 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
     first = start()
     if entry == "task":
         first = orchestrator.continue_run(first.run_id, approved_by=str(actor.user_id))
-    assert first.status == "completed" and len(calls) == 1
+    assert first.status == "completed" and execute.call_count == 1
+    rows = first.tool_calls[0].output["data"]
+    assert [(row["id"], row["customer_name"]) for row in rows] == [(owned_id, customer)]
     if drift == "mod":
         other = trusted_actor(user_id=actor.user_id, role="scoped-reader", mod_id="mod-b")
         context = {**other.context, "employee_tool_allowlist": ["business_db.read"]}
@@ -396,10 +392,10 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
     if entry == "task" and drift is not None:
         with pytest.raises(UnifiedTaskConflictError):
             start()
-        assert len(calls) == 1 and repo.get(first.run_id).status == "completed"
+        assert execute.call_count == 1 and repo.get(first.run_id).status == "completed"
         return
     replay = start()
-    assert len(calls) == 1
+    assert execute.call_count == 1
     if drift is None:
         assert replay.run_id == first.run_id and replay.status == "completed"
     else:
@@ -412,12 +408,8 @@ def test_existing_plan_result_is_bound_to_scope_and_live_permission(
 def test_trusted_mutation_policy_and_preview_reach_the_real_executor(
     trusted_actor, local_tools, monkeypatch, tmp_path, policy
 ):
-    from app.application.agent_orchestrator import AgentOrchestrator
-    from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRepository
     from app.application.agent_orchestrator.tool_permission import merge_turn_context
     from app.application.chat_turn_guard import scope_snapshot
-    from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
-    from app.db.models.purchase_unit import PurchaseUnit
     from app.fastapi_routes.domains.agent.route_support import without_runtime_identity
     from app.infrastructure.tenant_scope import tenant_scope
 
@@ -456,15 +448,10 @@ def test_trusted_mutation_policy_and_preview_reach_the_real_executor(
     )
     assert run.status == "waiting_user"
     finished = orchestrator.continue_run(run.run_id, approved_by=str(actor.user_id))
+    lookup = "select id from purchase_units where id = 1 and tenant_id = ?"
     with actor.factory() as db:
-        exists = (
-            db.connection()
-            .exec_driver_sql(
-                "select id from purchase_units where id = 1 and tenant_id = ?", (actor.tenant_id,)
-            )
-            .first()
-            is not None
-        )
+        rows = db.connection().exec_driver_sql(lookup, (actor.tenant_id,))
+        exists = rows.scalar_one_or_none() is not None
     if policy == "allow_once":
         assert finished.status == "blocked", finished.steps[0].output
         assert finished.steps[0].output["success"] is True

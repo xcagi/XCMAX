@@ -857,6 +857,7 @@ def test_closed_deleted_source_repository_remains_a_historical_observation():
             now=NOW,
         )
 
+
 def test_live_recheck_runs_in_bounded_parallel_and_fails_closed():
     source = GitHubFacts()
     snapshot = source.snapshot()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from graphlib import CycleError, TopologicalSorter
 from itertools import combinations
@@ -410,6 +411,20 @@ def ci_decision_facts(evidence):
     return {field: evidence.get(field) for field in CI_DECISION_FIELDS}
 
 
+_RESOLVED_SOURCE_RECEIPT: ContextVar[dict | None] = ContextVar(
+    "resolved_tested_source_receipt", default=None
+)
+
+
+def validate_resolved_integration(snapshot, pull, receipt: dict) -> None:
+    """Bind an independently resolved receipt to one live readiness check."""
+    token = _RESOLVED_SOURCE_RECEIPT.set(receipt)
+    try:
+        integration_readiness(snapshot, pull)
+    finally:
+        _RESOLVED_SOURCE_RECEIPT.reset(token)
+
+
 def integration_readiness(snapshot, pull, receipt=None) -> None:
     """Additional live-fact gate; independent lifecycle receipts remain required."""
     validate_snapshot(snapshot, require_complete=True)
@@ -457,6 +472,8 @@ def integration_readiness(snapshot, pull, receipt=None) -> None:
     )
     if approved < approvals:
         raise SnapshotBlocked("current HEAD requires more eligible approvals")
+    if receipt is None:
+        receipt = _RESOLVED_SOURCE_RECEIPT.get()
     checks = pull.get("checks") or {}
     if (
         checks.get("head_sha") != pull["head_sha"]
@@ -478,7 +495,7 @@ def integration_readiness(snapshot, pull, receipt=None) -> None:
         or receipt.get("main_sha") != snapshot["main_sha"]
     ):
         # Raw API greens and caller-supplied booleans cannot attest the tested source.
-        raise SnapshotBlocked("independent tested-source receipt adapter is unavailable")
+        raise SnapshotBlocked("required checks lack an independent tested-source receipt adapter")
 
 
 def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, clock=None):
@@ -501,6 +518,7 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
     if {row["number"]: pull_identity(row) for row in current} != expected:
         raise SnapshotBlocked("open PR inventory changed; recollect before acting")
     pulls = {row["number"]: row for row in snapshot["pulls"]}
+
     def verify_one(number):
         row = pulls[number]
         live_pull = read(f"pulls/{number}")
@@ -522,6 +540,7 @@ def assert_live_snapshot(snapshot, read, read_threads, *, numbers=(), now=None, 
             raise SnapshotBlocked(f"PR #{number} review evidence changed")
         if pull_identity(read(f"pulls/{number}")) != row["_identity"]:
             raise SnapshotBlocked(f"PR #{number} changed during CI or review validation")
+
     # Bound concurrent readback; all identity, CI and review vetoes remain intact.
     selected = tuple(numbers)
     if selected:
