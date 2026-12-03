@@ -79,14 +79,18 @@ def _execution_database(tmp_path, monkeypatch, dialect: str):
         env = _client(tmp_path, monkeypatch, engine=engine)
         yield env
     finally:
-        if env is not None:
-            env["engine"].dispose()
-        elif engine is not None:
-            engine.dispose()
-        if admin is not None:
-            with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+        try:
+            if env is not None:
+                env["engine"].dispose()
+            elif engine is not None:
+                engine.dispose()
+        finally:
+            if admin is not None:
+                try:
+                    with admin.begin() as db:
+                        db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                finally:
+                    admin.dispose()
 
 
 def _queue_for_execution(env, created: dict):

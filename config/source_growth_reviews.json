@@ -640,9 +640,9 @@
     "FHD/app/infrastructure/xiaox/binding.py": {
       "base_file": "FHD/app/infrastructure/xiaox/binding.py",
       "base_blob": "a43e89b70659a4734079204f9b9962d98919bca5",
-      "head_blob": "55cf6be6e928d9e8e875a3a1b4bbcd13be2ff673",
+      "head_blob": "9d810a1b791b5a561b5245725fa2ebe4d72217a3",
       "before_lines": 857,
-      "after_lines": 871,
+      "after_lines": 863,
       "reason": "原可信创建冻结总预算；时间观察先校验原控制身份、再结算并完整检查预算，避免 inactive 查询写回以及未知占额阻止合法原事实结算。本次仅恢复祖先取消/暂停的原始错误优先级，并把缺失父任务统一为 owner_changed。",
       "boundary": "沿原XiaoxBindingStore、原SQL仓储与现有generation/goal/control门禁；不引入新身份源或token范围，不提高40KB结构阈值。",
       "validation": "保留原 inactive 完整快照断言；新增祖先 cancel/pause 回调撤销与缺失父任务的回归断言；Ruff、ruff format 与本地 xiaox binding/recovery 120 项通过。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。",
@@ -1372,9 +1372,9 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "a6b0fd574c0b46fede1f13b57f25a2a9c5443e19",
+      "head_blob": "d6d49e8e5939b5c73e96cc0e2acfd010af391a7d",
       "before_lines": 741,
-      "after_lines": 1008,
+      "after_lines": 992,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",

@@ -1,5 +1,5 @@
 {
-  "lines": 2987462,
+  "lines": 2983851,
   "updated": "2026-12-03",
-  "note": "合入main与远端分支并修复3809阻塞测试"
+  "note": "恢复错误抬升的2987462；删除重复changelog，压缩binding/receipts注释并格式化后实测下调"
 }

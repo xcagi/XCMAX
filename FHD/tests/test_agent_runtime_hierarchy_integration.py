@@ -125,9 +125,7 @@ def test_three_level_refinement_executes_original_sql_children_once(
             state.token, "capability_describe", {"tool_id": "customers", "action": "create"}
         )["capability"]
         identity = {key: capability[key] for key in ("tool_id", "action", "schema_digest")}
-        assessed = state.assess(
-            fixture_task_complexity(source=task, tools=["customers.create"])
-        )
+        assessed = state.assess(fixture_task_complexity(source=task, tools=["customers.create"]))
         assert assessed["success"] is True, assessed
         state.bridge.invoke(
             state.token,
@@ -290,10 +288,7 @@ def test_three_level_refinement_executes_original_sql_children_once(
     )
     with monkeypatch.context() as isolated:
         isolated.setattr(state.bridge.store.repository, "list_recent", lambda **_: [stale_review])
-        assert (
-            _hierarchy_strategy_history(state.bridge, querying)[0][0]["outcome"]
-            == "unverified"
-        )
+        assert _hierarchy_strategy_history(state.bridge, querying)[0][0]["outcome"] == "unverified"
     # A consumer holding an old success projection must recheck the current tree.
     from app.application.enterprise_cognition.outcomes import _xiaox_execution_evidence
     from app.domain.enterprise_cognition.outcome_evidence import OutcomeEvidenceError

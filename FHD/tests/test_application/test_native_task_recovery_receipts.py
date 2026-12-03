@@ -455,11 +455,15 @@ def receipt_fence_repositories(request, tmp_path):
     try:
         yield repository, SQLAlchemyAgentRunRepository(session_factory=factory, auto_create=False)
     finally:
-        engine.dispose()
-        if admin is not None:
-            with admin.begin() as db:
-                db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            admin.dispose()
+        try:
+            engine.dispose()
+        finally:
+            if admin is not None:
+                try:
+                    with admin.begin() as db:
+                        db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                finally:
+                    admin.dispose()
 
 
 @pytest.mark.parametrize("terminal", ["completed", "blocked"])
@@ -560,10 +564,14 @@ def test_postgres_batch_scope_filters_history_and_keeps_legacy_payloads(
     try:
         _assert_batch_scope_lookup(monkeypatch, engine, entrypoint, present)
     finally:
-        engine.dispose()
-        with admin.begin() as db:
-            db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin.dispose()
+        try:
+            engine.dispose()
+        finally:
+            try:
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            finally:
+                admin.dispose()
 
 
 @pytest.mark.skipif(
@@ -631,10 +639,14 @@ def test_postgres_native_saver_concurrent_setup_and_reopen_preserves_host_schema
             )
             assert {"checkpoints", "checkpoint_writes", "checkpoint_blobs"} <= tables
     finally:
-        engine.dispose()
-        with admin.begin() as db:
-            db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-        admin.dispose()
+        try:
+            engine.dispose()
+        finally:
+            try:
+                with admin.begin() as db:
+                    db.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            finally:
+                admin.dispose()
 
 
 @pytest.mark.parametrize("competing_action", ["cancel", "claim"])

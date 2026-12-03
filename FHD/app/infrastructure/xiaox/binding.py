@@ -97,8 +97,7 @@ class XiaoxBindingError(ValueError):
 def _tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
     if name != "execute_action":
         return result
-    # Compare business facts, not fresh child/call IDs or accounting timestamps.
-    # Preserve the entire tool output: changing business data is real progress.
+    # Compare business facts in the full tool output, not fresh IDs or timestamps.
     return {
         **{
             key: result.get(key)
@@ -172,8 +171,7 @@ class XiaoxBindingStore:
 
     @staticmethod
     def _reject_legacy_binding(run: AgentRun) -> None:
-        # Do not initialize a second ledger over a pre-upgrade binding,
-        # including cleanup/error paths, before reconciling its effects.
+        # Do not open a second ledger over a pre-upgrade binding before reconciling it.
         if has_legacy_runtime_binding(run):
             raise XiaoxBindingError(
                 "runtime_migration_required", "原运行绑定尚待迁移，禁止重建运行状态"
@@ -223,11 +221,9 @@ class XiaoxBindingStore:
                     from app.application.aiopen.service import api_key_execution_publication_scope
                     from app.db.models.agent import AgentRunRecord
 
-                    # Current control commands share this original run fence.
-                    # The callback only inspects authority and mutates metadata;
-                    # it never performs model/tool I/O or commits this session.
-                    # Credential revocation already owns the registry lock. Hold
-                    # that scope before acquiring SQL locks and through commit.
+                    # Control commands share this run fence. The callback only
+                    # inspects authority and mutates metadata; hold the registry
+                    # lock through SQL commit, and never perform I/O here.
                     with (
                         api_key_execution_publication_scope(
                             previous.metadata.get("runtime_context") or {}
@@ -429,8 +425,7 @@ class XiaoxBindingStore:
         if root_parent and self.repository.get(root_parent) is None:
             # 历史未冻结合同的读取可降级放行，但新绑定的父任务必须仍存在。
             raise XiaoxBindingError("owner_changed", "原父任务不存在")
-        # Original ancestor controls decide first, so callers keep observing the
-        # precise cancelled/paused reason before any subtask-contract verdict.
+        # Ancestor cancel/pause reasons are observed before any subtask-contract verdict.
         original = run
         seen = set()
         for _ in range(16):
@@ -619,8 +614,7 @@ class XiaoxBindingStore:
                 metadata["tool_observation_seen"] = []
                 stalled = 0
             if polling:
-                # New asynchronous work or a changed original receipt is progress;
-                # repeated polling of the same receipt neither clears nor grows a loop.
+                # New async work or a changed receipt is progress; identical polls are not.
                 call = (metadata.get("calls") or {}).get(arguments.get("call_id")) or {}
                 key = str(call.get("child_task_id") or result.get("task_id") or "")
                 observations = metadata.setdefault("tool_receipt_observations", {})
@@ -823,9 +817,7 @@ class XiaoxBindingStore:
             from app.infrastructure.xiaox.receipts import sync_child_artifacts
 
             observed = (binding.metadata.get("calls") or {}).get(call_id) or {}
-            sync_child_artifacts(
-                self, run_id, observed.get("child_run_id") or child_run_id
-            )
+            sync_child_artifacts(self, run_id, observed.get("child_run_id") or child_run_id)
         return binding
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:

@@ -45,8 +45,7 @@ from app.infrastructure.xiaox.binding import (
 def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
     """Display child receipts while retaining their original verification owner."""
     known = {call.call_id for call in run.tool_calls}
-    # Historical display records remain immutable; only exact child provenance
-    # can identify a pre-rename projection of the same persisted receipt.
+    # Historical display records stay immutable; only exact child provenance maps a rename.
     legacy = {
         (call.call_id, call.metadata.get("child_run_id"), call.metadata.get("child_call_id"))
         for call in run.tool_calls
@@ -76,9 +75,7 @@ def project_child_calls(run: AgentRun, rows: list[dict[str, Any]]) -> None:
                 "source": "xiaox_child_receipt",
                 "child_run_id": child_id,
                 "child_call_id": raw["call_id"],
-                # The redacted display payload is not the original child's
-                # output. Its hash/contract must never become a parent-step
-                # verification record. Completion re-reads the original child.
+                # Redacted display payload is not the child's output or verification record.
                 "child_verification": {
                     "contract_sha256": (child_metadata.get("verification_contract") or {}).get(
                         "contract_sha256"
@@ -120,11 +117,9 @@ def resume_error(
                 )
                 and read_call_receipt(store, binding, original) == row["receipt"]
             ):
-                # The original rejection proves no write happened. Continuing
-                # the parent can plan remaining work without replaying this child.
+                # Original rejection proves no write; continue without replaying this child.
                 continue
-            # We never retry a child here; nevertheless enforce the existing
-            # continuation guard before allowing a model to propose more work.
+            # Never retry a child here; still enforce the continuation guard first.
             if error := run_lifecycle.safe_continuation_error(child):
                 return error
     return ""
@@ -218,8 +213,7 @@ def _failed_execution_receipt(child: Any, step: Any, record: Any) -> dict[str, A
     if (
         record is None
         or child.status != "failed"
-        # Additional attempts are not this bridge's single frozen action receipt;
-        # the latest rejection must not hide earlier effects or unbound history.
+        # Later attempts are not this frozen receipt; a new rejection cannot hide earlier effects.
         or len(child.tool_calls) != 1
         or bool(child.artifacts)
         or step.status != "failed"
@@ -354,8 +348,7 @@ def failed_execution_receipt(child: AgentRun) -> dict[str, Any] | None:
         execution_result_proven_not_executed(record.output) for record in calls.values()
     ) or any(state not in {"read", "not_executed"} for state in settled.values()):
         return None
-    # A real reader may publish checked files. Unbound artifacts and outputs of
-    # actual business writes cannot turn into a claim that nothing was written.
+    # A reader may publish checked files; unbound artifacts cannot claim that nothing was written.
     from app.application.agent_orchestrator.result_verification import _accepted_report_valid
 
     for artifact in child.artifacts:
@@ -408,8 +401,7 @@ def read_call_receipt(
             tenant_id=tenant_id_of_run(binding.run),
         )
         if task is not None:
-            # A lost binding ACK may adopt only the sole original admission.
-            # A later active attempt cannot supply this call's original proof.
+            # A lost ACK may adopt only the original admission, not a later attempt's proof.
             if task.attempt != 1 or task.run_count != 1:
                 return _unknown(call)
             child = store.repository.get(task.active_run_id)
@@ -467,9 +459,7 @@ def read_call_receipt(
         for record in child.tool_calls
         if _pending_step(child, steps.get(record.step_id), record)
     }
-    # The executor commits its raw receipt before independent QC. The original
-    # active child still owns that verification; an actual unknown outcome below
-    # remains blocking, and abandoned workers are settled by lease/restart recovery.
+    # The executor commits the raw receipt before QC; the active child still owns verification.
     unverified_effect = child.status not in ACTIVE_STATES and any(
         (record.metadata.get("verification_contract") or {}).get("read_only") is not True
         and record.call_id not in pending_calls
@@ -564,9 +554,7 @@ def read_call_receipt(
             "result_read_permission_unavailable",
             "verification_credential_denied",
         }:
-            # Losing permission to observe cannot relabel the original effect.
-            # Fail this fresh consumption before receipt_snapshot can record it;
-            # historical audit readers retain the original SQL call row.
+            # Losing observe permission cannot relabel the original effect; fail before snapshot.
             raise XiaoxBindingError(
                 str(readback_failure["code"]),
                 "当前授权不足，无法重新核验；原业务执行回执保持不变",
@@ -961,10 +949,7 @@ def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
     )
     if call is None or not receipt_verified(call):
         return
-    proven = {
-        (item["artifact_id"], item["uri"])
-        for item in verified_receipt_artifacts([call])
-    }
+    proven = {(item["artifact_id"], item["uri"]) for item in verified_receipt_artifacts([call])}
     if not proven:
         return
     known = {(artifact.artifact_id, artifact.uri) for artifact in parent.artifacts}
@@ -994,8 +979,7 @@ def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
 def tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:
     if name != "execute_action":
         return result
-    # Compare business facts, not fresh child/call IDs or accounting timestamps.
-    # Preserve the entire tool output: changing business data is real progress.
+    # Compare business facts in the full tool output, not fresh IDs or timestamps.
     return {
         **{
             key: result.get(key)
