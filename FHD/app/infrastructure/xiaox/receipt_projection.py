@@ -579,7 +579,42 @@ def _validate_settled_child_receipts(
     from app.db.models.agent import AgentRunRecord
     from app.infrastructure.xiaox.receipts import failed_execution_receipt, read_call_receipt
 
+    scope = previous.user_id, tenant_id_of_run(previous), mod_id_of_run(previous)
     children = {}
+
+    def locked_child(run_id, parent_id, version, call=None):
+        record = db.get(AgentRunRecord, run_id)
+        observed = SQLAlchemyAgentRunRepository._record_to_run(record) if record else None
+        if (
+            observed is None
+            or observed.updated_at != version
+            or (observed.user_id, tenant_id_of_run(observed), mod_id_of_run(observed)) != scope
+            or (observed.metadata.get("runtime_context") or {}).get("parent_run_id") != parent_id
+            or requires_retry_reconciliation(observed)
+        ):
+            reject()
+        no_effect = failed_execution_receipt(observed) if call is not None else None
+        proven = no_effect is not None and call["receipt"].get("execution") == no_effect
+        execution = _closed_execution(
+            db, observed, AGENT_TERMINAL_STATES | {"blocked"}, reject, no_effect=proven
+        )
+        record = (
+            db.query(AgentRunRecord)
+            .filter_by(run_id=run_id)
+            .populate_existing()
+            .with_for_update(skip_locked=True)
+            .one_or_none()
+        )
+        child = SQLAlchemyAgentRunRepository._record_to_run(record) if record is not None else None
+        if child is None or child.to_dict() != observed.to_dict():
+            reject()
+        if call is not None and child.status in {"failed", "blocked"}:
+            if not (proven and receipt_state(call) == "failed") and safe_continuation_error(child):
+                reject()
+            if proven:
+                _settle_original_no_effects(db, child, execution, reject)
+        return child
+
     for call in calls.values():
         if (
             not isinstance(call, dict)
@@ -587,65 +622,31 @@ def _validate_settled_child_receipts(
             or call.get("reservation_units") != 0
             or receipt_state(call)
             not in {"completed", "failed", "cancelled", "rejected", "blocked"}
-            or not call.get("child_run_id")
+            or not (child_id := call.get("child_run_id"))
         ):
             reject()
-        child_id = call["child_run_id"]
-        # Read identity first, then lock child queue before its run, matching
-        # the existing child worker's lock order.
-        record = db.get(AgentRunRecord, child_id)
-        observed = SQLAlchemyAgentRunRepository._record_to_run(record) if record else None
-        if observed is None:
-            reject()
-        no_effect = failed_execution_receipt(observed)
-        proven_no_effect = (
-            no_effect is not None and call.get("receipt", {}).get("execution") == no_effect
+        children[child_id] = locked_child(
+            child_id, previous.run_id, (call.get("receipt") or {}).get("child_updated_at"), call
         )
-        execution = _closed_execution(
-            db,
-            observed,
-            AGENT_TERMINAL_STATES | {"blocked"},
-            reject,
-            no_effect=proven_no_effect,
-        )
-        record = (
-            db.query(AgentRunRecord)
-            .filter_by(run_id=child_id)
-            .populate_existing()
-            .with_for_update(skip_locked=True)
-            .one_or_none()
-        )
-        child = SQLAlchemyAgentRunRepository._record_to_run(record) if record is not None else None
-        if (
-            child is None
-            or child.to_dict() != observed.to_dict()
-            or child.user_id != previous.user_id
-            or tenant_id_of_run(child) != tenant_id_of_run(previous)
-            or mod_id_of_run(child) != mod_id_of_run(previous)
-            or (child.metadata.get("runtime_context") or {}).get("parent_run_id") != previous.run_id
-            or (call.get("receipt") or {}).get("child_updated_at") != child.updated_at
-            or requires_retry_reconciliation(child)
-        ):
-            reject()
-        if child.status in {"failed", "blocked"}:
-            no_effect = failed_execution_receipt(child)
-            if not (
-                no_effect is not None
-                and receipt_state(call) == "failed"
-                and call["receipt"].get("execution") == no_effect
-            ) and safe_continuation_error(child):
-                reject()
-            if proven_no_effect:
-                _settle_original_no_effects(db, child, execution, reject)
-        children[child_id] = child
-    # The receipt reader sees only the child snapshots locked in this transaction.
-    reader: Any = SimpleNamespace(
-        repository=SimpleNamespace(get=children.get),
-        _validate_goal=XiaoxBindingStore._validate_goal,
-    )
+
+    # Re-derive each receipt from the entire original read set under queue/run locks.
     binding = XiaoxBinding(previous)
-    if any(read_call_receipt(reader, binding, call) != call["receipt"] for call in calls.values()):
-        reject()
+    for call in calls.values():
+        receipt = call["receipt"]
+        sources = {
+            row["run_id"]: row for row in (receipt.get("result_manifest") or {}).get("sources", [])
+        }
+        for run_id in sorted(sources.keys() - children.keys()):
+            source = sources[run_id]
+            if run_id == previous.run_id:
+                reject()
+            children[run_id] = locked_child(run_id, source["parent_run_id"], source["version"])
+        reader: Any = SimpleNamespace(
+            repository=SimpleNamespace(get=children.get),
+            _validate_goal=XiaoxBindingStore._validate_goal,
+        )
+        if read_call_receipt(reader, binding, call) != receipt:
+            reject()
 
 
 def validate_failed_retry_update(db: Any, run: AgentRun, previous: AgentRun) -> None:

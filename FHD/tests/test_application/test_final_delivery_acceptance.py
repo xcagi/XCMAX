@@ -433,6 +433,23 @@ def nested_delivery(receipt_task, request, monkeypatch, tmp_path):
             tool_calls=[call],
             metadata={"runtime_context": context},
         )
+        if index == 1 and getattr(request, "param", "") == "confirmation":
+            from app.application.agent_orchestrator.clarification import apply_plan_confirmation
+            from app.application.agent_orchestrator.task_context import task_context_of
+
+            parent_task = task_context_of(parent)
+            context.update(
+                parent_task_id=parent_task["task_id"], root_run_id=parent_task["root_run_id"]
+            )
+            child.metadata["runtime_context"] = context
+            question = AgentStep(
+                node_id="host-confirm", tool_id="clarify", action="ask", status="waiting_user"
+            )
+            child.steps.insert(0, question)
+            child.status = "waiting_user"
+            apply_plan_confirmation(child, step_id=question.step_id, confirmed=True)
+            child.status = "completed"
+
         bound_context = {
             **context,
             **task_execution_context(child, step),
@@ -581,3 +598,24 @@ def test_final_delivery_includes_only_proven_deep_files_and_rechecks_bytes_and_o
     assert bool(state.repository.get(state.parent_id).metadata.get("delivery_acceptances")) is (
         fault == "none"
     )
+
+
+@pytest.mark.parametrize("nested_delivery", ["confirmation"], indirect=True)
+def test_delivery_accepts_a_confirmed_original_control_step(nested_delivery):
+    state = nested_delivery
+    leaf = state.repository.get(state.descendant_ids[-1])
+    assert leaf.steps[0].output["answer_confirmed"] is True
+    assert all(call.step_id != leaf.steps[0].step_id for call in leaf.tool_calls)
+    url = f"/api/agent/tasks/{state.delivery_task_id}/delivery"
+    observed = state.client.get(url)
+    assert observed.status_code == 200, observed.text
+    decided = state.client.post(
+        url,
+        json={
+            "decision": "accept",
+            "request_id": "confirmed-nested-acceptance",
+            "manifest_sha256": observed.json()["data"]["manifest"]["manifest_sha256"],
+        },
+    )
+    assert decided.status_code == 200, decided.text
+    assert state.effect_count() == 2

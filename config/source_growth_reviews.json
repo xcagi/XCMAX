@@ -1360,13 +1360,13 @@
     "FHD/app/infrastructure/xiaox/receipt_projection.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipt_projection.py",
       "base_blob": "684957579300f90f52d9cddd77ac1b13ba669a40",
-      "head_blob": "10a4a5dd2ac82dc722e37ee0d5383d6a4fceae52",
+      "head_blob": "f2a34b4ccdee4c27e3aeb6d2e1db53ce7b8c9fdc",
       "before_lines": 780,
-      "after_lines": 940,
-      "reason": "Converge runtime/SQL/receipts in #3809",
+      "after_lines": 941,
+      "reason": "原续跑事务从已有的递归成果回执绑定孙任务的运行版本，把整个原读集锁定后重新生成回执。",
       "follow_up": "Split or extract helpers after #3809 lands",
-      "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "boundary": "复用原队列先于 run row 的加锁顺序、租户范围、不可重放控制与原回执摘要比较。",
+      "validation": "原签收套件 23 项与续跑兼容测试 63 项通过。官方同提交 CI 和独立架构评审待复核。",
       "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/infrastructure/xiaox/receipts.py": {
@@ -1431,13 +1431,13 @@
     },
     "FHD/app/application/ai_chat/queued_chat_delivery.py": {
       "base_blob": "8f88c6d3736edcea108bee9734c07e105becfa98",
-      "head_blob": "fcef93a3d36c685abaf418f6e14335b552d3f32c",
+      "head_blob": "5fc1005e1cd4f6f99f8cc043e39749e03af472e6",
       "before_lines": 150,
-      "after_lines": 912,
-      "reason": "Runtime convergence integration (#3809 + #3815/#3819/#3820/#3840/#3808/#3832/#3849) merged onto origin/main.",
+      "after_lines": 894,
+      "reason": "原签收复用已有核验入口读取当前有效步骤、原主机确认和最终成果，保留签收事务对每个成果来源的锁。",
       "base_file": "FHD/app/application/ai_chat/queued_chat_delivery.py",
-      "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
-      "validation": "Ruff check/format, push_preflight, and #3809 CI suite.",
+      "boundary": "签收只读原运行账本和业务事实，使用同一套核验规则，原任务和成果的版本比较保留。",
+      "validation": "原签收套件 23 项与续跑兼容测试 63 项通过。官方同提交 CI 和独立架构评审待复核。",
       "follow_up": "Split oversized modules into cohesive domain/application files after #3809 convergence.",
       "review_owner": "@42433422"
     },
@@ -1564,12 +1564,12 @@
     "FHD/app/application/agent_orchestrator/run_audit_scope.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_audit_scope.py",
       "base_blob": "fcf493f22e389d58ba93070ad9c9e63e2006a6e4",
-      "head_blob": "953f8ff72f29bf95a8cc76f22c58b057011ff967",
+      "head_blob": "170aa56826d13bd92114890c52c59ff40d012094",
       "before_lines": 192,
-      "after_lines": 813,
-      "reason": "递归读取原子任务的调用与产物回执，保存各分支版本、证据摘要及缺失或冲突位置。",
-      "boundary": "原运行审计范围已有归属与回执读入口，新增计算复用原 SQL 快照，签收仍由原交付入口处理。",
-      "validation": "子任务缺失、共享产物冲突两条原场景及顺序负控共 4 项通过。正式后端及签收回归待核对。",
+      "after_lines": 824,
+      "reason": "递归原审计把有原始确认事件的控制步骤按控制证据计入，独立业务核验仍要求活动图内有事实回执。",
+      "boundary": "来源材料保持全部步骤和调用摘要，事实核验区分原活动图和已有补偿；沿用原任务图与持久运行行。",
+      "validation": "原签收套件 23 项与续跑兼容测试 63 项通过。官方同提交 CI 和独立架构评审待复核。",
       "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     }

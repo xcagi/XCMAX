@@ -601,15 +601,22 @@ def collect_result_manifest(root: Any, read_run: Callable[[str], Any]) -> dict[s
 def _result_source(run: Any) -> dict[str, Any]:
     """Bind every result version to original step/call/report/byte identities."""
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
+    from app.application.agent_orchestrator.clarification import control_verification_report
     from app.application.agent_orchestrator.result_verification import (
         latest_step_call,
         summarize_verification,
         verified_effect_receipt,
         verified_step_output,
     )
+    from app.application.agent_orchestrator.run_models import active_plan_steps
     from app.application.agent_orchestrator.tool_permission import redact
 
-    steps = [step for step in run.steps if step.status != "skipped"]
+    steps = [
+        step
+        for step in active_plan_steps(run, include_compensations=True)
+        if step.status != "skipped"
+    ]
+    execution_steps = [step for step in steps if not control_verification_report(run, step)]
     summary = summarize_verification(run)
     settled = (
         bool(steps)
@@ -621,10 +628,14 @@ def _result_source(run: Any) -> dict[str, Any]:
             and (call.node_id, call.tool_id, call.action, call.params, call.output)
             == (step.node_id, step.tool_id, step.action, step.params, step.output)
             and verified_step_output(run, step).get("success") is True
-            for step in steps
+            for step in execution_steps
         )
     )
-    independent = settled and all(verified_effect_receipt(run, step) for step in steps)
+    independent = (
+        settled
+        and bool(execution_steps)
+        and all(verified_effect_receipt(run, step) for step in execution_steps)
+    )
     native = run.metadata.get("runtime_type") == "xiaox"
     native_calls = (run.metadata.get("xiaox_runtime") or {}).get("calls", {}) if native else {}
     if native:

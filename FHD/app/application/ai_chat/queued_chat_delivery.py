@@ -27,8 +27,7 @@ def _mapping(value: Any) -> dict[str, Any]:
 def _delivery_manifest(repository: AgentRunRepository, run: AgentRun) -> tuple[dict, dict]:
     """Bind final acceptance to the original goal and current scoped SQL receipts."""
     from app.application.agent_orchestrator.artifact_files import verified_delivery_artifacts
-    from app.application.agent_orchestrator.result_verification import verify_step_result
-    from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.run_audit_scope import _independently_verified_child
     from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.application.agent_runtime.goal_verification_task import verify_artifact_bytes
     from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -97,27 +96,10 @@ def _delivery_manifest(repository: AgentRunRepository, run: AgentRun) -> tuple[d
         if len(snapshots) >= 10001:
             raise XiaoxBindingError("delivery_not_ready", "交付证据规模超出当前验收限制")
         snapshots[child_id] = copy.deepcopy(child)
-        for step in child.steps:
-            if step.status == "skipped":
-                continue
-            call = next(
-                (item for item in reversed(child.tool_calls) if item.step_id == step.step_id), None
-            )
-            if call is None:
-                raise XiaoxBindingError("delivery_changed", "原成果缺少实际调用回执")
-            context = {
-                **_mapping(child.metadata.get("runtime_context")),
-                **task_execution_context(child, step),
-                "run_id": child.run_id,
-                "step_id": step.step_id,
-                "node_id": step.node_id,
-                "call_id": call.call_id,
-            }
-            if (
-                verify_step_result(run=child, step=step, call=call, context=context).get("accepted")
-                is not True
-            ):
-                raise XiaoxBindingError("delivery_changed", "原成果独立事实核验未通过")
+        if child.steps and not _independently_verified_child(
+            child, repository.get, contracted=False, require_business_completion=False
+        ):
+            raise XiaoxBindingError("delivery_changed", "原成果独立事实核验未通过")
         pending.extend(
             (str(value.get("child_run_id") or ""), child_id)
             for value in _mapping(
