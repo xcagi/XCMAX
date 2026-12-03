@@ -184,12 +184,12 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "372dc8feaa6b91656477b68b3f54b5de925bf928",
+      "head_blob": "0bc91b5161ffc69e8a6146613ee46f3227b393a0",
       "before_lines": 1577,
-      "after_lines": 2063,
+      "after_lines": 2062,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
-      "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留，当前精确组合源码待正式范围CI与Smoke。",
+      "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
@@ -1240,13 +1240,13 @@
     "FHD/app/infrastructure/xiaox/queued_runtime.py": {
       "base_file": "FHD/app/infrastructure/xiaox/queued_runtime.py",
       "base_blob": "93fb50585254657bea5961b9dbd5eb538027a101",
-      "head_blob": "f8827689efd3eade996cfcc32f52d3b41335ca91",
+      "head_blob": "f20c9ca476efc0f681d84bff1ac0fd929ff0e1b9",
       "before_lines": 801,
-      "after_lines": 813,
+      "after_lines": 810,
       "review_owner": "@42433422",
       "reason": "原独立目标核验崩溃恢复通过同一活动区间折叠保存真实已运行时间，并在原队列恢复事务前验证计时读集。",
       "boundary": "只接原recover_abandoned_goal_verification事务，复用原队列租约、检查点和goal_verifier；无新恢复引擎或核验循环。",
-      "validation": "生产AST/Ruff通过；原核验恢复、原始活动时间和等待时长回归保留，当前精确源码的正式范围CI仍待执行。",
+      "validation": "生产AST/Ruff通过；修订后活动图官方输出 Schema 核验与原核验恢复回归保留；完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 仍待执行，本记录只是审查请求。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。"
     },
     "FHD/app/application/agent_orchestrator/budget.py": {
@@ -1372,13 +1372,13 @@
     "FHD/app/infrastructure/xiaox/receipts.py": {
       "base_file": "FHD/app/infrastructure/xiaox/receipts.py",
       "base_blob": "04774ab3919c827ab650867b26074246cbc5691f",
-      "head_blob": "d6d49e8e5939b5c73e96cc0e2acfd010af391a7d",
+      "head_blob": "019c2eb44eb9f57012deb5bc87659ec94dfca9ef",
       "before_lines": 741,
-      "after_lines": 992,
+      "after_lines": 995,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates; local recheck of the prior shard-8 failure set is 82 passed / 1 skipped. This record is a review request, not architecture approval.",
       "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/infrastructure/xiaox/transport.py": {
@@ -1499,6 +1499,18 @@
       "boundary": "Runtime convergence integration (#3809 + absorbed PRs); no unreviewed new runtime path.",
       "validation": "Ruff check/format, push_preflight, and #3809 CI suite.",
       "follow_up": "Split oversized modules into cohesive domain/application files after #3809 convergence.",
+      "review_owner": "@42433422"
+    },
+    "FHD/app/domain/task_lifecycle/results.py": {
+      "base_file": "FHD/app/domain/task_lifecycle/results.py",
+      "base_blob": "5cfabec4719d3362627644a63a2da6a0d55e058c",
+      "head_blob": "aed5818a6b80ef004116b905508f83bf25421fb0",
+      "before_lines": 428,
+      "after_lines": 817,
+      "reason": "为官方 owned-screen 可见 DOM 独立回读增加纯回执资格谓词，使屏幕操作回执可在不宣称业务效果已核验的前提下完成。",
+      "boundary": "只判定已冻结的 visible_dom_assertions 证据形状；不替代 business_effect_verified，也不能把只读结果当成写入目标完成。",
+      "validation": "生产AST/Ruff通过；屏幕动作与修订回执相关测试及完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。",
+      "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     }
   }

@@ -92,9 +92,7 @@ def _assert_shared_delete_message_wrong_user_0(
         svc.delete_message(user_id=1, group_id="g1", message_id="msg1")
 
 
-# ---------------------------------------------------------------------------
 # helpers（与第一批保持一致）
-# ---------------------------------------------------------------------------
 
 
 def make_completion(seen: list[dict] | None = None, content: str = "收到"):
@@ -146,9 +144,7 @@ def _make_super_members() -> list[dict]:
     ]
 
 
-# ---------------------------------------------------------------------------
 # _dispatch_difficulty
-# ---------------------------------------------------------------------------
 
 
 class TestDispatchDifficultyEdge:
@@ -218,9 +214,7 @@ class TestDispatchDifficultyEdge:
         assert AiGroupChatService._dispatch_difficulty("全链路小问题") == "large"
 
 
-# ---------------------------------------------------------------------------
 # _preferred_single_dispatch_target
-# ---------------------------------------------------------------------------
 
 
 class TestPreferredSingleDispatchTargetEdge:
@@ -320,9 +314,7 @@ class TestPreferredSingleDispatchTargetEdge:
         assert result["employee_id"] == "codex-super-employee"
 
 
-# ---------------------------------------------------------------------------
 # _build_dispatch_assignments
-# ---------------------------------------------------------------------------
 
 
 class TestBuildDispatchAssignmentsEdge:
@@ -383,9 +375,7 @@ class TestBuildDispatchAssignmentsEdge:
             assert r["assignment_focus"] == "主负责人"
 
 
-# ---------------------------------------------------------------------------
 # _super_employee_focus
-# ---------------------------------------------------------------------------
 
 
 class TestSuperEmployeeFocusEdge:
@@ -424,9 +414,7 @@ class TestSuperEmployeeFocusEdge:
         assert "职责" in result
 
 
-# ---------------------------------------------------------------------------
 # _format_assigned_task
-# ---------------------------------------------------------------------------
 
 
 class TestFormatAssignedTaskEdge:
