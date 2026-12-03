@@ -1337,6 +1337,71 @@
       "backend": [
         "FHD/tests/test_docker/test_maintenance_runtime_contents.py"
       ]
+    },
+    {
+      "name": "autonomy-audit-log",
+      "reason": "Append-only autonomy audit persistence is covered by the existing domain audit log tests; retain that original consumer when the module changes.",
+      "paths": [
+        "FHD/app/domain/autonomy/audit_log.py"
+      ],
+      "backend": [
+        "FHD/tests/domain/test_audit_log.py"
+      ]
+    },
+    {
+      "name": "user-memory-vector-store",
+      "reason": "The user memory vector store is exercised by the existing vector store and revision tests; keep this mapping independent of the candidate and projection group.",
+      "paths": [
+        "FHD/app/infrastructure/persistence/user_memory_vector_store.py"
+      ],
+      "backend": [
+        "FHD/tests/test_infrastructure/test_user_memory_vector_revisions.py",
+        "FHD/tests/test_infrastructure/test_user_memory_vector_store.py"
+      ]
+    },
+    {
+      "name": "backend-ci-isolation-shared-fixture",
+      "reason": "The shared SQL isolation, checkpoint, throttling and dialogue fixtures are exercised by their direct existing consumers; retain those original assertions when the fixture changes, without widening to every trusted_actor importer.",
+      "paths": [
+        "FHD/tests/fixtures/backend_ci_isolation.py"
+      ],
+      "backend": [
+        "FHD/tests/odoo_absorption/test_odoo_source_boundary.py",
+        "FHD/tests/test_application/test_conversation_history_tool.py",
+        "FHD/tests/test_application/test_conversation_lifecycle.py",
+        "FHD/tests/test_application/test_conversation_turn_receipts.py",
+        "FHD/tests/test_application/test_dialogue_memory.py",
+        "FHD/tests/test_application/test_image_generate_tool.py",
+        "FHD/tests/test_application/test_long_dialogue_reliability.py",
+        "FHD/tests/test_application/test_multiturn_disambiguation.py",
+        "FHD/tests/test_application/test_semantic_multiturn_deterministic.py",
+        "FHD/tests/test_application/test_workspace_resume_persistence.py",
+        "FHD/tests/test_application/test_xiaox_chat_delivery.py",
+        "FHD/tests/test_ci/test_throttled_fetch.py",
+        "FHD/tests/test_mod_database_isolation.py",
+        "FHD/tests/test_phase1_p0_routes.py",
+        "FHD/tests/test_phase2_p1_biz_backend.py",
+        "FHD/tests/test_phase6_p19_backend.py",
+        "FHD/tests/test_phase6_p1_backend.py",
+        "FHD/tests/test_phase6_p25_backend.py"
+      ]
+    },
+    {
+      "name": "application-dialogue-lifecycle-shared-fixture",
+      "reason": "The application conftest only re-exports the shared dialogue SQL lifecycle fixture; wire it to the existing conversation and dialogue tests that request that fixture.",
+      "paths": [
+        "FHD/tests/test_application/conftest.py"
+      ],
+      "backend": [
+        "FHD/tests/test_application/test_conversation_history_tool.py",
+        "FHD/tests/test_application/test_conversation_lifecycle.py",
+        "FHD/tests/test_application/test_conversation_turn_receipts.py",
+        "FHD/tests/test_application/test_dialogue_memory.py",
+        "FHD/tests/test_application/test_image_generate_tool.py",
+        "FHD/tests/test_application/test_long_dialogue_reliability.py",
+        "FHD/tests/test_application/test_multiturn_disambiguation.py",
+        "FHD/tests/test_application/test_semantic_multiturn_deterministic.py"
+      ]
     }
   ],
   "mandatory_controls": {
