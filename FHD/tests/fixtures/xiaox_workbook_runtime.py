@@ -120,6 +120,15 @@ def workbook_runtime(trusted_actor, monkeypatch, tmp_path, request):
     goal_runtime = original_goal_runtime_config(tmp_path / "goal-runtime")
     goal_runtime.runtime_config.update(inventory_route().runtime_identity())
     grant = store.create(parent.run_id, runtime_config=goal_runtime.runtime_config)
+    from app.domain.task_lifecycle.replanning import pin_planning_instructions
+
+    store.update(
+        parent.run_id,
+        lambda run, _metadata: pin_planning_instructions(
+            run, "Review this original task using its current host receipts.",
+            source_sha=None, strategy_sha256=None,
+        ),
+    )
     store.update(
         parent.run_id,
         lambda _parent, metadata: metadata.update(

@@ -630,12 +630,6 @@ def read_call_receipt(
         and all(_step_preview_verified(step, latest.get(step.step_id)) for step in completed_steps)
     )
     action_verified = business_verified or surface_verified or preview_verified
-    target_step = completed_steps[-1] if completed_steps else None
-    execution = (
-        _failed_execution_receipt(child, target_step, latest.get(target_step.step_id))
-        if target_step is not None
-        else None
-    )
     approval_card = None
     clarification = None
     if status == "waiting_user":

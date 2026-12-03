@@ -338,6 +338,25 @@ def _task_workspace_parent_context(
     original = child.metadata.get("runtime_context") or {}
     ancestor = parent.metadata.get("runtime_context") or {}
     plan = child.metadata.get("plan") or {}
+    steps = child.steps
+    revision = child.metadata.get("plan_revision") or {}
+    if revision.get("version"):
+        from app.infrastructure.xiaox.plan_revisions import revised_receipt_matches
+
+        calls = [
+            call
+            for call in (parent.metadata.get("xiaox_runtime") or {}).get("calls", {}).values()
+            if call.get("child_run_id") == child.run_id
+            and call.get("child_task_id")
+            == (child.metadata.get("task_context") or {}).get("task_id")
+        ]
+        if len(calls) != 1 or not revised_receipt_matches(child, calls[0]):
+            return context
+        plan = revision["history"][0]["plan"]
+        original_nodes = plan.get("nodes") or []
+        if len(original_nodes) != 1:
+            return context
+        steps = [step for step in child.steps if step.node_id == original_nodes[0].get("node_id")]
     request = child.metadata.get("task_request")
     task_id = (child.metadata.get("task_context") or {}).get("task_id")
     nodes = plan.get("nodes") or []
@@ -374,10 +393,10 @@ def _task_workspace_parent_context(
             )
         )
         or len(nodes) != 1
-        or len(child.steps) != 1
+        or len(steps) != 1
     ):
         return context
-    step = child.steps[0]
+    step = steps[0]
     if (
         request != {key: getattr(step, key) for key in ("tool_id", "action", "risk", "idempotent")}
         or step.tool_id == "conversation_history"
