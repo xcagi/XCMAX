@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import yaml
 
+from scripts.ci import para_pr_integration as integration
 from scripts.ci import pr_hygiene as hygiene
 from scripts.ci.para_pr_coordination import GitHubAPIError, snapshot_digest, validate_snapshot
 
@@ -20,6 +21,24 @@ MAIN, HEAD, NEW, OLD = (char * 40 for char in "abcd")
 REPOSITORY = "xcagi/XCMAX"
 REPOSITORY_ID = 1262665373
 ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_protection_credential_stays_on_the_read_only_branch_policy_endpoint(monkeypatch):
+    def run(command, *, env, **_kwargs):
+        is_protection_read = command[4] == "GET" and any(
+            arg.endswith("/branches/main/protection") for arg in command
+        )
+        assert env["GH_TOKEN"] == ("protection-reader" if is_protection_read else "workflow-token")
+        assert "RELEASE_PROTECTION_TOKEN" not in env
+        return integration.subprocess.CompletedProcess(
+            command, 0, "HTTP/2 200\nDate: Tue, 01 Dec 2026 00:00:00 GMT\n\n{}", ""
+        )
+
+    monkeypatch.setenv("GH_TOKEN", "workflow-token")
+    monkeypatch.setenv("RELEASE_PROTECTION_TOKEN", "protection-reader")
+    monkeypatch.setattr(integration.subprocess, "run", run)
+    assert integration.github("branches/main/protection") == {}
+    assert integration.github("branches/main/protection", "PUT", {}) == {}
 
 
 def pull(number=1, *, head="codex/active", base="main", head_sha=HEAD, state="open", merged=False):

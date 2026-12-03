@@ -87,25 +87,6 @@ def test_transport_eof_retries_only_reads(monkeypatch, endpoint, method, body, r
     assert len(calls) == ((2 if recover else 3) if retry else 1)
 
 
-def test_protection_credential_stays_on_the_read_only_branch_policy_endpoint(monkeypatch):
-    def run(command, *, env, **_kwargs):
-        is_protection_read = command[4] == "GET" and any(
-            arg.endswith("/branches/main/protection") for arg in command
-        )
-        assert env["GH_TOKEN"] == ("protection-reader" if is_protection_read else "workflow-token")
-        assert "RELEASE_PROTECTION_TOKEN" not in env
-        return SimpleNamespace(
-            returncode=0, stderr="", stdout="HTTP/2 200\nDate: Tue, 01 Dec 2026 00:00:00 GMT\n\n{}"
-        )
-
-    monkeypatch.setenv("GH_TOKEN", "workflow-token")
-    monkeypatch.setenv("RELEASE_PROTECTION_TOKEN", "protection-reader")
-    monkeypatch.setattr(integration.subprocess, "run", run)
-    assert integration.github("branches/main/protection") == {}
-    assert integration.github("branches/main/protection", "PUT", {}) == {}
-    assert integration.github("git/refs", "POST", {}) == {}
-
-
 @pytest.fixture
 def queue_lease_adapter(monkeypatch):
     """Only order/business tests replace the shared-state I/O boundary.
