@@ -28,12 +28,12 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "5e4643c65d9ab0b9fa1ca518d2be9389fdf926b9",
-      "head_blob": "a8819ca5c1b08cf262597ddf536488cd5c779aaa",
+      "head_blob": "bef32307734e9b14fe988dce6499f5e1a2fdb336",
       "before_lines": 1729,
-      "after_lines": 1971,
+      "after_lines": 1967,
       "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
       "boundary": "复用原SQLAlchemy事务和queue到child到parent锁顺序；原budget仅投影同一任务账本，不新增计时服务、Runtime、任务表或第二事实源。",
-      "validation": "终态业务结果先于父回执快照落定，父回执保留合同修订号；相关子任务合同、管理端回执与重启恢复回归在最终 head blob 上通过。",
+      "validation": "终态业务结果先于父回执快照落定，父回执保留合同修订号；相关子任务合同、管理端回执与重启恢复回归在最终 head blob 上通过。 原 SQL 保存入口先校验提交的时间账本，再恢复已提交阶段。原阶段和绑定回归通过。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
@@ -64,12 +64,12 @@
     "FHD/app/application/agent_orchestrator/tool_permission.py": {
       "base_file": "FHD/app/application/agent_orchestrator/tool_permission.py",
       "base_blob": "71201abf2e8ff0f336eb82013583719a42403b70",
-      "head_blob": "9956765332daa236c1f04adbacabb984c31e2866",
+      "head_blob": "793193ba596694bb6f7849ccfac55db93dac227d",
       "before_lines": 1560,
-      "after_lines": 1589,
+      "after_lines": 1592,
       "reason": "本次#3682集成评审请求，按用户追加授权的01至11全部工作组范围；复用原身份、审批和SQL幂等检查，在当前账号及租约下控制工具副作用。 本登记不是人工架构批准。",
       "boundary": "身份索引与原claim在同一事务中，不新增执行状态机；保留原actor/tenant/Mod指纹、owner CAS、client键跨run回放和有证据的旧schema兼容，不猜测缺失历史关联。 集成冲突以当前main与来源提交共同祖先三方核对，用户已追加授权纳入01/06，合并共享状态投影和原预算内独立核验。",
-      "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。",
+      "validation": "本轮pytest运行MCP协议、stale_run与handoff恢复、Xiaox gateway及tools共8模块：218通过，原PG条件用例随后在真实PostgreSQL补跑1通过；另目标核验/MCP五模块145通过（存在重叠，不累计）。最终完整CI、真实模型及生产验收分别核对，不沿用旧2386项汇总冒充当前HEAD。 能力目录一次绑定当前原生身份和工具契约，每个工具仍按原权限检查和目录读取边界过滤。目录和权限相关 43 项通过。",
       "follow_up": "请原负责人按本记录精确base/head blob复核职责、授权和恢复边界；最终必需CI按新提交确认，沿原模块收敛，不以本登记替代批准。",
       "review_owner": "@42433422"
     },
@@ -184,12 +184,12 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "0bc91b5161ffc69e8a6146613ee46f3227b393a0",
+      "head_blob": "a5082571af86d26555545d4309fcb8eef01ad7d7",
       "before_lines": 1577,
-      "after_lines": 2062,
+      "after_lines": 2064,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
-      "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。",
+      "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。 取消和暂停保留原用户控制终态，同时继续将尚未确认的副作用标记为未知并对账。恢复及控制回归 36 项通过。",
       "follow_up": "以main@d2704d21d075fba97ca3d4813c6e54b65f174a40及此处精确head blob复核；由@42433422核对原职责、最终head CI和必要增长。本记录是审查请求，不替代架构批准或主线合入顺序。",
       "review_owner": "@42433422"
     },
@@ -1312,13 +1312,13 @@
     "FHD/app/application/agent_runtime/configuration.py": {
       "base_file": "FHD/app/application/agent_runtime/configuration.py",
       "base_blob": "edacbabed5ee7b3484aa900feb2b0d3d2e0fd898",
-      "head_blob": "9a2eff6949a06b4e36b634895bc0d1b4b045db67",
+      "head_blob": "40604185968459b56c94f4f5f5341755cf3fb2dd",
       "before_lines": 792,
       "after_lines": 866,
       "reason": "Converge runtime/SQL/receipts in #3809",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
-      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates",
+      "validation": "Covered by backend-test-shard, PostgreSQL transactions, and structure gates 配置项恢复聊天截止前 30 秒的原执行上限，避免原入口由外层超时截断。",
       "review_owner": "@xcagi/runtime-owners"
     },
     "FHD/app/application/agent_runtime/verification_budget.py": {
