@@ -46,9 +46,10 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     else:
         if permission not in get_auth_service().get_user_permissions(actor):
             return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
-        tenant = getattr(actor, "tenant_id", None)
-        if type(tenant) is not int or tenant <= 0:
+        raw_tenant = getattr(actor, "tenant_id", None)
+        if type(raw_tenant) is not int or raw_tenant <= 0:
             return _report("failed", "result_scope_mismatch", "task_scope")
+        tenant = raw_tenant
     if str(tenant) != str(context.get("tenant_id") or ""):
         return _report("failed", "result_scope_mismatch", "task_scope")
     with tenant_scope(tenant):

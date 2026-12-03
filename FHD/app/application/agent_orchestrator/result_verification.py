@@ -507,42 +507,10 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
                 }
             ],
         }
-    previous = call.metadata.get("verification") or {}
-    if (
-        contract["read_only"]
-        and not pending
-        and contract.get("result_semantics") != "factual"
-        and evidence.get("status") in {"inconclusive", "failed"}
-        and previous.get("status") != "verified"
-    ):
-        # A running readback may still upgrade a matching observation to
-        # independently verified facts. Registered contracts that did not
-        # opt into factual semantics must not let a first-time mismatch
-        # or permission gap block the original successful read; that stays
-        # a contract-checked observation without business-effect proof.
-        # A previously independently verified fact must fail closed if a
-        # later reread no longer matches.
-        if _declared_files(call.output):
-            return {
-                "status": "inconclusive",
-                "code": evidence.get("code") or "artifact_verification_incomplete",
-                "checks": evidence.get("checks") or [],
-            }
-        return {
-            "status": "not_required",
-            "code": "read_only_output_contract_checked",
-            "checks": [
-                {
-                    "check_id": "output_schema",
-                    "status": "passed",
-                    "source": "host_tool_contract",
-                    "evidence": {
-                        "schema_sha256": canonical_hash(schema),
-                        "business_fact_verified": False,
-                    },
-                }
-            ],
-        }
+    # A running verifier's failed or inconclusive verdict (including source
+    # mismatch) still fails closed, including during checkpoint readback.
+    # Only a missing adapter/scope (result_verifier_unavailable above) may
+    # stay a contract-checked observation for non-factual read-only specs.
     return evidence
 
 

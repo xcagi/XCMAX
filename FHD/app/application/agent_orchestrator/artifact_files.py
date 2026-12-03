@@ -416,7 +416,7 @@ def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]
             item = artifact.to_dict() if hasattr(artifact, "to_dict") else artifact
             if not isinstance(item, dict):
                 continue
-            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            metadata = _mapping(item.get("metadata"))
             key = (observed.run_id, item.get("artifact_id"))
             listed = {
                 "run_id": observed.run_id,

@@ -1,4 +1,6 @@
 ## Unreleased
+- CI：用官方生成器同步 #3809 三个漂移的能力中心页面（ai-employee-runtime、ind-modstore-gateway、sec-audit）的代码更新日期戳，保留原验证状态；将 py>40KB 结构门禁基线 187→188，以登记本列车已授权的 runtime/回执/准入增长（净增 1）；并更新三份增长复核记录的 head_blob 与 after_lines。
+- 修复交付产物清单中 metadata 映射与业务读回 tenant 收窄的 mypy 类型错误，不改变运行语义。
 - 修复自主审计日志 SQLite 事务失败路径改为具名异常元组后回滚并重新抛出，消除宽泛 except 门禁命中；不吞掉异常，也不改变回滚语义。
 - CI：补齐 #3809 四个未映射路径（审计日志、记忆向量库、后端隔离夹具与 application conftest）与既有直接消费者的可信测试范围映射，保留既有测试套件与业务契约门槛，不修改产品源码或门禁逻辑。
 - CI：最新桌面视觉对比中空壳 1024/1440 均与主干一致，撤掉会成为 unused 的 `shell-empty-1440` 审批；不改变产品界面实现。
