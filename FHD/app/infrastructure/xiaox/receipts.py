@@ -6,6 +6,7 @@ import copy
 import hashlib
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -96,7 +97,8 @@ def resume_error(
 ) -> str:
     if error := run_lifecycle.continuation_conversation_error(binding.run, binding.context):
         return error
-    if model_unsettled(binding.metadata):
+    original_metadata = binding.metadata
+    if model_unsettled(original_metadata):
         return "原模型请求或计量结果尚待核对，禁止自动恢复"
     for row in rows:
         if receipt_state(row) == "unknown":
@@ -104,7 +106,7 @@ def resume_error(
         child_id = str(row.get("child_run_id") or "")
         child = store.repository.get(child_id) if child_id else None
         if child is not None and child.status in {"failed", "blocked"}:
-            original = binding.metadata.get("calls", {}).get(str(row.get("call_id")))
+            original = original_metadata.get("calls", {}).get(str(row.get("call_id")))
             no_effect = failed_execution_receipt(child)
             if (
                 no_effect is not None
@@ -390,7 +392,8 @@ def read_call_receipt(
     store: XiaoxBindingStore, binding: XiaoxBinding, call: dict[str, Any]
 ) -> dict[str, Any]:
     """Read business truth, never turn completion or MCP transport success."""
-    store._validate_goal(binding.run, binding.metadata)
+    metadata = binding.run.metadata["xiaox_runtime"]
+    store._validate_goal(binding.run, metadata)
     if (call.get("tool_id"), call.get("action")) == ("xcmax_workflow", "execute"):
         return {**_unknown(call), "error_code": "retired_runtime_contract"}
     child_run_id = str(call.get("child_run_id") or "")
@@ -407,7 +410,6 @@ def read_call_receipt(
                 return _unknown(call)
             child = store.repository.get(task.active_run_id)
     if child is None:
-        metadata = binding.metadata
         if (
             not child_run_id
             and call.get("state") == "claimed"
@@ -928,59 +930,176 @@ def read_action_artifact(file_path: str, context: dict[str, Any]) -> tuple[bytes
     return read_verified_run_file(match[1], artifact), artifact_path(match[1], match[2]).suffix
 
 
-def _tenant_of(run: Any) -> str:
-    context = run.metadata.get("runtime_context")
-    context = context if isinstance(context, dict) else {}
-    return str(context.get("tenant_id") or "")
-
-
-def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
-    """Expose verified child business outputs on the parent run so results can be opened."""
+def attach_verified_child_artifacts(
+    store: XiaoxBindingStore, run: AgentRun, rows: Iterable[dict[str, Any]]
+) -> None:
+    """Expose only the artifacts proven by the original owned child's receipt."""
     from app.domain.task_lifecycle.agent_runtime_results import verified_receipt_artifacts
 
-    if not child_run_id:
-        return
-    parent = store.repository.get(run_id)
-    child = store.repository.get(child_run_id)
-    if parent is None or child is None:
-        return
-    if child.user_id != parent.user_id or _tenant_of(child) != _tenant_of(parent):
-        return
-    call = next(
-        (
-            row
-            for row in ((parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}).values()
-            if row.get("child_run_id") == child_run_id
-        ),
-        None,
+    known = {(artifact.artifact_id, artifact.uri) for artifact in run.artifacts}
+    seen: set[str] = set()
+    for row in rows:
+        child_id = str(row.get("child_run_id") or "")
+        if not child_id or child_id in seen:
+            continue
+        seen.add(child_id)
+        proven = {
+            (item["artifact_id"], item["uri"]) for item in verified_receipt_artifacts([row])
+        } - known
+        if not proven:
+            continue
+        child = store.repository.get(child_id)
+        if (
+            child is None
+            or child.user_id != run.user_id
+            or tenant_id_of_run(child) != tenant_id_of_run(run)
+            or mod_id_of_run(child) != mod_id_of_run(run)
+        ):
+            continue
+        for artifact in child.artifacts:
+            identity = (artifact.artifact_id, artifact.uri)
+            if identity in proven and identity not in known:
+                copied = copy.deepcopy(artifact)
+                copied.metadata = {**copied.metadata, "skip_dataset_ingest": True}
+                run.artifacts.append(copied)
+                known.add(identity)
+                run.metadata["artifact_count"] = len(run.artifacts)
+
+
+def sync_child_artifacts(store: XiaoxBindingStore, run_id: str, child_run_id: str) -> None:
+    def attach(run: AgentRun, metadata: dict[str, Any]) -> None:
+        attach_verified_child_artifacts(
+            store,
+            run,
+            (
+                row
+                for row in (metadata.get("calls") or {}).values()
+                if row.get("child_run_id") == child_run_id
+            ),
+        )
+
+    store.update(run_id, attach, skip_unchanged=True)
+
+
+def refresh_receipt_snapshot(store: XiaoxBindingStore, run_id: str) -> list[dict[str, Any]]:
+    """Collect the bound result tree and publish one observation against the original call set."""
+    from app.infrastructure.xiaox.lifecycle import fold_runtime_time
+    from app.infrastructure.xiaox.qualification import apply_record_call
+
+    binding = store.get(run_id)
+    original = binding.metadata
+    store._validate_goal(binding.run, original)
+    calls = original.get("calls", {})
+    identities = (
+        "child_task_id",
+        "child_run_id",
+        "fingerprint",
+        "tool_id",
+        "action",
+        "params",
+        "generation",
+        "goal_node_id",
+        "hierarchy_plan_version",
+        "hierarchy_parent_node_id",
+        "narrowed_allowed_actions",
+        "context_keys",
     )
-    if call is None or not receipt_verified(call):
-        return
-    proven = {(item["artifact_id"], item["uri"]) for item in verified_receipt_artifacts([call])}
-    if not proven:
-        return
-    known = {(artifact.artifact_id, artifact.uri) for artifact in parent.artifacts}
-    pending = [
-        artifact
-        for artifact in child.artifacts
-        if (artifact.artifact_id, artifact.uri) in proven
-        and (artifact.artifact_id, artifact.uri) not in known
+    observed: dict[str, dict[str, Any]] = {}
+    representatives: dict[str, tuple[str, dict[str, Any]]] = {}
+    aliases: dict[str, list[str]] = {}
+    for call_id in sorted(calls, key=lambda key: (calls[key].get("created_at", ""), key)):
+        call = calls[call_id]
+        task_id = call["child_task_id"]
+        aliases.setdefault(task_id, []).append(call_id)
+        if task_id in representatives:
+            prior = representatives[task_id][1]
+            if any(call.get(key) != prior.get(key) for key in identities):
+                raise XiaoxBindingError("evidence_mismatch", "重复调用的原任务与成果身份冲突")
+        else:
+            representatives[task_id] = (call_id, call)
+            observed[task_id] = read_call_receipt(store, binding, call)
+
+    # Different branches may not count the same original result twice or
+    # publish different bytes under one artifact identity. Preserve both
+    # observations and their affected identities; never choose a winner.
+    source_owners: dict[str, str] = {}
+    artifact_versions: dict[str, tuple[str, str]] = {}
+    conflicts: dict[str, list[dict[str, Any]]] = {}
+    for task_id, receipt in observed.items():
+        for source in (receipt.get("result_manifest") or {}).get("sources", []):
+            identity = source["run_id"]
+            if identity in source_owners and source_owners[identity] != task_id:
+                detail = {"code": "result_branch_overlap", "run_ids": [identity]}
+                for owner in (task_id, source_owners[identity]):
+                    conflicts.setdefault(owner, []).append(detail)
+            source_owners[identity] = task_id
+            for artifact in source["artifacts"]:
+                uri, digest = artifact["uri"], artifact["sha256"]
+                if uri in artifact_versions and artifact_versions[uri][0] != digest:
+                    previous = artifact_versions[uri][1]
+                    detail = {
+                        "code": "artifact_content_conflict",
+                        "run_ids": sorted({receipt["run_id"], observed[previous]["run_id"]}),
+                        "uri": uri,
+                    }
+                    for owner in (task_id, previous):
+                        conflicts.setdefault(owner, []).append(detail)
+                artifact_versions[uri] = digest, task_id
+    for task_id, details in conflicts.items():
+        receipt = observed[task_id]
+        manifest = receipt["result_manifest"]
+        affected = set(manifest["affected_run_ids"]) | {receipt["run_id"]}
+        affected.update(identity for detail in details for identity in detail["run_ids"])
+        manifest.update(
+            complete=False,
+            state="unknown",
+            conflicts=sorted(manifest["conflicts"] + details, key=canonical_digest),
+            affected_run_ids=sorted(affected),
+            preserved_run_ids=sorted(set(manifest["preserved_run_ids"]) - affected),
+        )
+        manifest["digest"] = canonical_digest(
+            {key: value for key, value in manifest.items() if key != "digest"}
+        )
+        receipt.update(
+            success=False,
+            verified=False,
+            status="unknown",
+            reconciliation_required=True,
+            error_code="result_conflict",
+            message="子任务成果冲突，保留原始回执并等待局部修复",
+        )
+
+    def collect(run: AgentRun, metadata: dict[str, Any]) -> None:
+        store._validate_goal(run, metadata)
+        if metadata.get("generation") != original.get("generation"):
+            raise XiaoxBindingError("binding_conflict", "成果收集期间执行代次已变化")
+        current = metadata.get("calls", {})
+        if set(current) != set(calls):
+            raise XiaoxBindingError("binding_conflict", "成果收集期间预期子任务集合已变化")
+        for call_id, call in calls.items():
+            if any(current[call_id].get(key) != call.get(key) for key in identities):
+                raise XiaoxBindingError("evidence_mismatch", "成果收集期间原调用身份已变化")
+        # One pure metadata CAS for the complete observation. It retains
+        # newer receipts and settles each aliased original task only once.
+        for task_id, (call_id, _) in representatives.items():
+            receipt = observed[task_id]
+            apply_record_call(
+                store,
+                run,
+                metadata,
+                call_id,
+                child_run_id=receipt.get("run_id", ""),
+                receipt=receipt,
+                observed_aliases=aliases[task_id],
+            )
+        fold_runtime_time(store.repository, run, metadata)
+        attach_verified_child_artifacts(store, run, current.values())
+
+    saved = store.update(run_id, collect, skip_unchanged=True).metadata.get("calls", {})
+    return [
+        {"call_id": call_id, **saved[call_id]}
+        for call_id in sorted(saved, key=lambda key: (saved[key].get("created_at", ""), key))
     ]
-    if not pending:
-        return
-
-    def attach(run: Any, metadata: dict[str, Any]) -> None:
-        current = {(artifact.artifact_id, artifact.uri) for artifact in run.artifacts}
-        for artifact in pending:
-            if (artifact.artifact_id, artifact.uri) in current:
-                continue
-            copied = copy.deepcopy(artifact)
-            copied.metadata = {**copied.metadata, "skip_dataset_ingest": True}
-            run.artifacts.append(copied)
-            current.add((copied.artifact_id, copied.uri))
-        run.metadata["artifact_count"] = len(run.artifacts)
-
-    store.update(run_id, attach)
 
 
 def tool_observation(name: str, result: dict[str, Any]) -> dict[str, Any]:

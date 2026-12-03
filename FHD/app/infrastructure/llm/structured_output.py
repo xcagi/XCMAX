@@ -148,14 +148,16 @@ async def _complete_structured(
 ) -> StructuredResult:
     """调用 LLM 并保证返回通过 schema 校验的 dict；失败带反馈重试。"""
     validator_for(schema).check_schema(schema)  # Configuration errors must fail before paid I/O.
-    messages = [
-        {
-            "role": "system",
-            "content": "仅返回符合以下 JSON Schema 的完整 JSON 对象：\n"
-            + json.dumps(schema, ensure_ascii=False, allow_nan=False),
-        },
-        *messages,
-    ]
+    schema_instruction = "仅返回符合以下 JSON Schema 的完整 JSON 对象：\n" + json.dumps(
+        schema, ensure_ascii=False, allow_nan=False
+    )
+    if messages and messages[0].get("role") == "system":
+        messages = [
+            {**messages[0], "content": schema_instruction + "\n\n" + messages[0]["content"]},
+            *messages[1:],
+        ]
+    else:
+        messages = [{"role": "system", "content": schema_instruction}, *messages]
     repairs = (
         _max_repairs_default() if max_repairs is None else min(_MAX_REPAIRS, max(0, max_repairs))
     )

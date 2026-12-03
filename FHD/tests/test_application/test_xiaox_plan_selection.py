@@ -693,7 +693,9 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
     )
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     queue = SQLAlchemyTaskExecutionRepository(session_factory=actor.factory)
-    parent = AgentRun(str(actor.user_id), "创建候选选优验收客户，确保仅一条记录", status="running")
+    parent = AgentRun(
+        str(actor.user_id), "创建候选选优验收客户，联系人张三，确保仅一条记录", status="running"
+    )
     parent.metadata["runtime_context"] = {**actor.context, "execution_autonomy_level": 3}
     _bind_goal(parent)
     repository.save(parent)
@@ -771,7 +773,7 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
         contract = failed.metadata["plan"]["metadata"]["node_contracts"][old_id]
         candidates = []
         for identity, actions in (
-            ("short", (("inspect", "query"), ("create", "create"))),
+            ("short", (("create", "create"),)),
             ("long", (("inspect", "query"), ("recheck", "query"), ("create", "create"))),
         ):
             nodes = [
@@ -779,7 +781,11 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
                     "node_id": name,
                     "tool_id": "customers",
                     "action": action,
-                    "params": {"keyword": params["unit_name"]} if action == "query" else params,
+                    "params": (
+                        {"keyword": params["unit_name"]}
+                        if action == "query"
+                        else {**params, "contact_person": "张三"}
+                    ),
                     "risk": specs[action]["risk"],
                     "idempotent": specs[action]["idempotent"],
                     "depends_on": [actions[index - 1][0]] if index else [],
@@ -789,7 +795,7 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
             revision = {
                 "base_version": 0,
                 "goal_digest": context["recovery"]["goal_digest"],
-                "reason": "Inspect original tenant data before the requested single creation",
+                "reason": "Request fresh approval for the original customer creation",
                 "replacements": {old_id: [node["node_id"] for node in nodes]},
                 "output_sources": {old_id: "create"},
                 "nodes": nodes,
@@ -816,7 +822,15 @@ def test_selected_customer_plan_requires_new_approval_and_writes_one_real_row(
             setup,
             _register_candidates(setup, "original-create", candidates),
         )
-        assert evaluated["decision"]["status"] == "OPTIMAL", evaluated
+        evaluations = repository.get(failed.run_id).metadata["plan_selection"]["evaluations"]
+        reasons = {row["candidate_id"]: row["rejection_reasons"] for row in evaluations}
+        strategy = _source_ledger(setup, failed.run_id)
+        preview = {
+            record["candidate_id"]: record["error_code"]
+            for batch in strategy["batches"]
+            for record in batch["results"]
+        }
+        assert evaluated["decision"]["status"] == "OPTIMAL", (reasons, preview)
         assert evaluated["decision"]["selected_candidate_id"] == "short", evaluated
         frozen = repository.get(failed.run_id).metadata["plan_selection"]
         source_ledger = _source_ledger(setup, failed.run_id)

@@ -318,7 +318,12 @@ def _call(runtime, run_index, tool, arguments, session_id=None, *, assertion="")
             f"{result.get('error_code')}, cause={evidence.get('error_code')}\n"
             f"{evidence.get('message') or evidence.get('content') or evidence}"
         )
-    assert runtime.receipts[run_index]["verified"] is True, runtime.receipts[run_index]
+    receipt = runtime.receipts[run_index]
+    if tool == "browser_wait_for":
+        assert receipt["contract_checked"] and receipt["execution_receipt_verified"], receipt
+        assert receipt["verified"] is False and receipt["business_effect_verified"] is False
+    else:
+        assert receipt["verified"] is True, receipt
     assert result.get("session_id")
     if session_id:
         assert result["session_id"] == session_id

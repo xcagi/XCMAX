@@ -13,6 +13,12 @@ from typing import Any
 
 from sqlalchemy import JSON, Float, cast, exists, func, select, update
 
+from app.application.agent_orchestrator.task_context import (
+    SourceTaskIdentityError as _SourceTaskIdentityError,
+)
+from app.application.agent_orchestrator.task_context import (
+    source_task_context as _source_task_context,
+)
 from app.application.replanning_experience import _record_replanning_outcomes, _replanning_decisions
 from app.db.models.agent import AgentRunRecord
 from app.db.models.neuro_event_log import NeuroEventLog
@@ -47,21 +53,6 @@ def _run_source_adapter():
 
 def _source_key(record: AgentRunRecord) -> str:
     return record.run_id
-
-
-class _SourceTaskIdentityError(ValueError):
-    pass
-
-
-def _source_task_context(run) -> dict[str, Any]:
-    """Learning may use only the task identity frozen on its exact SQL source."""
-    task = run.metadata.get("task_context")
-    if not isinstance(task, dict) or any(
-        not isinstance(task.get(key), str) or not task[key].strip()
-        for key in ("task_id", "root_run_id")
-    ):
-        raise _SourceTaskIdentityError("source_task_identity_unavailable")
-    return dict(task)
 
 
 def _decomposition_kind(report: dict[str, Any], *, verified: bool, failed: bool) -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import create_engine, event, func, select
@@ -107,6 +108,7 @@ def observation(index=0, **extra):
             "mod_id": "a",
             "task_id": f"task-{index}",
             "root_run_id": f"root-{index}",
+            "behavior_probabilities": [0.0, 0.0, 1.0],
             **extra,
         },
     }
@@ -860,6 +862,10 @@ def test_real_router_freezes_exact_scope_decision_and_original_features(ledger, 
     token, state = store.claim(scope)
     state.update(mode="full", canary_ratio=1.0, release_epoch="fixture-epoch")
     store.checkpoint(scope, token, state, release=True)
+    model = {"policy_version": "fixture-version", "weights_sha256": "a" * 64}
+    monkeypatch.setattr(
+        policy_router, "get_policy", lambda **_: SimpleNamespace(policy_identity=model)
+    )
     monkeypatch.setattr(
         policy_router,
         "predict_with_receipt",
@@ -886,27 +892,38 @@ def test_real_router_freezes_exact_scope_decision_and_original_features(ledger, 
 
 
 def test_router_uses_one_release_snapshot_for_ratio_and_model(ledger, monkeypatch):
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
     from app.neuro_bus.routing import policy_router
 
-    store, _ = ledger
+    _, factory = ledger
+    run = verified_run(monkeypatch)
+    run.status = "running"
+    save_run(factory, run)
+    identity = {
+        "run_id": run.run_id,
+        "user_id": run.user_id,
+        "tenant_id": tenant_id_of_run(run),
+        "mod_id": mod_id_of_run(run),
+    }
     calls = []
     release = {"mode": "full", "canary_ratio": 1.0, "active_policy": {"version": "old"}}
+    model = {"policy_version": "old", "weights_sha256": "a" * 64}
 
     def state(scope):
         calls.append(scope)
         assert len(calls) == 1
         return release
 
+    def predict(features, *, scope, release, policy_version):
+        assert release["active_policy"]["version"] == policy_version == "old"
+        return 2, 0.8, {**model, "behavior_probabilities": [0.0, 0.0, 1.0]}
+
     monkeypatch.setattr(storage.LearningStore, "state", lambda self, scope: state(scope))
-
-    def predict(features, *, scope, release):
-        assert release["active_policy"]["version"] == "old"
-        return 2, 0.8, {"policy_version": "old"}
-
-    monkeypatch.setattr(policy_router, "predict_with_receipt", predict)
-    assert (
-        policy_router.decide_processor_with_policy("hello", extra={"user_id": "owner"}) is not None
+    monkeypatch.setattr(
+        policy_router, "get_policy", lambda **_: SimpleNamespace(policy_identity=model)
     )
+    monkeypatch.setattr(policy_router, "predict_with_receipt", predict)
+    assert policy_router.decide_processor_with_policy(run.message, extra=identity) is not None
     assert len(calls) == 1
 
 

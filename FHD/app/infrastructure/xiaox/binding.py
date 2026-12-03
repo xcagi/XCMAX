@@ -211,6 +211,8 @@ class XiaoxBindingStore:
             with time_budget_write(run_id):
                 if guard is None:
                     mutation(current, metadata)
+                    if skip_unchanged and current.to_dict() == previous.to_dict():
+                        return XiaoxBinding(previous)
                     accepted = self.repository.save_if_unchanged(
                         current,
                         previous,
@@ -815,23 +817,9 @@ class XiaoxBindingStore:
         return binding
 
     def receipt_snapshot(self, run_id: str) -> list[dict[str, Any]]:
-        """Refresh original receipts; denied readback cannot overwrite a saved call.
+        from app.infrastructure.xiaox.receipts import refresh_receipt_snapshot
 
-        Historical audits read the stored SQL call rows directly. This operation
-        requires fresh evidence and propagates its authorization denial.
-        """
-        from app.infrastructure.xiaox.receipts import read_call_receipt
-
-        binding = self.get(run_id)
-        self._validate_goal(binding.run, binding.metadata)
-        receipts = []
-        for call_id, call in binding.metadata.get("calls", {}).items():
-            receipt = read_call_receipt(self, binding, call)
-            saved = self.record_call(
-                run_id, call_id, child_run_id=receipt.get("run_id", ""), receipt=receipt
-            )
-            receipts.append({"call_id": call_id, **saved.metadata["calls"][call_id]})
-        return receipts
+        return refresh_receipt_snapshot(self, run_id)
 
     def close(
         self,

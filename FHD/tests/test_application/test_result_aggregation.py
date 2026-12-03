@@ -8,13 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.application.agent_orchestrator.result_verification import (
-    bind_execution_receipt,
-    freeze_verification_contract,
-    verify_step_result,
-)
 from app.application.agent_orchestrator.run_audit_scope import collect_result_manifest
-from app.application.agent_orchestrator.run_models import AgentRun, AgentStep, ToolCall
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.tool_spec import ToolActionSpecV2
 from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
@@ -23,6 +17,7 @@ from app.domain.task_lifecycle.results import ResultManifest
 from app.infrastructure.xiaox.binding import XiaoxBindingError, XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.result_verification import _adapter, _passed
+from tests.fixtures.result_verification import result_source as _source
 from tests.fixtures.xiaox_goal_review import goal, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.test_application.test_xiaox_binding import make_binding
@@ -43,101 +38,6 @@ def _result_fixture_capability(monkeypatch):
         )
 
     monkeypatch.setattr(tool_spec, "get_tool_action_spec", resolve)
-
-
-def _source(
-    index,
-    parent=None,
-    *,
-    context=None,
-    params=None,
-    control=False,
-    task_id=None,
-    tool_id="result_fixture",
-    action="read",
-    value=None,
-    output=None,
-    spec=None,
-    status="completed",
-):
-    identity = f"run-result-{index}"
-    context = {
-        "tenant_id": "7",
-        "user_id": "9",
-        "actor_id": "9",
-        **(context or {}),
-        **({"parent_run_id": parent.run_id} if parent else {}),
-    }
-    step = AgentStep(
-        node_id=f"node-{index}",
-        tool_id=tool_id,
-        action=action,
-        params=params or {"index": index},
-        attempt_count=1,
-        status=status,
-        output=copy.deepcopy(output)
-        if output is not None
-        else {"success": True, "data": {"index": index if value is None else value}},
-    )
-    call = ToolCall(
-        step.step_id,
-        step.node_id,
-        step.tool_id,
-        step.action,
-        params=copy.deepcopy(step.params),
-        status=status,
-        output=copy.deepcopy(step.output),
-        metadata={"attempt_count": 1},
-    )
-    run = AgentRun(
-        user_id=str(context["user_id"]),
-        message="read original result",
-        run_id=identity,
-        status=status,
-        steps=[step],
-        tool_calls=[call],
-        final_output=copy.deepcopy(step.output),
-        metadata={
-            "runtime_context": context,
-            "task_context": {
-                "task_id": task_id or f"task-{index}",
-                "tenant_id": str(context["tenant_id"]),
-                "root_run_id": (parent.metadata.get("task_context") or {}).get("root_run_id")
-                if parent is not None
-                else identity,
-            },
-            "plan": {
-                "plan_id": f"plan-{index}",
-                "intent": "read original result",
-                "nodes": [
-                    {
-                        "node_id": step.node_id,
-                        "tool_id": step.tool_id,
-                        "action": step.action,
-                        "params": step.params,
-                    }
-                ],
-            },
-        },
-    )
-    spec = spec or ToolActionSpecV2(
-        tool_id=step.tool_id,
-        action=step.action,
-        read_only=True,
-        policy={"result_semantics": "control" if control else "factual"},
-        output_schema={"type": "object", "required": ["success"]},
-    )
-    # Real readback requires the host's execution address as well as actor scope.
-    context = {**context, "run_id": run.run_id, "step_id": step.step_id, "node_id": step.node_id}
-    freeze_verification_contract(run, step, call, spec, context)
-    bind_execution_receipt(call)
-    verify_step_result(run=run, step=step, call=call, context=context)
-    if parent is not None:
-        parent.metadata.setdefault("child_results", {})[identity] = {
-            "parent_run_id": parent.run_id,
-            "tenant_id": str(context["tenant_id"]),
-        }
-    return run
 
 
 def _tree(monkeypatch, count=1000, depth=10):
@@ -307,11 +207,27 @@ def test_authorized_personal_receipt_collects_empty_tenant_subtree_without_relax
         read_only=True,
         generation=grant.binding.metadata["generation"],
     )
+    from app.db.models.agent import AgentRunRecord
+    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
+
     context = {**actor.context, "tenant_id": ""}
     child = _source(44, parent, context=context, task_id=call["child_task_id"])
     leaf = _source(45, child, context=context)
     store.repository.save(leaf)
-    store.repository.save(child)
+    with pytest.raises(SubtaskContractError, match="子任务不能绑定到当前父任务"):
+        store.repository.save(child)
+
+    # A pre-contract personal receipt can still be read under its original owner.
+    persisted = copy.deepcopy(child)
+    persisted.metadata["runtime_context"].pop("parent_run_id")
+    store.repository.save(persisted)
+    with store.repository.transaction() as db:
+        import json
+
+        record = db.get(AgentRunRecord, child.run_id)
+        payload = json.loads(record.payload_json)
+        payload["metadata"]["runtime_context"]["parent_run_id"] = parent.run_id
+        record.payload_json = json.dumps(payload, ensure_ascii=False)
     store.record_call(parent.run_id, "personal-read", child_run_id=child.run_id)
     with store.scope(grant.mcp_token) as binding:
         observed = read_call_receipt(store, binding, binding.metadata["calls"]["personal-read"])
@@ -792,7 +708,10 @@ def test_snapshot_never_overwrites_concurrent_registration_or_newer_result(
             store.receipt_snapshot(run.run_id)
         current = store.get(run.run_id).metadata
         assert current["calls"]["original"]["receipt"] == original
-        assert "new" in current["calls"] if race == "new_call" else current["generation"] == 2
+        if race == "new_call":
+            assert "new" in current["calls"]
+        else:
+            assert current["generation"] == grant.binding.metadata["generation"] + 1
 
 
 @pytest.mark.parametrize("drift", [None, "original_goal", "leaf_version"])
@@ -808,7 +727,7 @@ def test_native_employee_and_sql_leaf_share_original_goal_gate(
     )
 
     actor = trusted_actor()
-    store, original, grant = make_binding(actor)
+    store, original, grant = make_binding(actor, goal_kind="read", message="查询原数据库事实")
     database = tmp_path / "original-facts.sqlite3"
     with sqlite3.connect(database) as db:
         db.execute("CREATE TABLE fact (value INTEGER)")
@@ -906,7 +825,6 @@ def test_native_employee_and_sql_leaf_share_original_goal_gate(
 
 
 def test_late_descendant_snapshot_cannot_erase_newer_verified_version(monkeypatch, trusted_actor):
-    from app.infrastructure.xiaox import receipts
 
     store, run, grant = make_binding(trusted_actor())
     call, _ = store.claim_call(

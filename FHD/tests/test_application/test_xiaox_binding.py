@@ -21,10 +21,11 @@ def make_binding(
     goal_bound=True,
     goal_kind="write",
     completion_mode="auto",
+    message="查询并生成报告",
     **context,
 ):
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
-    run = AgentRun(user_id=str(actor.user_id), message="查询并生成报告", status="running")
+    run = AgentRun(user_id=str(actor.user_id), message=message, status="running")
     run.metadata["runtime_context"] = {**actor.context, **context}
     from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 

@@ -709,6 +709,7 @@ def apply_record_call(
     *,
     child_run_id: str = "",
     receipt: dict[str, Any] | None = None,
+    observed_aliases: list[str] | None = None,
 ) -> None:
     import copy
 
@@ -716,7 +717,8 @@ def apply_record_call(
     from app.infrastructure.xiaox.lifecycle import fold_runtime_time
     from app.infrastructure.xiaox.receipts import read_call_receipt
 
-    store._validate_goal(run, metadata)
+    if observed_aliases is None:
+        store._validate_goal(run, metadata)
     call = metadata.get("calls", {}).get(call_id)
     if call is None:
         raise XiaoxBindingError("call_missing", "调用未持久登记")
@@ -728,7 +730,11 @@ def apply_record_call(
         and receipt.get("child_updated_at") == previous_receipt.get("child_updated_at")
         and receipt.get("result_manifest") != previous_receipt.get("result_manifest")
     )
-    if receipt is not None and (call.get("goal_node_id") or changed_descendant):
+    if (
+        receipt is not None
+        and observed_aliases is None
+        and (call.get("goal_node_id") or changed_descendant)
+    ):
         original = {**call, "child_run_id": original_run_id}
         authoritative = read_call_receipt(store, XiaoxBinding(run), original)
         if changed_descendant and (
@@ -748,6 +754,16 @@ def apply_record_call(
         or (not original_run_id and receipt.get("status") not in {"claimed", "unknown"})
     ):
         raise XiaoxBindingError("evidence_mismatch", "业务回执与原任务或执行标识不一致")
+    if receipt is not None:
+        prior_sources = {
+            source["run_id"]: source["version"]
+            for source in (previous_receipt.get("result_manifest") or {}).get("sources", [])
+        }
+        if any(
+            prior_sources.get(source["run_id"], "") > source["version"]
+            for source in (receipt.get("result_manifest") or {}).get("sources", [])
+        ):
+            return
     if (
         receipt is not None
         and (receipt.get("status") != "unknown" or receipt.get("child_updated_at"))
@@ -786,7 +802,15 @@ def apply_record_call(
         if call["state"] == "unknown":
             run.metadata["non_retryable"] = True
             run.metadata["recovery"] = {"state": "manual_reconciliation_required"}
-    for key, row in metadata["calls"].items():
-        if key != call_id and row["child_task_id"] == call["child_task_id"]:
+    aliases = observed_aliases
+    if aliases is None:
+        aliases = [
+            key
+            for key, row in metadata["calls"].items()
+            if row["child_task_id"] == call["child_task_id"]
+        ]
+    for key in aliases:
+        if key != call_id:
             metadata["calls"][key] = copy.deepcopy(call)
-    fold_runtime_time(store.repository, run, metadata)
+    if observed_aliases is None:
+        fold_runtime_time(store.repository, run, metadata)

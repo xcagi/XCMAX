@@ -13,6 +13,8 @@ from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 PROTOCOL = "xiaox.lifecycle.v1"
 METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
 _TERMINAL = frozenset({"completed", "failed", "interrupted", "declined"})
+_MAX_EXECUTED_CALLS = 256
+_MAX_CALL_RECEIPT_IDENTITIES = 1024
 _ATTEMPT_ADMITTED = "runtime.xiaox.attempt.admitted"
 # Status-less SDK ThreadItem variants cannot invent tool-style successful completion.
 _STATUSLESS_ITEMS = frozenset(
@@ -601,8 +603,8 @@ def claim_call_in_store(
                     raise XiaoxBindingError(
                         "hierarchy_call_conflict", "目标已有原业务调用，不能更换内容或重复执行"
                     )
-                if len(calls) >= 256:
-                    raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
+                if len(calls) >= _MAX_CALL_RECEIPT_IDENTITIES:
+                    raise XiaoxBindingError("call_limit", "原回执别名已达到上限")
                 calls[call_id] = copy.deepcopy(issued[0])
                 return
             evidence = copy.deepcopy(calls)
@@ -649,8 +651,8 @@ def claim_call_in_store(
             )
         if existing is not None:
             return
-        if len(calls) >= 256:
-            raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
+        if len(calls) >= _MAX_CALL_RECEIPT_IDENTITIES:
+            raise XiaoxBindingError("call_limit", "原回执别名已达到上限")
         if matches:
             if any(row.get("goal_node_id", "") != goal_node_id for row in matches):
                 raise XiaoxBindingError(
@@ -658,6 +660,8 @@ def claim_call_in_store(
                 )
             calls[call_id] = copy.deepcopy(matches[0])
             return
+        if len({row["child_task_id"] for row in calls.values()}) >= _MAX_EXECUTED_CALLS:
+            raise XiaoxBindingError("call_limit", "任务工具调用已达到上限")
         from app.domain.task_lifecycle.execution_migration import (
             MigrationError,
             assert_dispatch_unfrozen,

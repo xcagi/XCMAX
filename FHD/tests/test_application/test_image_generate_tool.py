@@ -300,6 +300,7 @@ def test_image_markdown_targets_are_encoded_by_the_active_adapter():
 
 def _image_receipt(name, **output):
     from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
+    from tests.fixtures.xiaox_goal_review import receipt
 
     row = {
         "call_id": name,
@@ -314,6 +315,7 @@ def _image_receipt(name, **output):
             "status": "completed",
             "success": True,
             "verified": True,
+            "verification": receipt(name, read_only=False)["receipt"]["verification"],
             "result": {
                 "success": True,
                 "images": [f"https://example.test/{name}.png"],

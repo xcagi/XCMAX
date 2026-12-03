@@ -21,7 +21,10 @@ from app.application.agent_orchestrator.run_repository import AgentRunRepository
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
 from app.application.agent_runtime.goal_admission import (
+    INVENTORY_KEY,
+    attribute_segment_review,
     merge_review_segments,
+    require_goal_inventory,
     review_segment_plan,
     validate_review_segment,
     validate_saved_review_segments,
@@ -185,7 +188,9 @@ def _recorded_review(
             part = decode(row["response"])
             validate_review_segment(part, plan, index, contract["request"]["text"])
             parts.append(part)
-        review = merge_review_segments(parts)
+        review = attribute_segment_review(
+            merge_review_segments(parts), contract, snapshot["answers"]
+        )
     if continuity := language_continuity_feedback(contract["request"], output):
         review["feedback"] = ""
         review["violations"] = [
@@ -219,7 +224,21 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
         )
     ):
         return None
-    execution = {key: row for key, row in requests.items() if row["purpose"] == "execution"}
+    contract = run.metadata["runtime_goal_contract"]
+    inventory_requests = {key for key, row in requests.items() if "inventory_job_id" in row}
+    if inventory_requests or contract.get("obligations"):
+        require_goal_inventory(run)
+        inventory = run.metadata[INVENTORY_KEY]
+        if any(
+            requests[key].get("inventory_job_id") != inventory["job_id"]
+            for key in inventory_requests
+        ):
+            return None
+    execution = {
+        key: row
+        for key, row in requests.items()
+        if row["purpose"] == "execution" and key not in inventory_requests
+    }
     if not execution or any(
         row["state"] != "completed"
         or row.get("gateway_kind") not in ("responses", "market", "litellm")
@@ -251,7 +270,9 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
     ):
         return None
     rows = [{"call_id": key, **row} for key, row in calls.items()]
-    if any(not receipt_verified(row) for row in rows) or not execution.keys() <= set(before):
+    if any(not receipt_verified(row) for row in rows) or not (
+        execution.keys() | inventory_requests
+    ) <= set(before):
         return None  # Business uncertainty and later execution cannot become model feedback.
     output = job.get("output")
     positive = report.get("status") == "verified"
@@ -274,7 +295,6 @@ def _run_outcome(run: AgentRun) -> tuple[str, bool] | None:
         for key in ("goal_digest", "evidence_digest", "response_digest")
     ):
         return None
-    contract = run.metadata["runtime_goal_contract"]
     answers = goal_answers(run)
     snapshot = goal_evidence_snapshot(contract, rows, output, answers)
     if not _recorded_review(metadata, job, report, contract, snapshot, output):

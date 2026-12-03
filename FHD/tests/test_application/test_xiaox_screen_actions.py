@@ -160,7 +160,10 @@ def test_discovery_exposes_screen_actions_without_recursive_api_or_chat(dynamic_
     assert {"ui_snapshot", "ui_type", "ui_verify"} <= actions
     assert not actions.intersection({"chat", "api_call", "operation_call"})
     observation = state.invoke("ui_snapshot", {"session_id": "owned"}, "observe")
-    assert observation["verified"] is True, observation
+    assert observation["success"] is True and observation["status"] == "completed", observation
+    assert observation["contract_checked"] is True
+    assert observation["execution_receipt_verified"] is True
+    assert observation["verified"] is False and observation["business_effect_verified"] is False
     assert [row["action"] for row in state.screen.own.sent] == ["snapshot"]
     assert not state.screen.foreign.sent
 

@@ -14,6 +14,7 @@ from app.application.agent_orchestrator.run_repository import InMemoryAgentRunRe
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_runtime import goal_verification_task as checkpoint
 from app.application.agent_runtime.goal_admission import (
+    attribute_segment_review,
     merge_review_segments,
     review_segment_plan,
     review_segment_progress,
@@ -25,7 +26,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
 from app.infrastructure.xiaox.binding import XiaoxBindingStore
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import _review
-from tests.fixtures.xiaox_goal_review import response
+from tests.fixtures.xiaox_goal_review import freeze_inventory, response
 
 
 @pytest.fixture
@@ -44,6 +45,16 @@ def history(trusted_actor):
         run.metadata.update(runtime_type="xiaox", runtime_context=copy.deepcopy(actor.context))
         contract = build_goal_contract(run)
         run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+        sources = (
+            [
+                message[item["start"] : item["end"]].strip()
+                for item in review_segment_plan(contract, 1600)["items"]
+            ]
+            if segmented
+            else [message]
+        )
+        freeze_inventory(run, [{"source": source, "kind": "reply"} for source in sources])
+        contract = run.metadata["runtime_goal_contract"]
         repository.save(run)
         grant = store.create(
             run.run_id,
@@ -71,7 +82,9 @@ def history(trusted_actor):
                 },
             ),
         )
-        output = "库存表示当前持有的货物数量。"
+        output = (
+            "库存表示当前持有的货物数量，按商品计量单位记录，用于采购与销售判断，随出入库变动。"
+        )
         job = checkpoint.begin_verification(
             store,
             run.run_id,
@@ -105,7 +118,7 @@ def history(trusted_actor):
                 reviews.append(part)
             if not positive:
                 reviews[0]["goals"][0].update(status="unmet", evidence_ids=[])
-            report["review"] = merge_review_segments(reviews)
+            report["review"] = attribute_segment_review(merge_review_segments(reviews), contract)
             report["segments"] = {
                 "completed": 2,
                 "total": 2,

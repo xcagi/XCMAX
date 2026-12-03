@@ -105,10 +105,6 @@ def test_forged_or_unbound_compensation_cannot_be_removed_from_original_plan_sha
         _validate_goal=setup.store._validate_goal,
     )
     binding = setup.store.get(setup.run.run_id)
-    if defect == "contract":
-        result = read_call_receipt(reader, binding, binding.metadata["calls"]["original"])
-        assert result["status"] == "unknown" and result["reconciliation_required"] is True
-        return
     with pytest.raises(XiaoxBindingError) as error:
         read_call_receipt(reader, binding, binding.metadata["calls"]["original"])
     assert error.value.code == "evidence_mismatch"
