@@ -1,5 +1,5 @@
 {
-  "lines": 2984620,
+  "lines": 2984632,
   "updated": "2026-12-03",
-  "note": "PR #3809 follow-up restores original compensation and scoped SQLite authority fences, regression coverage, and idempotent dataset replay."
+  "note": "PR #3809 serializes the original product query result before receipt hashing and covers both real CLI flows and current employee admission contracts."
 }
