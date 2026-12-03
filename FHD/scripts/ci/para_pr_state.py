@@ -155,14 +155,8 @@ def protection_rules(read, required):
         result["protection"] = policy
         if required_checks({"protected": True, "protection": policy}) != required:
             raise SnapshotBlocked("full protection required checks changed")
-        if "required_pull_request_reviews" not in policy:
-            # GitHub can omit the embedded policy even when approval is required.
-            reviews = read("branches/main/protection/required_pull_request_reviews")
-            if not isinstance(reviews, dict):
-                raise ValueError("review protection response is incomplete")
-            policy = {**policy, "required_pull_request_reviews": reviews}
-            result["protection"] = policy
-        reviews = policy["required_pull_request_reviews"]
+        # The complete branch-protection document omits disabled review rules.
+        reviews = policy.get("required_pull_request_reviews")
         count = 0 if reviews is None else reviews["required_approving_review_count"]
         if type(count) is not int or count < 0:
             raise ValueError("unknown required approval count")
@@ -452,7 +446,7 @@ def integration_readiness(snapshot, pull, receipt=None) -> None:
             "complete branch protection and rulesets are required for integration"
         )
     required = required_checks({"protected": True, "protection": rules.get("protection")})
-    review_policy = rules["protection"]["required_pull_request_reviews"]
+    review_policy = rules["protection"].get("required_pull_request_reviews")
     approvals = 0 if review_policy is None else review_policy.get("required_approving_review_count")
     if (
         required != snapshot["required_checks"]
