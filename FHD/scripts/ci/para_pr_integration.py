@@ -76,14 +76,31 @@ def _api(endpoint: str, method: str = "GET", body: dict | None = None) -> Any:
     if body is not None:
         command.extend(["--input", "-"])
     request_started = time.monotonic()
-    result = subprocess.run(
-        command,
-        input=json.dumps(body) if body is not None else None,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=35,
+    # Only idempotent reads may recover an EOF before receiving an HTTP status.
+    readonly = method == "GET" or (
+        endpoint == "graphql"
+        and method == "POST"
+        and isinstance(body, dict)
+        and str(body.get("query", "")).lstrip().startswith("query(")
     )
+    for attempt in range(3):
+        result = subprocess.run(
+            command,
+            input=json.dumps(body) if body is not None else None,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=35,
+        )
+        if not (
+            readonly
+            and result.returncode
+            and re.search(r"\bEOF\b", result.stderr)
+            and not re.search(r"HTTP\s+\d{3}", result.stderr)
+            and attempt < 2
+        ):
+            break
+        time.sleep(0.25 * (attempt + 1))
     if result.returncode:
         code = re.search(r"HTTP\s+(\d{3})", result.stderr)
         raise GitHubAPIError(
