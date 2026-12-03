@@ -28,6 +28,7 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
 from tests.fixtures.backend_ci_isolation import (
     bind_official_customer_readback,
 )
@@ -129,11 +130,17 @@ def _failed_run(
     bind_execution_receipt(run.tool_calls[0])
     original = repo.save(run)
     if parent:
+        action = {}
+        if native_action:
+            step = original.steps[0]
+            action = {"tool_id": step.tool_id, "action": step.action, "params": step.params}
+            action["fingerprint"] = canonical_digest(action)
         parent.metadata["runtime_type"] = "xiaox"
         parent.metadata["xiaox_runtime"] = {
             "version": 1,
             "calls": {
                 "original-call": {
+                    **action,
                     "child_run_id": original.run_id,
                     "child_task_id": original.metadata["task_context"]["task_id"],
                     "state": "failed",
@@ -142,14 +149,6 @@ def _failed_run(
                 }
             },
         }
-        if native_action:
-            from app.domain.task_lifecycle.agent_runtime_contract import canonical_digest
-
-            step = original.steps[0]
-            action = {key: getattr(step, key) for key in ("tool_id", "action", "params")}
-            parent.metadata["xiaox_runtime"]["calls"]["original-call"].update(
-                **action, fingerprint=canonical_digest(action)
-            )
         repo.save(parent)
     reserved = copy.deepcopy(original)
     for new_id in new_ids:
