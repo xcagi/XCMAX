@@ -317,7 +317,8 @@ def test_interrupted_original_turn_shows_verified_file_without_replaying(
     forged = copy.deepcopy(parent_before)
     call = next(iter(forged.metadata["xiaox_runtime"]["calls"].values()))
     call["child_task_id"] += "-forged"
-    state.repository.save(copy.deepcopy(forged))
+    with pytest.raises(ValueError, match="original time budget child binding"):
+        state.repository.save(copy.deepcopy(forged))
     assert assistant() == restored
     # The stale save is rejected by evidence preservation. Exercise the reader
     # against actual storage corruption without weakening that write guard.

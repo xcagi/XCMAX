@@ -159,6 +159,8 @@ class StyleProjection:
                         if style.get(attr):
                             setattr(alignment, attr, str(style[attr]))
                     cell.alignment = alignment
+                    if style.get("number_format"):
+                        cell.number_format = str(style["number_format"])
                     if style.get("fill_color"):
                         color = "FF" + str(style["fill_color"]).strip().upper()
                         cell.fill = PatternFill("solid", fgColor=color, bgColor=color)
@@ -227,7 +229,9 @@ def check_preserved_cells(wb, template_wb, plan, planned_targets, finding, proje
             if not overridden and _value(original, changes) != _value(actual, ()):
                 finding.fail("批准范围外的原数据或公式改变", sheet=sheet, ref=actual.coordinate)
             if style_signature(projection(*address)) != style_signature(actual):
-                finding.fail("未获批准的单元格样式改变", sheet=sheet, ref=actual.coordinate)
+                finding.fail(
+                    "未获批准的单元格样式改变", sheet=sheet, row=row, col=col, ref=actual.coordinate
+                )
             if original.comment != actual.comment:
                 finding.fail("未获批准的单元格批注改变", sheet=sheet, ref=actual.coordinate)
             before, after = original.hyperlink, actual.hyperlink

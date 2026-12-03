@@ -528,7 +528,8 @@ def _check_conformance(
                     _check_native_chart(wb, ws, phase, f)
             except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 f.fail("工作簿原生对象缺失或无法核验", phase=kind, sheet=phase.get("sheet"))
-    checked = _check_final_cells(wb, cells, formats, f)
+    # The template-backed projection validates the final format across all phases.
+    checked = _check_final_cells(wb, cells, formats if template_wb is None else {}, f)
     residues = 0
     for sheet, top, left, bottom, right in cleared:
         ws = wb[sheet]

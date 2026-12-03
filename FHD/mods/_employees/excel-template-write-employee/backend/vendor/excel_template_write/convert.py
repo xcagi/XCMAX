@@ -65,10 +65,6 @@ _DATETIME_FORMATS = (
 )
 
 
-class PlanError(ValueError):
-    pass
-
-
 def _preserve_zero_width_columns(wb):
     from copy import copy
     from openpyxl.worksheet.dimensions import ColumnDimension
