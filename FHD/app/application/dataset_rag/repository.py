@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,10 +16,20 @@ from app.application.dataset_rag.models import (
     _document_from_dict,
     _rebuild_job_from_dict,
 )
+from app.application.tool_execution_deadline import (
+    check_invocation_deadline,
+    remaining_invocation_seconds,
+)
 from app.domain.app_pure.dataset_rag_queue import DatasetStateLock
 from app.utils.operational_errors import RECOVERABLE_ERRORS
 
 logger = logging.getLogger(__name__)
+
+
+def _dataset_lock_budget() -> float | None:
+    check_invocation_deadline()
+    remaining = remaining_invocation_seconds(math.inf)
+    return None if math.isinf(remaining) else remaining
 
 
 class DatasetRepository:
@@ -30,7 +41,7 @@ class DatasetRepository:
         self.storage_path = storage_path
         self.datasets: dict[str, _DatasetState] = {}
         self._prepare_loaded_state = prepare_loaded_state
-        self.lock = DatasetStateLock(self)
+        self.lock = DatasetStateLock(self, lock_budget=_dataset_lock_budget)
 
     def read_committed_dataset(self, dataset_id: str) -> dict[str, Any] | None:
         # _persist_locked publishes with atomic replace: one read sees one committed

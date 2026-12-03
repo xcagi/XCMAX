@@ -253,6 +253,7 @@ class DatasetRagApplicationService:
         storage_path: str | Path | None = None,
         max_concurrent_rebuild_jobs: int | None = None,
         rebuild_workers_enabled: bool = True,
+        rebuild_queue_only: bool = False,
         vector_index_backend: DatasetVectorIndexBackend | None = None,
         vector_index_backend_name: str | None = None,
         vector_index_path: str | Path | None = None,
@@ -278,6 +279,7 @@ class DatasetRagApplicationService:
                 Path.cwd().resolve(),
             ],
         )
+        self._rebuild_queue_only = rebuild_queue_only
         self._repository = DatasetRepository(
             chosen_path, prepare_loaded_state=self._prepare_loaded_state
         )
@@ -312,6 +314,10 @@ class DatasetRagApplicationService:
         from app.application.dataset_rag.vector_index import backfill_missing_embeddings
 
         recovered_jobs = _recover_rebuild_jobs_locked(state)
+        if self._rebuild_queue_only:
+            if recovered_jobs:
+                state.index["_persist_after_load"] = True
+            return
         # A queued rebuild must claim and persist ownership before model IO.
         # Rehydration runs under the repository lock; probing the embedder here
         # would block the host before the queued job can become running.

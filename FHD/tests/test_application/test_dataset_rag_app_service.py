@@ -1345,6 +1345,28 @@ def test_rebuild_survives_tool_exit_and_is_owned_by_host(
         if entry == "http":
             first_job = _admitted_job(client, client.post(rebuild_url, json={"background": True}))
         else:
+            host_reloaded = threading.Event()
+            prepare_loaded_state = service._repository._prepare_loaded_state
+
+            def observe_reload(state):
+                prepare_loaded_state(state)
+                host_reloaded.set()
+
+            monkeypatch.setattr(service._repository, "_prepare_loaded_state", observe_reload)
+            added = client.post(
+                "/api/knowledge/v1/datasets/host-queue/documents",
+                json={
+                    "text": "Concurrent document",
+                    "source": "another.md",
+                    "chunk_strategy": "fixed",
+                },
+            ).json()
+            assert added["success"] is True, added
+            assert host_reloaded.wait(3), (
+                "host snapshot refresh must not wait for the rebuild embedder"
+            )
+            assert not started.is_set()
+
             from app.application.agent_orchestrator.run_models import AgentStep
             from app.application.agent_orchestrator.tool_executor import AgentToolExecutor
 
@@ -1389,6 +1411,45 @@ def test_rebuild_survives_tool_exit_and_is_owned_by_host(
         from app.domain.app_pure.dataset_rag_queue import stop_host_workers
 
         assert stop_host_workers()
+
+
+def test_rebuild_admission_waits_for_storage_within_the_tool_deadline(tmp_path):
+    import sqlite3
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from app.application.tool_execution_deadline import invocation_deadline
+
+    path = tmp_path / "contended-rebuild.json"
+    service = DatasetRagApplicationService(storage_path=path, rebuild_workers_enabled=False)
+    access = DatasetAccessContext(
+        actor_id="owner", tenant_id="tenant", permissions=frozenset({"dataset.write"})
+    )
+    seeded = service.ingest_document(
+        dataset_id="contended", source="source.md", text="Durable rebuild", access_context=access
+    )
+    assert seeded["success"] is True, seeded
+    held, release = threading.Event(), threading.Event()
+
+    def hold_storage():
+        with closing(sqlite3.connect(str(path) + ".lock.sqlite3")) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            held.set()
+            release.wait(1.25)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        blocker = executor.submit(hold_storage)
+        try:
+            assert held.wait(3)
+            with invocation_deadline(time.monotonic() + 5):
+                result = service.start_rebuild_index(dataset_id="contended", access_context=access)
+            assert result["success"] is True, result
+            assert result["job"]["status"] == "queued"
+        finally:
+            release.set()
+        blocker.result()
 
 
 def _abandoned_rebuild_host(storage, ready):

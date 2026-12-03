@@ -280,12 +280,12 @@
     "FHD/app/application/dataset_rag_app_service.py": {
       "base_file": "FHD/app/application/dataset_rag_app_service.py",
       "base_blob": "0968ba7002637690e4e6da9640e121276918db4c",
-      "head_blob": "6e2632757b70afc16becebcd103e1c4122ffe989",
+      "head_blob": "97a17fc3e15f0b71ade82faa0e5cb89e7f475e7a",
       "before_lines": 2150,
-      "after_lines": 2199,
-      "reason": "保留原数据集授权解析，禁用向量索引时仅在投影或重建状态确有变化才持久化。",
+      "after_lines": 2205,
+      "reason": "保留原数据集授权解析，禁用向量索引时仅在投影或重建状态确有变化才持久化。 主机队列刷新只恢复任务状态，向量重建仍由原任务持久领取后执行。",
       "boundary": "复用原知识库 ACL、持久化与独立读回。数据集入口承担实际变更判断。",
-      "validation": "原数据集幂等、真实持久化和 RAG 重建先前回归共 67 项通过。此提交需核对后端 CI。",
+      "validation": "原数据集幂等、真实持久化和 RAG 重建先前回归共 67 项通过。此提交需核对后端 CI。 原 Agent 入队验证复现并修复并行写入后主机持锁调用 embedder 的阻塞。",
       "follow_up": "持续核对原入口及对应主干结果，独立评审需以当前文件与 CI 回执为准。",
       "review_owner": "@42433422"
     },
