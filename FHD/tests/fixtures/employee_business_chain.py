@@ -100,6 +100,7 @@ def business_workspace(workspace: Path):
     with factory() as db:
         role = db.query(Role).filter_by(name="admin").one()
         role.permissions.append(Permission(code="tool.reports.export", name="导出报表"))
+        role.permissions.append(Permission(code="tool.sales.query", name="查询销售订单"))
         for identity, tenant, name in ((101, 11, CUSTOMER), (202, 22, "其他企业客户")):
             db.add(PurchaseUnit(id=identity, unit_name=name, tenant_id=tenant, is_active=True))
             db.add(Customer(id=identity, customer_name=name, tenant_id=tenant))
