@@ -28,9 +28,9 @@
     "FHD/app/application/agent_orchestrator/run_sql_repository.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_sql_repository.py",
       "base_blob": "5e4643c65d9ab0b9fa1ca518d2be9389fdf926b9",
-      "head_blob": "56fdd29d8a9ef2a24150d79d1690747fc0d0de02",
+      "head_blob": "a8819ca5c1b08cf262597ddf536488cd5c779aaa",
       "before_lines": 1729,
-      "after_lines": 1968,
+      "after_lines": 1971,
       "reason": "原仓储承接跨版本原父预算守门和队列→child→parent读集fence；仅在完整快照与原条件CAS成功后，对完全未变的预算观察省略save/touch，避免只读证据使计划快照过期。",
       "boundary": "复用原SQLAlchemy事务和queue到child到parent锁顺序；原budget仅投影同一任务账本，不新增计时服务、Runtime、任务表或第二事实源。",
       "validation": "终态业务结果先于父回执快照落定，父回执保留合同修订号；相关子任务合同、管理端回执与重启恢复回归在最终 head blob 上通过。",
@@ -1324,9 +1324,9 @@
     "FHD/app/application/agent_runtime/verification_budget.py": {
       "base_file": "FHD/app/application/agent_runtime/verification_budget.py",
       "base_blob": "a09295c1d8b717659df02dc91a19e4366ccb1872",
-      "head_blob": "c8c6bce9aa8e2d175711a617bed087dfd066935f",
+      "head_blob": "3cac62902af5d3502a466daaae802a8ed6575a89",
       "before_lines": 121,
-      "after_lines": 952,
+      "after_lines": 917,
       "reason": "将时间预算与验证配额从 domain/task_lifecycle/budget.py 收敛至 application/agent_runtime/verification_budget.py，满足 layer-ratchet 分层约束。",
       "boundary": "仅承接应用层预算编排与适配，不改变原有领域预算语义与 SQL 持久化账本。",
       "validation": "dev_guards.py layer-ratchet 与 type-debt 已全部通过。",

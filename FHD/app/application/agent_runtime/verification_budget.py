@@ -1,7 +1,6 @@
 """Reserve final review inside the original run's time, call and cost limits.
 
-These are earmarks in the existing SQL run/model ledger, not a second wallet or
-runtime. Only a host-owned running verification task may spend them.
+Only a host-owned running verification task may spend the SQL ledger reserve.
 """
 
 from __future__ import annotations
@@ -76,8 +75,7 @@ def initialize_verification_budget(
             - int(run.metadata.get("ai_cost_units_total") or 0)
             - int(run.metadata.get("reserved_cost_units") or 0),
         )
-        # Keep at most a quarter for review, rounded up only to guarantee one
-        # complete request. Both phases use the original admission cost ceiling.
+        # Reserve at most a quarter, except when needed for one complete request.
         if remaining < 2 * per_call:
             raise XiaoxBindingError(
                 "verification_budget_insufficient", "原任务剩余费用不足以同时执行和独立核验"
@@ -103,10 +101,7 @@ def initialize_verification_budget(
             source_batches=batches,
             seconds=min(float(total_seconds) * 0.75, max(90.0, batches * 15.0)),
         )
-    # The first admission freezes active_budget.verification_seconds for the
-    # whole run. A later resume may see a smaller remaining timeout and must
-    # not mint a weaker envelope; a later initialize with a larger timeout
-    # must not extend it either. preserve_time_budget would reject a shrink.
+    # Preserve the verification time frozen at first admission across resumes.
     frozen_seconds = (metadata.get("active_budget") or {}).get("verification_seconds")
     if frozen_seconds is not None:
         budget["seconds"] = float(frozen_seconds)
@@ -123,8 +118,7 @@ def verification_reserve(metadata: dict[str, Any]) -> tuple[int, int]:
         row.get("purpose") == "verification"
         for row in (metadata.get("model_requests") or {}).values()
     )
-    # Old frozen envelopes retain their original ceiling. Introducing slots
-    # never grants a pre-upgrade task additional verification calls.
+    # Existing envelopes retain their original call ceiling.
     ceiling = int(budget.get("max_model_calls", budget["model_calls"]))
     calls = min(max(0, int(budget["model_calls"])), max(0, ceiling - used))
     return calls, calls * int(budget["per_call_cost_units"])
@@ -182,8 +176,6 @@ from app.domain.task_lifecycle.budget import (
 if TYPE_CHECKING:
     from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingStore
 
-# Time accounting extends the original AgentRun and queue receipts. A ContextVar
-# only fences host writes; it is neither a clock service nor a second ledger.
 _TIME_WRITERS: ContextVar[frozenset[str]] = ContextVar(
     "agent_time_budget_writers", default=frozenset()
 )
@@ -283,8 +275,6 @@ def _duration(intervals) -> float:
 
 
 def _time_state(metadata):
-    from app.application.agent_runtime.verification_budget import verification_time_seconds
-
     if "active_budget" not in metadata:
         limit = _seconds((metadata.get("runtime_config") or {}).get("max_active_seconds", 0))
         metadata["active_budget"] = {
@@ -312,6 +302,18 @@ def _time_totals(metadata) -> None:
     metadata["active_reserved_seconds"] = max(
         0.0, _duration([*state["measured"], *pending]) - measured
     ) + _seconds(state.get("legacy_reserved_seconds", 0))
+
+
+def validate_runtime_time_totals(runtime: dict[str, Any]) -> None:
+    if runtime.get("active_budget") is None:
+        return
+    expected = copy.deepcopy(runtime)
+    _time_totals(expected)
+    if any(
+        expected.get(key) != runtime.get(key)
+        for key in ("active_seconds", "active_reserved_seconds")
+    ):
+        raise ValueError("active time totals differ from original interval evidence")
 
 
 def record_runtime_time(metadata, start: float, stop: float) -> None:
@@ -349,11 +351,6 @@ def runtime_time_remaining(run, metadata, *, now=None, verification=False) -> fl
 
 
 def runtime_time_exhausted(run, metadata, *, now=None) -> bool:
-    from app.application.agent_runtime.verification_budget import (
-        active_verification_job_id,
-        phase_deadline,
-    )
-
     current = time.time() if now is None else _seconds(now)
     if (metadata.get("active_budget") or {}).get(
         "legacy_unresolved"
@@ -481,9 +478,7 @@ def fold_runtime_time(repository, run, metadata, *, now=None, initialize=True) -
                 }
             )
             if began:
-                # Old ToolCall timestamps remain in their original SQL receipt.
-                # The scalar initial_seconds may already include those intervals;
-                # adding them as measured again would invent non-overlap evidence.
+                # Leave legacy timestamps in SQL: initial_seconds may already include them.
                 state.setdefault("legacy_unresolved", {}).setdefault(
                     child_id,
                     {
@@ -521,7 +516,6 @@ def fold_runtime_time(repository, run, metadata, *, now=None, initialize=True) -
                 expires = max(expires, queue["expires"])
                 live = queue["active"] and expires > current
             elif not segment.get("lease_run_id"):
-                # A synchronous child shares the original coordinator's activity.
                 live = (
                     metadata.get("coordinator_active") is True
                     and metadata.get("generation") == segment["parent_generation"]
@@ -632,31 +626,11 @@ def start_child_time(repository, run, *, now=None) -> float | None:
         "deadline_at": deadline,
     }
     if claim := capture_worker_claim():
-        allowed = {run.run_id, binding.run_id}
-        if claim[0] not in allowed:
-            from app.application.agent_orchestrator.task_models import (
-                mod_id_of_run,
-                tenant_id_of_run,
-            )
+        from app.application.agent_orchestrator.execution_lease import owns_ancestor_lease
 
-            ancestor = run
-            for _ in range(64):
-                parent_id = (ancestor.metadata.get("runtime_context") or {}).get("parent_run_id")
-                if not parent_id:
-                    break
-                parent = durable.get(str(parent_id))
-                if (
-                    parent is None
-                    or parent.user_id != run.user_id
-                    or tenant_id_of_run(parent) != tenant_id_of_run(run)
-                    or mod_id_of_run(parent) != mod_id_of_run(run)
-                ):
-                    break
-                if parent.run_id == claim[0]:
-                    allowed.add(claim[0])
-                    break
-                ancestor = parent
-        if claim[0] not in allowed:
+        if claim[0] not in {run.run_id, binding.run_id} and not owns_ancestor_lease(
+            durable, run, claim[0]
+        ):
             raise XiaoxBindingError("evidence_mismatch", "其它原任务租约不能承担当前子任务时间")
         segment.update(lease_run_id=claim[0], lease_owner=claim[1], execution_count=claim[2])
         queue = _queue_observation(durable, segment)
@@ -753,8 +727,7 @@ def observe_queue_time(db, execution, *, now, finished=False) -> bool:
                 segment["execution_count"],
             ) != (execution.run_id, execution.lease_owner, execution.execution_count):
                 continue
-            # Closed or unrelated intervals receive no lease observation. Keep
-            # their raw facts for the original unresolved-effect reconciliation.
+            # Leave unrelated intervals available for original-effect reconciliation.
             if child_id != queued.run_id and not any(
                 _owned_time_child(queued, child, call)
                 for call in (queued.metadata.get("xiaox_runtime", {}).get("calls") or {}).values()
@@ -784,7 +757,6 @@ def preserve_time_budget(run, previous) -> None:
         from app.infrastructure.xiaox.binding import has_legacy_runtime_binding
 
         if has_legacy_runtime_binding(previous):
-            # Quarantined aliases are original evidence, even when empty or unequal.
             historical_keys = {"codex_runtime", "xiaox_runtime"} | {
                 key for key in old_metadata if key.startswith("_codex_")
             }
@@ -810,8 +782,7 @@ def preserve_time_budget(run, previous) -> None:
                     "historical runtime evidence must remain quarantined and unchanged"
                 )
         elif has_legacy_runtime_binding(run) and "xiaox_runtime" in old_metadata:
-            # A move must retain the complete ledger. A mixed archive may add
-            # different historical evidence only while keeping the modern original.
+            # Retain the modern binding in mixed archives.
             retained = run.metadata.get("xiaox_runtime", run.metadata.get("codex_runtime"))
             if retained != old_metadata["xiaox_runtime"]:
                 raise ValueError(
@@ -889,13 +860,7 @@ def preserve_time_budget(run, previous) -> None:
             raise ValueError("legacy time uncertainty cannot be erased or refunded")
         if _union([*old["measured"], *new["measured"]]) != _union(new["measured"]):
             raise ValueError("measured active time cannot decrease")
-        expected = copy.deepcopy(new_runtime)
-        _time_totals(expected)
-        if any(
-            expected.get(k) != new_runtime.get(k)
-            for k in ("active_seconds", "active_reserved_seconds")
-        ):
-            raise ValueError("active time totals differ from original interval evidence")
+        validate_runtime_time_totals(new_runtime)
         if (
             _seconds((new_runtime.get("runtime_config") or {}).get("max_active_seconds", 0))
             > old["limit"]

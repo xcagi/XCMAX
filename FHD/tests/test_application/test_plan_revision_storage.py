@@ -28,6 +28,12 @@ from app.application.agent_orchestrator.task_execution_sql_repository import (
 )
 from app.application.agent_orchestrator.task_plan import UnifiedTaskPlanMixin
 from app.application.workflow.workflow_types import PlanGraph, WorkflowNode
+from tests.fixtures.backend_ci_isolation import (
+    bind_official_customer_readback,
+)
+from tests.fixtures.backend_ci_isolation import (
+    official_customer_readback as official_customer_readback,
+)
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
 
@@ -42,25 +48,7 @@ def _failed_run(
     downstream_value="{{broken.value}}",
     output_schema=None,
 ):
-    graph = PlanGraph(
-        plan_id="original-plan",
-        intent="query",
-        nodes=[
-            WorkflowNode("broken", "customers", "query", idempotent=True),
-            WorkflowNode(
-                "downstream",
-                "customers",
-                "query",
-                params={"value": downstream_value},
-                depends_on=["broken"],
-                idempotent=True,
-            ),
-            WorkflowNode("independent", "customers", "query", idempotent=True),
-        ],
-    )
     run = AgentRun(user_id, "retrieve the original business facts", status="failed")
-    run.plan_id, run.intent = graph.plan_id, graph.intent
-    run.metadata["plan"] = UnifiedTaskPlanMixin._plan_snapshot(graph)
     run.metadata["task_context"] = {"task_id": run.run_id}
     run.metadata["runtime_context"] = {"tenant_id": str(tenant_id), "max_cost_units": 100}
     if parent:
@@ -87,6 +75,23 @@ def _failed_run(
             output={"value": "preserved"},
         ),
     ]
+    graph = PlanGraph(
+        plan_id="original-plan",
+        intent="query",
+        nodes=[
+            WorkflowNode(
+                step.node_id,
+                step.tool_id,
+                step.action,
+                idempotent=step.idempotent,
+                params=copy.deepcopy(step.params),
+                depends_on=list(step.depends_on),
+            )
+            for step in run.steps
+        ],
+    )
+    run.plan_id, run.intent = graph.plan_id, graph.intent
+    run.metadata["plan"] = UnifiedTaskPlanMixin._plan_snapshot(graph)
     run.tool_calls = [
         ToolCall(
             step_id=run.steps[0].step_id,
@@ -161,6 +166,7 @@ def _proposal(run, *, new_id="replacement", output_schema=None):
             "required": ["value"],
         },
     }
+    customer_query = {"tool_id": "customers", "action": "query", "idempotent": True, "risk": "low"}
     return PlanRevision.model_validate(
         {
             "base_version": (run.metadata.get("plan_revision") or {}).get("version", 0),
@@ -171,18 +177,12 @@ def _proposal(run, *, new_id="replacement", output_schema=None):
             "nodes": [
                 {
                     "node_id": f"{new_id}_lookup",
-                    "tool_id": "customers",
-                    "action": "query",
+                    **customer_query,
                     "params": {"keyword": "alternative"},
-                    "idempotent": True,
-                    "risk": "low",
                 },
                 {
                     "node_id": new_id,
-                    "tool_id": "customers",
-                    "action": "query",
-                    "idempotent": True,
-                    "risk": "low",
+                    **customer_query,
                     "depends_on": [f"{new_id}_lookup"],
                 },
             ],
@@ -934,45 +934,10 @@ def test_initial_schema_freeze_overrides_untrusted_planner_metadata():
     "verified,requested", [(True, "resolved"), (False, "resolved"), (True, "forged")]
 )
 def test_revised_graph_inputs_only_resolve_from_original_verified_predecessors(
-    sql, verified, requested, trusted_actor, monkeypatch
+    sql, verified, requested, official_customer_readback
 ):
-    from app.application import get_customer_app_service
-    from app.application.agent_orchestrator.result_verification import (
-        bind_execution_receipt,
-        freeze_verification_contract,
-        verify_step_result,
-    )
-    from app.application.agent_orchestrator.task_background import task_execution_context
-    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
-    from app.db.models.purchase_unit import PurchaseUnit
-    from app.infrastructure.tenant_scope import tenant_scope
-    from app.utils.json_safe import json_safe
-
-    actor = trusted_actor(role="admin", permissions=["customer.view"])
-    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
-    PurchaseUnit.__table__.create(actor.factory.kw["bind"], checkfirst=True)
-    with actor.factory.begin() as db:
-        db.add(PurchaseUnit(unit_name="resolved", tenant_id=actor.tenant_id, is_active=True))
-
+    actor, official_schema, official = official_customer_readback
     repo, _queue, _factory = sql
-    official_schema = {
-        "type": "object",
-        "properties": {
-            "success": {"type": "boolean"},
-            "data": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "properties": {"customer_name": {"type": "string"}},
-                    "required": ["customer_name"],
-                },
-            },
-            "total": {"type": "integer"},
-            "raw": {"type": "object"},
-        },
-        "required": ["success", "data"],
-    }
     original = _failed_run(
         repo,
         user_id=str(actor.user_id),
@@ -986,46 +951,7 @@ def test_revised_graph_inputs_only_resolve_from_original_verified_predecessors(
     )
     current = repo.get(original.run_id)
     source = next(step for step in current.steps if step.node_id == "replacement")
-    source.params = {"keyword": "resolved"}
-    with tenant_scope(actor.tenant_id):
-        raw = get_customer_app_service().get_all(keyword="resolved", page=1, per_page=20)
-    official = json_safe(
-        {
-            "success": bool(raw.get("success")),
-            "data": raw.get("data", []),
-            "total": raw.get("total"),
-            "raw": raw,
-        }
-    )
-    assert official["success"] is True
-    assert official["data"][0]["customer_name"] == "resolved"
-    source.status, source.output = "completed", official
-    call = ToolCall(
-        source.step_id,
-        source.node_id,
-        source.tool_id,
-        source.action,
-        params=copy.deepcopy(source.params),
-        output=copy.deepcopy(source.output),
-        status="completed",
-    )
-    context = {
-        **actor.context,
-        **current.metadata["runtime_context"],
-        **task_execution_context(current, source),
-        "user_id": current.user_id,
-        "tenant_id": str(actor.tenant_id),
-        "run_id": current.run_id,
-        "step_id": source.step_id,
-        "node_id": source.node_id,
-    }
-    freeze_verification_contract(
-        current, source, call, get_tool_action_spec(source.tool_id, source.action), context
-    )
-    bind_execution_receipt(call)
-    if verified:
-        assert verify_step_result(run=current, step=source, call=call, context=context)["accepted"]
-    current.tool_calls.append(call)
+    bind_official_customer_readback(current, source, actor, official, verified=verified)
     current = repo.save(current)
     updated = copy.deepcopy(current)
     target = next(step for step in updated.steps if step.node_id == "downstream")

@@ -250,3 +250,87 @@ def dialogue_db(monkeypatch, tmp_path_factory):
         lease.release()
     dialogue_memory._INFLIGHT.clear()
     engine.dispose()
+
+
+@pytest.fixture
+def official_customer_readback(trusted_actor, monkeypatch):
+    from app.application.tools.workflow_tools.dispatch import execute_registered_workflow_tool
+    from app.db.models.purchase_unit import PurchaseUnit
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.utils.json_safe import json_safe
+
+    actor = trusted_actor(role="admin", permissions=["customer.view"])
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
+    PurchaseUnit.__table__.create(actor.factory.kw["bind"], checkfirst=True)
+    with actor.factory.begin() as db:
+        db.add(PurchaseUnit(unit_name="resolved", tenant_id=actor.tenant_id, is_active=True))
+
+    official_schema = {
+        "type": "object",
+        "properties": {
+            "success": {"type": "boolean"},
+            "data": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {"customer_name": {"type": "string"}},
+                    "required": ["customer_name"],
+                },
+            },
+            "total": {"type": "integer"},
+            "raw": {"type": "object"},
+        },
+        "required": ["success", "data"],
+    }
+    with tenant_scope(actor.tenant_id):
+        official = json_safe(
+            execute_registered_workflow_tool(
+                "customers", "query", {"keyword": "resolved", "_runtime_context": actor.context}
+            )
+        )
+    assert official["success"] is True
+    assert official["data"][0]["customer_name"] == "resolved"
+    return actor, official_schema, official
+
+
+def bind_official_customer_readback(current, source, actor, official, *, verified):
+    import copy
+
+    from app.application.agent_orchestrator.result_verification import (
+        bind_execution_receipt,
+        freeze_verification_contract,
+        verify_step_result,
+    )
+    from app.application.agent_orchestrator.run_models import ToolCall
+    from app.application.agent_orchestrator.task_background import task_execution_context
+    from app.application.agent_orchestrator.tool_spec import get_tool_action_spec
+
+    source.params = {"keyword": "resolved"}
+    source.status, source.output = "completed", official
+    call = ToolCall(
+        source.step_id,
+        source.node_id,
+        source.tool_id,
+        source.action,
+        params=copy.deepcopy(source.params),
+        output=copy.deepcopy(source.output),
+        status="completed",
+    )
+    context = {
+        **actor.context,
+        **current.metadata["runtime_context"],
+        **task_execution_context(current, source),
+        "user_id": current.user_id,
+        "tenant_id": str(actor.tenant_id),
+        "run_id": current.run_id,
+        "step_id": source.step_id,
+        "node_id": source.node_id,
+    }
+    freeze_verification_contract(
+        current, source, call, get_tool_action_spec(source.tool_id, source.action), context
+    )
+    bind_execution_receipt(call)
+    if verified:
+        assert verify_step_result(run=current, step=source, call=call, context=context)["accepted"]
+    current.tool_calls.append(call)

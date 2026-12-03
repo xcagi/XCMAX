@@ -17,6 +17,27 @@ from app.utils.operational_errors import BOUNDARY_ERRORS
 logger = logging.getLogger(__name__)
 
 
+def owns_ancestor_lease(repository, run: AgentRun, lease_run_id: str) -> bool:
+    """Keep ancestor execution ownership inside the original user, tenant and Mod."""
+    from app.application.agent_orchestrator.task_models import mod_id_of_run, tenant_id_of_run
+
+    owner = (run.user_id, tenant_id_of_run(run), mod_id_of_run(run))
+    for _ in range(64):
+        parent_id = (run.metadata.get("runtime_context") or {}).get("parent_run_id")
+        if not parent_id:
+            break
+        parent = repository.get(str(parent_id))
+        if (
+            parent is None
+            or (parent.user_id, tenant_id_of_run(parent), mod_id_of_run(parent)) != owner
+        ):
+            break
+        if parent.run_id == lease_run_id:
+            return True
+        run = parent
+    return False
+
+
 class DurableExecutionLeaseMixin:
     _repo: Any
 
