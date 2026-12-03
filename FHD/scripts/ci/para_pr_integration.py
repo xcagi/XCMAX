@@ -761,21 +761,11 @@ def engineering_command(
     assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
     paths = list(getattr(args, "path", []) or [])
     if args.action == "check":
-        paths.extend(
-            changed_worktree_paths(
-                Path(getattr(args, "worktree", Path.cwd())),
-                original["claims"][args.task]["source_head"],
-            )
-        )
-    assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
-    if args.action == "check":
-        paths.extend(
-            changed_worktree_paths(
-                Path(getattr(args, "worktree", Path.cwd())),
-                original["claims"][args.task]["source_head"],
-            )
-        )
-        assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
+        worktree = Path(getattr(args, "worktree", Path.cwd()))
+        source_head = original["claims"][args.task]["source_head"]
+        for _ in range(2):
+            paths.extend(changed_worktree_paths(worktree, source_head))
+            assert_live_snapshot(snapshot, read, read_threads, numbers=numbers, clock=clock)
     latest_revision, state = store.read()
     if latest_revision != revision or state != original:
         raise CoordinationBlocked(
