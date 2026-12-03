@@ -1,5 +1,5 @@
 {
-  "lines": 2984756,
+  "lines": 2984804,
   "updated": "2026-12-04",
-  "note": "PR #3809 restores the original SQL time-fold fence and native plan reconciliation, with scoped historical readback and real persisted-write regressions."
+  "note": "PR #3809 reuses the original stream cancellation event during automatic read backoff and tests the exact original read, write, and approval obligations for onboarding."
 }
