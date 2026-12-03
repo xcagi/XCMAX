@@ -1,5 +1,5 @@
 {
-  "lines": 2983583,
-  "updated": "2026-12-02",
-  "note": "缩减 xiaox_http_runtime.py 至 40KB 以下通过 G11 门禁，并在 test_xiaox_control/test_xiaox_workflow_goal 补充独立读回桩"
+  "lines": 2987234,
+  "updated": "2026-12-03",
+  "note": "合入main并修复3809阻塞测试"
 }

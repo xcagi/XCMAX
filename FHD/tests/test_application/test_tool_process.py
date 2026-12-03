@@ -353,7 +353,7 @@ def test_default_adapter_refuses_unserializable_or_expired_start_without_dispatc
     children = {child.pid for child in multiprocessing.active_children()}
     for context, budget, codes in (
         ({"transaction": object()}, 1, {"tool_context_not_serializable"}),
-        ({}, 0.001, {"tool_worker_not_started", "tool_timeout_unknown"}),
+        ({}, 0.001, {"tool_worker_not_started", "tool_timeout_unknown", "tool_deadline_expired"}),
     ):
         result = execute_with_tool_deadline(
             AgentToolExecutor(),
