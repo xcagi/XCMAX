@@ -798,8 +798,15 @@ def test_hold_label_change_at_same_timestamp_invalidates_snapshot():
         facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
 
 
+def test_comment_activity_does_not_invalidate_an_unchanged_snapshot():
+    source = GitHubFacts()
+    snapshot = source.snapshot()
+    source.pulls[1]["updated_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    facts.assert_live_snapshot(snapshot, source.read, source.read_threads, numbers=[1], now=NOW)
+
+
 @pytest.mark.parametrize(
-    "mutation", ["other_label", "head_ref", "head_repository", "base_repository"]
+    "mutation", ["other_label", "head_ref", "head_repository", "base_repository", "body", "title"]
 )
 def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
     source = GitHubFacts()
@@ -808,6 +815,8 @@ def test_same_timestamp_pull_identity_changes_are_fenced(mutation):
         source.pulls[1]["labels"] = [{"name": "do-not-merge"}]
     elif mutation == "head_ref":
         source.pulls[1]["head"]["ref"] = "changed-ref"
+    elif mutation in {"title", "body"}:
+        source.pulls[1][mutation] = "changed delivery scope"
     else:
         side = "head" if mutation == "head_repository" else "base"
         source.pulls[1][side]["repo"] = {**source.repo, "full_name": "changed/XCMAX"}

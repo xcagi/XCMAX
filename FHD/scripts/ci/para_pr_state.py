@@ -95,7 +95,14 @@ def pull_identity(pull: dict) -> list:
         pull["base"]["ref"],
         pull["state"],
         pull.get("draft"),
-        pull.get("updated_at"),
+        snapshot_digest(
+            {
+                "title": pull.get("title"),
+                "body": pull.get("body"),
+                "author": (pull.get("user") or {}).get("id"),
+                "assignees": sorted(row["login"] for row in pull.get("assignees") or []),
+            }
+        ),
         (pull["base"].get("repo") or {}).get("id"),
         (pull["head"].get("repo") or {}).get("id"),
         pull["head"].get("ref"),
