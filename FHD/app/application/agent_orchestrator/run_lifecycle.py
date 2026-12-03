@@ -166,9 +166,7 @@ def continuation_conversation_error(
         or run.metadata.get("_xiaox_history")
     )
     task = run.metadata.get("task_context") or {}
-    # The unified task API creates an addressable workspace even for non-chat
-    # work. Its server-owned request/plan metadata distinguishes that identity
-    # from a real conversation; caller/model runtime flags cannot opt out.
+    # Server-owned plan and request distinguish task workspaces from conversations.
     task_workspace = (
         plan is not None
         and plan.metadata.get("source") == "unified_task_api"
