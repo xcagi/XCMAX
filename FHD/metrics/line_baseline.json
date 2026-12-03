@@ -1,5 +1,5 @@
 {
-  "lines": 2984631,
-  "updated": "2026-12-03",
-  "note": "棘轮下调"
+  "lines": 2984756,
+  "updated": "2026-12-04",
+  "note": "PR #3809 restores the original SQL time-fold fence and native plan reconciliation, with scoped historical readback and real persisted-write regressions."
 }

@@ -1548,6 +1548,18 @@
       "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。",
       "follow_up": "由 @42433422 复核批量写入和单回执写入的重叠职责。",
       "review_owner": "@42433422"
+    },
+    "FHD/app/application/agent_orchestrator/subtask_contracts.py": {
+      "base_file": null,
+      "base_blob": null,
+      "head_blob": "01d43020b2cdcf007da120b318f97655963c957c",
+      "before_lines": 0,
+      "after_lines": 802,
+      "reason": "在原子任务合同保留父计划明确冻结的低风险幂等只读范围，修订后的同一写入仍需原批准和独立回读。",
+      "boundary": "只读取原父任务已登记的同一调用，子任务修订只能使用该凭据内的低风险只读能力，写入权限仍取原冻结动作。",
+      "validation": "原客户和库存替换、独立回执、单次写入及目标验收 3 项通过。子任务写闸和层级授权原测试 80 项通过。",
+      "follow_up": "复核原父调用的租户、任务和动作绑定，按本 PR 精确提交回查 SQL 和 CI，记录独立批准。",
+      "review_owner": "@42433422"
     }
   }
 }
