@@ -14,8 +14,7 @@ PROTOCOL = "xiaox.lifecycle.v1"
 METHODS = frozenset({"turn/started", "turn/completed", "item/started", "item/completed"})
 _TERMINAL = frozenset({"completed", "failed", "interrupted", "declined"})
 _ATTEMPT_ADMITTED = "runtime.xiaox.attempt.admitted"
-# These SDK ThreadItem variants have no status field. Tool variants do, so a
-# malformed raw notification cannot invent their successful completion.
+# Status-less SDK ThreadItem variants cannot invent tool-style successful completion.
 _STATUSLESS_ITEMS = frozenset(
     {
         "agentMessage",
@@ -84,9 +83,8 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         _conflict("运行事件状态与生命周期不一致")
     if not item_event and native_status == "declined":
         _conflict("原生轮次状态无效")
-    # Normalize optional native fields, but hash the complete original body.
-    # A second completion with changed text, tool arguments or output is a
-    # conflict even when its status is unchanged. Private bodies are not stored.
+    # Hash the complete original body; a second completion with changed text,
+    # arguments or output conflicts even if status is unchanged. Private bodies stay unstored.
     native.update(id=item_id if item_event else turn, status=native_status)
     fact = {
         "protocol": PROTOCOL,
@@ -104,6 +102,24 @@ def _event_fact(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             action=str(native.get("tool") or "")[:128],
         )
     return fact, native
+
+
+def require_settled_runtime_attempt(metadata: dict[str, Any]) -> None:
+    """An unfinished native dispatch cannot be replayed from a later host start."""
+    prior = metadata.get("runtime_attempt") or {}
+    if not prior:
+        return
+    terminal = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(
+        prior.get("turn_id")
+    ) or {}
+    if terminal.get("state") not in _TERMINAL or any(
+        terminal.get(key) != prior.get(key) for key in ("generation", "host_attempt")
+    ):
+        from app.infrastructure.xiaox.binding import XiaoxBindingError
+
+        raise XiaoxBindingError(
+            "runtime_event_reconciliation_required", "原 SDK 派发意图尚无确定终态，请核对原回执"
+        )
 
 
 def begin_runtime_attempt(
@@ -129,17 +145,7 @@ def _admit_runtime_attempt(metadata: dict[str, Any], *, generation: int, host_at
         _conflict("宿主轮次意图与原运行授权不一致")
     prior = metadata.get("runtime_attempt") or {}
     if prior:
-        terminal = ((metadata.get("lifecycle") or {}).get("turns") or {}).get(
-            prior.get("turn_id")
-        ) or {}
-        if terminal.get("state") not in _TERMINAL or any(
-            terminal.get(key) != prior.get(key) for key in ("generation", "host_attempt")
-        ):
-            from app.infrastructure.xiaox.binding import XiaoxBindingError
-
-            raise XiaoxBindingError(
-                "runtime_event_reconciliation_required", "原 SDK 派发意图尚无确定终态，请核对原回执"
-            )
+        require_settled_runtime_attempt(metadata)
         if prior.get("generation") == generation and host_attempt <= prior["host_attempt"]:
             _conflict("原宿主轮次已经派发，不能重复启动")
     metadata["runtime_attempt"] = {
@@ -285,8 +291,7 @@ def reduce_runtime_event(
                     }
                 )
             ):
-                # Correlation only: the native item never authorizes a call or
-                # changes business execution, accounting or verification facts.
+                # Correlation only: the native item never authorizes a call or changes business facts.
                 target["call_id"] = call_id
                 fact["call_id"] = call_id
                 fact["child_run_id"] = call.get("child_run_id") or None

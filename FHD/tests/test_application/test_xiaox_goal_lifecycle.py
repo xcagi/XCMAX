@@ -452,6 +452,13 @@ def test_approval_readback_allows_settled_failed_exploration_but_never_unknown(r
             "status": "completed",
             "success": True,
             "verified": True,
+            "verification": {
+                "status": "verified",
+                "accepted": True,
+                "checks": [
+                    {"status": "passed", "source": "tool", "evidence": {"effect_committed": True}}
+                ],
+            },
         },
     }
     for row in (read, write):

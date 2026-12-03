@@ -408,4 +408,30 @@ def verified_delivery_artifacts(rows: list[dict], snapshots: dict) -> list[dict]
                 if key in files and files[key] != item:
                     raise XiaoxBindingError("delivery_changed", "交付文件版本发生冲突")
                 files[key] = item
+    # child_results descendants are walked into snapshots for independent
+    # reread, but they are not themselves parent call receipts. Include their
+    # already-verified file artifacts so deep proven files stay in the manifest.
+    for observed in snapshots.values():
+        for artifact in getattr(observed, "artifacts", None) or []:
+            item = artifact.to_dict() if hasattr(artifact, "to_dict") else artifact
+            if not isinstance(item, dict):
+                continue
+            metadata = _mapping(item.get("metadata"))
+            key = (observed.run_id, item.get("artifact_id"))
+            listed = {
+                "run_id": observed.run_id,
+                "artifact_id": item.get("artifact_id"),
+                "sha256": metadata.get("sha256"),
+                "name": item.get("name", ""),
+                "uri": item.get("uri", ""),
+            }
+            if key in files:
+                continue
+            if item.get("artifact_type") not in {"file", "office_document"}:
+                continue
+            try:
+                read_verified_run_file(observed.run_id, item)
+            except (OSError, ValueError) as exc:
+                raise XiaoxBindingError("delivery_changed", "后代交付文件内容已变化") from exc
+            files[key] = listed
     return [files[key] for key in sorted(files)]

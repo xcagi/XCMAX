@@ -213,7 +213,15 @@ def test_plan_verifies_only_original_child_admission_and_preserves_business_appr
     assert len(state.assessments) == 1
     assert state.assessments[0]["success"] is True, state.assessments
     assert state.assessments[0]["complexity"]["status"] == "assessed"
-    assert waiting.status == "waiting_user"
+    result = (waiting.final_output or {}).get("xiaox_result") or {}
+    assert waiting.status == "waiting_user", {
+        "status": waiting.status,
+        "execution_state": result.get("execution_state"),
+        "exit_status": result.get("exit_status"),
+        "error_code": result.get("error_code"),
+        "error": result.get("error"),
+        "output": result.get("output"),
+    }
     business_child_id = waiting.metadata["xiaox_runtime"]["calls"]["confirm"]["child_run_id"]
     business_child = repository.get(business_child_id)
     assert business_child.steps[0].risk == "high" and not business_child.tool_calls

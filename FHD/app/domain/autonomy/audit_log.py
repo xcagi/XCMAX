@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,8 @@ BEGIN
     SELECT RAISE(ABORT, 'autonomy_audit_log is append-only');
 END;
 """
+
+_TRANSACTION_ERRORS: tuple[type[BaseException], ...] = (Exception,)
 
 _VETO_DECISIONS = frozenset(
     {
@@ -95,13 +98,24 @@ def _jsonl_path() -> Path:
     return Path(raw).expanduser() if raw else _runtime_dir() / _DEFAULT_JSONL_PATH.name
 
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect():
+    # sqlite3.Connection's context manager only commits/rollbacks; it does not
+    # close. Leaving these handles open surfaces as ResourceWarning failures
+    # under the suite's filterwarnings=error policy.
     path = _db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.executescript(_SCHEMA)
-    return conn
+    try:
+        conn.executescript(_SCHEMA)
+        yield conn
+        conn.commit()
+    except _TRANSACTION_ERRORS:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _iso_now() -> str:

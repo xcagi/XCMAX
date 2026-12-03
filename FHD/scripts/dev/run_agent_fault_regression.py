@@ -388,7 +388,10 @@ def run_pytest(command: list[str], environment: dict[str, str]) -> int:
     with subprocess.Popen(command, cwd=ROOT, env=environment) as process:
         owned = psutil.Process(process.pid)
         try:
-            return process.wait(timeout=1200)
+            # Contracts-only measured 1182s on the last green SHA, 18s under the
+            # previous 1200s cap, so a slightly slower runner killed pytest mid
+            # test and left no junit. 1800s fits the 35-minute contract job.
+            return process.wait(timeout=1800)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             # Only this invocation's Process identities; never a machine-wide
             # worker name/PID search. Leave enough room inside the CI job limit.

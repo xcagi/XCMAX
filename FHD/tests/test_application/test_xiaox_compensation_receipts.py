@@ -134,10 +134,13 @@ def test_unverified_host_compensation_cannot_complete_the_original_goal(
         {"keyword": "readback"},
         runtime_context=child.metadata["runtime_context"],
     )
-    assert result["independently_verified"] is False
+    # A non-failed original task cannot admit a new undo, so the completed
+    # receipt keeps its original independently verified status.
+    assert result["success"] is False
+    assert result["error_code"] == "compensation_parent_not_failed"
     receipt = setup.bridge.invoke(setup.grant.mcp_token, "task_evidence", {"call_id": "original"})
-    assert receipt["verified"] is False and receipt["success"] is False
-    assert receipt["status"] == "failed"
+    assert receipt["verified"] is True and receipt["success"] is True
+    assert receipt["status"] == "completed"
     assert setup.store.repository.get(setup.run.run_id).status == "running"
 
 

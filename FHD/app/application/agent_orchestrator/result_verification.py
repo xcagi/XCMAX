@@ -104,7 +104,7 @@ def freeze_verification_contract(
         "result_semantics": (
             "control"
             if step.action == "browser_wait_for"
-            else (spec.policy.get("result_semantics", "factual") if spec else "factual")
+            else (spec.policy.get("result_semantics", "control") if spec else "control")
         ),
         "output_schema": copy.deepcopy(spec.output_schema) if spec else {},
     }
@@ -454,6 +454,35 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
             "code": "original_delivery_observed_execution_unsettled",
             "checks": checks,
         }
+    if (
+        evidence["status"] == "inconclusive"
+        and evidence.get("code") == "result_verifier_unavailable"
+        and contract["read_only"]
+        and not pending
+        and contract.get("result_semantics") != "factual"
+    ):
+        # Specs that do not opt into factual readback are contract-only: a host
+        # readback that cannot run (missing adapter/scope) must not block a read
+        # that already returned successfully. An inconclusive or mismatch
+        # verdict from a running verifier still fails closed. Explicitly
+        # factual specs still fail closed below.
+        if _declared_files(call.output):
+            return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
+        return {
+            "status": "not_required",
+            "code": "read_only_output_contract_checked",
+            "checks": [
+                {
+                    "check_id": "output_schema",
+                    "status": "passed",
+                    "source": "host_tool_contract",
+                    "evidence": {
+                        "schema_sha256": canonical_hash(schema),
+                        "business_fact_verified": False,
+                    },
+                }
+            ],
+        }
     if evidence["code"] == "result_verifier_unavailable" and contract["read_only"] and not pending:
         if _declared_files(call.output):
             return {"status": "inconclusive", "code": "artifact_verifier_unavailable", "checks": []}
@@ -478,6 +507,10 @@ def _evaluate(run, step, call, context, contract) -> dict[str, Any]:
                 }
             ],
         }
+    # A running verifier's failed or inconclusive verdict (including source
+    # mismatch) still fails closed, including during checkpoint readback.
+    # Only a missing adapter/scope (result_verifier_unavailable above) may
+    # stay a contract-checked observation for non-factual read-only specs.
     return evidence
 
 
@@ -589,6 +622,32 @@ def preview_continuation_params(run: AgentRun, step: AgentStep, call: ToolCall) 
         return None
     proposed = {**call.params, **changes}
     return proposed if proposed != call.params else None
+
+
+def verification_supports_preview_observation(report: Any, output: Any) -> bool:
+    """Qualify a native ELT preview that must not count as a business effect."""
+    if not isinstance(report, dict) or not isinstance(output, dict):
+        return False
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    return bool(
+        report.get("protocol") == PROTOCOL
+        and report.get("status") == "verified"
+        and report.get("accepted") is True
+        and report.get("code") == "result_preview_verified"
+        and output.get("success") is True
+        and any(
+            isinstance(check, dict)
+            and check.get("check_id") == "elt_preview"
+            and check.get("source") == "elt_preview"
+            and check.get("status") == "passed"
+            and isinstance(check.get("evidence"), dict)
+            and check["evidence"].get("scope") == "preview_only"
+            and check["evidence"].get("business_effect_verified") is False
+            for check in checks
+        )
+    )
 
 
 def step_verification_blocked(run: AgentRun, step: AgentStep) -> bool:

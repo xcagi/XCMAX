@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from unittest.mock import patch
 
 import pytest
@@ -493,6 +494,9 @@ def canonical_cron(monkeypatch, trusted_actor, tmp_path):
     )
     from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
     from app.application.agent_orchestrator.tool_permission import clear_idempotent_replay_for_tests
+    from app.utils.resilience import rate_limiter
+
+    monkeypatch.setattr(rate_limiter, "_tool_breakers", OrderedDict())
 
     monkeypatch.setenv("XCAGI_TOOL_IDEMPOTENCY_PATH", str(tmp_path / "tool-receipts.sqlite"))
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))

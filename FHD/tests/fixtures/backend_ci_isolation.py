@@ -53,6 +53,7 @@ def trusted_actor(tmp_path, monkeypatch):
 
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import NullPool
     from starlette.requests import Request
 
     from app import db as host_db
@@ -69,7 +70,13 @@ def trusted_actor(tmp_path, monkeypatch):
     # Lazy imports during another test's resolver patch must not retain its fake actor.
     # This fixture exercises the real resolver against its real session rows.
     monkeypatch.setattr(agent_principal, "resolve_session_user", dependencies.resolve_session_user)
-    engine = create_engine(f"sqlite:///{tmp_path / 'trusted-actors.sqlite'}")
+    # NullPool closes each checkout on session return, so dispose cannot leave
+    # QueuePool leftovers to be collected as unclosed sqlite connections.
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'trusted-actors.sqlite'}",
+        poolclass=NullPool,
+        connect_args={"check_same_thread": False},
+    )
     monkeypatch.setenv("DATABASE_URL", str(engine.url))
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
@@ -149,6 +156,10 @@ def trusted_actor(tmp_path, monkeypatch):
     try:
         yield create
     finally:
+        from app.infrastructure.experience_readback import drain_experience_readback
+
+        # Optional readback daemons may still hold this engine after a timeout.
+        drain_experience_readback()
         engine.dispose()
 
 

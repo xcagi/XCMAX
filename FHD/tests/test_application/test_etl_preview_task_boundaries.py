@@ -118,7 +118,8 @@ def preview_store(tmp_path, monkeypatch):
 
 def install_provider(store, monkeypatch, outcome="success"):
     async def chat_completion(provider, messages, **kwargs):
-        task = json.loads(messages[1]["content"])["task"]
+        payload = next(message for message in messages if message.get("role") == "user")
+        task = json.loads(payload["content"])["task"]
         store.calls.append((provider.owner_user_id, provider._token, task))
         assert "provider" not in kwargs and "conversation_service" not in kwargs
         if outcome == "type_error":

@@ -60,6 +60,7 @@ def segmented(verifier):
         f"{index + 1}. 查询{name}" for index, name in enumerate(names)
     )
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
+    verifier.freeze(*[{"source": f"查询{name}", "kind": "read"} for name in names])
     verifier.config.auto_compact_token_limit = verifier.config.context_window - 1600
     verifier.rows = [receipt(name) for name in names]
     verifier.output = "已分别查询first、second、third、fourth。"
@@ -241,6 +242,8 @@ def test_64_items_plus_global_obligation_are_rejected_before_spending(segmented)
     segmented.run.metadata["xiaox_runtime"]["verification_budget"].update(
         model_calls=100, max_model_calls=100
     )
+    segmented.freeze(*[{"source": f"原条目{index}", "kind": "read"} for index in range(64)])
+    segmented.run.metadata["xiaox_runtime"]["active_phase"] = "verification"
     report = segmented.segmented_verify()
     assert report["error_code"] == "goal_verification_budget_exhausted" and not report["accepted"]
     assert not segmented.requests
@@ -284,7 +287,7 @@ def test_arbitrary_newlines_are_not_treated_as_semantic_goal_boundaries(segmente
 def test_unknown_original_model_request_blocks_the_next_segment(segmented):
     segmented.replies = [copy.deepcopy(segmented.parts[0]), httpx.ReadTimeout("lost")]
     assert not segmented.segmented_verify()["accepted"]
-    segmented.run.metadata["xiaox_runtime"]["model_requests"] = {"original": {"state": "unknown"}}
+    segmented.run.metadata["xiaox_runtime"]["model_requests"]["original"] = {"state": "unknown"}
     report = segmented.segmented_verify()
     assert report["error_code"] == "goal_evidence_pending" and not report["accepted"]
     assert len(segmented.requests) == 2
@@ -399,11 +402,12 @@ def test_tampered_segment_response_cannot_be_used_as_a_new_verdict(segmented):
 )
 def test_segment_cache_requires_unique_authoritative_original_sql_calls(segmented, mutation):
     segmented.replies = copy.deepcopy(segmented.parts)
-    assert segmented.segmented_verify()["accepted"]
+    first_report = segmented.segmented_verify()
+    assert first_report["accepted"], first_report
     job = segmented.run.metadata["runtime_goal_verification_task"]
     saved = job["review_segments"]
     ledger = segmented.run.metadata["xiaox_runtime"]["model_requests"]
-    first_call = next(iter(ledger.values()))
+    first_call = next(row for row in ledger.values() if row.get("purpose") == "verification")
     if mutation == "rehash_raw":
         saved["responses"][0]["response"]["model"] = "forged-model"
     elif mutation == "response_id":

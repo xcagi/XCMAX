@@ -49,7 +49,7 @@ def contracted_child_identity(
         or context.get("parent_run_id") != parent.run_id
         or contract.parent_task_id != parent_task.get("task_id")
         or context.get("parent_task_id") != contract.parent_task_id
-        or contract.root_run_id != parent_task.get("root_run_id")
+        or contract.root_run_id != str(parent_task.get("root_run_id") or parent.run_id)
         or child_task.get("root_run_id") != contract.root_run_id
     ):
         raise ValueError("subtask_contract_identity_changed")

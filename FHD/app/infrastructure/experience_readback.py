@@ -78,6 +78,14 @@ def _start(
     return _Pending(future, deadline)
 
 
+def drain_experience_readback(*, timeout: float = 2.0) -> None:
+    """Wait for timed-out optional readers before a caller disposes its engine."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    for thread in threading.enumerate():
+        if thread.name == "xiaox-experience-readback" and thread is not threading.current_thread():
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
 def _finish(patterns: Any, deadline: float) -> Readback:
     if time.monotonic() >= deadline:
         return blocked("recall_timeout")

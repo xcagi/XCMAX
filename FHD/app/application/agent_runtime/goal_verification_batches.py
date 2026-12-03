@@ -52,7 +52,34 @@ def verify_runtime_goal(
         _verify_runtime_goal_batch,
     )
     from app.application.agent_runtime.verification_budget import JOB_KEY, VERIFIER_VERSION
+    from app.infrastructure.llm.token_estimator import estimate_context_tokens
 
+    # Oversized original goals can never be reviewed by this model window; fail
+    # deterministically before inventory/model admission so no goal text is
+    # dropped and no call is attempted.
+    raw_contract = binding.run.metadata.get("runtime_goal_contract") or {}
+    original_text = str(
+        (raw_contract.get("request") or {}).get("text") or binding.run.message or ""
+    )
+    context_window = int(getattr(config, "context_window", 0) or 0)
+    estimated_input_tokens = estimate_context_tokens([{"role": "user", "content": original_text}])
+    if context_window and estimated_input_tokens >= context_window - 512:
+        return {
+            "protocol": GOAL_PROTOCOL,
+            "verifier_version": VERIFIER_VERSION,
+            "status": "unavailable",
+            "mode": "business",
+            "accepted": False,
+            "review": None,
+            "feedback": "原目标超过当前模型容量，全部原文保留；不能删减目标后宣称核验完成。",
+            "error_code": "goal_verification_context_exhausted",
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "estimated_input_tokens": estimated_input_tokens,
+                }
+            ],
+        }
     validate_runtime_goal(binding.run)
     contract = binding.run.metadata["runtime_goal_contract"]
     answers = goal_answers(binding.run)

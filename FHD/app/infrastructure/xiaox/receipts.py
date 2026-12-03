@@ -620,7 +620,25 @@ def read_call_receipt(
         and not business_verified
         and all(_step_surface_verified(step, latest.get(step.step_id)) for step in completed_steps)
     )
-    action_verified = business_verified or surface_verified
+    from app.application.agent_orchestrator.result_verification import (
+        verification_supports_preview_observation,
+    )
+
+    def _step_preview_verified(step: Any, record: Any) -> bool:
+        if record is None:
+            return False
+        return verification_supports_preview_observation(
+            record.metadata.get("verification"),
+            record.output,
+        )
+
+    preview_verified = bool(
+        verified
+        and not business_verified
+        and not surface_verified
+        and all(_step_preview_verified(step, latest.get(step.step_id)) for step in completed_steps)
+    )
+    action_verified = business_verified or surface_verified or preview_verified
     target_step = completed_steps[-1] if completed_steps else None
     execution = (
         _failed_execution_receipt(child, target_step, latest.get(target_step.step_id))
@@ -678,6 +696,8 @@ def read_call_receipt(
             if business_verified
             else "原页面操作已满足冻结验收条件，外部业务效果尚未独立核验"
             if surface_verified
+            else "原原生预演已核验，外部业务效果尚未独立核验"
+            if preview_verified
             else "原执行回执已核验，业务目标尚未独立核验"
             if verified
             else "业务任务尚未完成"
@@ -705,6 +725,7 @@ def read_call_receipt(
             else {}
         ),
         **({"verification_scope": "visible_page_assertion"} if surface_verified else {}),
+        **({"verification_scope": "preview_only"} if preview_verified else {}),
         **recovery,
         **({"candidate_selection": selection} if selection is not None else {}),
         **(
@@ -914,8 +935,13 @@ def _tenant_of(run: Any) -> str:
 
 
 def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
-    """Expose child business outputs on the parent run so task results can be opened."""
+    """Expose verified child business outputs on the parent run so results can be opened."""
     import copy
+
+    from app.domain.task_lifecycle.agent_runtime_results import (
+        receipt_verified,
+        verified_receipt_artifacts,
+    )
 
     if not child_run_id:
         return
@@ -925,11 +951,28 @@ def sync_child_artifacts(store: Any, run_id: str, child_run_id: str) -> None:
         return
     if child.user_id != parent.user_id or _tenant_of(child) != _tenant_of(parent):
         return
+    call = next(
+        (
+            row
+            for row in ((parent.metadata.get("xiaox_runtime") or {}).get("calls") or {}).values()
+            if row.get("child_run_id") == child_run_id
+        ),
+        None,
+    )
+    if call is None or not receipt_verified(call):
+        return
+    proven = {
+        (item["artifact_id"], item["uri"])
+        for item in verified_receipt_artifacts([call])
+    }
+    if not proven:
+        return
     known = {(artifact.artifact_id, artifact.uri) for artifact in parent.artifacts}
     pending = [
         artifact
         for artifact in child.artifacts
-        if (artifact.artifact_id, artifact.uri) not in known
+        if (artifact.artifact_id, artifact.uri) in proven
+        and (artifact.artifact_id, artifact.uri) not in known
     ]
     if not pending:
         return

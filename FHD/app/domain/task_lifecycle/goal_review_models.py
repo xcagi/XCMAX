@@ -213,6 +213,8 @@ def obligation_review_errors(
     seen = set()
     errors = []
     for goal in goals:
+        if goal.goal_id.startswith("global:"):
+            continue  # Segmented reviews report global constraints, not obligations.
         original = expected.get(goal.goal_id)
         same_source = [
             row

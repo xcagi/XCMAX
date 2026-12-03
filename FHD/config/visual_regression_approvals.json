@@ -1,16 +1,7 @@
 {
-  "base_sha": "2bdb6e2d6a0b9154ddc956ad2a920c6fdf17e412",
+  "base_sha": "c937299bf74ce4db028efc0b2da09d206ae1f280",
   "surfaces": {
-    "desktop": {
-      "shell-settings-1024.png": {
-        "baseline": "174d1841c96a4a7a26384f1bc5c1a0d718ff2b8ae617883dc6460505a49e1583",
-        "candidate": "e46bbc68f754d4f2bf74ebd93dc5d7a0123a2ae4a9368ab07e13d5bec7279e93"
-      },
-      "shell-settings-1440.png": {
-        "baseline": "5bef8eca426bc50aab7a040cd6a16fa468b4aed6a4076a5762549eddd2f363a8",
-        "candidate": "4d7022f9f2661159ef47af46828bce06d75b65b912747b9ad97539726c9862bb"
-      }
-    },
+    "desktop": {},
     "market": {},
     "flutter": {}
   }

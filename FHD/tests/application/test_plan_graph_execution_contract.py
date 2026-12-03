@@ -26,6 +26,23 @@ def _allow_synthetic_test_actor(monkeypatch):
         "app.application.agent_orchestrator.tool_executor._reviewed_query_tenant",
         lambda *_args, **_kwargs: (None, None),
     )
+    # Graph-only runs dispatch synthetic results; independent readback is
+    # covered by the result-verification suites.
+    monkeypatch.setattr(
+        "app.application.agent_orchestrator.verification_readback.verify_independent_result",
+        lambda **_kwargs: {
+            "status": "verified",
+            "code": "result_verified",
+            "checks": [
+                {
+                    "check_id": "business_read",
+                    "status": "passed",
+                    "source": "business_db",
+                    "evidence": {"scope": "independent_read"},
+                }
+            ],
+        },
+    )
     # These graph-only actors have no live account. Mirror the synthetic
     # permission stub at discovery while retaining the actual digest comparison.
     monkeypatch.setattr(

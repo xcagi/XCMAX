@@ -163,6 +163,10 @@ def test_sql_finish_rejects_rehashed_accepted_omission_before_publication(dynami
     from app.infrastructure.xiaox.plan_selection import _freeze
 
     state = dynamic_chat_runtime
+    state.inventory_requirements = [
+        {"source": "查询first", "kind": "read"},
+        {"source": "再查询second", "kind": "read"},
+    ]
     observed = {}
     output = "已分别查询first与second的原始回执。"
 

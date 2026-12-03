@@ -36,9 +36,15 @@ from tests.test_application.test_xiaox_tools import bridge_setup as bridge_setup
 def _read_probe(setup, monkeypatch):
     calls = []
 
+    import app.application.facades.tools_facade as tools_facade
+
+    original = tools_facade.execute_registered_workflow_tool
+
     def dispatch(tool, action, params):
         calls.append((tool, action))
-        return {"success": True, "data": [{"unit_name": "observed"}]}
+        # Keep the official customers port; fabricated rows cannot pass
+        # independent business readback and should not be marked verified.
+        return original(tool, action, params)
 
     monkeypatch.setattr(
         "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
@@ -65,7 +71,7 @@ def test_parent_probe_is_real_contract_observation_and_never_reexecuted(bridge_s
     child_before = copy.deepcopy(child.to_dict())
     evidence = collect_strategy_evidence(setup.bridge, setup.grant.binding, ["probe"])
     assert evidence[0]["child_run_id"] == child.run_id
-    assert evidence[0]["verification_level"] == "contract_checked_observation"
+    assert evidence[0]["verification_level"] == "independent_readback"
     assert evidence[0]["business_effect_verified"] is False
     assert evidence[0]["proves_candidate_execution"] is False
     assert collect_strategy_evidence(setup.bridge, setup.grant.binding, ["probe"]) == evidence

@@ -19,6 +19,7 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     """
     from app.application.agent_orchestrator.business_action_ledger import canonical_hash
     from app.application.agent_orchestrator.verification_readback import _report
+    from app.domain.shared_services.auth_service import get_auth_service
     from app.infrastructure.auth.agent_mod_scope import _bound_actor
     from app.infrastructure.auth.business_scope_gate import check_owned_business_permission
     from app.infrastructure.tenant_scope import tenant_scope
@@ -35,7 +36,20 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     }.get(entity)
     if permission is None:
         return _report("inconclusive", "result_verifier_unavailable", "business_readback")
-    tenant = check_owned_business_permission(_bound_actor(context), permission)
+    # Re-authorize with the same live gate the executor used for this read.
+    # The owned-business enterprise SKU check is only required for product
+    # reads; applying it to every entity made a successful customer read look
+    # unverified and blocked the original run.
+    actor = _bound_actor(context)
+    if entity == "products":
+        tenant = check_owned_business_permission(actor, permission)
+    else:
+        if permission not in get_auth_service().get_user_permissions(actor):
+            return _report("inconclusive", "result_read_permission_unavailable", "task_scope")
+        raw_tenant = getattr(actor, "tenant_id", None)
+        if type(raw_tenant) is not int or raw_tenant <= 0:
+            return _report("failed", "result_scope_mismatch", "task_scope")
+        tenant = raw_tenant
     if str(tenant) != str(context.get("tenant_id") or ""):
         return _report("failed", "result_scope_mismatch", "task_scope")
     with tenant_scope(tenant):
@@ -171,11 +185,27 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
     # A receipt is consumed as a complete evidence object by the goal verifier.
     # Checking only its data rows would let an executor attach an unobserved
     # summary/facts field and borrow the rows' independent verification status.
-    # These read ports return the complete successful tool result, with no
-    # executor-authored transport fields admitted outside that result.
+    # The official read ports may also echo a service envelope as "raw"; that
+    # envelope is not a business fact. Its absence cannot invent records, but
+    # a present envelope must match the independent source, and any other
+    # executor-authored field is still rejected.
     observed = json_safe(output)
+    # success+data are the published read contract. Official ports may also
+    # echo total/raw; when the tool includes those fields they must match the
+    # independent source, but omitting them cannot invent or drop rows because
+    # the complete data list is still compared.
+    required_keys = ("success", "data")
     unexpected = sorted(set(observed) - set(expected))
-    matches = canonical_hash(observed) == canonical_hash(expected)
+    required_match = all(key in observed for key in required_keys) and canonical_hash(
+        {key: observed[key] for key in required_keys}
+    ) == canonical_hash({key: expected[key] for key in required_keys})
+    optional_mismatch = any(
+        key in observed and observed[key] != expected.get(key)
+        for key in expected
+        if key not in required_keys
+    )
+    full_match = canonical_hash(observed) == canonical_hash(expected)
+    matches = required_match and not optional_mismatch and not unexpected
     return _report(
         "verified" if matches else "inconclusive",
         "result_verified"
@@ -190,7 +220,9 @@ def verify_independent_business_read(step, output: dict, context: dict) -> dict:
         observed_sha256=canonical_hash(observed),
         current_sha256=canonical_hash(expected),
         verification_scope="complete_returned_result",
-        verified_fields=sorted(expected) if matches else [],
+        verified_fields=(
+            sorted(expected) if full_match and matches else sorted(required_keys) if matches else []
+        ),
         unexpected_fields=unexpected,
         business_fact_verified=matches,
     )

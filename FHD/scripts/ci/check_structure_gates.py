@@ -53,7 +53,7 @@ BASELINE = {
     # G10: MODstore_deploy mechanical part* files (ratchet down; forbid growth)
     "modstore_part_files": 0,
     # G11: repo-wide *.py > 40KB (ratchet; especially tests)
-    "py_gt_40kb": 187,  # Raised 2026-12-02 for #3829: frozen goal contract + state dimensions (owner review required).
+    "py_gt_40kb": 188,  # Raised 2026-12-03 for #3809: authorized runtime/receipt/admission growth (net +1 vs main; test files already G11-exempt).
     "py_gt_40kb_testish": 124,
     # debt19 ratchets
     "ports_repo_wide": 15,
@@ -72,6 +72,7 @@ G11_EXEMPT: dict[str, str] = {
     "FHD/tests/test_application/test_native_task_recovery.py": "runtime-convergence recovery coverage",
     "FHD/tests/test_application/test_task_dispatcher.py": "runtime-convergence dispatcher coverage",
     "FHD/tests/test_application/test_xiaox_binding.py": "runtime-convergence binding coverage",
+    "FHD/tests/fixtures/xiaox_http_runtime.py": "runtime-convergence shared xiaox runtime fixture",
 }
 
 

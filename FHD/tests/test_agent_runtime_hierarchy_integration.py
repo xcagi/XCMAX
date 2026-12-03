@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -34,6 +35,7 @@ from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_goal_review import goal, response, review
 from tests.fixtures.xiaox_goal_review import verifier as verifier
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
+from tests.fixtures.xiaox_http_runtime import fixture_task_complexity
 from tests.fixtures.xiaox_http_runtime import runtime_entry as runtime_entry
 
 
@@ -96,6 +98,11 @@ def test_three_level_refinement_executes_original_sql_children_once(
     turns, receipts, replays = [], [], []
     names = ("hierarchy-east", "hierarchy-south")
     task = f"创建客户 {names[0]}，然后创建客户 {names[1]}"
+    state.inventory_kind = "write"
+    state.inventory_requirements = [
+        {"source": f"创建客户 {names[0]}", "kind": "write"},
+        {"source": f"创建客户 {names[1]}", "kind": "write"},
+    ]
 
     def script(binding, text):
         turns.append(text)
@@ -118,6 +125,10 @@ def test_three_level_refinement_executes_original_sql_children_once(
             state.token, "capability_describe", {"tool_id": "customers", "action": "create"}
         )["capability"]
         identity = {key: capability[key] for key in ("tool_id", "action", "schema_digest")}
+        assessed = state.assess(
+            fixture_task_complexity(source=task, tools=["customers.create"])
+        )
+        assert assessed["success"] is True, assessed
         state.bridge.invoke(
             state.token,
             "task_plan_revise",
@@ -214,11 +225,59 @@ def test_three_level_refinement_executes_original_sql_children_once(
         ["regional"],
     ]
     assert run_state_dimensions(parent)["verification_status"] == "passed"
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from app.application.agent_orchestrator.task_context import apply_task_context
+    from app.domain.task_lifecycle.agent_runtime_contract import build_goal_contract
     from app.infrastructure.xiaox.hierarchy_tools import _hierarchy_strategy_history
 
-    querying = copy.deepcopy(parent)
-    querying.run_id += "_next_task"
-    history = _hierarchy_strategy_history(state.bridge, XiaoxBinding(querying))
+    querying_run = AgentRun(
+        user_id=parent.user_id,
+        message="后续任务",
+        status="running",
+        intent="xiaox.runtime",
+        run_id=parent.run_id + "_next_task",
+    )
+    context = {**state.actor.context, "task_id": querying_run.run_id, "source": "xiaox_runtime"}
+    querying_run.metadata.update(
+        runtime_type="xiaox",
+        runtime_context=context,
+        runtime_route_identity=state.settings.route.identity,
+        runtime_instruction_digest=canonical_digest("original instructions"),
+        runtime_completion_mode="business",
+    )
+    contract = build_goal_contract(querying_run)
+    querying_run.metadata.update(
+        runtime_goal_contract=contract, runtime_goal_digest=contract["digest"]
+    )
+    apply_task_context(querying_run, context)
+    if isinstance(parent.metadata.get("runtime_allowed_actions"), list):
+        querying_run.metadata["runtime_allowed_actions"] = copy.deepcopy(
+            parent.metadata["runtime_allowed_actions"]
+        )
+    state.repository.save(querying_run)
+    parent_actions = (parent.metadata.get("xiaox_runtime") or {}).get("allowed_actions")
+    if not isinstance(parent_actions, list) or not parent_actions:
+        parent_actions = ["customers.create"]
+    grant = state.bridge.store.create(
+        querying_run.run_id,
+        allowed_actions=parent_actions,
+        runtime_config={
+            **state.settings.route.runtime_identity(),
+            "gate_required": False,
+            "runtime": "xiaox",
+            "model": state.settings.route.model,
+            "runtime_version": "0.171.0",
+            "sdk_version": "0.171.0",
+            "completion_mode": "business",
+            "max_active_seconds": float(state.settings.turn_timeout_seconds),
+        },
+    )
+    state.bridge.store.update(
+        querying_run.run_id,
+        lambda _run, metadata: metadata.update(deadline_at=time.time() + 900),
+    )
+    querying = state.bridge.store.get(querying_run.run_id)
+    history, _status = _hierarchy_strategy_history(state.bridge, querying)
     assert len(history) == 1 and history[0]["outcome"] == "verified"
     assert history[0]["plan_digest"] == snapshot["digest"]
     assert all(key not in history[0] for key in ("goal", "nodes", "original_goal", "requirements"))
@@ -232,7 +291,7 @@ def test_three_level_refinement_executes_original_sql_children_once(
     with monkeypatch.context() as isolated:
         isolated.setattr(state.bridge.store.repository, "list_recent", lambda **_: [stale_review])
         assert (
-            _hierarchy_strategy_history(state.bridge, XiaoxBinding(querying))[0]["outcome"]
+            _hierarchy_strategy_history(state.bridge, querying)[0][0]["outcome"]
             == "unverified"
         )
     # A consumer holding an old success projection must recheck the current tree.

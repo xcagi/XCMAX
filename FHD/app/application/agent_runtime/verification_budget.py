@@ -103,6 +103,13 @@ def initialize_verification_budget(
             source_batches=batches,
             seconds=min(float(total_seconds) * 0.75, max(90.0, batches * 15.0)),
         )
+    # The first admission freezes active_budget.verification_seconds for the
+    # whole run. A later resume may see a smaller remaining timeout and must
+    # not mint a weaker envelope; a later initialize with a larger timeout
+    # must not extend it either. preserve_time_budget would reject a shrink.
+    frozen_seconds = (metadata.get("active_budget") or {}).get("verification_seconds")
+    if frozen_seconds is not None:
+        budget["seconds"] = float(frozen_seconds)
     metadata["verification_budget"] = budget
     return dict(budget)
 

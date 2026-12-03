@@ -13,6 +13,7 @@ import json
 import secrets
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -104,9 +105,10 @@ class _Probe:
         return self.directory / "probe.sqlite3"
 
     def initialize(self) -> None:
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             db.execute("CREATE TABLE receipt (nonce TEXT, step INTEGER PRIMARY KEY)")
             db.execute("CREATE TABLE calls (tool TEXT, phase TEXT, step INTEGER, accepted INTEGER)")
+            db.commit()
         self.database.chmod(0o600)
 
     def invoke(self, name: str, arguments: dict) -> dict:
@@ -118,7 +120,7 @@ class _Probe:
             and step in (1, 2)
             and arguments == {"nonce": self.nonce, "step": step}
         )
-        with sqlite3.connect(self.database) as db:
+        with closing(sqlite3.connect(self.database)) as db:
             # Serialize the observation and commit so concurrent rejected calls
             # remain in the audit instead of rolling back on a duplicate insert.
             db.execute("BEGIN IMMEDIATE")
@@ -154,6 +156,7 @@ class _Probe:
             )
             if accepted and name == "execute_action":
                 db.execute("INSERT INTO receipt VALUES (?, ?)", (self.nonce, step))
+            db.commit()
         return {
             "success": accepted,
             "verified": accepted,
@@ -163,7 +166,7 @@ class _Probe:
 
     def snapshot(self) -> dict:
         # Independent, read-only connection; an MCP success string is not proof.
-        with sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)) as db:
             rows = db.execute("SELECT nonce, step FROM receipt ORDER BY step LIMIT 3").fetchmany(3)
             calls = db.execute(
                 "SELECT tool, phase, step, accepted FROM calls ORDER BY rowid LIMIT ?",

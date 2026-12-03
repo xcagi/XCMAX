@@ -252,6 +252,7 @@ def _unverified_compensation() -> dict[str, Any]:
         "outcome": "unknown",
         "error_code": "compensation_verification_required",
         "retryable": False,
+        "independently_verified": False,
         "reconciliation_required": True,
     }
 
@@ -358,6 +359,7 @@ def _compensation_result(
         **result,
         "compensation_step_id": step.step_id,
         "retryable": False,
+        "independently_verified": verified_effect_receipt(run, step),
         "call_id": call.call_id if call else "",
         "verification": copy.deepcopy(call.metadata.get("verification") or {}) if call else {},
     }
@@ -500,6 +502,7 @@ def execute_authorized_compensation(
             "success": False,
             "error_code": "compensation_parent_not_failed",
             "retryable": False,
+            "independently_verified": False,
             "execution": {"outcome": "not_executed", "committed": False},
         }
     parent = orchestrator._repo.get(run.run_id)
@@ -523,6 +526,7 @@ def execute_authorized_compensation(
             "success": False,
             "outcome": "unknown",
             "reconciliation_required": True,
+            "independently_verified": False,
             "error_code": "compensation_receipt_missing",
             "compensation_step_id": saved_id,
         }
@@ -552,6 +556,7 @@ def execute_authorized_compensation(
             "success": False,
             "error_code": "compensation_contract_invalid",
             "outcome": "not_started",
+            "independently_verified": False,
         }
     spec = validation.spec
     context = dict(runtime_context)
@@ -621,7 +626,39 @@ def execute_authorized_compensation(
     )
     if budget is not None:
         return {"success": False, "error_code": "budget_exceeded", "outcome": "not_started"}
+    from app.application.agent_orchestrator.result_verification import _scope
+
+    run.add_event(
+        "compensation.admitted",
+        "宿主登记独立授权的补偿步骤",
+        {
+            "step_id": step.step_id,
+            "scope": _scope(run, context),
+            "input_sha256": canonical_hash(concrete),
+            "risk": step.risk,
+            "idempotent": step.idempotent,
+            "schema_digest": spec.schema_digest,
+            "execution_contract": {
+                "tool_version": str(spec.version),
+                "read_only": bool(spec.is_read_only_call(concrete)),
+                "output_schema": copy.deepcopy(spec.output_schema),
+            },
+            "source_calls": [
+                {
+                    "call_id": call.call_id,
+                    "contract_sha256": (call.metadata.get("verification_contract") or {}).get(
+                        "contract_sha256"
+                    ),
+                    "output_sha256": call.metadata.get("verification_output_sha256"),
+                }
+                for call in run.tool_calls
+            ],
+        },
+    )
     run.steps.append(step)
+    # The tool admission verifies its step against the persisted plan revision;
+    # publish the new compensation step before opening its effect.
+    orchestrator._repo.save(run)
     original_status, original_error = run.status, run.error
     lost_parent = False
     try:

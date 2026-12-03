@@ -196,8 +196,11 @@ class RelayRoutes:
 
         @router.post("/relay/tasks", response_model=None)
         async def mobile_relay_create_task(
-            body: RelayTaskCreateBody, user: MobilePrincipal | None = Depends(get_user)
+            body: RelayTaskCreateBody,
+            request: Request,
+            user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
+            del request
             uid, _ = ports.mobile_user_identity(user)
             if uid <= 0:
                 return JSONResponse(
@@ -287,8 +290,11 @@ class RelayRoutes:
 
         @router.get("/relay/tasks/{task_id}", response_model=None)
         async def mobile_relay_task_status(
-            task_id: str, user: MobilePrincipal | None = Depends(get_user)
+            task_id: str,
+            request: Request,
+            user: MobilePrincipal | None = Depends(get_user),
         ) -> object:
+            del request
             uid, _ = ports.mobile_user_identity(user)
             if uid <= 0:
                 return JSONResponse(

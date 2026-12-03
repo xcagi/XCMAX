@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+
 from modstore_server import employee_duty_filesystem_inputs as filesystem_inputs
 from modstore_server import employee_duty_input_resolver as resolver
 from modstore_server.employee_duty_cron_runtime import (
@@ -217,6 +218,10 @@ def test_quality_validator_indexes_actual_pack_files(
     config_path.write_text('{"contracts": []}', encoding="utf-8")
     pack_root = fhd_root / "mods" / "_employees" / "real-role"
     (pack_root / "backend" / "employees").mkdir(parents=True)
+    config_path.write_text(
+        json.dumps({"contracts": [{"employee_id": "real-role", "trigger": {"cron": "0 9 * * *"}}]}),
+        encoding="utf-8",
+    )
     (pack_root / "manifest.json").write_text("{}", encoding="utf-8")
     (pack_root / "backend" / "employees" / "real_role.py").write_text(
         "def run(): pass\n", encoding="utf-8"
@@ -225,6 +230,7 @@ def test_quality_validator_indexes_actual_pack_files(
         "id": "real-role",
         "employee_config_v2": {"actions": {"handlers": ["direct_python"]}},
     }
+    (pack_root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(
         filesystem_inputs,
         "_reviewed_candidate",

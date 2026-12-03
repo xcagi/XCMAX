@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from app.application.agent_runtime.goal_admission import (
+    attribute_segment_review,
     merge_review_segments,
     restore_review_segments,
     review_input_identity,
@@ -729,7 +730,9 @@ def _verify_runtime_goal_batch(
                         error = ""
                         format_failure = False
                         continue
-                    decoded = merge_review_segments(segment_reviews)
+                    decoded = attribute_segment_review(
+                        merge_review_segments(segment_reviews), contract, snapshot["answers"]
+                    )
                 review, errors = validate_goal_review(
                     decoded,
                     contract,
