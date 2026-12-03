@@ -297,6 +297,7 @@ def _qualified_settings(
     retry: bool = False,
     retry_hint: str | None = None,
     refresh_stale: bool = True,
+    require_vision: bool = False,
 ) -> tuple[RuntimeSettings, bool]:
     """One bounded attempt per exact owner/route, serialized with existing filelock."""
     from app.infrastructure.xiaox.qualification import qualify_runtime
@@ -316,6 +317,13 @@ def _qualified_settings(
             upgrade = False
             try:
                 settings.require_qualified()
+                if require_vision:
+                    try:
+                        settings.require_capabilities(("vision",))
+                    except RuntimePolicyError as exc:
+                        raise QualificationUpgradeRequired(
+                            "Independent vision evidence is required"
+                        ) from exc
                 previous = _read_setup_attempt(attempt, qualification)
                 if settings.qualification_ack_recoverable(previous):
                     previous.update(state="passed", qualified_at=time.time(), recovered_ack=True)
@@ -371,10 +379,14 @@ def _qualified_settings(
             publish_stream_note(
                 "正在验收已配置的模型与本机执行器，首次验收可能需要数分钟；通过后继续处理本轮请求。"
             )
+            if require_vision:
+                evidence = {**evidence, "request_vision_qualification": True}
             result = qualify_runtime(settings, owner_scope=owner_scope, upstream_evidence=evidence)
             if result.get("ok") is True:
                 try:
                     settings.require_qualified()
+                    if require_vision:
+                        settings.require_capabilities(("vision",))
                 except RuntimePolicyError:
                     result = {
                         **result,
@@ -663,6 +675,8 @@ def get_account_runtime_settings(
         evidence=prepared.snapshot["runtime"],
         retry=retry,
         refresh_stale=previous is None,
+        require_vision=routing_request is not None
+        and "vision" in routing_request.required_capabilities,
     )
     if fresh:
         # Qualification can consume most of the short-lived route-token TTL.

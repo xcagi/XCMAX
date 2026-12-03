@@ -8,6 +8,7 @@ is a disposable probe, with no production capability dispatcher attached.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import secrets
@@ -17,6 +18,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -49,6 +51,16 @@ if TYPE_CHECKING:
     from app.infrastructure.billing.model_reservation import PlatformModelReceiptScope
 
 _MAX_PROBE_CALLS = 64
+
+_VISION_COLORS = {
+    "red": (255, 0, 0),
+    "green": (0, 255, 0),
+    "blue": (0, 0, 255),
+    "yellow": (255, 255, 0),
+    "black": (0, 0, 0),
+    "white": (255, 255, 255),
+}
+_VISION_SIZE = (192, 144)
 
 
 class ModelEgressDenied(httpx.RequestError):
@@ -298,7 +310,9 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
     if isinstance(payload, dict):
         # This disposable probe needs a small receipt/compaction summary, not
         # the deployment's maximum generation allowance or wallet hold.
-        payload["max_output_tokens"] = min(route.max_output_tokens, 2048)
+        payload["max_output_tokens"] = min(
+            route.max_output_tokens, 128 if probe.phase == "vision" else 2048
+        )
     body = _prepare_body(payload, route)
     if body.get("stream") is not True:
         raise _QualificationError("runtime_stream_evidence_missing")
@@ -400,6 +414,8 @@ async def _forward_model(request: Request, route: ModelRoute, probe: _Probe) -> 
                     if isinstance(text_format.get("schema"), dict):
                         observation["output_schema"] = text_format["schema"]
                         observation["schema_response"] = response
+                    if probe.phase == "vision":
+                        observation["vision_response"] = response
                     if route.gateway_kind == "market":
                         observation["billing"] = _market_receipt(response, route, request_id)
                 line = "data: " + json.dumps(value, ensure_ascii=False) + "\n\n"
@@ -442,6 +458,111 @@ def _probe_app(route: ModelRoute, probe: _Probe, model_token: str, mcp_token: st
             )
 
     return app
+
+
+def vision_observation_verified(observed: dict, route: ModelRoute) -> bool:
+    from PIL import Image
+
+    from app.infrastructure.llm.response_completion import termination_reason
+    from app.infrastructure.xiaox.model_gateway import response_usage
+
+    encoded, response = observed.get("vision_image"), observed.get("vision_response")
+    if not (
+        isinstance(encoded, str)
+        and len(encoded) <= 8192
+        and isinstance(response, dict)
+        and isinstance(observed.get("response_id"), str)
+        and observed["response_id"]
+        and response.get("id") == observed["response_id"]
+        and response.get("model") == route.response_model
+        and termination_reason(response) == "completed"
+        and isinstance(observed.get("usage"), dict)
+        and response_usage(response) == observed["usage"]
+        and isinstance(response.get("output"), list)
+    ):
+        return False
+    palette = {rgb: color for color, rgb in _VISION_COLORS.items()}
+    try:
+        with Image.open(BytesIO(base64.b64decode(encoded, validate=True))) as image:
+            if image.format != "PNG" or image.mode != "RGB" or image.size != _VISION_SIZE:
+                return False
+            expected = [
+                palette[image.getpixel((48 * x + 24, 48 * y + 24))]
+                for y in range(3)
+                for x in range(4)
+            ]
+    except (OSError, ValueError, KeyError, Image.DecompressionBombError):
+        return False
+    answer = " ".join(
+        part["text"]
+        for message in response["output"]
+        if isinstance(message, dict)
+        and message.get("type") == "message"
+        and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict)
+        and part.get("type") == "output_text"
+        and isinstance(part.get("text"), str)
+    )
+    return answer.lower().split() == expected
+
+
+async def _probe_vision(app: FastAPI, token: str, route: ModelRoute, probe: _Probe) -> None:
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", _VISION_SIZE)
+    draw = ImageDraw.Draw(image)
+    challenge = list(_VISION_COLORS.values()) * 2
+    secrets.SystemRandom().shuffle(challenge)
+    for index, color in enumerate(challenge):
+        x, y = index % 4 * 48, index // 4 * 48
+        draw.rectangle((x, y, x + 47, y + 47), fill=color)
+    raw = BytesIO()
+    image.save(raw, format="PNG")
+    encoded = base64.b64encode(raw.getvalue()).decode("ascii")
+    before, phase = len(probe.models), probe.phase
+    probe.phase = "vision"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            result = await client.post(
+                "/v1/responses",
+                headers={"Authorization": "Bearer " + token},
+                json={
+                    "model": route.model,
+                    "stream": True,
+                    "max_output_tokens": min(route.max_output_tokens, 128),
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": (
+                                        "Read all 12 cell colors from left to right, row by row. "
+                                        "Choose red, green, blue, yellow, black, or white for each cell. "
+                                        "Return just their English names separated by spaces."
+                                    ),
+                                },
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64," + encoded,
+                                },
+                            ],
+                        }
+                    ],
+                },
+            )
+    finally:
+        probe.phase = phase
+    if result.status_code != 200 or len(probe.models) != before + 1:
+        raise _QualificationError("runtime_vision_probe_failed")
+    observed = probe.models[before]
+    observed["vision_image"] = encoded
+    if not vision_observation_verified(observed, route):
+        raise _QualificationError("runtime_vision_evidence_missing")
 
 
 async def _completed_turn(
@@ -591,7 +712,7 @@ def qualify_runtime(
     cannot substitute for observed stream, model, billing or network evidence.
     Only a fully successful run publishes an admissible qualification receipt.
     """
-    del upstream_evidence
+    require_vision_probe = (upstream_evidence or {}).get("request_vision_qualification") is True
     route, root, destination = settings.route, settings.runtime_root, settings.qualification_file
     result: dict[str, Any] = {
         "ok": False,
@@ -626,6 +747,10 @@ def qualify_runtime(
         probe = candidate
         owner_hash = hashlib.sha256(owner_scope.encode()).hexdigest()
         asyncio.run(_run_probe(settings, owner_hash, probe))
+        if require_vision_probe:
+            token = secrets.token_urlsafe(32)
+            app = _probe_app(route, probe, token, secrets.token_urlsafe(32))
+            asyncio.run(_probe_vision(app, token, route, probe))
         if qualification_host_identity() != host_identity:
             raise _QualificationError("runtime_host_changed")
         result["checks"] = _checks(probe, route)

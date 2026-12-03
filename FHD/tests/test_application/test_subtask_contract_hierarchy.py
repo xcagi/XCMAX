@@ -26,6 +26,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     goal_report_coverage,
 )
 from app.domain.task_lifecycle.hierarchy import hierarchy_snapshot, revise_hierarchy
+from app.domain.task_lifecycle.replanning import record_replanning_decision
 from app.infrastructure.xiaox.binding import XiaoxBindingStore, prepare_xiaox_resume
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.xiaox_http_runtime import dynamic_chat_runtime as dynamic_chat_runtime
@@ -153,7 +154,21 @@ def hierarchical_native_child(dynamic_chat_runtime, local_tools, monkeypatch):
     operation = state.repository.get(next(iter(calls.values()))["child_run_id"])
     assert len(operation.tool_calls) == 1
     assert operation.tool_calls[0].output["data"][0]["id"] == 421
-    assert state.receipts[0] == state.receipts[1]
+    original, alias = state.receipts
+    assert {
+        key: value for key, value in original.items() if key not in {"feedback", "complexity"}
+    } == {key: value for key, value in alias.items() if key not in {"feedback", "complexity"}}
+    assert original["feedback"]["call_id"] == "original-call"
+    assert alias["feedback"] == {**original["feedback"], "call_id": "same-effect-alias"}
+    if "complexity" in original:
+        assert (
+            original["complexity"]["observation_digest"]
+            != alias["complexity"]["observation_digest"]
+        )
+        assert alias["complexity"] == {
+            **original["complexity"],
+            "observation_digest": alias["complexity"]["observation_digest"],
+        }
     state.operation = operation
 
     def forbidden(*_args, **_kwargs):
@@ -215,7 +230,7 @@ def test_native_assignment_rejects_old_valid_review_after_original_tree_revision
         budget_units=changed.metadata.get("ai_cost_budget_units"),
     )
     changed.metadata["runtime_hierarchy"] = revised
-    changed.add_event(
+    event = changed.add_event(
         "runtime.hierarchy.revised",
         data={
             "version": revised["version"],
@@ -224,10 +239,16 @@ def test_native_assignment_rejects_old_valid_review_after_original_tree_revision
             "plan_digest": canonical_digest(revised),
         },
     )
-    # Persist the versioned host revision through the original SQL CAS. Retain
-    # the old valid goal report and output as the adversarial stale projection.
-    assert state.repository.save_if_unchanged(changed, previous)
-    current = state.repository.get(changed.run_id)
+    record_replanning_decision(changed, plan, revised, event.data["proposal"], event)
+    # The live SQL fence rejects activation without the original migration.
+    with pytest.raises(ValueError, match="original migration"):
+        state.repository.save_if_unchanged(changed, previous)
+    assert state.repository.get(changed.run_id).to_dict() == previous.to_dict()
+    current = changed
+
+    def read_child(run_id):
+        return current if run_id == current.run_id else state.repository.get(run_id)
+
     assert (
         current.metadata["runtime_goal_verification"]
         == previous.metadata["runtime_goal_verification"]
@@ -247,11 +268,8 @@ def test_native_assignment_rejects_old_valid_review_after_original_tree_revision
         )["completed"]
         is True
     )
-    assert native_child_result_verified(current, state.repository.get) is False
-    assert (
-        project_child_results(state.parent, state.repository.get)[current.run_id]["success"]
-        is False
-    )
+    assert native_child_result_verified(current, read_child) is False
+    assert project_child_results(state.parent, read_child)[current.run_id]["success"] is False
     assert len(state.transports) == len(state.model_requests) == 1
 
 

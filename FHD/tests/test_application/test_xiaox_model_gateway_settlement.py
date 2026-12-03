@@ -132,12 +132,14 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
     from app.infrastructure.xiaox.binding import XiaoxBindingStore
     from tests.test_application.test_xiaox_binding import make_binding
 
-    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "2")
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "4")
 
     client, _, calls, response, app = gateway
     actor = trusted_actor(user_id=71)
-    route = replace(app.state.xiaox_model_route, max_model_calls=2)
+    route = replace(app.state.xiaox_model_route, max_model_calls=4)
     store, parent, grant = make_binding(actor, runtime_config=route.runtime_identity())
+    inventory_receipts = grant.binding.metadata["model_requests"].copy()
+    assert len(inventory_receipts) == 2
     app.state.xiaox_binding_store = store
     app.state.xiaox_model_route = route
     app.state.xiaox_run_id = parent.run_id
@@ -163,7 +165,8 @@ def test_sql_model_call_budget_survives_repository_reopen_and_new_generation(
     deadline = metadata["deadline_at"]
     requests = metadata["model_requests"]
     llm_calls = [call.to_dict() for call in saved.llm_calls]
-    assert len(requests) == len(llm_calls) == 2
+    assert len(requests) == len(llm_calls) == 4
+    assert {key: requests[key] for key in inventory_receipts} == inventory_receipts
     assert {item["state"] for item in requests.values()} == {"completed"}
 
     for new_generation in (False, True):

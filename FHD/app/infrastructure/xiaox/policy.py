@@ -463,11 +463,12 @@ class RuntimeSettings:
         from referencing.exceptions import Unresolvable
 
         from app.infrastructure.xiaox.model_gateway import response_usage
+        from app.infrastructure.xiaox.qualification import vision_observation_verified
 
         route, evidence = self._qualified_evidence()
         result: dict[str, Any] = {
             "tools": "PASS",  # require_qualified verified multi_turn_tools on this exact route.
-            "vision": "UNKNOWN",  # The existing probe contains no image/answer evidence.
+            "vision": "UNKNOWN",
             "schema": "UNKNOWN",
             "context": "UNKNOWN",
             "configured_input_tokens": route.input_token_budget,
@@ -484,6 +485,10 @@ class RuntimeSettings:
                     and observed.get("model") == route.response_model
                 ):
                     continue
+                if observed.get("phase") == "vision" and vision_observation_verified(
+                    observed, route
+                ):
+                    result["vision"] = "PASS"
                 usage = observed.get("usage")
                 tokens = usage.get("prompt_tokens") if isinstance(usage, dict) else None
                 if type(tokens) is int and 0 < tokens <= route.context_window:

@@ -195,6 +195,7 @@ class XiaoxBindingStore:
         retry_failed: bool = False,
         guard: Callable[[Any, AgentRun, dict[str, Any], bool], None] | None = None,
         skip_unchanged: bool = False,
+        check_budget: bool = True,
     ) -> XiaoxBinding:
         """Retry metadata CAS, never business callbacks."""
         for _ in range(8):
@@ -205,7 +206,7 @@ class XiaoxBindingStore:
             current = copy.deepcopy(previous)
             metadata = current.metadata.setdefault(_KEY, {})
             if generation is not None:
-                self._validate_current(current, metadata, generation)
+                self._validate_current(current, metadata, generation, check_budget=check_budget)
             if retry_failed:
                 self._validate_authority(previous, metadata)
             with time_budget_write(run_id):
@@ -657,7 +658,9 @@ class XiaoxBindingStore:
             if stalled >= _TOOL_NO_PROGRESS_REPETITIONS:
                 record_loop_stop(run, metadata, history, {"signal": "no_progress"}, stop_msg)
 
-        self.update(run_id, observe, generation=generation)
+        # Observing a returned result cannot admit new work. The same grant and
+        # generation still fence its metadata, even when dispatch used the last budget.
+        self.update(run_id, observe, generation=generation, check_budget=False)
 
     @contextmanager
     def scope(self, token: str, audience: str = "mcp") -> Iterator[XiaoxBinding]:

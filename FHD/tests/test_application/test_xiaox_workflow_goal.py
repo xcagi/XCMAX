@@ -157,6 +157,41 @@ def test_mcp_thread_reads_current_sql_parent_budget_before_running_action(
     assert remaining_invocation_seconds(60) == 60
 
 
+def test_completed_tool_receipt_survives_parent_budget_expiry(dynamic_runtime, monkeypatch):
+    import time
+
+    state = dynamic_runtime
+    observe = state.store.observe_tool_result
+    admitted = []
+
+    def dispatch(tool, action, params):
+        admitted.append((tool, action))
+        return {"success": True, "data": []}
+
+    def expire_after_dispatch(run_id, name, arguments, result, *, generation):
+        if name == "execute_action":
+            deadline = time.time() - 1
+            state.store.update(
+                run_id,
+                lambda run, metadata: metadata.update(
+                    active_started_at=deadline - 1, deadline_at=deadline
+                ),
+            )
+        observe(run_id, name, arguments, result, generation=generation)
+
+    monkeypatch.setattr(
+        "app.application.facades.tools_facade.execute_registered_workflow_tool", dispatch
+    )
+    monkeypatch.setattr(state.store, "observe_tool_result", expire_after_dispatch)
+    result = state.execute("completed-before-cutoff", {})
+    assert result["success"] is True and result["run_id"]
+    assert admitted == [("products", "query")]
+    with pytest.raises(XiaoxBindingError) as error:
+        state.execute("after-cutoff", {})
+    assert error.value.code == "runtime_budget_exhausted"
+    assert admitted == [("products", "query")]
+
+
 def test_renderer_navigation_is_searchable_only_on_its_own_run_and_never_executable(
     dynamic_runtime,
 ):
