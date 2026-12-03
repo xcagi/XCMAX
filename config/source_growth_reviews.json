@@ -1288,9 +1288,9 @@
     "FHD/app/application/agent_orchestrator/run_lifecycle.py": {
       "base_file": "FHD/app/application/agent_orchestrator/run_lifecycle.py",
       "base_blob": "a55fdb5ff5547f6c3c31dc4c940178139db36208",
-      "head_blob": "a9cb1dc407fe6a356af67614a84cddedfbb9db3f",
+      "head_blob": "e5c6966cf62a4b909cc91d9d791ae42b2af011d9",
       "before_lines": 582,
-      "after_lines": 931,
+      "after_lines": 929,
       "reason": "Converge runtime/SQL/receipts in #3809 会话版本校验在层级计划事务已锁定同一 SQLite 文件时复用该 SQLAlchemy 会话，解除原链路自锁。",
       "follow_up": "Split or extract helpers after #3809 lands",
       "boundary": "Preserves tenant, SQL CAS, and execution authority boundaries",
