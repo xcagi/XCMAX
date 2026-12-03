@@ -999,8 +999,7 @@ async def run_xiaox_agent(
                         runtime_failure_reason=result["error"],
                     )
                 result.update(_failure_diagnostics(run, result))
-                # Attempts remain in their original events/model ledger. A recovered
-                # transient failure must not label the final successful run as failed.
+                # Keep transient errors in the attempt ledger.
                 for key, value in (
                     ("runtime_failure_kind", result["failure_kind"]),
                     ("runtime_failure_reason", result["failure_reason"]),
@@ -1012,17 +1011,15 @@ async def run_xiaox_agent(
                         run.metadata.pop(key, None)
                 _project_child_calls(run, rows)
                 if result.get("reconciliation_required"):
-                    # stop() may already have marked failed; the native dispatch is still unsettled.
-                    run.status = status if runtime_status in {"cancelled", "paused"} else "blocked"
+                    controlled = runtime_status in {"cancelled", "paused"}
+                    run.status = status if controlled else "blocked"
                     result.update(
                         ok=False,
                         business_completed=False,
                         reply_completed=False,
                         runtime_completed=False,
                         execution_state="unknown",
-                        exit_status=status
-                        if runtime_status in {"cancelled", "paused"}
-                        else "unknown",
+                        exit_status=status if controlled else "unknown",
                     )
                 elif (
                     run.status not in AGENT_TERMINAL_STATES

@@ -184,9 +184,9 @@
     "FHD/app/application/agent_runtime/xiaox_runtime.py": {
       "base_file": "FHD/app/application/agent_runtime/xiaox_runtime.py",
       "base_blob": "6804b652ba7f13490e06321ae96a3c9ec381edad",
-      "head_blob": "a5082571af86d26555545d4309fcb8eef01ad7d7",
+      "head_blob": "62958eadd7632f77d9c2dbbea171cce623f69b5b",
       "before_lines": 1577,
-      "after_lines": 2064,
+      "after_lines": 2061,
       "reason": "原Codex运行入口、恢复和收尾改为折叠持久父子活动区间，使同父新子任务、重拆和重启继续原活动时间额度。",
       "boundary": "仍由原run_xiaox_agent控制Codex线程和原独立核验；活动重叠取并集、审批等待不计、费用守卫保留，不增加模型循环或运行时。",
       "validation": "生产AST/Ruff通过；原7秒/14秒累计、审批等待、总额耗尽及新SQL双修订回归继续保留；本提交后官方客户回读与修订回执核验的完整先前分片8失败集本地 82 passed / 1 skipped。完整 CI 与人工架构审查仍待执行，本记录只是审查请求。 取消和暂停保留原用户控制终态，同时继续将尚未确认的副作用标记为未知并对账。恢复及控制回归 36 项通过。",
