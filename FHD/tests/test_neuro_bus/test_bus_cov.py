@@ -26,9 +26,7 @@ from app.neuro_bus.bus import (
 )
 from app.neuro_bus.events.events_base import EventMetadata, EventPriority, NeuroEvent
 
-# ---------------------------------------------------------------------------
 # Helpers
-# ---------------------------------------------------------------------------
 
 
 def _make_event(
@@ -61,9 +59,7 @@ def _make_bus(**kwargs: Any) -> NeuroBus:
         return NeuroBus(**kwargs)
 
 
-# ---------------------------------------------------------------------------
 # _neuro_env_flag
-# ---------------------------------------------------------------------------
 
 
 class TestNeuroEnvFlag:
@@ -82,9 +78,7 @@ class TestNeuroEnvFlag:
         assert _neuro_env_flag("_TEST_FLAG_MISSING") is False
 
 
-# ---------------------------------------------------------------------------
 # _deployment_is_staging
-# ---------------------------------------------------------------------------
 
 
 class TestDeploymentIsStaging:
@@ -101,9 +95,7 @@ class TestDeploymentIsStaging:
         assert _deployment_is_staging() is False
 
 
-# ---------------------------------------------------------------------------
 # _neuro_trace_sample_rate
-# ---------------------------------------------------------------------------
 
 
 class TestNeuroTraceSampleRate:
@@ -128,9 +120,7 @@ class TestNeuroTraceSampleRate:
             assert _neuro_trace_sample_rate() == pytest.approx(0.0)
 
 
-# ---------------------------------------------------------------------------
 # _should_trace_event
-# ---------------------------------------------------------------------------
 
 
 class TestShouldTraceEvent:
@@ -149,9 +139,7 @@ class TestShouldTraceEvent:
         assert True in results or False in results
 
 
-# ---------------------------------------------------------------------------
 # _neuro_reliability_wanted
-# ---------------------------------------------------------------------------
 
 
 class TestNeuroReliabilityWanted:
@@ -176,9 +164,7 @@ class TestNeuroReliabilityWanted:
             )
 
 
-# ---------------------------------------------------------------------------
 # HandlerSubscription
-# ---------------------------------------------------------------------------
 
 
 class TestHandlerSubscription:
@@ -219,9 +205,7 @@ class TestHandlerSubscription:
         assert sub.error_rate == pytest.approx(0.5)
 
 
-# ---------------------------------------------------------------------------
 # PriorityEventQueue
-# ---------------------------------------------------------------------------
 
 
 class TestPriorityEventQueue:
@@ -294,9 +278,7 @@ class TestPriorityEventQueue:
         assert q.size() == 0
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — basic lifecycle
-# ---------------------------------------------------------------------------
 
 
 class TestNeuroBusLifecycle:
@@ -329,9 +311,7 @@ class TestNeuroBusLifecycle:
         assert bus.publish(ev) is False
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — subscribe / publish / dispatch
-# ---------------------------------------------------------------------------
 
 
 class TestNeuroBusPubSub:
@@ -490,9 +470,7 @@ class TestNeuroBusPubSub:
         assert bus.unsubscribe(sub) is False
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — stats / reliability status
-# ---------------------------------------------------------------------------
 
 
 class TestNeuroBusStats:
@@ -522,9 +500,7 @@ class TestNeuroBusStats:
         assert isinstance(domains, list)
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — ingest_remote_event
-# ---------------------------------------------------------------------------
 
 
 class TestIngestRemoteEvent:
@@ -543,9 +519,7 @@ class TestIngestRemoteEvent:
         await bus.stop()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — persistence flag
-# ---------------------------------------------------------------------------
 
 
 class TestPersistenceBuffer:
@@ -560,9 +534,7 @@ class TestPersistenceBuffer:
         assert len(bus._event_buffer) >= 1
 
 
-# ---------------------------------------------------------------------------
 # get_neuro_bus / set_neuro_bus
-# ---------------------------------------------------------------------------
 
 
 class TestGlobalBus:
@@ -604,9 +576,7 @@ class TestGlobalBus:
             bus_module._neuro_bus = original
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — circuit-breaker path (mocked)
-# ---------------------------------------------------------------------------
 
 
 class TestCircuitBreaker:
@@ -663,9 +633,7 @@ class TestCircuitBreaker:
         fake_circuit.record_failure.assert_called()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — reliability status with circuit open
-# ---------------------------------------------------------------------------
 
 
 class TestReliabilityStatusCircuit:
@@ -694,9 +662,7 @@ class TestReliabilityStatusCircuit:
         assert rel["circuit_open"] is None
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — unsubscribe edge cases
-# ---------------------------------------------------------------------------
 
 
 class TestUnsubscribeEdgeCases:
@@ -717,9 +683,7 @@ class TestUnsubscribeEdgeCases:
         assert bus.unsubscribe(ghost_sub) is False
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — summarize_subscriptions with domain handlers
-# ---------------------------------------------------------------------------
 
 
 class TestSummarizeWithDomainHandlers:
@@ -731,9 +695,7 @@ class TestSummarizeWithDomainHandlers:
         assert summary["domain_handlers"]["orders"]["order.created"] == 1
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — registered_domains exception path
-# ---------------------------------------------------------------------------
 
 
 class TestRegisteredDomainsException:
@@ -745,9 +707,7 @@ class TestRegisteredDomainsException:
             assert isinstance(result, list)
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — _preflight_publish branches (dedup / rate / lifeline)
-# ---------------------------------------------------------------------------
 
 
 class TestPreflightPublish:
@@ -815,9 +775,7 @@ class TestPreflightPublish:
         await bus.stop()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — publish with tracer
-# ---------------------------------------------------------------------------
 
 
 class TestPublishWithTracer:
@@ -890,9 +848,7 @@ class TestPublishWithTracer:
         await bus.stop()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — publish with redis bridge (publish_remote)
-# ---------------------------------------------------------------------------
 
 
 class TestPublishWithRedisBridge:
@@ -921,9 +877,7 @@ class TestPublishWithRedisBridge:
         await bus.stop()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — start/stop with redis bridge
-# ---------------------------------------------------------------------------
 
 
 class TestBusLifecycleWithRedisBridge:
@@ -946,9 +900,7 @@ class TestBusLifecycleWithRedisBridge:
         fake_bridge.stop.assert_called_once()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — ingest_remote_event with _event_available signal
-# ---------------------------------------------------------------------------
 
 
 class TestIngestRemoteEventSignal:
@@ -973,9 +925,7 @@ class TestIngestRemoteEventSignal:
         await bus.stop()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — _dispatch_event with SLA controller
-# ---------------------------------------------------------------------------
 
 
 class TestDispatchWithSLA:
@@ -1033,9 +983,7 @@ class TestDispatchWithSLA:
         fake_dedup.remove.assert_called()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — _dispatch_event with tracer end_span
-# ---------------------------------------------------------------------------
 
 
 class TestDispatchWithTracer:
@@ -1091,9 +1039,7 @@ class TestDispatchWithTracer:
         fake_tracer.end_span.assert_called_with("span-err", SpanStatus.ERROR)
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — _call_handler with retry handler
-# ---------------------------------------------------------------------------
 
 
 class TestCallHandlerRetry:
@@ -1138,9 +1084,7 @@ class TestCallHandlerRetry:
         assert bus._error_count >= 1
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — _call_handler with DLQ integration
-# ---------------------------------------------------------------------------
 
 
 class TestCallHandlerDLQ:
@@ -1176,9 +1120,7 @@ class TestCallHandlerDLQ:
         await bus.stop()
 
 
-# ---------------------------------------------------------------------------
 # NeuroBus — _processing_loop: fallback asyncio.sleep and error branches
-# ---------------------------------------------------------------------------
 
 
 class TestProcessingLoopBranches:
@@ -1227,9 +1169,7 @@ class TestProcessingLoopBranches:
         assert bus._error_count >= 1
 
 
-# ---------------------------------------------------------------------------
 # PriorityEventQueue — duplicate event_id exhausts all remint attempts
-# ---------------------------------------------------------------------------
 
 
 class TestPriorityEventQueueDuplicateExhausted:

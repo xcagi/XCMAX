@@ -32,6 +32,7 @@ from app.domain.task_lifecycle.results import (
     execution_result_proven_not_executed,
     execution_result_states,
     verification_supports_business_completion,
+    verification_supports_owned_screen_completion,
     verification_supports_surface_completion,
 )
 from app.infrastructure.xiaox.binding import (
@@ -533,11 +534,13 @@ def read_call_receipt(
     )
     if verified and child.metadata.get("subtask_contract"):
         from app.application.agent_orchestrator.run_audit_scope import _independently_verified_child
-        from app.domain.task_lifecycle.subtask_contract import validate_contract_output
+        from app.application.agent_orchestrator.subtask_contracts import (
+            validate_run_contract_output,
+        )
 
         readback_failure: dict[str, Any] = {}
         try:
-            validate_contract_output(child.metadata["subtask_contract"], child.final_output)
+            validate_run_contract_output(child)
             if isinstance(child.metadata.get("xiaox_runtime"), dict) or not any(
                 step.action.startswith("browser_") for step in completed_steps
             ):
@@ -596,11 +599,11 @@ def read_call_receipt(
                 and bool(session_id)
                 and evidence.get("session_id") == session_id
             )
-        return verification_supports_surface_completion(
-            record.metadata.get("verification"),
-            record.metadata.get("verification_contract"),
-            record.output,
-        )
+        report = record.metadata.get("verification")
+        contract = record.metadata.get("verification_contract")
+        return verification_supports_owned_screen_completion(
+            report, contract, record.output
+        ) or verification_supports_surface_completion(report, contract, record.output)
 
     surface_verified = bool(
         verified

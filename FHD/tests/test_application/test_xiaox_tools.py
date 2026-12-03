@@ -29,13 +29,43 @@ def _invoke(bridge, token, name, arguments):
     return bridge.invoke(token, name, arguments)
 
 
-def _bind_goal(run):
-    from tests.fixtures.xiaox_goal_review import freeze_inventory
+def official_customers_output(actor, keyword):
+    from app.application import get_customer_app_service
+    from app.infrastructure.tenant_scope import tenant_scope
+    from app.utils.json_safe import json_safe
+
+    with tenant_scope(actor.tenant_id):
+        raw = get_customer_app_service().get_all(keyword=keyword, page=1, per_page=20)
+    official = json_safe(
+        {
+            "success": bool(raw.get("success")),
+            "data": raw.get("data", []),
+            "total": raw.get("total"),
+            "raw": raw,
+        }
+    )
+    if official["success"] is not True or not official["data"]:
+        raise AssertionError(f"official customers readback missing for {keyword!r}: {official}")
+    return official
+
+
+def bind_official_customers(actor, monkeypatch, names):
+    from app.db.models.purchase_unit import PurchaseUnit
+
+    monkeypatch.setattr("app.application.customer_app_service.get_customers_session", actor.factory)
+    PurchaseUnit.__table__.create(actor.factory.kw["bind"], checkfirst=True)
+    with actor.factory.begin() as db:
+        for name in names:
+            db.add(PurchaseUnit(unit_name=name, tenant_id=actor.tenant_id, is_active=True))
+
+
+def _bind_goal(run, *, kind="write"):
+    from tests.fixtures.xiaox_goal_review import freeze_inventory, official_inventory_requirements
 
     run.metadata["runtime_type"] = "xiaox"
     contract = build_goal_contract(run)
     run.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
-    freeze_inventory(run, [{"source": run.message, "kind": "write"}])
+    freeze_inventory(run, official_inventory_requirements(run, kind=kind))
 
 
 @pytest.fixture
@@ -44,10 +74,13 @@ def bridge_setup(trusted_actor, monkeypatch, tmp_path):
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
     actor = trusted_actor(permissions=["customer.edit", "customer.view", "business_db.read"])
+    bind_official_customers(actor, monkeypatch, ("lookup", "refine", "finish", "later", "overlap"))
     repository = SQLAlchemyAgentRunRepository(session_factory=actor.factory)
     run = AgentRun(user_id=str(actor.user_id), message="执行企业任务", status="running")
     run.metadata["runtime_context"] = actor.context
-    _bind_goal(run)
+    # This fixture's child work is official customers.query; freeze the request
+    # as a read so a later complete review cannot satisfy a write with a read.
+    _bind_goal(run, kind="read")
     repository.save(run)
     store = XiaoxBindingStore(repository)
     grant = store.create(run.run_id)

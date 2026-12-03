@@ -232,6 +232,102 @@ def verification_supports_surface_completion(report: Any, contract: Any, output:
         return False
 
 
+def verification_supports_owned_screen_completion(report: Any, contract: Any, output: Any) -> bool:
+    """Qualify one original, independently read owned-screen postcondition.
+
+    This only completes its frozen visible-DOM assertion. It cannot prove an
+    external business write and does not replace business-effect verification.
+    """
+    from app.domain.browser_receipt import evidence_hash
+
+    if not all(isinstance(value, dict) for value in (report, contract, output)):
+        return False
+    checks = report.get("checks")
+    acceptance = contract.get("surface_acceptance")
+    if not isinstance(checks, list) or len(checks) != 1 or not isinstance(acceptance, dict):
+        return False
+    check = checks[0]
+    assertion = acceptance.get("assertion")
+    if not isinstance(check, dict) or not isinstance(assertion, dict):
+        return False
+    evidence = check.get("evidence")
+    if not isinstance(evidence, dict) or set(evidence) != {
+        "verification_scope",
+        "current_state_verified",
+        "business_effect_verified",
+        "session_id",
+        "request_id",
+        "observed_at",
+        "assertion_sha256",
+        "observations_sha256",
+        "contract_sha256",
+    }:
+        return False
+    frozen_at, observed_at = acceptance.get("frozen_at"), evidence.get("observed_at")
+    generation = output.get("session_id")
+    if (
+        report.get("protocol") != "xcagi.result-verification.v1"
+        or report.get("status") != "verified"
+        or report.get("accepted") is not True
+        or report.get("code") != "result_verified"
+        or contract.get("protocol") != report["protocol"]
+        or contract.get("tool_id") != "aiopen"
+        or contract.get("action")
+        not in {"ui_type", "ui_select", "ui_navigate", "ui_click", "ui_upload", "ui_scroll"}
+        or contract.get("read_only") is not False
+        or acceptance.get("scope") != "live_dom_assertions"
+        or acceptance.get("current_state_verified") is not True
+        or acceptance.get("business_effect_verified") is not False
+        or (check.get("check_id"), check.get("source"), check.get("status"))
+        != ("owned_screen", "owned_screen", "passed")
+        or evidence.get("verification_scope") != "visible_dom_assertions"
+        or evidence.get("current_state_verified") is not True
+        or evidence.get("business_effect_verified") is not False
+        or not isinstance(generation, str)
+        or not generation
+        or evidence.get("session_id") != generation
+        or assertion.get("session_id") != generation
+        or output.get("success") is not True
+        or isinstance(frozen_at, bool)
+        or not isinstance(frozen_at, (int, float))
+        or isinstance(observed_at, bool)
+        or not isinstance(observed_at, (int, float))
+        or (isinstance(frozen_at, float) and not math.isfinite(frozen_at))
+        or (isinstance(observed_at, float) and not math.isfinite(observed_at))
+        or not 0 < frozen_at <= observed_at
+        or not isinstance(evidence.get("request_id"), str)
+        or not evidence["request_id"]
+        or evidence.get("request_id") == output.get("request_id")
+    ):
+        return False
+    digests = [
+        evidence.get("assertion_sha256"),
+        evidence.get("observations_sha256"),
+        evidence.get("contract_sha256"),
+    ]
+    if not all(
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+        for value in digests
+    ):
+        return False
+    try:
+        return bool(
+            all(report.get(key) == contract.get(key) for key in ("scope", "step_id", "call_id"))
+            and report.get("contract_sha256")
+            == contract.get("contract_sha256")
+            == evidence["contract_sha256"]
+            and evidence["assertion_sha256"] == evidence_hash(assertion)
+            and report.get("report_sha256")
+            == evidence_hash(
+                {key: value for key, value in report.items() if key != "report_sha256"}
+            )
+            and report.get("evidence_sha256") == evidence_hash(checks)
+            and report.get("output_sha256") == evidence_hash(output)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 class ResultArtifactReference(BaseModel):
     """An authorized reference to original bytes, never a copied business file."""
 

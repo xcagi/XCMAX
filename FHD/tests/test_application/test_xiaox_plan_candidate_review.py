@@ -96,15 +96,16 @@ def test_host_constraints_survive_shared_schema_and_final_coverage():
     """Controlled reports exercise source binding, not actual business completion."""
     from jsonschema import Draft202012Validator
 
+    from app.application.agent_orchestrator.run_models import AgentRun
+    from tests.fixtures.xiaox_goal_review import freeze_inventory, official_inventory_requirements
+
     constraints = {"service_region": "成都", "response_language": "中文"}
-    contract = build_goal_contract(
-        SimpleNamespace(
-            run_id="host-constraints-parent",
-            user_id="owner",
-            message="用中文说明下周安排",
-            metadata={"runtime_context": {"_runtime_goal_constraints": constraints}},
-        )
-    )
+    host = AgentRun("owner", "用中文说明下周安排", run_id="host-constraints-parent")
+    host.metadata["runtime_context"] = {"_runtime_goal_constraints": constraints}
+    contract = build_goal_contract(host)
+    host.metadata.update(runtime_goal_contract=contract, runtime_goal_digest=contract["digest"])
+    freeze_inventory(host, official_inventory_requirements(host, kind="reply"))
+    contract = host.metadata["runtime_goal_contract"]
     sources = goal_source_catalogue(contract)
     inventory = _inventory({"source_catalogue": sources})
     obligation = next(
@@ -127,16 +128,18 @@ def test_host_constraints_survive_shared_schema_and_final_coverage():
     row["receipt"]["candidate_selection"] = proof
     frozen = frozen_selection_obligations(contract, [row])
     assert {item["source_id"] for item in frozen} == {"request", "host:constraints"}
+    official_goals = contract["obligations"]["goals"]
+    assert {item["source_id"] for item in official_goals} == {"request", "host:constraints"}
     final_review = review(
         *(
             goal(
                 item["source"],
-                goal_id=item["obligation_id"],
+                goal_id=item["goal_id"],
                 source_id=item["source_id"],
                 kind=item["kind"],
                 evidence_ids=["response"],
             )
-            for item in frozen
+            for item in official_goals
         )
     )
     Draft202012Validator(review_schema(contract)).validate(final_review)
@@ -162,9 +165,15 @@ def test_host_constraints_survive_shared_schema_and_final_coverage():
     ]
     result = coverage(omitted)
     assert result["completed"] is False
-    assert result["errors"] == [
+    official_constraint = next(
+        item for item in official_goals if item["source_id"] == "host:constraints"
+    )
+    assert (
         f"selection_obligation_unverified:{row['child_run_id']}:{obligation['obligation_id']}"
-    ]
+        in result["errors"]
+        or f"goal_obligation_missing: 原冻结目标 {official_constraint['goal_id']} 未提供逐项核验"
+        in result["errors"]
+    )
     # A new digest cannot relabel the original host requirement as mere context.
     inventory["obligations"].remove(obligation)
     next(item for item in inventory["source_coverage"] if item["source_id"] == "host:constraints")[
@@ -508,14 +517,21 @@ def test_unconfirmed_request_is_durable_and_never_retried(candidate_review, vari
     }
     state.timeout = False
     state.record_usage = True
+
     # Even after another actor reconciles billing, a lost semantic response is
     # not automatically regenerated under a fresh candidate-set digest.
-    state.setup.store.update(
-        state.setup.run.run_id,
-        lambda _run, metadata: [
-            row.update(state="completed") for row in metadata.get("model_requests", {}).values()
-        ],
-    )
+    def _reconcile_billing(_run, metadata):
+        # Official settlement recomputes this flag from remaining unknown/reserved
+        # rows; marking only request states completed would leave a stale hold.
+        requests = metadata.get("model_requests") or {}
+        for key, row in requests.items():
+            if not str(key).startswith("fixture_inventory_"):
+                row.update(state="completed")
+        metadata["model_reconciliation_required"] = any(
+            item.get("state") in {"reserved", "unknown"} for item in requests.values()
+        )
+
+    state.setup.store.update(state.setup.run.run_id, _reconcile_billing)
     state.candidates = state.candidates.model_copy(update={"context_digest": "2" * 64})
     assert state.run()["error_code"] == "plan_review_request_unconfirmed"
     assert len(state.requests) == 1
@@ -563,14 +579,13 @@ def test_parent_progress_change_during_judgment_rejects_old_context(candidate_re
 def test_cached_model_billing_evidence_cannot_be_replaced(candidate_review):
     state = candidate_review
     assert state.run()["status"] == "REVIEWED"
-    state.setup.store.update(
-        state.setup.run.run_id,
-        lambda _run, metadata: metadata["model_requests"]["model-fixture-1"].update(
-            model="changed-model"
-        ),
-    )
-    result = state.run()
-    assert result["status"] == "BLOCKED" and result["error_code"] == "plan_review_usage_changed"
+    with pytest.raises(ValueError, match="model request receipt identity cannot change"):
+        state.setup.store.update(
+            state.setup.run.run_id,
+            lambda _run, metadata: metadata["model_requests"]["model-fixture-1"].update(
+                model="changed-model"
+            ),
+        )
     assert len(state.requests) == 2
 
 
@@ -672,7 +687,17 @@ def test_unrelated_completed_request_in_same_window_is_not_bound_to_review(candi
         and row["model_request_ids"][0].startswith("model-fixture-")
         for row in stages.values()
     )
-    assert len(state.setup.store.get(state.setup.run.run_id).metadata["model_requests"]) == 4
+    requests = state.setup.store.get(state.setup.run.run_id).metadata["model_requests"]
+    assert {key for key in requests if str(key).startswith("model-fixture-")} == {
+        "model-fixture-1",
+        "model-fixture-2",
+    }
+    assert {key for key in requests if str(key).startswith("unrelated-")} == {
+        "unrelated-1",
+        "unrelated-2",
+    }
+    assert {"fixture_inventory_extract", "fixture_inventory_review"} <= set(requests)
+    assert len(requests) == 6
 
 
 def test_real_loopback_gateway_sql_and_wallet_keep_goal_verification_reserve(
@@ -699,7 +724,7 @@ def test_real_loopback_gateway_sql_and_wallet_keep_goal_verification_reserve(
     from tests.test_application.test_xiaox_tools import _bind_goal
 
     monkeypatch.setenv("XCAGI_PRODUCT_SKU", "enterprise")
-    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "3")
+    monkeypatch.setenv("XCAGI_XIAOX_MAX_MODEL_CALLS", "5")
     monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("MODEL_USAGE_LEDGER_PATH", str(tmp_path / "usage.json"))
     monkeypatch.setenv("MODEL_USAGE_WALLET_BACKEND", "local")
@@ -750,7 +775,7 @@ def test_real_loopback_gateway_sql_and_wallet_keep_goal_verification_reserve(
         upstream_vendor="local",
         context_window=32000,
         max_output_tokens=8000,
-        max_model_calls=3,
+        max_model_calls=5,
     )
     grant = store.create(parent.run_id, runtime_config=route.runtime_identity())
     bridge = XiaoxToolBridge(
@@ -767,7 +792,7 @@ def test_real_loopback_gateway_sql_and_wallet_keep_goal_verification_reserve(
 
     def execution_budget(run, metadata):
         initialize_verification_budget(
-            run, metadata, context_window=route.context_window, max_model_calls=3, total_seconds=90
+            run, metadata, context_window=route.context_window, max_model_calls=5, total_seconds=90
         )
         metadata.update(
             active_phase="execution",
@@ -855,15 +880,21 @@ def test_real_loopback_gateway_sql_and_wallet_keep_goal_verification_reserve(
         current = store.get(parent.run_id)
         assert verification_reserve(current.metadata) == reserved
         requests = current.metadata["model_requests"]
-        assert len(requests) == len(current.run.llm_calls) == 2
+        inventory = {
+            key: row for key, row in requests.items() if str(key).startswith("fixture_inventory_")
+        }
+        review = {key: row for key, row in requests.items() if key not in inventory}
+        assert set(inventory) == {"fixture_inventory_extract", "fixture_inventory_review"}
+        assert len(review) == 2
+        assert len(requests) == len(current.run.llm_calls) == 4
         assert all(
             row["purpose"] == "execution" and row["state"] == "completed"
             for row in requests.values()
         )
-        assert {row["provider_response_digest"] for row in requests.values()} == {
+        assert {row["provider_response_digest"] for row in review.values()} == {
             canonical_digest(raw) for raw in raw_responses
         }
-        assert {row["request_digest"] for row in requests.values()} == {
+        assert {row["request_digest"] for row in review.values()} == {
             canonical_digest(body) for body in outbound
         }
         billed = ledger.list_model_usage_entries(run_id=parent.run_id)

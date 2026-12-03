@@ -186,9 +186,14 @@ def _actions_and_output(run: Any) -> tuple[list[str], dict[str, Any]]:
                 }
             },
         }
+    from app.application.agent_orchestrator.run_models import active_plan_steps
+
     actions = []
     properties = {}
-    for step in run.steps:
+    # Superseded nodes stay on the ledger; the output contract follows the active graph.
+    for step in active_plan_steps(run):
+        if step.status == "skipped":
+            continue
         if (step.tool_id, step.action) == ("clarify", "ask"):
             # Existing host control nodes never enter AgentToolExecutor.
             # Their original owner answer is independently checked by the
@@ -259,6 +264,23 @@ def unaccounted_child_budget(parent: Any, read_run: Callable[[str], Any]) -> int
         reserved = max((int(row.get("reservation_units") or 0) for row in matching), default=0)
         total += max(0, obligation - accounted - reserved)
     return total
+
+
+def validate_run_contract_output(run: Any, output: Any | None = None) -> None:
+    """Validate the original frozen contract against the active graph's official schema."""
+    from app.domain.task_lifecycle.subtask_contract import validate_contract_output
+
+    contract = run.metadata.get(CONTRACT_KEY)
+    if not contract:
+        raise SubtaskContractError("contract_missing", "原子任务缺少冻结合同")
+    output_schema = None
+    if (run.metadata.get("plan_revision") or {}).get("version"):
+        _, output_schema = _actions_and_output(run)
+    validate_contract_output(
+        contract,
+        run.final_output if output is None else output,
+        output_schema=output_schema,
+    )
 
 
 def prepare_subtask_contract(run: Any, read_run: Callable[[str], Any]) -> dict[str, Any] | None:

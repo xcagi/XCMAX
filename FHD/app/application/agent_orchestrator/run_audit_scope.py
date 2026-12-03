@@ -209,9 +209,11 @@ def project_child_results(
             has_business_work = bool(child.steps or child.tool_calls or contracted)
             if state == "completed":
                 if contract is not None:
-                    from app.domain.task_lifecycle.subtask_contract import validate_contract_output
+                    from app.application.agent_orchestrator.subtask_contracts import (
+                        validate_run_contract_output,
+                    )
 
-                    validate_contract_output(contract, child.final_output)
+                    validate_run_contract_output(child)
                 if has_business_work and not _independently_verified_child(
                     child, read_run, contracted=contracted, require_business_completion=False
                 ):
@@ -280,12 +282,15 @@ def _independently_verified_child(
         verified_step_output,
         verify_step_result,
     )
+    from app.application.agent_orchestrator.run_models import active_plan_steps
     from app.application.agent_orchestrator.task_background import task_execution_context
 
-    if not child.steps or not summarize_verification(child)["accepted"]:
+    # Superseded failures stay on the ledger; only the active graph can settle.
+    planned = active_plan_steps(child, include_compensations=True)
+    if not planned or not summarize_verification(child)["accepted"]:
         return False
     outputs = {}
-    for step in child.steps:
+    for step in planned:
         if step.status == "skipped":
             continue
         if step.status != "completed":

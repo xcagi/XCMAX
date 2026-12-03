@@ -23,6 +23,7 @@ from app.domain.task_lifecycle.agent_runtime_results import (
     base_runtime_result,
     classify_runtime_result,
 )
+from app.domain.task_lifecycle.goal_review_models import goal_source_catalogue
 from app.infrastructure.xiaox.binding import XiaoxBinding
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 
@@ -180,6 +181,47 @@ def settle_inventory_response(run, payload):
     run.add_event(
         "runtime.model.completed", data={"request_id": request_id, "purpose": "execution"}
     )
+
+
+def official_inventory_requirements(run, *, kind="write"):
+    """Cover official catalogue sources so freeze/review goal_ids stay aligned."""
+    contract = run.metadata.get("runtime_goal_contract") or build_goal_contract(run)
+    sources = goal_source_catalogue(contract)
+    requirements = []
+    request = sources["request"]
+    request_kind = kind if kind in request["allowed_kinds"] else request["allowed_kinds"][0]
+    requirements.append(
+        {
+            "source_id": "request",
+            "source": request["text"],
+            "kind": request_kind,
+            "acceptance": request["text"],
+        }
+    )
+    if "objective" in sources:
+        objective = sources["objective"]
+        objective_kind = (
+            kind if kind in objective["allowed_kinds"] else objective["allowed_kinds"][0]
+        )
+        requirements.append(
+            {
+                "source_id": "objective",
+                "source": objective["text"],
+                "kind": objective_kind,
+                "acceptance": objective["text"],
+            }
+        )
+    if "host:constraints" in sources:
+        constraints = sources["host:constraints"]
+        requirements.append(
+            {
+                "source_id": "host:constraints",
+                "source": constraints["text"],
+                "kind": "constraint",
+                "acceptance": constraints["text"],
+            }
+        )
+    return requirements
 
 
 def freeze_inventory(run, requirements):

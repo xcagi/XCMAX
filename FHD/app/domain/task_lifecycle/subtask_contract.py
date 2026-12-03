@@ -372,9 +372,13 @@ def validate_contract_input(value: Any, data: Any = _MISSING) -> None:
     )
 
 
-def validate_contract_output(value: Any, output: Any) -> None:
+def validate_contract_output(
+    value: Any, output: Any, *, output_schema: dict[str, Any] | None = None
+) -> None:
     contract = validate_contract(value)
-    _validate_data(contract.output_schema, output, "output")
+    _validate_data(
+        output_schema if output_schema is not None else contract.output_schema, output, "output"
+    )
     delivery = output
     if contract.delivery_kind == "json_text":
         result = output.get("xiaox_result") if isinstance(output, dict) else None

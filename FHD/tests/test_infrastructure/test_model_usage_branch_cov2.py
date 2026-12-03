@@ -39,7 +39,6 @@ def _shared_setup_case_0(case_value_1, case_value_2, case_value_3):
     return entry
 
 
-# ---------------------------------------------------------------------------
 # Autouse fixture — isolate ledger path and env vars
 # ---------------------------------------------------------------------------
 

@@ -1108,15 +1108,14 @@ async def run_xiaox_agent(
                     credential_current=credential_current,
                 )
                 if denied is None and run.metadata.get("subtask_contract"):
-                    from app.domain.task_lifecycle.subtask_contract import (
-                        SubtaskContractError,
-                        validate_contract_output,
+                    from app.application.agent_orchestrator.subtask_contracts import (
+                        validate_run_contract_output,
                     )
+                    from app.domain.task_lifecycle.subtask_contract import SubtaskContractError
 
                     try:
-                        validate_contract_output(
-                            run.metadata["subtask_contract"],
-                            {**run.final_output, "xiaox_result": result},
+                        validate_run_contract_output(
+                            run, {**run.final_output, "xiaox_result": result}
                         )
                     except SubtaskContractError as exc:
                         denied = XiaoxBindingError(exc.code, str(exc))

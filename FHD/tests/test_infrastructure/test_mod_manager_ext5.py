@@ -22,9 +22,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-# ---------------------------------------------------------------------------
 # _mods_scan_fingerprint — OSError branches
-# ---------------------------------------------------------------------------
 
 
 class TestModsScanFingerprintOSError:
@@ -56,9 +54,7 @@ class TestModsScanFingerprintOSError:
         assert "demo_mod" in fp
 
 
-# ---------------------------------------------------------------------------
 # _scan_mods_from_build_index — branches
-# ---------------------------------------------------------------------------
 
 
 class TestScanModsFromBuildIndex:
@@ -143,9 +139,7 @@ class TestScanModsFromBuildIndex:
         assert result[0].id == "demo_mod"
 
 
-# ---------------------------------------------------------------------------
 # _invoke_mod_init_hook — signature branches
-# ---------------------------------------------------------------------------
 
 
 class TestInvokeModInitHook:
@@ -231,9 +225,7 @@ class TestInvokeModInitHook:
         assert called == ["weird"]
 
 
-# ---------------------------------------------------------------------------
 # _register_mod_hooks — invalid spec branches
-# ---------------------------------------------------------------------------
 
 
 class TestRegisterModHooks:
@@ -310,9 +302,7 @@ class TestRegisterModHooks:
         mock_subscribe.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # unload_mod — cleanup error branch
-# ---------------------------------------------------------------------------
 
 
 class TestUnloadModCleanupError:
@@ -341,9 +331,7 @@ class TestUnloadModCleanupError:
         assert "m1" not in mm._loaded_mods
 
 
-# ---------------------------------------------------------------------------
 # install_mod_package — signature error and invalid package
-# ---------------------------------------------------------------------------
 
 
 class TestInstallModPackageErrors:
@@ -421,9 +409,7 @@ class TestInstallModPackageErrors:
         assert "安装失败" in msg
 
 
-# ---------------------------------------------------------------------------
 # uninstall_mod — employee pack path
-# ---------------------------------------------------------------------------
 
 
 class TestUninstallModEmployeePack:
@@ -484,9 +470,7 @@ class TestUninstallModEmployeePack:
         assert "卸载失败" in msg
 
 
-# ---------------------------------------------------------------------------
 # update_mod — extract failure
-# ---------------------------------------------------------------------------
 
 
 class TestUpdateModExtractFailure:
@@ -521,9 +505,7 @@ class TestUpdateModExtractFailure:
         )
 
 
-# ---------------------------------------------------------------------------
 # validate_mod_package — backend/frontend file checks
-# ---------------------------------------------------------------------------
 
 
 class TestValidateModPackageAdditional:
@@ -603,9 +585,7 @@ class TestValidateModPackageAdditional:
         assert "验证失败" in msg
 
 
-# ---------------------------------------------------------------------------
 # _register_single_mod_http_routes — websocket branches
-# ---------------------------------------------------------------------------
 
 
 class TestRegisterSingleModHttpRoutes:
@@ -720,9 +700,7 @@ class TestRegisterSingleModHttpRoutes:
         mm.record_blueprint_failure.assert_called_once()
 
 
-# ---------------------------------------------------------------------------
 # _restore_entitlements_from_session_id
-# ---------------------------------------------------------------------------
 
 
 class TestRestoreEntitlementsFromSessionId:
@@ -808,9 +786,7 @@ class TestRestoreEntitlementsFromSessionId:
         mock_set.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # _mod_allowed_for_api_load
-# ---------------------------------------------------------------------------
 
 
 class TestModAllowedForApiLoad:
@@ -918,9 +894,7 @@ class TestModAllowedForApiLoad:
         assert result is False
 
 
-# ---------------------------------------------------------------------------
 # ensure_mod_api_ready
-# ---------------------------------------------------------------------------
 
 
 class TestEnsureModApiReady:
@@ -1009,9 +983,7 @@ class TestEnsureModApiReady:
         assert result is False
 
 
-# ---------------------------------------------------------------------------
 # mount_on_disk_primary_client_mods
-# ---------------------------------------------------------------------------
 
 
 class TestMountOnDiskPrimaryClientMods:
@@ -1055,9 +1027,7 @@ class TestMountOnDiskPrimaryClientMods:
         assert result == []
 
 
-# ---------------------------------------------------------------------------
 # register_employee_pack_routes
-# ---------------------------------------------------------------------------
 
 
 class TestRegisterEmployeePackRoutes:
@@ -1124,9 +1094,7 @@ class TestRegisterEmployeePackRoutes:
         assert result is False
 
 
-# ---------------------------------------------------------------------------
 # load_employee_pack_routes
-# ---------------------------------------------------------------------------
 
 
 class TestLoadEmployeePackRoutes:
@@ -1178,9 +1146,7 @@ class TestLoadEmployeePackRoutes:
         mock_register.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # load_mod_blueprints (no-op)
-# ---------------------------------------------------------------------------
 
 
 class TestLoadModBlueprints:
@@ -1196,9 +1162,7 @@ class TestLoadModBlueprints:
         app.add_api_route.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # load_mod_routes
-# ---------------------------------------------------------------------------
 
 
 class TestLoadModRoutes:
@@ -1229,9 +1193,7 @@ class TestLoadModRoutes:
         app.include_router.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # _short_exc_message
-# ---------------------------------------------------------------------------
 
 
 class TestShortExcMessage:
@@ -1256,9 +1218,7 @@ class TestShortExcMessage:
         assert result.endswith("...")
 
 
-# ---------------------------------------------------------------------------
 # _backend_path_for_mod
-# ---------------------------------------------------------------------------
 
 
 class TestBackendPathForMod:
@@ -1269,9 +1229,7 @@ class TestBackendPathForMod:
         assert result == os.path.join("/tmp/m1", "backend")
 
 
-# ---------------------------------------------------------------------------
 # _repo_layout_mods_candidates
-# ---------------------------------------------------------------------------
 
 
 class TestRepoLayoutModsCandidates:
@@ -1282,9 +1240,7 @@ class TestRepoLayoutModsCandidates:
         assert isinstance(result, list)
 
 
-# ---------------------------------------------------------------------------
 # _all_mods_roots
-# ---------------------------------------------------------------------------
 
 
 class TestAllModsRoots:
@@ -1312,9 +1268,7 @@ class TestAllModsRoots:
         assert str(env_dir) in result
 
 
-# ---------------------------------------------------------------------------
 # ModManager._load_mod_backend — no backend dir
-# ---------------------------------------------------------------------------
 
 
 class TestLoadModBackendNoDir:
@@ -1332,9 +1286,7 @@ class TestLoadModBackendNoDir:
         assert "m1" not in mm._backend_entry_modules
 
 
-# ---------------------------------------------------------------------------
 # ModManager.load_mod — bundle path
-# ---------------------------------------------------------------------------
 
 
 class TestLoadModBundlePath:
@@ -1425,9 +1377,7 @@ class TestLoadModBundlePath:
         assert result is True
 
 
-# ---------------------------------------------------------------------------
 # ModManager.scan_mods — manifest error
-# ---------------------------------------------------------------------------
 
 
 class TestScanModsManifestError:
@@ -1446,9 +1396,7 @@ class TestScanModsManifestError:
         assert mm._scan_manifest_errors[0]["entry"] == "bad_mod"
 
 
-# ---------------------------------------------------------------------------
 # ModManager.list_all_mods / list_mods / get_routes — disabled
-# ---------------------------------------------------------------------------
 
 
 class TestListAllModsDisabled:
@@ -1477,9 +1425,7 @@ class TestListAllModsDisabled:
         assert result == []
 
 
-# ---------------------------------------------------------------------------
 # ModManager._refresh_mods_root_if_needed — env not a dir
-# ---------------------------------------------------------------------------
 
 
 class TestRefreshModsRootEnvNotDir:
@@ -1510,9 +1456,7 @@ class TestRefreshModsRootEnvNotDir:
         assert mm.mods_root == str(tmp_path)
 
 
-# ---------------------------------------------------------------------------
 # ModManager.ensure_mods_loaded — branches
-# ---------------------------------------------------------------------------
 
 
 class TestEnsureModsLoadedBranches:
@@ -1606,9 +1550,7 @@ class TestEnsureModsLoadedBranches:
         mock_load.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # ModManager.record_blueprint_failure / get_blueprint_failures
-# ---------------------------------------------------------------------------
 
 
 class TestBlueprintFailures:
@@ -1632,9 +1574,7 @@ class TestBlueprintFailures:
         assert errors[0]["entry"] == "x"
 
 
-# ---------------------------------------------------------------------------
 # ModManager._metadata_to_api_dict
-# ---------------------------------------------------------------------------
 
 
 class TestMetadataToApiDict:

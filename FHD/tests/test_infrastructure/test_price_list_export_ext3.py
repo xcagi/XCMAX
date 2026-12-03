@@ -26,9 +26,7 @@ from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-# ---------------------------------------------------------------------------
 # _format_price_cell — additional branches
-# ---------------------------------------------------------------------------
 
 
 class TestFormatPriceCellAdditional:
@@ -80,9 +78,7 @@ class TestFormatPriceCellAdditional:
         assert result == "not_a_number"
 
 
-# ---------------------------------------------------------------------------
 # _product_row_cell_values — additional branches
-# ---------------------------------------------------------------------------
 
 
 class TestProductRowCellValuesAdditional:
@@ -138,9 +134,7 @@ class TestProductRowCellValuesAdditional:
         assert result[3] == "50.50"
 
 
-# ---------------------------------------------------------------------------
 # _row_keyword_score — additional
-# ---------------------------------------------------------------------------
 
 
 class TestRowKeywordScoreAdditional:
@@ -163,9 +157,7 @@ class TestRowKeywordScoreAdditional:
         assert _row_keyword_score(cells) == 0
 
 
-# ---------------------------------------------------------------------------
 # _detect_header_row_count — additional
-# ---------------------------------------------------------------------------
 
 
 class TestDetectHeaderRowCountAdditional:
@@ -204,9 +196,7 @@ class TestDetectHeaderRowCountAdditional:
         assert result == 1
 
 
-# ---------------------------------------------------------------------------
 # _clear_tr_text_content
-# ---------------------------------------------------------------------------
 
 
 class TestClearTrTextContent:
@@ -223,9 +213,7 @@ class TestClearTrTextContent:
         assert t.text == ""
 
 
-# ---------------------------------------------------------------------------
 # _append_tr_clone_from_last
-# ---------------------------------------------------------------------------
 
 
 class TestAppendTrCloneFromLast:
@@ -262,9 +250,7 @@ class TestAppendTrCloneFromLast:
         assert len(trs) == 2
 
 
-# ---------------------------------------------------------------------------
 # _tc_ensure_tc_pr
-# ---------------------------------------------------------------------------
 
 
 class TestTcEnsureTcPr:
@@ -290,9 +276,7 @@ class TestTcEnsureTcPr:
         assert result is existing_pr
 
 
-# ---------------------------------------------------------------------------
 # _tc_get_tc_borders_snapshot
-# ---------------------------------------------------------------------------
 
 
 class TestTcGetTcBordersSnapshot:
@@ -335,9 +319,7 @@ class TestTcGetTcBordersSnapshot:
         assert result is not tcb  # Should be a deep copy
 
 
-# ---------------------------------------------------------------------------
 # _tc_apply_tc_borders_snapshot
-# ---------------------------------------------------------------------------
 
 
 class TestTcApplyTcBordersSnapshot:
@@ -379,9 +361,7 @@ class TestTcApplyTcBordersSnapshot:
         assert len(tcbs) == 1
 
 
-# ---------------------------------------------------------------------------
 # _snapshot_body_row_tc_borders
-# ---------------------------------------------------------------------------
 
 
 class TestSnapshotBodyRowTcBorders:
@@ -431,9 +411,7 @@ class TestSnapshotBodyRowTcBorders:
         assert result == [None]
 
 
-# ---------------------------------------------------------------------------
 # _pick_border_template_row_index
-# ---------------------------------------------------------------------------
 
 
 class TestPickBorderTemplateRowIndex:
@@ -488,9 +466,7 @@ class TestPickBorderTemplateRowIndex:
         assert result == 1
 
 
-# ---------------------------------------------------------------------------
 # _apply_tc_borders_to_all_body_rows
-# ---------------------------------------------------------------------------
 
 
 class TestApplyTcBordersToAllBodyRows:
@@ -533,9 +509,7 @@ class TestApplyTcBordersToAllBodyRows:
         assert mock_apply.call_count == 1
 
 
-# ---------------------------------------------------------------------------
 # _ensure_table_row_count_at_least
-# ---------------------------------------------------------------------------
 
 
 class TestEnsureTableRowCountAtLeast:
@@ -572,9 +546,7 @@ class TestEnsureTableRowCountAtLeast:
         assert table.add_row.call_count >= 1
 
 
-# ---------------------------------------------------------------------------
 # _header_text
-# ---------------------------------------------------------------------------
 
 
 class TestHeaderText:
@@ -591,9 +563,7 @@ class TestHeaderText:
         assert _header_text(cell) == ""
 
 
-# ---------------------------------------------------------------------------
 # _parse_header_serial_and_column_map — additional branches
-# ---------------------------------------------------------------------------
 
 
 class TestParseHeaderSerialAndColumnMapAdditional:
@@ -711,9 +681,7 @@ class TestParseHeaderSerialAndColumnMapAdditional:
         assert col_map.get("model") == 0
 
 
-# ---------------------------------------------------------------------------
 # _write_product_row — additional branches
-# ---------------------------------------------------------------------------
 
 
 class TestWriteProductRowAdditional:
@@ -767,9 +735,7 @@ class TestWriteProductRowAdditional:
         assert cells[0].text == ""
 
 
-# ---------------------------------------------------------------------------
 # _remove_table_row
-# ---------------------------------------------------------------------------
 
 
 class TestRemoveTableRow:
@@ -793,9 +759,7 @@ class TestRemoveTableRow:
         assert len(trs) == 1
 
 
-# ---------------------------------------------------------------------------
 # _tbl_pr
-# ---------------------------------------------------------------------------
 
 
 class TestTblPr:
@@ -816,9 +780,7 @@ class TestTblPr:
         assert result.tag == qn("w:tblPr")
 
 
-# ---------------------------------------------------------------------------
 # _find_tbl_pr_readonly
-# ---------------------------------------------------------------------------
 
 
 class TestFindTblPrReadonly:
@@ -837,9 +799,7 @@ class TestFindTblPrReadonly:
         assert _find_tbl_pr_readonly(tbl) is existing_pr
 
 
-# ---------------------------------------------------------------------------
 # _snapshot_tbl_borders / _restore_tbl_borders
-# ---------------------------------------------------------------------------
 
 
 class TestSnapshotRestoreTblBorders:
@@ -884,9 +844,7 @@ class TestSnapshotRestoreTblBorders:
         mock_tbl_pr.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # _border_el_effective
-# ---------------------------------------------------------------------------
 
 
 class TestBorderElEffective:
@@ -923,9 +881,7 @@ class TestBorderElEffective:
         assert _border_el_effective(el) is True
 
 
-# ---------------------------------------------------------------------------
 # _tbl_borders_ensure_bottom_edge
-# ---------------------------------------------------------------------------
 
 
 class TestTblBordersEnsureBottomEdge:
@@ -970,9 +926,7 @@ class TestTblBordersEnsureBottomEdge:
         assert bottom.get(qn("w:val")) == "single"
 
 
-# ---------------------------------------------------------------------------
 # _tc_get_side_border_copy
-# ---------------------------------------------------------------------------
 
 
 class TestTcGetSideBorderCopy:
@@ -1026,9 +980,7 @@ class TestTcGetSideBorderCopy:
         assert result is not bottom
 
 
-# ---------------------------------------------------------------------------
 # _tc_set_side_border
-# ---------------------------------------------------------------------------
 
 
 class TestTcSetSideBorder:
@@ -1067,9 +1019,7 @@ class TestTcSetSideBorder:
         assert len(bottoms) == 1
 
 
-# ---------------------------------------------------------------------------
 # _border_element_as_w_bottom
-# ---------------------------------------------------------------------------
 
 
 class TestBorderElementAsWBottom:
@@ -1105,9 +1055,7 @@ class TestBorderElementAsWBottom:
         assert result.get(qn("w:val")) == "single"
 
 
-# ---------------------------------------------------------------------------
 # _sample_horizontal_border_for_row_separation
-# ---------------------------------------------------------------------------
 
 
 class TestSampleHorizontalBorderForRowSeparation:
@@ -1169,9 +1117,7 @@ class TestSampleHorizontalBorderForRowSeparation:
         assert result.tag == qn("w:bottom")
 
 
-# ---------------------------------------------------------------------------
 # _cell_bottom_effective
-# ---------------------------------------------------------------------------
 
 
 class TestCellBottomEffective:
@@ -1208,9 +1154,7 @@ class TestCellBottomEffective:
         assert _cell_bottom_effective(cell) is True
 
 
-# ---------------------------------------------------------------------------
 # _ensure_row_tc_bottom_from_template
-# ---------------------------------------------------------------------------
 
 
 class TestEnsureRowTcBottomFromTemplate:
@@ -1235,9 +1179,7 @@ class TestEnsureRowTcBottomFromTemplate:
         mock_sample.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # _ensure_last_row_cell_bottoms_match_above
-# ---------------------------------------------------------------------------
 
 
 class TestEnsureLastRowCellBottomsMatchAbove:
@@ -1259,9 +1201,7 @@ class TestEnsureLastRowCellBottomsMatchAbove:
         mock_set.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
 # _fill_first_table_with_products — additional branches
-# ---------------------------------------------------------------------------
 
 
 class TestFillFirstTableWithProductsAdditional:
@@ -1300,9 +1240,7 @@ class TestFillFirstTableWithProductsAdditional:
         assert tbl.rows[0].cells[3].text == "单价"
 
 
-# ---------------------------------------------------------------------------
 # build_price_list_docx_bytes — additional branches
-# ---------------------------------------------------------------------------
 
 
 class TestBuildPriceListDocxBytesAdditional:
@@ -1368,9 +1306,7 @@ class TestBuildPriceListDocxBytesAdditional:
         assert isinstance(result, bytes)
 
 
-# ---------------------------------------------------------------------------
 # _replace_placeholders_in_paragraphs
-# ---------------------------------------------------------------------------
 
 
 class TestReplacePlaceholdersInParagraphs:
@@ -1406,9 +1342,7 @@ class TestReplacePlaceholdersInParagraphs:
         assert doc.paragraphs[0].text == "Hello World"
 
 
-# ---------------------------------------------------------------------------
 # build_sales_contract_template_preview_json / build_price_list_template_preview_json
-# ---------------------------------------------------------------------------
 
 
 class TestTemplatePreviewJson:

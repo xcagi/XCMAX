@@ -670,10 +670,12 @@ def verify_canonical_employee_completion(
         from app.application.agent_orchestrator.run_audit_scope import (
             _independently_verified_child,
         )
-        from app.domain.task_lifecycle.subtask_contract import validate_contract_output
+        from app.application.agent_orchestrator.subtask_contracts import (
+            validate_run_contract_output,
+        )
 
         try:
-            validate_contract_output(contract, child.final_output)
+            validate_run_contract_output(child)
         except SubtaskContractError:
             return _report("failed", "employee_assignment_output_changed", source)
         if not _independently_verified_child(
