@@ -4,7 +4,7 @@
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.83",
     "opencode-linux-x64-baseline": "1.19.6",
-    "ws": "8.21.0"
+    "ws": "8.23.0"
   },
   "overrides": {
     "zod": "4.6.6"
