@@ -470,7 +470,12 @@ def _dev_tool() -> str:
 _TICKET_EVENT = "ops.intake.customer_ticket"
 # 与执行器无关的配置/前置失败：换下一跳结果相同，不转交。
 _TICKET_NO_HANDOFF_STATUSES = frozenset(
-    {"awaiting_para_dispatcher", "blocked_missing_repo_url", "blocked_git_preflight"}
+    {
+        "awaiting_para_dispatcher",
+        "blocked_missing_repo_url",
+        "blocked_git_preflight",
+        "blocked_para_service_auth",
+    }
 )
 
 
@@ -1356,6 +1361,26 @@ def _post_para_api_once(
                             else resp.text[:500]
                         )
                         response = h._summarize_para_response(body)
+                        if (
+                            resp.status_code == 401
+                            and response.get("error") == "service_token_invalid"
+                            and not response.get("task_id")
+                            and not response.get("subtask_id")
+                        ):
+                            if grant:
+                                from modstore_server.cred_vault import revoke_task_grants
+
+                                revoke_task_grants(grant.task_id, reason="para_service_auth_rejected")
+                            return {
+                                "handler": "para_delegate",
+                                "ok": False,
+                                "accepted": False,
+                                "queued": False,
+                                "status": "blocked_para_service_auth",
+                                "status_code": resp.status_code,
+                                "error": "service_token_invalid",
+                                "retryable": False,
+                            }
                         rejected = h._outbox_response(
                             {**req, "para_payload": payload, "para_response": response},
                             status="para_api_rejected_outboxed",

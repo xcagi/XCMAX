@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from modstore_server.api.deps import get_db
 from modstore_server.db.mac_control import MacControlTask
 from modstore_server.mac_control_store import TERMINAL, accept, digest, transition, view
+from modstore_server.mac_control_transport import mac_control_enabled
 from modstore_server.para_github_repair import REPAIR_ACTOR, REPAIR_KIND
 
 router = APIRouter(prefix="/api/service/mac-control", tags=["mac-control-dispatch"])
@@ -200,7 +201,7 @@ def _service_view(task: MacControlTask) -> dict:
 
 
 def _require_control_enabled():
-    if os.environ.get("MODSTORE_MAC_CONTROL_ENABLED") != "1":
+    if not mac_control_enabled():
         raise HTTPException(503, "Mac 主控尚未启用，原有入口不受影响")
     if not os.environ.get("XCMAX_FACTORY_CAPABILITY_TOKEN"):
         raise HTTPException(503, "工厂执行能力尚未配置")

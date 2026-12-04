@@ -14,6 +14,7 @@ def _facade():
 
 
 def _register_scheduler_phase_01():
+    from modstore_server.mac_control_transport import mac_control_enabled
     from modstore_server.mac_control_worker import poll_period, run_mac_control_sync
     from modstore_server.workflow_scheduler import (
         IntervalTrigger,
@@ -24,14 +25,15 @@ def _register_scheduler_phase_01():
         logger,
     )
 
-    _facade()._scheduler.add_job(
-        run_mac_control_sync,
-        IntervalTrigger(seconds=poll_period()),
-        id="mac_control_sync",
-        replace_existing=True,
-        coalesce=True,
-        max_instances=1,
-    )
+    if mac_control_enabled():
+        _facade()._scheduler.add_job(
+            run_mac_control_sync,
+            IntervalTrigger(seconds=poll_period()),
+            id="mac_control_sync",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
     try:
         from modstore_server.backup_event_subscriber import (
             register_backup_event_subscribers,

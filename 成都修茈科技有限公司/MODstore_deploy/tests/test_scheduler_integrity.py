@@ -81,6 +81,21 @@ def test_scheduler_integrity_rejects_partial_registration(monkeypatch):
     assert "employee_autonomy_dispatch_loop" in status["missing_required_jobs"]
 
 
+def test_enabled_mac_control_requires_real_scheduler_registration(monkeypatch):
+    import modstore_server.workflow_scheduler as scheduler
+
+    monkeypatch.delenv("MODSTORE_MAC_CONTROL_ENABLED", raising=False)
+    job_ids = set(scheduler.required_scheduler_job_ids())
+    assert "mac_control_sync" not in job_ids
+    monkeypatch.setattr(scheduler, "_scheduler", _FakeScheduler(job_ids))
+    monkeypatch.setattr(scheduler, "_scheduler_registration_complete", True)
+
+    monkeypatch.setenv("MODSTORE_MAC_CONTROL_ENABLED", "1")
+    status = scheduler.scheduler_integrity_status()
+    assert status["missing_required_jobs"] == ["mac_control_sync"]
+    assert status["ok"] is False
+
+
 def test_scheduler_integrity_accepts_complete_required_job_set(monkeypatch):
     import modstore_server.workflow_scheduler as scheduler
 

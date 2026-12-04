@@ -29,11 +29,8 @@ from modstore_server.mac_control_transport import (
     device_view,
     execution_tool,
     execution_view,
+    mac_control_enabled as enabled,
 )
-
-
-def enabled() -> bool:
-    return os.environ.get("MODSTORE_MAC_CONTROL_ENABLED") == "1"
 
 
 def poll_period() -> int:

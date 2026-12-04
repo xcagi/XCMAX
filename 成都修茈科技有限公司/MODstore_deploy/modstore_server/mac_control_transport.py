@@ -16,6 +16,10 @@ class ParaUnavailable(RuntimeError):
     pass
 
 
+def mac_control_enabled() -> bool:
+    return os.environ.get("MODSTORE_MAC_CONTROL_ENABLED") == "1"
+
+
 def execution_tool(requested: str = "codex") -> str:
     return "opencode" if os.environ.get("DEVFLEET_FORCE_OPENCODE") == "1" else requested
 
