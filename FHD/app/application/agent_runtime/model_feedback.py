@@ -414,6 +414,7 @@ from app.infrastructure.xiaox.policy import (
     RuntimeSettings,
     qualification_host_identity,
     qualification_refresh_due,
+    read_qualification_attempt,
 )
 
 
@@ -438,7 +439,6 @@ def account_task_routes(
     from app.application.agent_runtime.configuration import (
         RuntimeSetupError,
         _account_runtime_inputs,
-        _read_setup_attempt,
         enterprise_model_for_actor,
         httpx_sync_client,
     )
@@ -482,7 +482,7 @@ def account_task_routes(
             assert candidate.qualification_file is not None
             attempt_path = candidate.qualification_file.with_name("setup-attempt.json")
             if attempt_path.exists() and qualification_refresh_due(
-                _read_setup_attempt(attempt_path, candidate.qualification_file)
+                read_qualification_attempt(attempt_path, candidate.qualification_file)
             ):
                 continue
             replace(settings, authorized_fallbacks=(*fallbacks, candidate))
@@ -533,7 +533,7 @@ def account_task_routes(
                 compatible.append(candidate)
             return replace(selected, authorized_fallbacks=tuple(compatible))
     if fallbacks:
-        attempt = _read_setup_attempt(
+        attempt = read_qualification_attempt(
             settings.qualification_file.with_name("setup-attempt.json"), settings.qualification_file
         )
         if (
