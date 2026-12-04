@@ -33,7 +33,6 @@ on:
 
 env:
   PYTHON_VERSION: "3.11"
-  CI_TEST_SCOPE: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && format('{0}/FHD/pr-test-scope.json', github.workspace) || '' }}
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -45,37 +44,11 @@ permissions:
 jobs:
   release-gate:
     runs-on: ubuntu-latest
-    outputs:
-      modstore: ${{ steps.scope.outputs.modstore }}
-      java: ${{ steps.scope.outputs.java }}
-      shared: ${{ steps.scope.outputs.shared }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.release_sha || github.sha }}
           fetch-depth: 0
-
-      - name: Bind the reviewed mainline test scope
-        id: scope
-        env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          scope_tool="$GITHUB_WORKSPACE/FHD/scripts/ci/pr_test_scope.py"
-          if [ -n "$CI_TEST_SCOPE" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-              python "$scope_tool" create --source "$GITHUB_SHA" --head "$PR_HEAD_SHA" --output "$CI_TEST_SCOPE"
-            else
-              python "$scope_tool" create --source "$GITHUB_SHA" --output "$CI_TEST_SCOPE"
-            fi
-          fi
-          python "$scope_tool" modstore-plan
-      - uses: actions/upload-artifact@v4
-        if: env.CI_TEST_SCOPE != ''
-        with:
-          name: modstore-scope-${{ github.run_attempt }}
-          path: FHD/pr-test-scope.json
-          if-no-files-found: error
 
       - name: Validate dispatched main commit
         if: github.event_name == 'workflow_dispatch' && inputs.release_sha != ''
@@ -109,25 +82,12 @@ jobs:
             -e "$GITHUB_WORKSPACE/packages/xcagi_common" -e ".[web,dev,governance]" "$pytest_pin"
 
       - name: Release gate subset (hard)
-        run: |
-          set -euo pipefail
-          if [ -n "$CI_TEST_SCOPE" ]; then
-            python "$GITHUB_WORKSPACE/FHD/scripts/ci/pr_test_scope.py" run-modstore-release --output "$RUNNER_TEMP/modstore-release-scope"
-          else
-            python -m pytest -m release_gate -q --tb=short
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always() && env.CI_TEST_SCOPE != ''
-        with:
-          name: modstore-release-scope-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/modstore-release-scope/
-          if-no-files-found: error
+        run: python -m pytest -m release_gate -q --tb=short
 
   modstore-backend-test:
     # The pinned SRT namespace/seccomp chain has this explicit Linux host contract.
     runs-on: ubuntu-22.04
     needs: [release-gate]
-    if: needs.release-gate.outputs.modstore != 'false'
     services:
       postgres:
         image: postgres:16-alpine
@@ -142,15 +102,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.release_sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
-      - uses: actions/download-artifact@v4
-        if: env.CI_TEST_SCOPE != ''
-        with:
-          name: modstore-scope-${{ github.run_attempt }}
-          path: FHD
-      - name: Revalidate the original scope before installation
-        if: env.CI_TEST_SCOPE != ''
-        run: python "$GITHUB_WORKSPACE/FHD/scripts/ci/pr_test_scope.py" read --lane modstore
 
       - name: Set up Python ${{ env.PYTHON_VERSION }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -174,7 +125,6 @@ jobs:
             -e "$GITHUB_WORKSPACE/packages/xcagi_common" -e ".[web,dev,governance,llm-router]" "$pytest_pin"
 
       - name: Test shared employee archive builds
-        if: needs.release-gate.outputs.shared != 'false'
         run: python -m pytest "$GITHUB_WORKSPACE/packages/xcagi_common/tests" -q
 
       - name: Set up the real private Mod frontend compiler
@@ -226,23 +176,10 @@ jobs:
           MODSTORE_PY_COVERAGE_FLOOR: '40'
           MODSTORE_EMAIL_DEBUG: '1'
         run: |
-          set -euo pipefail
-          if [ -n "$CI_TEST_SCOPE" ]; then
-            python "$GITHUB_WORKSPACE/FHD/scripts/ci/pr_test_scope.py" run-modstore --output "$RUNNER_TEMP/modstore-python-scope"
-          else
-            python -m pytest tests/ -v --cov=modman --cov=modstore_server \
-              --cov-report=term-missing --cov-report=xml \
-              --cov-fail-under=${MODSTORE_PY_COVERAGE_FLOOR}
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always() && env.CI_TEST_SCOPE != ''
-        with:
-          name: modstore-python-scope-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/modstore-python-scope/
-          include-hidden-files: true
-          if-no-files-found: error
+          python -m pytest tests/ -v --cov=modman --cov=modstore_server \
+            --cov-report=term-missing --cov-report=xml \
+            --cov-fail-under=${MODSTORE_PY_COVERAGE_FLOOR}
       - name: Upload coverage report
-        if: env.CI_TEST_SCOPE == ''
         uses: codecov/codecov-action@v7
         with:
           files: ./coverage.xml
@@ -252,8 +189,6 @@ jobs:
 
   java-payment-test:
     runs-on: ubuntu-latest
-    needs: [release-gate]
-    if: needs.release-gate.outputs.java != 'false'
     defaults:
       run:
         working-directory: java_payment_service

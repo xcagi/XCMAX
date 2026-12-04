@@ -20,27 +20,46 @@ ROOT = Path(__file__).resolve().parents[3]
         ".github/workflows/modstore-ci-backend-python.yml",
     ],
 )
-def test_modstore_branch_push_preserves_scope_through_both_native_gates(path):
+def test_modstore_runs_original_gates_for_every_workflow_event(path):
     workflow = yaml.safe_load((ROOT / path).read_text())
-    scope = workflow["env"]["CI_TEST_SCOPE"]
-    assert "github.event_name == 'pull_request'" in scope
-    assert "github.event_name == 'push'" in scope
-    assert "startsWith(github.ref, 'refs/heads/')" in scope
+    assert "CI_TEST_SCOPE" not in workflow["env"]
+    for event in ("pull_request", "push"):
+        assert "FHD/mods_admin/_employees/**" in workflow[True][event]["paths"]
     jobs = workflow["jobs"]
-    for name in ("release-gate", "modstore-backend-test"):
-        steps = jobs[name]["steps"]
-        for step in steps:
-            if "modstore-scope-" in str(step.get("with", {}).get("name", "")):
-                assert step["if"] == "env.CI_TEST_SCOPE != ''"
-            if "-scope-" in str(step.get("with", {}).get("name", "")):
-                assert "env.CI_TEST_SCOPE != ''" in step["if"]
+    for name in ("release-gate", "modstore-backend-test", "java-payment-test"):
+        assert "if" not in jobs[name] and not jobs[name].get("continue-on-error", False)
+    assert "outputs" not in jobs["release-gate"]
+    release = next(
+        step
+        for step in jobs["release-gate"]["steps"]
+        if step.get("name") == "Release gate subset (hard)"
+    )
+    assert "if" not in release
+    assert release["run"] == "python -m pytest -m release_gate -q --tb=short"
     backend = jobs["modstore-backend-test"]["steps"]
-    revalidate = next(step for step in backend if "read --lane modstore" in step.get("run", ""))
-    assert revalidate["if"] == "env.CI_TEST_SCOPE != ''"
-    checkout = next(step for step in backend if "actions/checkout@" in step.get("uses", ""))
-    assert checkout["with"]["fetch-depth"] == "${{ github.event_name == 'push' && '0' || '2' }}"
-    coverage = next(step for step in backend if "codecov/" in step.get("uses", ""))
-    assert coverage["if"] == "env.CI_TEST_SCOPE == ''"
+    coverage = next(
+        step
+        for step in backend
+        if step.get("name", "").startswith("Run tests with coverage")
+    )
+    assert (
+        "if" not in coverage and coverage["env"]["MODSTORE_PY_COVERAGE_FLOOR"] == "40"
+    )
+    assert coverage["run"].startswith(
+        "python -m pytest tests/ -v --cov=modman --cov=modstore_server"
+    )
+    assert "--cov-fail-under=${MODSTORE_PY_COVERAGE_FLOOR}" in coverage["run"]
+    archive = next(
+        step
+        for step in backend
+        if step.get("name") == "Test shared employee archive builds"
+    )
+    assert "if" not in archive
+    assert all(
+        "pr_test_scope.py" not in step.get("run", "")
+        for job in jobs.values()
+        for step in job["steps"]
+    )
 
 
 @pytest.fixture(
