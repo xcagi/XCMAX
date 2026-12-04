@@ -209,10 +209,24 @@ def test_concurrent_probe_replays_are_all_audited_with_one_committed_step(tmp_pa
 
 
 @pytest.mark.parametrize(
-    "defect", ["headers_missing", "headers_duplicate", "fallback", "model", "usage", "truncated"]
+    "defect",
+    [
+        "headers_missing",
+        "headers_duplicate",
+        "fallback",
+        "model",
+        "usage",
+        "truncated",
+        "connect",
+        "timeout",
+        401,
+        429,
+        502,
+    ],
 )
 def test_failed_upstream_evidence_never_releases_tool_output(tmp_path, monkeypatch, defect):
     probe = probe_at(tmp_path)
+    bound = replace(route(), base_url="http://127.0.0.1:43981/v1")
     headers = [
         ("content-type", "text/event-stream"),
         ("x-litellm-attempted-retries", "0"),
@@ -236,14 +250,20 @@ def test_failed_upstream_evidence_never_releases_tool_output(tmp_path, monkeypat
     class FixtureGuard(original):
         def __init__(self, route):
             super().__init__(route)
-            self._http = httpx.MockTransport(
-                lambda _request: httpx.Response(200, headers=headers, content=b"".join(values))
-            )
+            self._http = httpx.MockTransport(respond)
+
+    def respond(request):
+        if defect == "connect":
+            raise httpx.ConnectError("private fixture transport detail", request=request)
+        if defect == "timeout":
+            raise httpx.ReadTimeout("private fixture transport detail", request=request)
+        status = defect if isinstance(defect, int) else 200
+        return httpx.Response(status, headers=headers, content=b"".join(values))
 
     monkeypatch.setattr(qualification, "IndependentModelTransport", FixtureGuard)
 
     async def run():
-        app = qualification._probe_app(route(), probe, "model-token", "mcp-token")
+        app = qualification._probe_app(bound, probe, "model-token", "mcp-token")
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app), base_url="http://test"
         ) as client:
@@ -252,14 +272,31 @@ def test_failed_upstream_evidence_never_releases_tool_output(tmp_path, monkeypat
             response = await client.post(
                 "/v1/responses",
                 headers={"Authorization": "Bearer model-token"},
-                json={"stream": True, "model": route().model, "input": "probe", "tools": []},
+                json={
+                    "stream": True,
+                    "model": route().model,
+                    "input": "probe",
+                    "tools": [],
+                },
             )
             assert response.status_code == 502
             assert "response.output_item" not in response.text
 
     asyncio.run(run())
-    assert probe.network == {"scope": "host_model_egress", "denied_before_connect": True}
-    assert not probe.models[0]["completed"] and probe.error_code
+    assert probe.network == {
+        "scope": "host_model_egress",
+        "denied_before_connect": True,
+    }
+    observation = probe.models[0]
+    assert not observation["completed"] and observation["error_code"] == probe.error_code
+    assert observation.get("gateway_http_status") == (
+        None if defect in ("connect", "timeout") else defect if isinstance(defect, int) else 200
+    )
+    assert observation["error_type"] == {
+        "connect": "ConnectError",
+        "timeout": "ReadTimeout",
+    }.get(defect, "HTTPStatusError" if isinstance(defect, int) else "_QualificationError")
+    assert "private fixture transport detail" not in json.dumps(observation)
     assert probe.snapshot()["calls"] == []
 
 

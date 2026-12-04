@@ -1539,14 +1539,14 @@
     },
     "FHD/app/infrastructure/xiaox/qualification.py": {
       "base_file": "FHD/app/infrastructure/xiaox/qualification.py",
-      "base_blob": "ea0cf2827eafdedd5011f29fb17372b58dfdba8f",
-      "head_blob": "bc910bb338d6e8e2e7919f535f31c2fa6d540abf",
-      "before_lines": 675,
-      "after_lines": 878,
-      "reason": "在既有回执提交入口保留批量结算映射和后代版本比较，以阻止延迟回执覆盖更新结果。 复用原独立 Responses SSE 资格探测，在真实图片请求需要时核对上游读取随机色块返回的原回执。",
-      "boundary": "复用当前登记、CAS 和时间折算。批次中的每个原调用只结算一次。",
-      "validation": "本地千条回执、并发变化、计划选优和检查点回归通过。正式同提交后端 CI 待读回。 模型路由、真实本地探测和保留路由行为的 97 项测试通过。 原结构门禁的大文件计数恢复到 188，独立验收证据仍绑定原模型路由。 冷启动图片失败后仍可使用原基础资格，明确重试仅针对图片；341 项资格、恢复与账号入口回归通过。",
-      "follow_up": "由 @42433422 复核批量写入和单回执写入的重叠职责。",
+      "base_blob": "bc910bb338d6e8e2e7919f535f31c2fa6d540abf",
+      "head_blob": "bb1ed7f683fe56455af3130bd22615be7735a7aa",
+      "before_lines": 878,
+      "after_lines": 884,
+      "reason": "Retain the original request failure details discarded by the qualification exception boundary.",
+      "boundary": "Record the HTTP status and exception class in existing qualification evidence without publishing secrets or modifying admission.",
+      "validation": "Exercise HTTP 401, 429, 502, connection failure, read timeout and incomplete streaming through the original probe endpoint.",
+      "follow_up": "Use the next protected main MiMo qualification receipt to locate the first live failure.",
       "review_owner": "@42433422"
     },
     "FHD/app/application/agent_orchestrator/subtask_contracts.py": {
