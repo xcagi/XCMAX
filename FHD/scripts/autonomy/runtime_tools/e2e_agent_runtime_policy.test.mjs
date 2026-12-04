@@ -210,13 +210,13 @@ if (process.env.FIXTURE_LIFECYCLE === 'early-exit') process.exit(19);
 process.on('SIGTERM', () => {
   if (process.env.FIXTURE_LIFECYCLE !== 'ignore-term') setTimeout(() => process.exit(0), 100);
 });
-let session;
+let session, eventStream;
 const server = http.createServer(async (req, res) => {
   if (req.headers.authorization !== 'Basic ' + Buffer.from('opencode:' + process.env.OPENCODE_SERVER_PASSWORD).toString('base64')) {
     res.writeHead(401).end(); return;
   }
   let raw = ''; for await (const chunk of req) raw += chunk;
-  if (req.url === '/event') { res.writeHead(200, {'content-type': 'text/event-stream'}); res.flushHeaders(); return; }
+  if (req.url === '/event') { eventStream = res; res.writeHead(200, {'content-type': 'text/event-stream'}); res.flushHeaders(); return; }
   res.setHeader('content-type', 'application/json');
   if (req.url === '/config') {
     const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
@@ -230,7 +230,15 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/session') { session = JSON.parse(raw); res.end(JSON.stringify({id:'fixture-session'})); return; }
   if (process.env.FIXTURE_LIFECYCLE === 'timeout') return;
   const message = JSON.parse(raw);
-  res.end(JSON.stringify({info:{tokens:{input:1,output:2}},parts:[{type:'text',text:JSON.stringify({session,message})}]}));
+  const part = {id:'one-read', sessionID:'fixture-session', type:'tool', tool:'read',
+    state:{status:'running',input:{filePath:'src/example.js'},time:{start:10},output:'fixture-private-output'}};
+  for (let i = 0; i < 2; i++) {
+    eventStream.write('data: ' + JSON.stringify({type:'message.part.updated', properties:{part}}) + '\n\n');
+  }
+  res.end(JSON.stringify({info:{tokens:{input:1,output:2}},parts:[
+    {...part, state:{...part.state,status:'completed',time:{start:10,end:15}}},
+    {type:'text',text:JSON.stringify({session,message})},
+  ]}));
 });
 server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port));
 `);
@@ -244,10 +252,18 @@ server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.add
       PARA_PLATFORM_GATEWAY_URL: 'https://gateway.example.test/v1', OPENCODE_API_KEY: 'fixture-granted-key' };
     const platform = openCodePlatformConfig(env);
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(platform);
-    for (const log of [() => {}, undefined]) {
+    const receipts = [];
+    for (const log of [message => receipts.push(message), undefined]) {
       const output = JSON.parse(await runOpenCodeLive(executable, root, 'Review the existing files', env, {
         platform, timeoutMs: 5000, reportOnly: true, log,
       }));
+      if (log) {
+        assert.deepEqual(receipts.filter(message => /(?:开始|完成) read/.test(message)), [
+          '[OpenCode] 开始 read · src/example.js',
+          '[OpenCode] 完成 read · src/example.js · 5 ms',
+        ]);
+        assert.ok(receipts.every(message => !message.includes('fixture-private-output')));
+      }
       assertStopped();
       assert.equal(output.message.agent, 'plan');
       assert.equal(output.message.parts[0].text, 'Review the existing files');

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -203,6 +203,31 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       ] } : {}),
     })).json();
     const textParts = new Set();
+    const toolStates = new Map();
+    const stages = new Map([['running', '开始'], ['completed', '完成'], ['error', '失败']]);
+    const publishToolReceipt = part => {
+      if (part?.type !== 'tool' || part.sessionID !== session.id) return;
+      const { status, input, time } = part.state || {};
+      const stage = stages.get(status);
+      const previous = toolStates.get(part.id);
+      if (stage && part.id && (previous === undefined || (previous === 'running' && status !== 'running'))) {
+        toolStates.set(part.id, status);
+        const tool = ['read', 'list', 'glob', 'grep', 'edit', 'write', 'apply_patch', 'bash',
+          'task', 'todowrite', 'todoread'].includes(part.tool) ? part.tool : '其他工具';
+        const path = input?.filePath ?? input?.path;
+        const target = typeof path === 'string' && path.length <= 512 ? relative(cwd, resolve(cwd, path)) : '';
+        const safeTarget = target && /^[A-Za-z0-9_./-]{1,160}$/.test(target)
+          && target.split('/').every(segment => !segment.startsWith('.') && !/secret|credential|token|^sk-|^gh[pousr]_/i.test(segment));
+        const elapsed = status !== 'running' && Number.isFinite(time?.start) && Number.isFinite(time?.end) && time.end >= time.start
+          ? ' · ' + Math.round(time.end - time.start) + ' ms' : '';
+        const description = tool + (safeTarget ? ' · ' + target : '');
+        flush();
+        if (previous === undefined && status !== 'running' && Number.isFinite(time?.start)) {
+          options.log('[OpenCode] 开始 ' + description);
+        }
+        options.log('[OpenCode] ' + stage + ' ' + description + elapsed);
+      }
+    };
     const handledPermissions = new Set();
     stream = Readable.fromWeb((await request('/event')).body);
     const lines = createInterface({ input: stream });
@@ -225,10 +250,7 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       if (event.type === 'message.part.updated' && fields.part?.type === 'text') {
         textParts.add(fields.part.id);
       }
-      if (event.type === 'message.part.updated' && fields.part?.type === 'tool' && fields.part.state?.status === 'running') {
-        flush();
-        options.log('[OpenCode] 正在调用工具');
-      }
+      if (event.type === 'message.part.updated') publishToolReceipt(fields.part);
       if (event.type === 'message.part.delta' && fields.field === 'text' && textParts.has(fields.partID) && typeof fields.delta === 'string') {
         pending += fields.delta;
         if (pending.length >= 1000) flush();
@@ -241,6 +263,7 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       ...(options.reportOnly ? { agent: 'plan' } : {}),
       ...(options.platform ? { model: { providerID: 'xcmax', modelID: env.PARA_OPENCODE_MODEL.trim() } } : {}),
     })).json();
+    for (const part of response.parts || []) publishToolReceipt(part);
     flush();
     const error = response.info?.error;
     if (error) throw new Error(error.data?.message || error.name || 'OpenCode 模型请求失败');
