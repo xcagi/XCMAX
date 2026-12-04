@@ -12,6 +12,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.application.agent_orchestrator import AgentOrchestrator
@@ -27,6 +29,7 @@ from app.application.super_employee_service import SuperEmployeeService
 from app.db.models.user import Session as UserSession
 from app.domain.app_pure.execution_scope import FACTORY_TOKEN_ENV, factory_context
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
+from app.fastapi_routes.mobile_extensions.routes_relay import RelayRoutes, RelayRoutesPorts
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.test_services.test_mobile_relay_e2ee_enforcement import _paired_with_public_key
 from tests.test_services.test_mobile_relay_e2ee_enforcement import relay_e2ee as relay_e2ee
@@ -363,8 +366,11 @@ def test_public_adapter_preserves_original_narrow_authorization(core, monkeypatc
 
 
 @pytest.mark.parametrize("entry", ["mobile", "ai_group"])
-def test_approved_envelope_round_trips_through_original_desktop_queue(core, relay_e2ee, entry):
+def test_approved_envelope_round_trips_through_original_desktop_queue(
+    core, relay_e2ee, entry, monkeypatch, tmp_path
+):
     user = core.actor.user_id
+    monkeypatch.setenv("XCAGI_DATA_DIR", str(tmp_path / "result-recovery"))
     desktop = _paired_with_public_key(relay_e2ee, user_id=user)
     message = "local relay fixture"
     ephemeral_private = ""
@@ -384,6 +390,14 @@ def test_approved_envelope_round_trips_through_original_desktop_queue(core, rela
         assert submitted["status"] == "waiting_approval"
         reviewed = {"run_id": submitted["agent_run_id"], "approval": submitted["approval"]}
     else:
+        create = relay_e2ee.service.create_task
+
+        def create_with_retry(**request):
+            original = create(**request)
+            assert create(**request) == original
+            return original
+
+        monkeypatch.setattr(relay_e2ee.service, "create_task", create_with_retry)
         reviewed = core.service.invoke(
             user_id=user,
             message=message,
@@ -457,9 +471,48 @@ def test_approved_envelope_round_trips_through_original_desktop_queue(core, rela
     assert completed["status"] == "completed"
     assert completed["result"][canonical_relay.ORIGIN_KEY] == binding
     assert "answer" not in completed["result"]
+
+    def client_for(user_id):
+        app = FastAPI()
+        app.include_router(
+            RelayRoutes(
+                RelayRoutesPorts(
+                    pairing_rate_allowed=Mock(),
+                    mobile_relay_service=lambda: queue,
+                    mobile_user_identity=lambda principal: (principal, None),
+                    mobile_user_public_dict=Mock(),
+                    relay_mobile_auth_payload=Mock(),
+                ),
+                lambda: user_id,
+            ).router
+        )
+        return TestClient(app)
+
+    path = f"/relay/tasks/{task['task_id']}"
+    with client_for(user + 100) as outsider:
+        assert outsider.get(path).status_code == 404
+    with client_for(user) as client:
+        public = client.get(path).json()["data"]["task"]
+        by_request = client.get(
+            "/relay/tasks",
+            params={
+                "relay_id": desktop["relay_id"],
+                "client_request_id": task["client_request_id"],
+            },
+        ).json()["data"]["task"]
+    assert public["result"] == by_request["result"]
+    assert "server_result_key" not in json.dumps(public)
+    assert "server_result_key" not in json.dumps(task)
     if ephemeral_private:
-        observed = e2ee.open_result(completed["result"], ephemeral_private, desktop["public_key"])
-        assert observed["answer"] == "local fixture result"
+        assert public["result"] == completed["result"]
+        observed = e2ee.open_result(public["result"], ephemeral_private, desktop["public_key"])
+    else:
+        observed = public["result"]
+        assert observed.get("answer") == "local fixture result"
+        assert isinstance(
+            completed["payload"][canonical_relay.ORIGIN_KEY]["server_result_key"], str
+        )
+    assert observed["answer"] == "local fixture result"
     report = canonical_relay.observe_remote(
         core.service,
         run=approved,

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
+
+from cryptography.fernet import InvalidToken
 
 from app.application.agent_orchestrator.business_action_ledger import canonical_hash
 from app.infrastructure.auth.agent_mod_scope import _actor_proof, actor_binding_is_sealed
@@ -16,6 +19,8 @@ PROFILE_RELAY_KINDS = {
 }
 EXTERNAL_KINDS = frozenset(PROFILE_RELAY_KINDS.values())
 ORIGIN_KEY = "_agent_execution"
+_SERVER_RESULT_KEY = "server_result_key"
+_RESULT_KEY_DOMAIN = "server-originated-relay-result-v1"
 
 
 def is_bound_payload(payload):
@@ -57,6 +62,93 @@ def result_matches(task, result, desktop):
             or wire_result == {"e2ee_error": True}
         )
     )
+
+
+def _server_result_key(wire, private_key, desktop_key):
+    from app.application.group_chat.storage import GroupChatRepository
+
+    return (
+        GroupChatRepository.message_cipher(require_persistent=True)
+        .encrypt(json.dumps([_RESULT_KEY_DOMAIN, wire["ref"], private_key, desktop_key]).encode())
+        .decode("ascii")
+    )
+
+
+def same_server_command(original, proposed):
+    """Match the sealed approval without comparing newly generated encryption bytes."""
+    if not is_bound_payload(original) or not is_bound_payload(proposed):
+        return False
+
+    def sealed_identity(payload):
+        wire = dict(payload)
+        origin = dict(wire.pop(ORIGIN_KEY))
+        if not origin.get(_SERVER_RESULT_KEY) or origin.get("payload_sha256") != canonical_hash(
+            wire
+        ):
+            return None
+        for key in (_SERVER_RESULT_KEY, "payload_sha256", "proof"):
+            origin.pop(key)
+        return origin
+
+    identity = sealed_identity(original)
+    return identity is not None and identity == sealed_identity(proposed)
+
+
+def redact_result_key(task):
+    """Expose the original execution identity without the recovery record."""
+    payload = dict(task.get("payload") or {})
+    origin = payload.get(ORIGIN_KEY)
+    if not isinstance(origin, dict) or _SERVER_RESULT_KEY not in origin:
+        return task
+    payload[ORIGIN_KEY] = {key: value for key, value in origin.items() if key != _SERVER_RESULT_KEY}
+    return {**task, "payload": payload}
+
+
+def read_server_result(task):
+    """Decode only the server's own requests; phone-originated envelopes stay opaque."""
+    from app.application.desktop_relay.e2ee import is_envelope, open_result
+    from app.application.group_chat.storage import GroupChatRepository
+
+    payload = task.get("payload") or {}
+    origin = payload.get(ORIGIN_KEY) or {}
+    wrapped = origin.get(_SERVER_RESULT_KEY)
+    result = task.get("result") or {}
+    if not wrapped or not is_envelope(result, require_epk=False):
+        return None
+    owner = task.get("created_by_user_id")
+    if not result_matches(task, result, {"mobile_user_id": owner}):
+        raise ValueError("server-originated relay result differs from the original task")
+    try:
+        encoded = GroupChatRepository.message_cipher(require_persistent=True).decrypt(
+            wrapped.encode("ascii")
+        )
+        domain, reference, private_key, desktop_key = json.loads(encoded)
+    except InvalidToken as error:
+        raise ValueError("server-originated relay result key is unavailable") from error
+    if (
+        domain != _RESULT_KEY_DOMAIN
+        or reference != payload.get("ref")
+        or reference != result.get("ref")
+    ):
+        raise ValueError("server-originated relay result key is bound to another request")
+    return open_result(result, private_key, desktop_key)
+
+
+def mobile_task_result(task):
+    """Called only after the mobile route reads the task with the authenticated owner."""
+    public = redact_result_key(task)
+    try:
+        result = read_server_result(task)
+    except RECOVERABLE_ERRORS:
+        return {
+            **public,
+            "result": {
+                "ok": False,
+                "error_code": "relay_result_unavailable",
+                "error": "原桌面执行结果暂时无法核对",
+            },
+        }
+    return {**public, "result": result} if result is not None else public
 
 
 class CanonicalRelayRequired(ValueError):
@@ -147,13 +239,15 @@ def bind_payload(*, user_id, relay_id, kind, payload, runtime_context, public_ke
     ):
         raise CanonicalRelayRequired("桌面派工内容与已审批工具参数不一致")
     wire = copy.deepcopy(payload)
+    result_key = ""
     if relay is not None:
         from app.application.desktop_relay.e2ee import is_envelope
 
         if ORIGIN_KEY in wire or not is_envelope(wire):
             raise CanonicalRelayRequired("桌面原任务必须保留端到端加密")
     elif public_key:
-        wire, _, _ = seal_payload(wire, public_key)
+        wire, private_key, _ = seal_payload(wire, public_key)
+        result_key = _server_result_key(wire, private_key, public_key)
     client_request_id = (
         relay["client_request_id"] if relay is not None else "agent-call:" + call.call_id
     )
@@ -172,6 +266,8 @@ def bind_payload(*, user_id, relay_id, kind, payload, runtime_context, public_ke
         "request_id": step.params["request_id"],
         "client_request_id": client_request_id,
     }
+    if result_key:
+        origin[_SERVER_RESULT_KEY] = result_key
     origin["proof"] = _actor_proof(origin)
     return {**wire, ORIGIN_KEY: origin}, client_request_id
 
@@ -263,7 +359,15 @@ def observe_remote(service, *, run, step, call, original, receipt) -> dict[str, 
         result = task.get("result") or {}
         if not result_matches(task, result, {"mobile_user_id": int(run.user_id)}):
             return report("inconclusive", "external_relay_result_mismatch")
-        if state != "completed" or result.get("ok") is False or result.get("e2ee_error"):
+        try:
+            observed = read_server_result(task)
+        except RECOVERABLE_ERRORS:
+            return report("inconclusive", "external_relay_result_key_unavailable", task_id=task_id)
+        if (
+            state != "completed"
+            or (observed if observed is not None else result).get("ok") is False
+            or result.get("e2ee_error")
+        ):
             return report("failed", "external_tool_failed", task_id=task_id, external_status=state)
         if not task.get("completed_at"):
             return report("inconclusive", "external_relay_result_unfinished")

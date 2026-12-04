@@ -19,6 +19,7 @@ from app.application.mobile_extensions.protocols import (
     UserDependency,
 )
 from app.application.mobile_relay_ports import RelayDesktopOffline, RelayTaskConflict
+from app.application.super_employee.relay import mobile_task_result, redact_result_key
 from app.fastapi_routes.mobile_extensions.models import (
     RelayDesktopCompleteBody,
     RelayDesktopPollBody,
@@ -224,7 +225,7 @@ class RelayRoutes:
                         ),
                         status_code=404,
                     )
-                return format_mobile_response(data={"task": task})
+                return format_mobile_response(data={"task": mobile_task_result(task)})
             except RelayDesktopOffline:
                 return JSONResponse(
                     format_mobile_response(
@@ -284,7 +285,7 @@ class RelayRoutes:
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            return format_mobile_response(data={"task": task})
+            return format_mobile_response(data={"task": mobile_task_result(task)})
 
         self.mobile_relay_task_by_request = mobile_relay_task_by_request
 
@@ -307,7 +308,7 @@ class RelayRoutes:
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            return format_mobile_response(data={"task": task})
+            return format_mobile_response(data={"task": mobile_task_result(task)})
 
         self.mobile_relay_task_status = mobile_relay_task_status
 
@@ -327,7 +328,7 @@ class RelayRoutes:
                     format_mobile_response(None, "任务不存在", success=False, code=404),
                     status_code=404,
                 )
-            return format_mobile_response(data={"task": task})
+            return format_mobile_response(data={"task": mobile_task_result(task)})
 
         self.mobile_relay_task_cancel = mobile_relay_task_cancel
 
@@ -371,7 +372,7 @@ class RelayRoutes:
                         format_mobile_response(None, "任务或桌面凭证无效", success=False, code=404),
                         status_code=404,
                     )
-                return format_mobile_response(data={"task": task})
+                return format_mobile_response(data={"task": redact_result_key(task)})
             except ValueError:
                 return JSONResponse(
                     format_mobile_response(

@@ -91,7 +91,10 @@ def _same_request(
         or json.dumps(original, sort_keys=True, separators=(",", ":"), allow_nan=False)
         != json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     ):
-        raise RelayTaskConflict("relay request identity is already bound to another ciphertext")
+        from app.application.super_employee.relay import same_server_command
+
+        if not same_server_command(original, payload):
+            raise RelayTaskConflict("relay request identity is already bound to another ciphertext")
     # An erased envelope cannot establish a new request. Return the original
     # status/tombstone without changing its ciphertext or allowing another claim.
 
@@ -112,6 +115,7 @@ class RelayTaskQueue:
     ) -> dict[str, Any] | None:
         if not self.ports.desktop_belongs_to_user(user_id=user_id, relay_id=relay_id):
             return None
+        public_key = self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id)
         wire_payload = payload
         canonical = False
         approved = runtime_context or {}
@@ -127,7 +131,7 @@ class RelayTaskQueue:
                 kind=(kind or "codex.invoke").strip()[:64] or "codex.invoke",
                 payload=payload,
                 runtime_context=approved,
-                public_key=self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id),
+                public_key=public_key,
             )
             wire_payload = dict(payload)
             wire_payload.pop(ORIGIN_KEY)
@@ -154,9 +158,7 @@ class RelayTaskQueue:
         original = original_task()
         if original is not None:
             return original
-        if not is_e2ee_envelope(wire_payload, strict=True) or not self.ports.desktop_public_key(
-            user_id=user_id, relay_id=relay_id
-        ):
+        if not is_e2ee_envelope(wire_payload, strict=True) or not public_key:
             raise ValueError("new relay payload requires end-to-end encryption and a desktop key")
         now = _utc_now()
         online_since = (
@@ -181,7 +183,7 @@ class RelayTaskQueue:
                         FROM mobile_relay_desktops
                         WHERE relay_id = :relay_id AND mobile_user_id = :created_by_user_id
                           AND status = 'paired'
-                          AND desktop_public_key <> ''
+                          AND desktop_public_key = :desktop_public_key
                           AND (
                             :canonical = 1
                             OR (last_seen_at >= :online_since AND last_seen_at <= :created_at)
@@ -196,6 +198,7 @@ class RelayTaskQueue:
                         "created_by_user_id": int(user_id),
                         "client_request_id": client_request_id or "",
                         "canonical": int(canonical),
+                        "desktop_public_key": public_key,
                         "online_since": online_since,
                         "created_at": now,
                         "updated_at": now,
@@ -455,7 +458,11 @@ class RelayTaskQueue:
                 .all()
             )
             tasks = []
-            from app.application.super_employee.relay import ORIGIN_KEY, claim_allowed
+            from app.application.super_employee.relay import (
+                ORIGIN_KEY,
+                claim_allowed,
+                redact_result_key,
+            )
 
             for row in rows:
                 task = _row_dict(row)
@@ -485,7 +492,7 @@ class RelayTaskQueue:
                     continue
                 task["status"] = "running"
                 task["claimed_at"] = now
-                tasks.append(task)
+                tasks.append(redact_result_key(task))
         return {
             "desktop": self.ports.public_desktop(desktop),
             "tasks": tasks,
