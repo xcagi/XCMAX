@@ -6,7 +6,11 @@ import json
 import httpx
 import pytest
 
-from app.application.agent_runtime.goal_admission import review_segment_plan
+from app.application.agent_runtime.goal_admission import (
+    restore_review_segments,
+    review_input_identity,
+    review_segment_plan,
+)
 from app.application.agent_runtime.goal_verifier import verify_runtime_goal
 from app.application.agent_runtime.verification_budget import VERIFIER_VERSION
 from app.domain.task_lifecycle.agent_runtime_contract import (
@@ -14,7 +18,7 @@ from app.domain.task_lifecycle.agent_runtime_contract import (
     canonical_digest,
     goal_evidence_snapshot,
 )
-from app.infrastructure.xiaox.binding import XiaoxBinding
+from app.infrastructure.xiaox.binding import XiaoxBinding, XiaoxBindingError
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
 from tests.fixtures.goal_verification_task import review_task as review_task
 from tests.fixtures.xiaox_goal_review import goal, receipt, response, review
@@ -234,18 +238,23 @@ def test_insufficient_original_budget_sends_no_partial_batch(segmented):
     assert not segmented.requests
 
 
-def test_64_items_plus_global_obligation_are_rejected_before_spending(segmented):
+def test_one_segmented_report_preserves_its_original_64_goal_limit(segmented):
     segmented.run.message = "每个条目都须独立核对。\n" + "\n".join(
         f"{index + 1}. 原条目{index}" for index in range(64)
     )
-    segmented.run.metadata["runtime_goal_contract"] = build_goal_contract(segmented.run)
+    contract = build_goal_contract(segmented.run)
+    capacity = segmented.config.context_window - segmented.config.auto_compact_token_limit
+    plan = review_segment_plan(contract, capacity)
+    assert plan is not None and len(plan["items"]) == 64 and plan["global_required"]
     segmented.run.metadata["xiaox_runtime"]["verification_budget"].update(
         model_calls=100, max_model_calls=100
     )
-    segmented.freeze(*[{"source": f"原条目{index}", "kind": "read"} for index in range(64)])
-    segmented.run.metadata["xiaox_runtime"]["active_phase"] = "verification"
-    report = segmented.segmented_verify()
-    assert report["error_code"] == "goal_verification_budget_exhausted" and not report["accepted"]
+    job = segmented.run.metadata["runtime_goal_verification_task"]
+    with pytest.raises(XiaoxBindingError) as rejected:
+        restore_review_segments(
+            XiaoxBinding(segmented.run), plan, review_input_identity(job), None, durable=True
+        )
+    assert rejected.value.code == "goal_verification_budget_exhausted"
     assert not segmented.requests
 
 

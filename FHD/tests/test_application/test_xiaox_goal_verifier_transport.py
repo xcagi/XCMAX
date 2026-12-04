@@ -212,10 +212,15 @@ def test_expired_original_deadline_does_not_start_new_verifier_budget(verifier):
     assert not verifier.requests
 
 
-def _large_source_review(verifier, count=1000, *, kind="reply", separator="\n", detail=""):
+def _large_source_review(
+    verifier, count=1000, *, kind="reply", separator="\n", detail="", numbered=False
+):
     verb = {"read": "查询", "write": "执行", "reply": "解释"}[kind]
     business = kind != "reply"
-    verifier.run.message = separator.join(f"{verb}第{index}项{detail}" for index in range(count))
+    items = [f"{verb}第{index}项{detail}" for index in range(count)]
+    if numbered:
+        items = [f"{index}. {item}" for index, item in enumerate(items, 1)]
+    verifier.run.message = separator.join(items)
     verifier.run.metadata["runtime_goal_contract"] = build_goal_contract(verifier.run)
     verifier.rows = [receipt(str(index)) for index in range(count)] if business else []
     verifier.output = "\n".join(f"第{index}项结果" for index in range(count))
@@ -569,3 +574,17 @@ def test_review_manifest_does_not_promote_control_old_or_unread_reference_to_fac
     )
     assert original["sources"][0]["evidence"][0]["output"] == {"amount": 17}
     assert projected["source_manifest_digest"] == original["digest"]
+
+
+def test_numbered_original_goals_use_exact_source_batches(verifier):
+    spans = _large_source_review(verifier, count=65, numbered=True)
+    report = verifier.verify()
+    assert report["accepted"], (report["error_code"], report["feedback"], len(verifier.requests))
+    assert len(report["review"]["goals"]) == 65
+    assert len(verifier.requests) == 2
+    payloads = [
+        json.loads(json.loads(request.content)["input"][1]["content"])
+        for request in verifier.requests
+    ]
+    assert all("review_segment" not in payload for payload in payloads)
+    assert [span for payload in payloads for span in payload["source_batch"]] == spans

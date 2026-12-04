@@ -471,7 +471,12 @@ def _verify_runtime_goal_batch(
             feedback="模型路由可用输出容量不足以提交核验报告，原任务保持未完成。",
         )
         return _finish_report(report)
-    segment_plan = None if repair_context else review_segment_plan(contract, capacity)
+    # Source batches already bind every reviewed judgment to an exact source span.
+    segment_plan = (
+        review_segment_plan(contract, capacity)
+        if repair_context is None and source_batch is None
+        else None
+    )
     segment_raws: list[dict[str, Any]] = []
     segment_reviews: list[dict[str, Any]] = []
     segment_index = 0
