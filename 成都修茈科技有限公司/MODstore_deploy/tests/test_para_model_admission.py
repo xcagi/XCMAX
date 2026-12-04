@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from modstore_server.para_model_admission import (
@@ -52,6 +54,22 @@ def test_invalid_active_policy_leaves_task_waiting(monkeypatch):
     monkeypatch.setenv("MODSTORE_PARA_PLATFORM_POOL", "1")
     monkeypatch.setenv("MODSTORE_PARA_PLATFORM_ROUTES", "{}")
     assert platform_model_admission()["reason"] == "invalid_platform_policy"
+
+
+@pytest.mark.parametrize(
+    "aliases", ["{}", "invalid-json", '{"xcmax-coding":"xiaomi/mimo"}']
+)
+def test_configured_catalog_blocks_missing_or_conflicting_para_routes(
+    monkeypatch, aliases
+):
+    monkeypatch.setenv("MODSTORE_PARA_PLATFORM_POOL", "1")
+    monkeypatch.delenv("MODSTORE_PARA_ARK_PLAN_FIRST", raising=False)
+    monkeypatch.setenv("MODSTORE_LLM_POOL_ALIASES", aliases)
+    monkeypatch.setenv(
+        "MODSTORE_PARA_PLATFORM_ROUTES",
+        '{"xcmax-coding":{"provider":"minimax","resource":"general"}}',
+    )
+    assert platform_model_admission()["reason"] == "no_catalog_model_match"
 
 
 def test_opencode_requires_platform_admission_without_changing_legacy_opt_out(monkeypatch):
@@ -180,6 +198,20 @@ def test_sync_admission_uses_isolated_http_on_each_loop(monkeypatch):
     assert platform_model_admission()["status"] == "admitted"
     assert len(loops) == 2 and loops[0] is not loops[1]
     assert all(client.is_closed for client in closed)
+
+    configured = os.environ["MODSTORE_PARA_PLATFORM_ROUTES"]
+    monkeypatch.setenv(
+        "MODSTORE_PARA_PLATFORM_ROUTES", configured.replace("model-a", "xcmax-coding")
+    )
+    monkeypatch.setenv(
+        "MODSTORE_LLM_POOL_ALIASES", '{"xcmax-coding":"minimax/MiniMax-M2.7"}'
+    )
+    allocation = platform_model_admission()
+    assert allocation["model"] == "xcmax-coding"
+    assert allocation["catalog_model_id"] == "minimax/MiniMax-M2.7"
+    assert allocation["approved_models"] == ["xcmax-coding"]
+    monkeypatch.delenv("MODSTORE_LLM_POOL_ALIASES")
+    monkeypatch.setenv("MODSTORE_PARA_PLATFORM_ROUTES", configured)
 
     monkeypatch.setenv("MODSTORE_PARA_ARK_PLAN_FIRST", "1")
     decision = platform_model_admission()

@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from modstore_server.llm_catalog import platform_pool_aliases
 from modstore_server.llm_quota_monitor import platform_quota_snapshot
 from modstore_server.operational_errors import RECOVERABLE_ERRORS
 from modstore_server.para_coding_leaderboard import SOURCES, current_coding_scores
@@ -126,6 +127,30 @@ def _benchmark_preferences(finalists, routes, leaderboard):
     return refs, points
 
 
+def _catalog_routes(routes: dict[str, Any]) -> dict[str, Any]:
+    # Unmigrated deployments keep their legacy route contract until the shared
+    # alias registry is configured. An explicitly empty registry admits none.
+    if "MODSTORE_LLM_POOL_ALIASES" not in os.environ:
+        return routes
+    aliases = platform_pool_aliases()
+    resolved = {}
+    for alias, policy in routes.items():
+        target = aliases.get(alias)
+        if target is None or not isinstance(policy, dict):
+            continue
+        provider = target.split("/", 1)[0]
+        quota_provider = policy.get("provider") or provider
+        # A LiteLLM target names the gateway model. Its quota can belong to
+        # the upstream vendor, which remains part of Para's resource policy.
+        if provider == "litellm" or quota_provider == provider:
+            resolved[alias] = {
+                **policy,
+                "provider": quota_provider,
+                "catalog_model_id": target,
+            }
+    return resolved
+
+
 def platform_model_admission(profile: str = "repair") -> dict[str, Any] | None:
     """Return None for existing deployments that have not opted in."""
     if os.environ.get("MODSTORE_PARA_PLATFORM_POOL") != "1":
@@ -152,6 +177,9 @@ def platform_model_admission(profile: str = "repair") -> dict[str, Any] | None:
         return {"status": "waiting", "reason": "opencode_agent_plan_not_supported"}
     if agent_plan_first:
         routes.pop(ARK_AGENT_PLAN_MODEL, None)
+    routes = _catalog_routes(routes)
+    if not routes and not agent_plan_first:
+        return {"status": "waiting", "reason": "no_catalog_model_match", "profile": profile}
     try:
         # Admission needs quota, not remote model discovery. Avoid opening the
         # process-wide catalog client's connections on this short-lived loop.
@@ -183,6 +211,8 @@ def platform_model_admission(profile: str = "repair") -> dict[str, Any] | None:
             required=frozenset(extra),
             leaderboard=current_coding_scores,
         )
+        if decision["status"] == "admitted" and "MODSTORE_LLM_POOL_ALIASES" in os.environ:
+            decision["catalog_model_id"] = routes[decision["model"]]["catalog_model_id"]
     if agent_plan_first:
         decision = {
             "status": "admitted",

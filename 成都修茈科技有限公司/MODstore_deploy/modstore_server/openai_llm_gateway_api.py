@@ -44,6 +44,7 @@ from modstore_server.auth_service import PAT_PREFIX, resolve_pat_identity
 from modstore_server.infrastructure.db import get_db
 from modstore_server.llm_api import resolve_default_llm_route, run_billed_llm_chat
 from modstore_server.llm_billing import merge_catalog_pricing
+from modstore_server.llm_catalog import platform_pool_aliases as _pool_aliases
 from modstore_server.llm_key_resolver import (
     KNOWN_PROVIDERS,
     resolve_chat_route_snapshot,
@@ -293,29 +294,6 @@ async def _build_catalog_model_entries(
         )
     )
     return data
-
-
-def _pool_aliases() -> dict[str, str]:
-    try:
-        aliases = json.loads(os.environ.get("MODSTORE_LLM_POOL_ALIASES", "{}"))
-    except ValueError:
-        logger.error("Invalid MODSTORE_LLM_POOL_ALIASES JSON")
-        return {}
-    if not isinstance(aliases, dict):
-        return {}
-    return {
-        alias: target
-        for alias, target in aliases.items()
-        if alias.startswith("xcmax-")
-        and alias == alias.strip()
-        and "/" not in alias
-        and len(alias) <= 256
-        and isinstance(target, str)
-        and target == target.strip()
-        and "/" in target
-        and target.split("/", 1)[0] in KNOWN_PROVIDERS
-        and target.split("/", 1)[1]
-    }
 
 
 def _selectable_pool_targets(
