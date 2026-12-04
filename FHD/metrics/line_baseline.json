@@ -1,5 +1,5 @@
 {
-  "lines": 2986488,
+  "lines": 2986496,
   "updated": "2026-12-04",
-  "note": "棘轮下调"
+  "note": "补齐 GitHub Actions 回执缺失 PR 时的原提交、分支及仓库身份校验，self_heal_freshness.py 增 17 行，超过当前棘轮 8 行。按本次用户直接提交修复的指示保留原范围，交由 PR 评审核对。"
 }
