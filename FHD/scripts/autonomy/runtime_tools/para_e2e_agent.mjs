@@ -34,7 +34,7 @@ import { createCredentialVault, parseCredentialGrant } from './credential_vault.
 import { createReceiptOutbox, createParaReportOutbox, requestManagedParaSession } from './control_receipt_outbox.mjs';
 import { sourceIdentity } from './control_git_handoff.mjs';
 import { candidateBaseSha, candidateMode, exportCandidate, githubReadEnv } from './github_para_candidate.mjs';
-import { isOpenCodeReady, OPENCODE_CREDENTIAL_ISOLATION, openCodeExecutable, runOpenCodeAgent } from './opencode_agent.mjs';
+import { isOpenCodeReady, OPENCODE_CREDENTIAL_ISOLATION, openCodeExecutable, openCodeSandboxEntry, runOpenCodeAgent } from './opencode_agent.mjs';
 import { bindWorkspaceTask, requireWorkspaceCandidate } from './strategic_workspace_controller.mjs';
 import { reportOnlyPatchInstruction, writeReportOnlyPatch, writeTaskMetadata } from './report_only_patch.mjs';
 import { cliResult, runCodexCli, streamCliOutput } from './cli_output_stream.mjs';
@@ -1785,6 +1785,7 @@ function publishToolStatus(ws, refresh = true) {
       codex_cli: installed.codex,
       claude_cli: installed.claude_code,
       opencode_cli: installed.opencode,
+      opencode_runtime_ready: Boolean(openCodeBin && openCodeSandboxEntry()),
       opencode_credential_isolation: openCodeReady ? OPENCODE_CREDENTIAL_ISOLATION : null,
     },
   });
