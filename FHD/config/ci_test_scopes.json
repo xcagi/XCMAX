@@ -836,6 +836,7 @@
         "FHD/uv.lock",
         "FHD/scripts/package/xcagi_backend.spec",
         "FHD/scripts/dev/regenerate_requirements_lock.py",
+        "FHD/scripts/dev/provision_memory_model.py",
         "FHD/scripts/dev/verify_desktop_manifest_drift.py"
       ],
       "backend": [
@@ -849,6 +850,7 @@
         "FHD/tests/test_neuro_bus_reliability_env.py",
         "FHD/tests/test_application/test_native_task_recovery*.py",
         "FHD/tests/test_dev/test_regenerate_requirements_lock.py",
+        "FHD/tests/test_dev/test_memory_model_provisioning.py",
         "FHD/tests/test_ci/test_ci_dependency_pins.py",
         "FHD/tests/release_gate/test_dependency_manifest_ssot.py",
         "FHD/tests/release_gate/test_locked_dependency_snapshot.py",
