@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
+import { ElMessageBox } from 'element-plus'
+import 'element-plus/es/components/message-box/style/css'
+import api from '@/api/core'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { create, PipsMode, type API } from 'nouislider'
 import 'nouislider/dist/nouislider.css'
@@ -7,12 +10,21 @@ import { useAccountProfileStore } from '@/stores/accountProfile'
 import { apiFetch, DEFAULT_MOD_API_TIMEOUT_MS } from '@/utils/apiBase'
 import { productReadAccountEpoch } from '@/utils/productReadAccountScope'
 
-type Snapshot = { owner_id: string; editable: boolean; level: number | null; revision: number }
+type Snapshot = { owner_id: string; editable: boolean; level: number | null; revision: number; identity_id?: string }
+type PlatformState = Pick<Snapshot, 'level' | 'revision' | 'identity_id'>
+const props = defineProps<{ platform?: boolean }>()
+const title = computed(() => props.platform ? '小 X 智能等级' : '企业智能等级')
 const levels = ['辅助智能', '执行智能', '工作智能', '自治智能', '进化智能', '经营智能']
 const descriptions = ['对话、分析与建议', '执行明确的任务，并主动建议下一步', '完成多步骤工作', '持续承担职责', '基于经验改进', '分析与推进经营目标']
 const profile = useAccountProfileStore()
-const owner = computed(() => profile.loaded && profile.tenantId && !profile.isAdminAccount && !profile.isImpersonating &&
-  (profile.accountKind === 'enterprise' || profile.userRole.startsWith('tenant:')) ? `tenant:${profile.tenantId}` : '')
+const owner = computed(() => {
+  if (!profile.loaded || profile.isImpersonating) return ''
+  if (props.platform) {
+    return profile.isAdminAccount && profile.localUserId !== null ? `platform:${profile.localUserId}` : ''
+  }
+  return profile.tenantId && !profile.isAdminAccount &&
+    (profile.accountKind === 'enterprise' || profile.userRole.startsWith('tenant:')) ? `tenant:${profile.tenantId}` : ''
+})
 const snapshot = ref<Snapshot | null>(null)
 const level = computed(() => snapshot.value?.level ?? null)
 defineExpose({ level })
@@ -25,6 +37,28 @@ const preview = ref(1)
 const editable = computed(() => snapshot.value?.editable === true && !saving.value)
 const label = computed(() => level.value ? `L${level.value} · ${levels[level.value - 1]}` : '智能等级')
 const endpoint = '/api/workspace/intelligence'
+const platformEndpoint = '/api/xcmax/market-proxy/agent/butler/life'
+const asPlatformSnapshot = (state: PlatformState, scope: string): Snapshot => ({
+  ...state, owner_id: scope, editable: true,
+})
+async function readSnapshot(scope: string): Promise<Snapshot> {
+  if (props.platform) return asPlatformSnapshot(await api.get<PlatformState>(platformEndpoint), scope)
+  const response = await apiFetch(endpoint, { cache: 'no-store', timeoutMs: DEFAULT_MOD_API_TIMEOUT_MS })
+  if (!response.ok) throw new Error(String(response.status))
+  return response.json() as Promise<Snapshot>
+}
+async function saveSnapshot(level: number, current: Snapshot): Promise<Snapshot> {
+  const payload = { level, expected_revision: current.revision }
+  if (props.platform) return asPlatformSnapshot(await api.put<PlatformState>(platformEndpoint, payload), current.owner_id)
+  const response = await apiFetch(endpoint, {
+    method: 'PUT',
+    timeoutMs: DEFAULT_MOD_API_TIMEOUT_MS,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ level, expected_owner_id: current.owner_id, expected_revision: current.revision }),
+  })
+  if (!response.ok) throw new Error(String(response.status))
+  return response.json() as Promise<Snapshot>
+}
 async function reload() {
   const scope = owner.value
   const epoch = productReadAccountEpoch.value
@@ -32,13 +66,11 @@ async function reload() {
   error.value = ''
   if (!scope) return
   try {
-    const response = await apiFetch(endpoint, { cache: 'no-store', timeoutMs: DEFAULT_MOD_API_TIMEOUT_MS })
-    if (!response.ok) throw new Error(String(response.status))
-    const state = await response.json() as Snapshot
+    const state = await readSnapshot(scope)
     if (state.owner_id !== scope) throw new Error('owner_changed')
     if (epoch === productReadAccountEpoch.value && owner.value === scope) snapshot.value = state
   } catch {
-    if (epoch === productReadAccountEpoch.value && owner.value === scope) error.value = '企业智能等级读取失败'
+    if (epoch === productReadAccountEpoch.value && owner.value === scope) error.value = `${title.value}读取失败`
   }
 }
 
@@ -50,15 +82,15 @@ async function selectLevel(level: number) {
   saving.value = true
   error.value = ''
   try {
-    const response = await apiFetch(endpoint, {
-      method: 'PUT',
-      timeoutMs: DEFAULT_MOD_API_TIMEOUT_MS,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ level, expected_owner_id: current.owner_id, expected_revision: current.revision }),
-    })
-    if (!response.ok) throw new Error(String(response.status))
-    const saved = await response.json() as Snapshot
-    if (saved.owner_id !== current.owner_id || saved.level !== level || saved.revision !== current.revision + 1) {
+    if (props.platform) {
+      const confirmed = await ElMessageBox.confirm(`将小 X 切换至 L${level} · ${levels[level - 1]}？`, '切换智能等级', {
+        confirmButtonText: '确认切换', cancelButtonText: '取消',
+      }).then(() => true, () => false)
+      if (!stillCurrent() || !confirmed) return
+    }
+    const saved = await saveSnapshot(level, current)
+    if (saved.owner_id !== current.owner_id || saved.identity_id !== current.identity_id ||
+        saved.level !== level || saved.revision !== current.revision + 1) {
       throw new Error('receipt_mismatch')
     }
     if (stillCurrent()) {
@@ -89,7 +121,7 @@ watch(track, (target, _, onCleanup) => {
     step: 1,
     behaviour: 'tap-smooth-steps',
     animationDuration: 260,
-    handleAttributes: [{ 'aria-label': '企业智能等级' }],
+    handleAttributes: [{ 'aria-label': title.value }],
     ariaFormat: { to: value => `L${Math.round(value)} ${levels[Math.round(value) - 1]}` },
     pips: { mode: PipsMode.Steps, density: 20, format: { to: value => `L${value}` } },
   })
@@ -123,7 +155,7 @@ watch([slider, level, editable], () => {
   <template v-if="owner">
     <PopoverRoot v-model:open="open">
       <PopoverTrigger as-child>
-        <button type="button" class="enterprise-level-trigger" :disabled="!snapshot" :aria-label="`本企业智能等级 ${label}`">
+        <button type="button" class="enterprise-level-trigger" :disabled="!snapshot" :aria-label="`${platform ? title : '本企业智能等级'} ${label}`">
           <span class="enterprise-level-meter" aria-hidden="true">
             <i v-for="(_, index) in levels" :key="index" :style="{ height: `${3 + index * 2}px` }" :data-filled="index < (level ?? 0)"></i>
           </span>
@@ -132,10 +164,10 @@ watch([slider, level, editable], () => {
         </button>
       </PopoverTrigger>
       <PopoverPortal>
-        <PopoverContent style="z-index: 2200" side="top" align="end" :side-offset="12" :collision-padding="16" aria-label="企业智能等级">
+        <PopoverContent style="z-index: 2200" side="top" align="end" :side-offset="12" :collision-padding="16" :aria-label="title">
           <div class="enterprise-level-panel" :data-readonly="!snapshot?.editable">
             <header class="enterprise-level-heading">
-              <span>企业智能等级</span>
+              <span>{{ title }}</span>
               <div class="enterprise-level-preview">
                 <Transition name="level-preview">
                   <div :key="preview">
@@ -155,7 +187,7 @@ watch([slider, level, editable], () => {
               <template v-if="error">{{ error }}</template>
               <template v-else-if="saving">正在保存…</template>
               <template v-else-if="!snapshot?.editable">仅企业主账号可修改</template>
-              <template v-else-if="preview > 3">本环境未启用高阶自治运行</template>
+              <template v-else-if="!platform && preview > 3">本环境未启用高阶自治运行</template>
             </p>
             <button v-if="level === null && editable" type="button" class="btn btn-sm btn-secondary" @click="selectLevel(preview)">应用 L{{ preview }}</button>
           </div>

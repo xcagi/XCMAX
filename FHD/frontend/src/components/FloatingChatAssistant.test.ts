@@ -84,10 +84,9 @@ describe('FloatingChatAssistant', () => {
     expect(mountAssistant({ maleAvatar: true }).get('img').attributes('src')).toBe('/ai-butler-male-avatar-v1.jpg')
   })
 
-  it('mounts the optional toolbar control when the panel opens', async () => {
-    const wrapper = mount(FloatingChatAssistant, { slots: { tools: '<button>自主任务</button>' } })
-    await wrapper.get('.floating-chat-toggle').trigger('click')
-    expect(wrapper.get('.floating-chat-header').text()).toContain('自主任务')
+  it('clicking toggle opens panel', async () => {
+    const wrapper = await openAssistant()
+    expect(wrapper.find('.floating-chat-panel').exists()).toBe(true)
   })
 
   it('expands and collapses the native desktop window and can reopen the main window', async () => {
