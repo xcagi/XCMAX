@@ -270,6 +270,23 @@ def reconcile_source(issue: dict[str, Any], repo: str, get: Getter) -> Decision:
 def _current_head(get: Getter, repo: str, run: dict[str, Any]) -> tuple[str, str]:
     """返回 (current_sha, skip_reason)；skip_reason 非空表示来源已不存在。"""
     prs = [p for p in run.get("pull_requests") or [] if isinstance(p, dict) and p.get("number")]
+    if not prs and run.get("event") == "pull_request":
+        source_sha = run["head_sha"]
+        source_branch = run["head_branch"]
+        source_repo_id = _repository_id(run.get("head_repository"))
+        base_repo_id = _repository_id(run.get("repository"))
+        if not source_repo_id or not base_repo_id:
+            raise LookupFailed("source PR repository identity missing")
+        prs = [
+            row
+            for row in pages(get, f"/repos/{repo}/commits/{source_sha}/pulls")
+            if (row.get("head") or {}).get("sha") == source_sha
+            and (row.get("head") or {}).get("ref") == source_branch
+            and _repository_id((row.get("head") or {}).get("repo")) == source_repo_id
+            and _repository_id((row.get("base") or {}).get("repo")) == base_repo_id
+        ]
+        if len(prs) != 1 or type(prs[0].get("number")) is not int or prs[0]["number"] < 1:
+            raise LookupFailed("source commit PR identity missing or ambiguous")
     if prs:
         pr = _get(get, f"/repos/{repo}/pulls/{int(prs[0]['number'])}")
         sha = str((pr.get("head") or {}).get("sha") or "")
