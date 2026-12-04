@@ -153,6 +153,7 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
   const closed = new Promise(resolve => server.once('close', resolve));
   const headers = { authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64') };
   let stream;
+  let freeRetry;
   let deadline;
   let pending = '';
   const flush = () => {
@@ -236,6 +237,20 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
         options.log('[OpenCode] ' + stage + ' ' + description + elapsed);
       }
     };
+    const sessionRoute = '/session/' + encodeURIComponent(session.id);
+    const noToolExecution = async requestSignal => {
+      const messages = await (await request(sessionRoute + '/message', undefined, requestSignal)).json();
+      return !toolStates.size && Array.isArray(messages) && messages.length === 2
+        && messages[0]?.info?.role === 'user' && messages[1]?.info?.role === 'assistant'
+        && messages.every(message => Array.isArray(message.parts) && !message.parts.some(part => part.type === 'tool'));
+    };
+    const freeUnavailable = () => Object.assign(new Error('opencode_free_rejected_without_tool_execution'), { code: 'PARA_FREE_NOT_STARTED' });
+    const stopFreeRetry = async () => {
+      const stopSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+      if (await (await request(sessionRoute + '/abort', {}, stopSignal)).json() !== true
+          || !await noToolExecution(stopSignal)) return new Error('opencode_free_retry_execution_unverified');
+      return freeUnavailable();
+    };
     const handledPermissions = new Set();
     stream = Readable.fromWeb((await request('/event')).body);
     const lines = createInterface({ input: stream });
@@ -245,6 +260,12 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       const event = events(line.slice(5).trim())[0];
       const fields = event?.properties;
       if (!fields || (fields.sessionID || fields.part?.sessionID) !== session.id) return;
+      if (options.officialFree && event.type === 'session.status' && fields.status?.type === 'retry'
+          && /^free usage (?:exceeded|limit reached)\b/i.test(fields.status.message || '') && !toolStates.size && !freeRetry) {
+        options.log('[OpenCode] 免费额度已耗尽，取消当前重试');
+        freeRetry = stopFreeRetry().catch(() => new Error('opencode_free_retry_stop_unconfirmed'));
+        void freeRetry.then(error => eventAbort.abort(error));
+      }
       if (event.type === 'permission.asked') {
         if (!fields.id || handledPermissions.has(fields.id)) return;
         handledPermissions.add(fields.id);
@@ -266,23 +287,18 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
       }
     });
     options.log('[OpenCode] 会话已启动');
-    const response = await (await request('/session/' + encodeURIComponent(session.id) + '/message', {
+    const response = await (await request(sessionRoute + '/message', {
       parts: [{ type: 'text', text: prompt }],
       ...(options.reportOnly ? { agent: 'plan' } : {}),
       ...(options.platform ? { model: { providerID: options.officialFree ? 'opencode' : 'xcmax', modelID: env.PARA_OPENCODE_MODEL.trim() } } : {}),
     })).json();
     for (const part of response.parts || []) publishToolReceipt(part);
+    if (freeRetry) throw await freeRetry;
     flush();
     const error = response.info?.error;
     if (error) {
-      if (options.officialFree && !toolStates.size && [401, 403, 404, 429].includes(error.data?.statusCode)) {
-        const messages = await (await request('/session/' + encodeURIComponent(session.id) + '/message')).json();
-        if (Array.isArray(messages) && messages.length === 2 && messages[0]?.info?.role === 'user'
-            && messages[1]?.info?.role === 'assistant' && messages.every(message =>
-              Array.isArray(message.parts) && !message.parts.some(part => part.type === 'tool'))) {
-          throw Object.assign(new Error('opencode_free_rejected_without_tool_execution'), { code: 'PARA_FREE_NOT_STARTED' });
-        }
-      }
+      if (options.officialFree && [401, 403, 404, 429].includes(error.data?.statusCode)
+          && await noToolExecution(signal)) throw freeUnavailable();
       throw new Error(error.data?.message || error.name || 'OpenCode 模型请求失败');
     }
     const tokens = response.info?.tokens;
@@ -291,6 +307,7 @@ export async function runOpenCodeLive(executable, cwd, prompt, env, options) {
     }
     return (response.parts || []).filter(part => part.type === 'text').map(part => part.text).join('\n').trim();
   } catch (error) {
+    if (freeRetry && !signal.aborted) error = await freeRetry;
     if (eventAbort.signal.aborted) error = eventAbort.signal.reason;
     throw Object.assign(error, { stderr: error.message });
   } finally {
