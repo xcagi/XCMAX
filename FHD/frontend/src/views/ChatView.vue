@@ -253,7 +253,7 @@
         </template>
         <template #action-list>
           <div class="composer-primary-actions" @mousedown.stop>
-            <EnterpriseIntelligencePicker ref="intelligencePicker" />
+            <EnterpriseIntelligencePicker :platform="adminConsole" ref="intelligencePicker" />
             <button
               type="button"
               class="composer-control composer-icon-button voice-call-entry-btn"
@@ -413,6 +413,7 @@ const props = withDefaults(
 )
 
 const router = useRouter()
+const adminConsole = import.meta.env.VITE_XCMAX_ADMIN_CONSOLE === '1'
 const shellReady = inject(startupReadyKey, null)
 const modsStore = useModsStore()
 const { mods: modsFromStore } = storeToRefs(modsStore)
@@ -1139,7 +1140,7 @@ const {
   proactiveSuggestionsByMessage,
   pickProactiveSuggestion,
 } = useProactiveReplySuggestions({
-  enterpriseLevel: computed(() => intelligencePicker.value?.level ?? null),
+  enterpriseLevel: computed(() => adminConsole ? null : intelligencePicker.value?.level ?? null),
   messages,
   messageInput,
   isLoading,

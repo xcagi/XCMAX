@@ -266,10 +266,7 @@ export default defineConfig(({ command }) => ({
     host: '0.0.0.0',
     port: devPort,
     proxy: buildDevProxy(API_BASE),
-    fs: { allow: [
-      adminRoot, hostRoot, path.resolve(hostRoot, '..'),
-      path.resolve(hostRoot, '../../成都修茈科技有限公司/MODstore_deploy/market/src'),
-    ] },
+    fs: { allow: [adminRoot, hostRoot, path.resolve(hostRoot, '..')] },
   },
   preview: {
     host: '0.0.0.0',
