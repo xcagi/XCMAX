@@ -25,7 +25,8 @@ describe.each([true, false])('PanelComposer corpMode=%s', (corpMode) => {
       expect(wrapper.findAll('textarea')).toHaveLength(1)
       expect(wrapper.findAll('.panel-send')).toHaveLength(1)
       expect(wrapper.find('.panel-composer-layout--corp').exists()).toBe(corpMode)
-      expect(wrapper.find('[data-testid="autonomy-slot"]').exists()).toBe(!corpMode)
+      expect(wrapper.findAll('[data-testid="autonomy-slot"]')).toHaveLength(corpMode ? 0 : 1)
+      expect(wrapper.get('.panel-tools').find('[data-testid="autonomy-slot"]').exists()).toBe(!corpMode)
       expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('保存草稿')
     } finally {
       wrapper.unmount()

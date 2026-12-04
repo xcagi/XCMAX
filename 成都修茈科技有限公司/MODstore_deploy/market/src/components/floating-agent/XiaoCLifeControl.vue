@@ -190,7 +190,7 @@ async function applyLevel() {
         :title="life.error ? '自主任务设置：状态待同步' : '自主任务设置（全企业）'"
         @click="toggleCompact"
       >
-        <span>自主任务</span>
+        <span>自主任务{{ life.state && !life.error ? ` · L${life.state.level}` : '' }}</span>
         <svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true">
           <path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.4" />
         </svg>

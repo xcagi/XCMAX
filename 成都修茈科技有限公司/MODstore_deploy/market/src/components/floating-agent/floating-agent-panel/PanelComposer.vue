@@ -109,23 +109,21 @@ defineExpose({ autoResize })
           <path d="M3.5 16.5 9 12l3.2 2.8L15 12l5.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
       </button>
+      <slot v-if="!corpMode" name="autonomy" />
     </div>
     <div class="panel-composer" :class="{ 'panel-composer--corp': corpMode }">
-      <div class="panel-input-shell" :class="{ 'panel-input-shell--autonomy': !corpMode && !!$slots.autonomy }">
-        <textarea
-          ref="textareaRef"
-          :value="draft"
-          class="panel-input"
-          placeholder="说点什么…"
-          rows="1"
-          aria-label="发送消息"
-          @compositionstart="onCompositionStart"
-          @compositionend="onCompositionEnd"
-          @keydown.enter.exact="handleComposerEnter"
-          @input="onDraftInput"
-        />
-        <slot v-if="!corpMode" name="autonomy" />
-      </div>
+      <textarea
+        ref="textareaRef"
+        :value="draft"
+        class="panel-input"
+        placeholder="说点什么…"
+        rows="1"
+        aria-label="发送消息"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
+        @keydown.enter.exact="handleComposerEnter"
+        @input="onDraftInput"
+      />
       <button
         type="button"
         class="panel-send"
