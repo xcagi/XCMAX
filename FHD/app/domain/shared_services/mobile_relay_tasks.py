@@ -112,13 +112,14 @@ class RelayTaskQueue:
     ) -> dict[str, Any] | None:
         if not self.ports.desktop_belongs_to_user(user_id=user_id, relay_id=relay_id):
             return None
+        wire_payload = payload
         canonical = False
         approved = runtime_context or {}
         if all(approved.get(key) for key in ("run_id", "step_id", "call_id")):
             # Canonical host approval: bind a sealed transport fingerprint to the
             # persisted original call. Mobile relay without this context keeps the
             # end-to-end-encrypted request contract below.
-            from app.application.super_employee.relay import bind_payload
+            from app.application.super_employee.relay import ORIGIN_KEY, bind_payload
 
             payload, client_request_id = bind_payload(
                 user_id=user_id,
@@ -128,6 +129,8 @@ class RelayTaskQueue:
                 runtime_context=approved,
                 public_key=self.ports.desktop_public_key(user_id=user_id, relay_id=relay_id),
             )
+            wire_payload = dict(payload)
+            wire_payload.pop(ORIGIN_KEY)
             canonical = True
         client_request_id = client_request_id or ""
         task_id = _request_task_id(user_id, relay_id, client_request_id)
@@ -151,7 +154,7 @@ class RelayTaskQueue:
         original = original_task()
         if original is not None:
             return original
-        if not is_e2ee_envelope(payload, strict=True) or not self.ports.desktop_public_key(
+        if not is_e2ee_envelope(wire_payload, strict=True) or not self.ports.desktop_public_key(
             user_id=user_id, relay_id=relay_id
         ):
             raise ValueError("new relay payload requires end-to-end encryption and a desktop key")
@@ -452,8 +455,12 @@ class RelayTaskQueue:
                 .all()
             )
             tasks = []
+            from app.application.super_employee.relay import ORIGIN_KEY, claim_allowed
+
             for row in rows:
                 task = _row_dict(row)
+                if ORIGIN_KEY in (task.get("payload") or {}) and not claim_allowed(task):
+                    continue
                 claimed = db.execute(
                     text(
                         """
@@ -510,8 +517,25 @@ class RelayTaskQueue:
             )
             if not desktop:
                 return None
+            from app.application.super_employee.relay import ORIGIN_KEY, result_matches
+
+            task_lookup = text(
+                "SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id AND relay_id = :relay_id"
+            )
+            identity = {"task_id": task_id.strip(), "relay_id": relay_id.strip()}
+            original = db.execute(task_lookup, identity).mappings().first()
+            task = _row_dict(original) if original else None
+            wire_result = result
+            if task and ORIGIN_KEY in (task.get("payload") or {}):
+                if not result_matches(task, result, desktop):
+                    raise ValueError("relay result does not match its original desktop claim")
+                wire_result = dict(result or {})
+                wire_result.pop(ORIGIN_KEY)
+                if final_status == "completed" and is_e2ee_error(wire_result):
+                    raise ValueError("a relay decryption error cannot complete the task")
             if str(desktop.get("desktop_public_key") or "").strip() and not (
-                is_e2ee_envelope(result, require_epk=False, strict=True) or is_e2ee_error(result)
+                is_e2ee_envelope(wire_result, require_epk=False, strict=True)
+                or is_e2ee_error(wire_result)
             ):
                 raise ValueError("relay result must be end-to-end encrypted")
             updated = db.execute(
@@ -538,16 +562,7 @@ class RelayTaskQueue:
                 },
             )
             changed = cast(CursorResult[Any], updated).rowcount == 1
-            row = (
-                db.execute(
-                    text(
-                        "SELECT * FROM mobile_relay_tasks WHERE task_id = :task_id AND relay_id = :relay_id"
-                    ),
-                    {"task_id": task_id.strip(), "relay_id": relay_id.strip()},
-                )
-                .mappings()
-                .first()
-            )
+            row = db.execute(task_lookup, identity).mappings().first()
             task_row = _row_dict(row) if row else None
             if not changed:
                 return (

@@ -4,21 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
+from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import httpx
 import pytest
+from sqlalchemy import text
 
 from app.application.agent_orchestrator import AgentOrchestrator
 from app.application.agent_orchestrator.approval_grant import consume_approval_grant
 from app.application.agent_orchestrator.run_sql_repository import SQLAlchemyAgentRunRepository
 from app.application.agent_orchestrator.run_state_dimensions import run_state_dimensions
+from app.application.desktop_relay import e2ee
+from app.application.desktop_relay.polling import RelayTaskDelivery
 from app.application.super_employee import canonical
+from app.application.super_employee import relay as canonical_relay
 from app.application.super_employee.profiles import CLAUDE_PROFILE, CODEX_PROFILE
 from app.application.super_employee_service import SuperEmployeeService
 from app.db.models.user import Session as UserSession
 from app.domain.app_pure.execution_scope import FACTORY_TOKEN_ENV, factory_context
 from app.fastapi_routes.domains.agent.route_support import request_runtime_context
 from tests.fixtures.backend_ci_isolation import trusted_actor as trusted_actor
+from tests.test_services.test_mobile_relay_e2ee_enforcement import _paired_with_public_key
+from tests.test_services.test_mobile_relay_e2ee_enforcement import relay_e2ee as relay_e2ee
 
 
 @pytest.fixture
@@ -349,3 +360,117 @@ def test_public_adapter_preserves_original_narrow_authorization(core, monkeypatc
     assert not run.tool_calls and not response.get("approval")
     for key, value in restriction.items():
         assert run.metadata["runtime_context"][key] == value
+
+
+@pytest.mark.parametrize("entry", ["mobile", "ai_group"])
+def test_approved_envelope_round_trips_through_original_desktop_queue(core, relay_e2ee, entry):
+    user = core.actor.user_id
+    desktop = _paired_with_public_key(relay_e2ee, user_id=user)
+    message = "local relay fixture"
+    ephemeral_private = ""
+    if entry == "mobile":
+        envelope, ephemeral_private, _ = e2ee.seal_payload(
+            {"message": message}, desktop["public_key"]
+        )
+        submitted = canonical_relay.submit(
+            user_id=user,
+            relay_id=desktop["relay_id"],
+            kind="codex.invoke",
+            payload=envelope,
+            client_request_id="canonical-desktop-fixture",
+            context=core.context,
+            relay_service=relay_e2ee.service,
+        )
+        assert submitted["status"] == "waiting_approval"
+        reviewed = {"run_id": submitted["agent_run_id"], "approval": submitted["approval"]}
+    else:
+        reviewed = core.service.invoke(
+            user_id=user,
+            message=message,
+            context={**core.context, "source": "mobile_ai_group", "mode": "code"},
+        )
+        assert reviewed["execution_state"] == "waiting_approval"
+    approved = approve(core, reviewed)
+    assert approved.tool_calls
+    with relay_e2ee.database() as db:
+        count = db.execute(text("select count(*) from mobile_relay_tasks")).scalar_one()
+    assert count == 1, (approved.status, approved.error, approved.steps[0].output)
+
+    worker_auth = {"relay_id": desktop["relay_id"], "desktop_token": desktop["desktop_token"]}
+    queue = relay_e2ee.service
+    claimed = queue.poll_desktop(**worker_auth)["tasks"]
+    [task] = claimed
+    assert task["status"] == "running"
+    assert task["payload"][canonical_relay.ORIGIN_KEY]["run_id"] == approved.run_id
+    assert queue.poll_desktop(**worker_auth)["tasks"] == []
+    wire = task["payload"]
+    _, shared = e2ee.open_envelope(wire, desktop["private_key"])
+    ciphertext = e2ee.seal_result({"answer": "wrongly submitted"}, shared, ref=wire["ref"])
+    binding = canonical_relay.result_binding(task)
+    with pytest.raises(ValueError):
+        queue.complete_desktop_task(
+            **worker_auth, task_id=task["task_id"], status="completed", result=ciphertext
+        )
+    forged = {**binding, "call_id": "foreign-call"}
+    with pytest.raises(ValueError):
+        queue.complete_desktop_task(
+            **worker_auth,
+            task_id=task["task_id"],
+            status="completed",
+            result={**ciphertext, canonical_relay.ORIGIN_KEY: forged},
+        )
+    with pytest.raises(ValueError):
+        queue.complete_desktop_task(
+            **worker_auth,
+            task_id=task["task_id"],
+            status="completed",
+            result={**ciphertext, canonical_relay.ORIGIN_KEY: binding, "unexpected": "extra"},
+        )
+    assert queue.get_task(user_id=user, task_id=task["task_id"])["status"] == "running"
+
+    def submit_result(request):
+        assert request.url.path.endswith(f"/{task['task_id']}/complete")
+        result = queue.complete_desktop_task(task_id=task["task_id"], **json.loads(request.content))
+        assert result is not None
+        return httpx.Response(200, json={"data": {"task": result}})
+
+    lock, active = Lock(), {task["task_id"]}
+    execute = Mock(return_value={"ok": True, "answer": "local fixture result"})
+    ports = SimpleNamespace(
+        read_config=lambda: {"e2ee_private_key": desktop["private_key"]},
+        monotonic=time.monotonic,
+        execute_task=execute,
+        http_client=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(submit_result), timeout=timeout
+        ),
+        api_url=lambda path, base: base + path,
+        timeout=lambda: 1,
+        inflight_lock=lambda: lock,
+        inflight=lambda: active,
+    )
+    worker = RelayTaskDelivery(ports, logging.getLogger(__name__))
+    worker.complete(task, desktop["relay_id"], desktop["desktop_token"], "https://relay.invalid")
+    execute.assert_called_once()
+    assert execute.call_args.args[0]["payload"]["message"] == message
+    assert active == set()
+    completed = queue.get_task(user_id=user, task_id=task["task_id"])
+    assert completed["status"] == "completed"
+    assert completed["result"][canonical_relay.ORIGIN_KEY] == binding
+    assert "answer" not in completed["result"]
+    if ephemeral_private:
+        observed = e2ee.open_result(completed["result"], ephemeral_private, desktop["public_key"])
+        assert observed["answer"] == "local fixture result"
+    report = canonical_relay.observe_remote(
+        core.service,
+        run=approved,
+        step=approved.steps[0],
+        call=approved.tool_calls[0],
+        original={},
+        receipt={
+            "dispatcher": "mobile_relay",
+            "task_id": task["task_id"],
+            "accepted": True,
+            "relay_id": desktop["relay_id"],
+        },
+    )
+    assert report["status"] == "verified", report

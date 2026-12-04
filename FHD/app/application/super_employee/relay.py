@@ -24,7 +24,8 @@ def is_bound_payload(payload):
 
 
 def result_binding(task):
-    origin = (task.get("payload") or {}).get(ORIGIN_KEY)
+    payload = task.get("payload")
+    origin = payload.get(ORIGIN_KEY) if isinstance(payload, dict) else None
     if not isinstance(origin, dict):
         return None
     return {
@@ -38,7 +39,9 @@ def result_matches(task, result, desktop):
     payload = dict(task.get("payload") or {})
     origin = payload.pop(ORIGIN_KEY, None)
     if not isinstance(origin, dict):
-        return True  # Legacy receipt readback remains available.
+        return ORIGIN_KEY not in (task.get("payload") or {})
+    wire_result = dict(result or {})
+    supplied_binding = wire_result.pop(ORIGIN_KEY, None)
     return (
         actor_binding_is_sealed(origin)
         and str(task.get("created_by_user_id")) == origin.get("user_id")
@@ -47,8 +50,12 @@ def result_matches(task, result, desktop):
         and task.get("kind") == origin.get("kind")
         and origin.get("payload_sha256") == canonical_hash(payload)
         and bool(task.get("claimed_at"))
-        and (result or {}).get(ORIGIN_KEY) == result_binding(task)
-        and (not payload.get("ref") or (result or {}).get("ref") == payload["ref"])
+        and supplied_binding == result_binding(task)
+        and (
+            not payload.get("ref")
+            or wire_result.get("ref") == payload["ref"]
+            or wire_result == {"e2ee_error": True}
+        )
     )
 
 
@@ -143,7 +150,7 @@ def bind_payload(*, user_id, relay_id, kind, payload, runtime_context, public_ke
     if relay is not None:
         from app.application.desktop_relay.e2ee import is_envelope
 
-        if not is_envelope(wire):
+        if ORIGIN_KEY in wire or not is_envelope(wire):
             raise CanonicalRelayRequired("桌面原任务必须保留端到端加密")
     elif public_key:
         wire, _, _ = seal_payload(wire, public_key)
