@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -296,7 +297,14 @@ def test_async_business_receipts_follow_actual_run_without_reexecution(
     from contextlib import nullcontext
 
     clock = iter((0.0, 100.0))
-    monkeypatch.setattr(ais.time, "monotonic", lambda: next(clock, 100.0))
+    monkeypatch.setattr(
+        ais,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: next(clock, 100.0),
+            sleep=MagicMock(side_effect=AssertionError("the polling budget should have expired")),
+        ),
+    )
     fake = MagicMock()
     fake.save_upload.return_value = {"upload_id": "up-async"}
     fake.create_preview.return_value = {
