@@ -205,8 +205,10 @@ class XiaoxBindingStore:
             self._reject_legacy_binding(previous)
             current = copy.deepcopy(previous)
             metadata = current.metadata.setdefault(_KEY, {})
-            if generation is not None:
-                self._validate_current(current, metadata, generation, check_budget=check_budget)
+            if generation is not None and check_budget:
+                self._validate_current(current, metadata, generation)
+            elif generation is not None:
+                self._validate_current(current, metadata, generation, check_budget=False)
             if retry_failed:
                 self._validate_authority(previous, metadata)
             with time_budget_write(run_id):
@@ -590,7 +592,7 @@ class XiaoxBindingStore:
         *,
         generation: int,
     ) -> None:
-        """Bound repeated observations without treating receipt polling as a loop."""
+        """Record authorized results after dispatch and bound repeated observations."""
         if (
             name == "request_input"
             or result.get("reconciliation_required")
@@ -658,8 +660,6 @@ class XiaoxBindingStore:
             if stalled >= _TOOL_NO_PROGRESS_REPETITIONS:
                 record_loop_stop(run, metadata, history, {"signal": "no_progress"}, stop_msg)
 
-        # Observing a returned result cannot admit new work. The same grant and
-        # generation still fence its metadata, even when dispatch used the last budget.
         self.update(run_id, observe, generation=generation, check_budget=False)
 
     @contextmanager
