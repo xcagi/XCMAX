@@ -553,29 +553,14 @@ class CyclePorts:
         self.active()
         if state.get("portfolio") or state.get("evolution") or state.get("discovered_goals"):
             return {}
-        from fastapi import HTTPException
-
-        from modstore_server.llm_api import resolve_default_llm_route
-        from modstore_server.models import get_session_factory
+        from modstore_server.llm_runtime_route import select_platform_planning_model
         from modstore_server.services.llm import chat_dispatch_via_platform_only
-        from modstore_server.strategic_portfolio_usage import (
-            planning_admission,
-            planning_usage_scope,
-        )
+        from modstore_server.strategic_portfolio_usage import planning_usage_scope
 
-        try:
-            with get_session_factory()() as session:
-                route = await resolve_default_llm_route(
-                    session, self.claim["owner_user_id"], platform_only=True
-                )
-        except HTTPException as exc:
-            raise LifeBlocked("platform_model_not_configured") from exc
-        provider, model = route["provider"], route["model"]
-        admission = await planning_admission(
-            provider, model, owner_user_id=self.claim["owner_user_id"]
-        )
+        admission = await select_platform_planning_model(self.claim["owner_user_id"])
         if admission is None:
             raise LifeBlocked("platform_quota_unknown_or_exhausted")
+        provider, model = admission["provider"], admission["model"]
         admission = dict(admission)
         admission["max_total_tokens"] = min(
             admission["max_total_tokens"], self.claim["reserved_tokens"]
@@ -625,7 +610,7 @@ class CyclePorts:
                 # transport; an absent return receipt must NOT become zero use.
                 _store().mark_model_attempt(self.claim)
                 result = await chat_dispatch_via_platform_only(
-                    provider, model, messages, max_tokens=output_bound
+                    provider, model, messages, max_tokens=output_bound, allow_fallback=False
                 )
             finally:
                 receipts = list(context["receipts"])

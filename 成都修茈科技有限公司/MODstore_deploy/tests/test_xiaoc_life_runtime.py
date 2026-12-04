@@ -95,10 +95,15 @@ class Store:
         self.claim.setdefault("steps", []).append(details)
 
 
+def _planning_test_block(model):
+    return {"provider": "test", "configured": True, "runtime_models": [model]}
+
+
 @pytest.fixture
 def ports(monkeypatch):
     from modstore_server import (
-        llm_api,
+        llm_quota_monitor,
+        llm_runtime_route,
         strategic_portfolio_usage,
         strategy_planner,
         xiaoc_life_reconciliation,
@@ -132,14 +137,17 @@ def ports(monkeypatch):
         },
     )
 
-    async def route(_db, user_id, *, platform_only):
-        assert user_id == 17 and platform_only is True
-        return {"provider": "test", "model": "test-model"}
+    async def catalog():
+        return {"providers": [_planning_test_block("test-model")]}
 
-    monkeypatch.setattr(llm_api, "resolve_default_llm_route", route)
+    async def quota(**_kwargs):
+        return {"providers": []}
 
-    async def admission(_provider, _model, *, owner_user_id):
-        assert owner_user_id == 17
+    monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", catalog)
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", quota)
+
+    async def admission(_provider, _model, *, owner_user_id, quota_snapshot):
+        assert owner_user_id == 17 and quota_snapshot == {"providers": []}
         return {
             "provider": "test",
             "model": "test-model",
@@ -196,7 +204,7 @@ def test_real_graph_proposes_without_claiming_goal_completed_or_self_approval(po
     assert store.phases == ["observe", "decide", "act", "reflect"]
     assert [phase for phase, _ in store.checkpoints] == ["act", "reflect"]
     assert store.checkpoints[-1][1]["actual_tokens"] == 42
-    assert len(calls) == 1
+    assert len(calls) == 1 and calls[0]["allow_fallback"] is False
     assert current["owner"] == 17
     assert result["actual_tokens"] == 42
     assert result["goals"][0]["status"] == "proposed"
@@ -606,7 +614,6 @@ def test_graph_sql_lifecycle_and_platform_reservation_agree(
 
     import modstore_server.strategic_company_resources as company
     from modstore_server import (
-        llm_api,
         llm_chat_proxy,
         llm_key_resolver,
         llm_quota_monitor,
@@ -738,11 +745,12 @@ def test_graph_sql_lifecycle_and_platform_reservation_agree(
         },
     )
 
-    async def route(_db, user_id, *, platform_only):
-        assert user_id == 17 and platform_only is True
-        return {"provider": "test", "model": "model"}
+    async def catalog():
+        return {"providers": [_planning_test_block("model")]}
 
-    monkeypatch.setattr(llm_api, "resolve_default_llm_route", route)
+    from modstore_server import llm_runtime_route
+
+    monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", catalog)
     monkeypatch.setattr(llm_key_resolver, "platform_api_key", lambda _: "test-only-key")
 
     async def quota(**kwargs):

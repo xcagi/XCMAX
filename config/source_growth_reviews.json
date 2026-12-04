@@ -1131,14 +1131,14 @@
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/strategic_portfolio_usage.py": {
       "base_file": "成都修茈科技有限公司/MODstore_deploy/modstore_server/strategic_portfolio_usage.py",
-      "base_blob": "6ea75907d004761fdb6e07673d9d56739c558a14",
-      "head_blob": "b631c4f79831c8115f742651cdfa5919a3937e8d",
-      "before_lines": 939,
-      "after_lines": 941,
-      "reason": "本记录为本次全部开放PR集成的精确架构评审请求。流式token期间以短只读快照核对撤权与期限，避免每次观察重写预算账本。",
-      "boundary": "预算预留与结算仍走原CAS写事务；只读检查不释放费用、不延长期限。",
-      "validation": "流式用量、撤权、期限与原预算责任测试通过；最终平台CI验证。",
-      "follow_up": "由 @42433422 结合本次不可变base/head/blob和CI复核；后续相同职责继续归现役模块，保留单一事实源。此记录是评审请求，不代表人工审批。",
+      "base_blob": "b631c4f79831c8115f742651cdfa5919a3937e8d",
+      "head_blob": "14fe1f4c5af5fb7ccf9f6c7ddf8b3967079704d3",
+      "before_lines": 941,
+      "after_lines": 946,
+      "reason": "Reuse a single platform quota snapshot when admitting multiple catalog candidates for management planning.",
+      "boundary": "Keep the existing company budget, quota threshold, planned model binding, and settlement rules.",
+      "validation": "Exercise catalog selection under exhausted quota, existing planning reservations, and exactly one paid model request.",
+      "follow_up": "Review management cycle provider, model, and settled usage on the deployed main revision.",
       "review_owner": "@42433422"
     },
     "成都修茈科技有限公司/MODstore_deploy/modstore_server/workflow_customer_delivery.py": {

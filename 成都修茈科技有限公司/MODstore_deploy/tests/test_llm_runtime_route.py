@@ -312,3 +312,36 @@ async def test_llm_ops_agent_can_actively_switch_in_react_loop(route_file, monke
     assert result["ok"] is True
     assert result["summary"] == "已完成运行时模型切换。"
     assert tool_calls[0][0:2] == ("deepseek", "deepseek-chat")
+
+
+
+def test_planning_chooses_available_model_from_one_catalog_quota_snapshot(monkeypatch):
+    import asyncio
+
+    from modstore_server import llm_quota_monitor, llm_runtime_route, strategic_portfolio_usage
+
+    inventory = {
+        "providers": [
+            {"provider": "xiaomi", "configured": True, "runtime_models": ["mimo-v2.6-pro"]},
+            {"provider": "minimax", "configured": True, "runtime_models": ["MiniMax-M2.7"]},
+        ]
+    }
+    snapshot = {"providers": [{"provider": "xiaomi", "state": "exhausted"}]}
+
+    async def catalog():
+        return inventory
+
+    async def quota(*, catalog, isolated_http):
+        assert catalog is inventory and isolated_http
+        return snapshot
+
+    async def admission(provider, model, *, owner_user_id, quota_snapshot):
+        assert quota_snapshot is snapshot and owner_user_id == 17
+        assert (provider, model) == ("minimax", "MiniMax-M2.7")
+        return {"provider": provider, "model": model, "remaining_percent": 90}
+
+    monkeypatch.setattr(llm_runtime_route, "platform_model_catalog", catalog)
+    monkeypatch.setattr(llm_quota_monitor, "platform_quota_snapshot", quota)
+    monkeypatch.setattr(strategic_portfolio_usage, "planning_admission", admission)
+    chosen = asyncio.run(llm_runtime_route.select_platform_planning_model(17))
+    assert (chosen["provider"], chosen["model"]) == ("minimax", "MiniMax-M2.7")

@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
+import json
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -80,3 +82,26 @@ _last_force_refresh: Dict[int, float] = {}
 
 
 _PROBE_HTTPX_TIMEOUT = 10.0
+
+
+def platform_pool_aliases() -> dict[str, str]:
+    try:
+        aliases = json.loads(os.environ.get("MODSTORE_LLM_POOL_ALIASES", "{}"))
+    except ValueError:
+        logger.error("Invalid MODSTORE_LLM_POOL_ALIASES JSON")
+        return {}
+    if not isinstance(aliases, dict):
+        return {}
+    return {
+        alias: target
+        for alias, target in aliases.items()
+        if alias.startswith("xcmax-")
+        and alias == alias.strip()
+        and "/" not in alias
+        and len(alias) <= 256
+        and isinstance(target, str)
+        and target == target.strip()
+        and "/" in target
+        and target.split("/", 1)[0] in KNOWN_PROVIDERS
+        and target.split("/", 1)[1]
+    }

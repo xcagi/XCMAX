@@ -277,6 +277,36 @@ async def platform_model_catalog(
     }
 
 
+async def select_platform_planning_model(owner_user_id: int) -> dict[str, Any] | None:
+    """Choose from the platform catalog before reserving or sending a model call."""
+    from modstore_server.llm_model_taxonomy import classify_model
+    from modstore_server.llm_quota_monitor import platform_quota_snapshot
+    from modstore_server.strategic_portfolio_usage import planning_admission
+
+    catalog = await platform_model_catalog()
+    candidates = [
+        (block["provider"], model)
+        for block in catalog["providers"]
+        if block["configured"]
+        for model in block["runtime_models"]
+        if classify_model(block["provider"], model) in {"llm", "vlm"}
+    ]
+    if not candidates:
+        return None
+    quota = await platform_quota_snapshot(catalog=catalog, isolated_http=True)
+    provider_quota = {row["provider"]: row for row in quota["providers"]}
+    admitted = []
+    for provider, model in candidates:
+        if provider_quota.get(provider, {}).get("state") == "exhausted":
+            continue
+        admission = await planning_admission(
+            provider, model, owner_user_id=owner_user_id, quota_snapshot=quota
+        )
+        if admission is not None:
+            admitted.append(admission)
+    return max(admitted, key=lambda row: row.get("remaining_percent", 0), default=None)
+
+
 async def probe_runtime_route(provider: str, model: str) -> dict[str, Any]:
     from modstore_server.services.llm import chat_dispatch_via_platform_only
 
