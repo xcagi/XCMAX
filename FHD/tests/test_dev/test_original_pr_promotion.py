@@ -415,7 +415,6 @@ def test_dispatcher_reaches_original_branch_and_recovers_exact_intent_without_re
     monkeypatch.setattr(mod.impl, "_is_authorized", lambda *_: (True, "ok", "allowlist"))
     monkeypatch.setattr(mod.impl, "_gh_post", post)
     monkeypatch.setattr(mod, "_read_github", lambda _: get)
-    monkeypatch.setattr(mod.repair, "load_trusted_authors", lambda: ["maintainer"])
     monkeypatch.setattr(mod.repair.publication, "run_command", state.command)
     monkeypatch.setattr(mod, "DispatchClient", Client)
     monkeypatch.setattr(mod, "_branch_head", lambda *_: state.new)

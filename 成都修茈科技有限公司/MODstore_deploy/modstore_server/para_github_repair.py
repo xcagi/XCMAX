@@ -449,12 +449,15 @@ def _current_source(github, request):
     pr = github("GET", f"/repos/{repo}/pulls/{request['pull_request']}")
     head, base = pr.get("head") or {}, pr.get("base") or {}
     run = github("GET", f"/repos/{repo}/actions/runs/{request['source_run_id']}")
-    labels = {x.get("name") for x in pr.get("labels", [])}
+    labels = {str(x.get("name") or "") for x in pr.get("labels", [])}
+    risks = {label for label in labels if label.startswith("risk:")}
     incident_header = str(issue.get("body") or "").split("\n###", 1)[0].splitlines()
     return (
         pr.get("state") == "open"
         and pr.get("draft") is False
         and not labels.intersection({"hold-merge", "needs-human"})
+        and len(risks) <= 1
+        and risks <= {"risk:r0", "risk:r1"}
         and head.get("sha") == request["source_sha"] == run.get("head_sha")
         and head.get("ref") == run.get("head_branch")
         and (head.get("repo") or {}).get("full_name") == repo

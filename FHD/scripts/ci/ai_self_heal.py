@@ -1227,7 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
 def scan_open_prs(token: str, repo: str, *, dry_run: bool = False) -> int:
     """Backstop workflow_run delivery by discovering eligible failures on open PRs.
 
-    This is deliberately narrow: same-repository, trusted author, non-draft PRs
+    This is deliberately narrow: same-repository, non-draft PRs
     targeting this repository's main branch, and a completed failure from an
     allowlisted code workflow on the exact current PR HEAD. Each candidate is
     handed to the normal self-heal entrypoint, which rechecks freshness and
@@ -1240,7 +1240,6 @@ def scan_open_prs(token: str, repo: str, *, dry_run: bool = False) -> int:
     from scripts.dev import para_pr_repair
 
     get = _github_getter(token, repo)
-    authors = para_pr_repair.load_trusted_authors()
     failures: list[tuple[dict[str, Any], dict[str, Any]]] = []
     try:
         prs = freshness.pages(
@@ -1257,7 +1256,7 @@ def scan_open_prs(token: str, repo: str, *, dry_run: bool = False) -> int:
             )
             if (
                 type(number) is not int
-                or not para_pr_repair.authorized_pr(pr, authors)
+                or not para_pr_repair.eligible_original_pr(pr)
                 or not para_pr_repair.BRANCH.fullmatch(branch)
                 or ".." in branch
                 or branch == "main"

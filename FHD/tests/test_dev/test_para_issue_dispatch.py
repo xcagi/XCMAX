@@ -192,7 +192,7 @@ def test_original_pr_repair_observes_applied_intents_and_registers_unapproved_re
         "state": "open",
         "draft": False,
         "labels": [{"name": "hold-merge"}] if applied or scenario == "held" else [],
-        "user": {"login": "maintainer"},
+        "user": {"login": "dependabot[bot]" if scenario == "fresh" else "maintainer"},
         "head": {"ref": branch, "sha": head, "repo": {"full_name": repo}},
         "base": {"ref": "main", "repo": {"full_name": repo}},
     }
@@ -284,7 +284,6 @@ def test_original_pr_repair_observes_applied_intents_and_registers_unapproved_re
     monkeypatch.setattr(mod, "_read_github", lambda _: get)
     monkeypatch.setattr(mod.impl, "_fetch_issue", lambda *args: incident)
     monkeypatch.setattr(mod.impl, "_gh_post", post)
-    monkeypatch.setattr(mod.repair, "load_trusted_authors", lambda: ["maintainer"])
     monkeypatch.setattr(mod.repair, "advance", forbidden)
     monkeypatch.setattr(mod, "DispatchClient", PendingApproval)
     monkeypatch.setattr(mod.time, "sleep", lambda _: None)
@@ -448,7 +447,6 @@ def test_original_producer_persists_exact_intent_then_rechecks_gate_before_write
     monkeypatch.setenv("PR_CREATE_TOKEN", "write-pat")
     monkeypatch.setattr(mod, "_read_github", lambda _token: get)
     monkeypatch.setattr(mod.impl, "_gh_post", post)
-    monkeypatch.setattr(mod.repair, "load_trusted_authors", lambda: ["maintainer"])
     monkeypatch.setattr(mod.repair, "verify_publication", verify)
     monkeypatch.setattr(mod.repair.publication, "authorized_original_pr", lambda *_a: target)
     monkeypatch.setattr(mod.repair, "advance", advance)
